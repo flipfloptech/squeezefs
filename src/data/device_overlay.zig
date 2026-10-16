@@ -1072,7 +1072,7 @@ pub const Overlay = struct {
     /// announcement (one critical section — the completion's last touch of
     /// `rec`), the counters.
     fn finishStore(self: *Overlay, io: Io, rec: *Record, ticket: Ticket, permit: ?pipeline.Permit, len: u64, overwrite: bool, success: bool) StoreOutcome {
-        if (permit) |p| if (self.deps.governor) |g| g.complete(io, p, rec.ordinal, clock.monotonicNs() -| p.admitted_ns);
+        if (permit) |p| if (self.deps.governor) |g| g.complete(io, p, rec.ordinal, clock.monotonicNs());
         const verdict = rec.core.completeStore(ticket, success);
         stats.overlay_inflight_bytes.sub(len);
         rec.inflight_change.notifyWaitersAfter(io, HoldDrop{ .ov = self, .io = io, .core = &rec.core, .ticket = ticket });

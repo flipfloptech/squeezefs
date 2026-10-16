@@ -336,7 +336,7 @@ pub const PayloadLease = struct {
         std.debug.assert(prev == 0);
         payload_leases.inc();
         leases_outstanding.add(1);
-        return .{ .state = state, .data = data, .born_ns = clock.monotonicNs(), .waker = waker };
+        return .{ .state = state, .data = data, .born_ns = clock.monotonicCoarseNs(), .waker = waker };
     }
 
     /// Worker side at a HELD delivery (zero-copy, the gate admitted the
@@ -395,7 +395,7 @@ pub const PayloadLease = struct {
 
     /// The drop (any thread): the 1 s rule, the gauges, then the wake law.
     pub fn release(self: PayloadLease) void {
-        const now = clock.monotonicNs();
+        const now = clock.monotonicCoarseNs();
         const age_ns = now -| self.born_ns;
         const age_ms = age_ns / std.time.ns_per_ms;
         _ = lease_max_age_ms.fetchMax(age_ms, .monotonic);

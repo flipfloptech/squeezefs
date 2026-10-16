@@ -38,8 +38,9 @@ pub var stamps: [MAX_GROUPS]Stamp = @splat(.{});
 
 const in_pass_bit: u64 = 1;
 
-/// The worker's loop, at the top of every pass. Monotonic: the census reads
-/// the stamp alone, never a field it publishes.
+/// The worker's loop, at the top of every pass, on the COARSE monotonic clock
+/// (the census reads ages in ms). Monotonic: the census reads the stamp
+/// alone, never a field it publishes.
 pub fn stamp(group: u16, now_ns: u64) void {
     stamps[group].word.store(now_ns | in_pass_bit, .monotonic);
 }

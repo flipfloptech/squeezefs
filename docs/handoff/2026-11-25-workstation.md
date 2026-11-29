@@ -183,6 +183,19 @@ preempt-all-and-abort per takeover, incompat bit 4
 and refused by name until `squeezefs claim convert-pr --all-mounts-down`),
 PR-6 (the load and soak rows), and the fixes above.
 
+**F12/F14's flake found and fixed (2026-11-29, `fix/handover-drain-bound`):**
+the third occurrence (F14 on the v0.2.0 commit, 19:43Z) had the same
+shape, and the cause is in `handover.transfer`: step 1b drained the
+slot's admitted commits with no bound (`door.drain(slot, maxInt)`). A
+burst write parked at ring admission behind a growth the device refuses
+for the whole hold never reaches its outcome, so the one cadence thread
+sat in that drain, `cadence_busy` stayed set, every later kick was a
+no-op, and the deferral was never logged; when the ring had grown before
+the hold the drain returned at once — the load lottery. Now
+`HANDOVER_DRAIN_MS` (the checkpoint's max age, 1 s) bounds it and the
+release defers like step 2. Red unit in `handover.zig` (the transfer on a
+thread never returned); F12/F13/F14 alone 6/6; the train is the proof.
+
 **One more single flake (2026-11-29T14:26Z, `c418023e`):** the smoke row
 "THE SHARED HOT DIRECTORY ACROSS DAEMONS" failed its phase-4 entry-count
 bound (`smoke.zig:7143`, `listed` within +4 of the counted creates after

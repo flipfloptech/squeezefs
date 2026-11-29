@@ -65,9 +65,13 @@ if [ "$DRY" = 0 ]; then
   WORK="$REPO"
 else
   WORK="$REPO/.release-dry-run/$TRAIN"
-  rm -rf "$WORK"; mkdir -p "$(dirname "$WORK")"
+  # The venue builds as root inside the worktree, so a leftover (a dry run
+  # that stopped early) and the teardown are removed through the venue.
+  [ -e "$WORK" ] && { "$REPO/scripts/venue" "rm -rf '$WORK'" >/dev/null 2>&1 || rm -rf "$WORK"; }
+  git worktree prune
+  mkdir -p "$(dirname "$WORK")"
   git worktree add --detach "$WORK" HEAD >/dev/null
-  trap 'cd "$REPO"; git worktree remove --force "$WORK" >/dev/null 2>&1 || true; rmdir .release-dry-run 2>/dev/null || true' EXIT
+  trap 'cd "$REPO"; "$REPO/scripts/venue" "rm -rf '"'"'$WORK'"'"'" >/dev/null 2>&1 || true; git worktree remove --force "$WORK" >/dev/null 2>&1 || true; git worktree prune; rmdir .release-dry-run 2>/dev/null || true' EXIT
   say "dry run: editing the throwaway worktree $WORK (HEAD $(git rev-parse --short=12 HEAD))"
 fi
 cd "$WORK"
@@ -119,7 +123,7 @@ v "$ZB test -Dtest-filter='every HELLO refusal' -Dtest-filter='degenerate identi
 # Judge the runner's summary line, never a loose "fail": a non-TTY
 # scripts/venue appends `failed command: …` even when the command passed
 # (the `head -4` above closes the pipe), and that word is in it.
-if grep -v '^failed command:' /tmp/release-pairing.txt | grep -qE '[0-9]+ fail|^error|TestUnexpectedResult'; then
+if grep -v '^failed command:' /tmp/release-pairing.txt | grep -qE '[1-9][0-9]* fail|^error|TestUnexpectedResult'; then
   echo "release: the pairing / ABI-window tests do not pass on the bumped tree — an ABI bump must land WITH the window tests' new values before the act (the act is one commit, not two)" >&2; exit 1
 fi
 grep -qE 'run test squeezefs-unit [0-9]+ pass \([0-9]+ total\)' /tmp/release-pairing.txt || { echo "release: the pairing / ABI-window tests did not report a summary" >&2; exit 1; }

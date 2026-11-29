@@ -83,24 +83,30 @@ binary `7bb79dc9`, `SUITE_RUNS=1`, logs `~/tmp/suites/`):**
   `_scratch_sync` before the drop, one harness run each: generic/065, 341,
   342 lose bytes persisted by the sync alone (zeros after replay; every
   fsynced byte and link count right). The other 42 pass.
-- **First product finding: generic/510** (3/3 reproducible):
-  `mkdir testdir/{A,B}; touch B/bar; sync; mv B/bar A/bar; mv -T A B;
-  fsync B/bar; drop; remount` → the tree is right (bar's single parent is
-  B, no A) and our fsck says `[C10] directory ino 3 — nlink 4 vs 2 + 1
-  subdirectories`: `testdir` kept two subdirectories' worth of links after
-  the replace-directory rename. Not the kernel floor (the fsync orders
-  everything before it in the journal). Next: a red smoke repro (the
-  sequence, kill -9 or a drop, remount, fsck → C10), then the fix in the
-  rename-over-directory path or its replay; `~/tmp/suites/syncfs/510-repro-*.log`,
-  results under `/build/suites-disk/suites-fstests-20261126-2118*`.
+- **First product finding: generic/510 — FIXED 2026-11-28
+  (`fix/rename-replaced-dir-nlink`, `94c13e56`).** `mkdir testdir/{A,B};
+  touch B/bar; mv B/bar A/bar; mv -T A B; fsync B/bar; drop; remount` →
+  the tree was right and fsck said `[C10] directory ino 3 — nlink 4 vs
+  2 + 1 subdirectories`. Live, not replay: `economy.stageRename` moved
+  the parents' counts only for the MOVED directory's `..`; a replaced
+  directory's `..` stayed in its parent's count (the cross-owner plan
+  already dropped it). The parents' law now sits in one place (old −1 a
+  directory leaves, new +1 one arrives, new −1 one is replaced; a moving
+  count is the exclusive Put, a zero net the shared Δtimes). Red: the
+  economy unit and the new smoke row (`fstests generic/510` in its name:
+  the sequence through a mount read nlink 4 live); green with the fix,
+  fsck clean after kill -9. fstests on the fixed binary: 510, `-g rename`
+  6/6, the 22 dm-flakey rows that rename directories 22/22.
 - The whole `-g auto` (`~/tmp/suites/night/`: the pass to 510 in 3627 s,
   then `FSTESTS_AFTER=generic/510` to the end in 1654 s): 795 ran, 498 not
   run by their requirements, 6 failures all existing by-design rows
   (424, 441, 484, 563, 741, 798), the 3 syncfs-law rows skipped by the
-  probe, and ONE unadjudicated failure — generic/510 above. So the
-  release gate on this kernel is one fix away from its 3-run count:
-  fix 510 (red repro first), then `scripts/venue zig build
-  -Drelease-gate=true gate-release` (hours; never beside a gate).
+  probe, and ONE unadjudicated failure — generic/510, fixed above. So
+  the release gate on this kernel has no known red left: next is
+  `scripts/venue zig build -Drelease-gate=true gate-release` (full
+  pjdfstest, LTP, fstests `-g auto`, mdtest, tar-x; 3 clean runs each;
+  hours; venue-exclusive, so with the train stopped) once the 510 fix
+  has landed and its train greens stand.
 
 **Residual hazard, not fixed:** `SESSION_IDLE_TIMEOUT_MS` (60 s) reaps a
 quiet membership session; the dialer's EOF fires `on_lost`, and

@@ -131,6 +131,14 @@ binary `7bb79dc9`, `SUITE_RUNS=1`, logs `~/tmp/suites/`):**
   verdicts, not by a failure. mdtest and tar-x were not run (the
   `gate-release` step wires them; `scripts/suites/{mdtest,tarx}.sh`).
 
+**One more single flake (2026-11-29T14:26Z, `c418023e`):** the smoke row
+"THE SHARED HOT DIRECTORY ACROSS DAEMONS" failed its phase-4 entry-count
+bound (`smoke.zig:7143`, `listed` within +4 of the counted creates after
+C is killed mid-storm); A's log shows a create parked 5 s at
+`meta_backend_done` across C's death. ~30 train runs and every gate this
+week passed it before and after; `.gate-train/local-c418023e6444-20261129T140139Z.log`.
+Not chased; not in `docs/gates/flakes.md`.
+
 **Residual hazard, not fixed:** `SESSION_IDLE_TIMEOUT_MS` (60 s) reaps a
 quiet membership session; the dialer's EOF fires `on_lost`, and
 `onManagerLinkLost` parks the self volume with `reregister_pending`,

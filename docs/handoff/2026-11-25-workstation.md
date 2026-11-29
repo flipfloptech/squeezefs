@@ -128,8 +128,36 @@ binary `7bb79dc9`, `SUITE_RUNS=1`, logs `~/tmp/suites/`):**
   invocation, and `scripts/venue` kills a command at `SQZ_VENUE_TIMEOUT`
   (default 2 h) — LTP's three runs need ~2.5 h (`14400`), fstests' ~4.5 h
   (`28800`); the first LTP attempt was cut at 2 h after four clean
-  verdicts, not by a failure. mdtest and tar-x were not run (the
-  `gate-release` step wires them; `scripts/suites/{mdtest,tarx}.sh`).
+  verdicts, not by a failure.
+- **mdtest and tar-x (2026-11-29, `~/tmp/suites/release-rows/`):** mdtest
+  (`-np 32` and `-np 64`, `-n 10000 -u`) 3 consecutive clean runs; tar-x
+  (2452-entry linux 7.3.1 `fs/` corpus; A-B-B-A ×3 and 8 parallel
+  extractions) 3 consecutive clean runs, the joined writer at 0.96–1.00×
+  of the manager's own extract (gate ≤ 1.10×). The corpus: the headers
+  packages under `/usr/src/linux*/fs` are 143 entries, so the row needs a
+  source tree — `linux-7.3.1.tar.xz` from kernel.org (sha256 checked
+  against its `sha256sums.asc`) sits in `/build/kernel/sources/`, the
+  build script's own cache, with only `fs/` extracted to
+  `/build/kernel/linux-7.3.1/fs`, which the corpus search scans.
+
+## The release window (v0.2.0)
+
+Every row the charter names for a release stands on one binary,
+`b205c487` (the generic/510 fix; `dev` carries only docs after it), on
+the venue `7.3.1-1-omarchy-mainline` (stock 7.3.1 plus Omarchy's series,
+`fuse.enable_uring=Y`, `nvme_core.multipath=N`, Zig 0.17.0): the gate
+train 3/3 on `b205c487`, `c418023e`, `0089d29f`; pjdfstest, LTP
+(`fs`, `syscalls`), fstests `-g auto`, mdtest, tar-x each 3 consecutive
+clean runs. Not run, by design impossible here: `gate-release
+-Drelease-gate=true` (the 13 venue skips above). The train is 0.1.0 →
+0.2.0 by `scripts/release.sh` (no ABI bump: the SDK header and
+`SDK_ABI_CURRENT` are unchanged since v0.1.0; the IL's two FIEMAP verbs
+pair by commit). What 0.2.0 carries over 0.1.0: decision 0004's PR-4
+(the succession re-admission), PR-5 (metadata WEAR: one
+preempt-all-and-abort per takeover, incompat bit 4
+`META_PR_ALL_REGISTRANTS` — a volume formatted before it is held WERO
+and refused by name until `squeezefs claim convert-pr --all-mounts-down`),
+PR-6 (the load and soak rows), and the fixes above.
 
 **One more single flake (2026-11-29T14:26Z, `c418023e`):** the smoke row
 "THE SHARED HOT DIRECTORY ACROSS DAEMONS" failed its phase-4 entry-count

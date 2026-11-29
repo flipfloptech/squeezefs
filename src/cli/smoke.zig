@@ -4440,6 +4440,34 @@ fn renameMatrixMaxMs(out: []const u8) !u64 {
     return max;
 }
 
+test "smoke: A RENAME THAT REPLACES A DIRECTORY TAKES ITS `..` OFF THE PARENT (fstests generic/510) — `mkdir testdir/{A,B}; touch B/bar; mv B/bar A/bar; mv -T A B; fdatasync B/bar`: testdir's nlink reads 3 live (4 was the defect: the replaced B's `..` stayed counted), `kill -9` → fsck --offline --scrub 0 findings (the C10 row) → remount: testdir lists B alone, nlink 3" {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.formatSet(false);
+    try rig.spawnMount(&.{});
+    _ = try rig.awaitReady(0);
+    const sequence = "mkdir -p testdir/A testdir/B && : > testdir/B/bar && mv testdir/B/bar testdir/A/bar && mv -T testdir/A testdir/B && sync -d testdir/B/bar && stat -c %h testdir";
+    {
+        const out = try rig.onMount(sequence);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("3", std.mem.trim(u8, out, " \n"));
+    }
+    try rig.kill();
+    _ = try fsckClean(rig, "generic/510's replace-directory rename");
+    const mark = try rig.logLen();
+    try rig.spawnMount(&.{});
+    _ = try rig.awaitReady(mark);
+    {
+        const out = try rig.onMount("ls testdir && stat -c %h testdir && ls testdir/B");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("B\n3\nbar", std.mem.trim(u8, out, " \n"));
+    }
+    try rig.umount();
+}
+
 test "smoke: A RENAME THROUGH A JOINED MOUNT INTO THE MANAGER'S DIRECTORY RESOLVES ITS SLOT MOVE (F8; generic/732 under the symmetric default) — A (the manager) `mkdir A B; touch A/f; mv A/f B/`; B JOINED reads B/f and moves it into A (every object the manager's: the intent's home is B's OWN rotor slot, never slot 0), A moves it back, B again; the mirror (B's directories and file, A moving it, B back); each member's file between the OTHER's directories both ways; a rename whose two parents are two holders' — every rename resolves, never the move gate's deadline (its wall printed, never judged); every file whole through BOTH mounts, nlink exact, `df -i` equal on both; minted ≡ retired; umount B, A → fsck --offline --scrub 0 findings" {
     const io = testing.io;
     if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);

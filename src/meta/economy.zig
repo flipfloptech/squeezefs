@@ -756,19 +756,26 @@ pub fn stageRename(t: *tx.KvTx, p: Rename) RenameError!RenameOutcome {
     if (p.flags.noreplace and p.new_pos != null) return error.TargetExists;
     const old_d = p.old_pos orelse return error.SourceNotFound;
     const is_dir = @as(u32, old_d.file_type) << 12 == S.IFDIR;
-    if (is_dir and cross_dir) {
-        // The moved directory's `..` now names the new parent: the nlink
-        // shift rewrites both parents, and the times fold into those
-        // `Put`s (same records, same entry; no separate Δ).
-        const old_rec = try stageParentUpdate(t, p.old_parent, false, -1, p.now, p.old_parent_value, false);
-        const new_rec = try stageParentUpdate(t, p.new_parent, false, 1, p.now, p.new_parent_value, false);
+    const dest_is_dir = p.new_pos != null and p.dest_local != null and p.dest_value != null and isDirMode(p.dest_value.?.mode);
+    if (dest_is_dir and p.dest_has_entries) return error.TargetNotEmpty;
+    // The parents' `..` law: the moved directory's `..` follows it across
+    // parents (old −1, new +1), and a replaced directory's `..` vanishes
+    // with it (new −1; fstests generic/510: `mv -T A B` left the parent
+    // at nlink 4 over one subdirectory, fsck C10). A parent whose count
+    // moves takes the full `Put` (times folded in) under EXCLUSIVE; one
+    // whose count nets to zero takes the Δtimes under SHARED. Same parent:
+    // one record for both ends.
+    const old_delta: i32 = if (is_dir and cross_dir) -1 else 0;
+    const new_delta: i32 = @as(i32, if (is_dir and cross_dir) 1 else 0) - @as(i32, if (dest_is_dir) 1 else 0);
+    if (cross_dir) {
+        const old_rec = try stageParentUpdate(t, p.old_parent, old_delta == 0, old_delta, p.now, p.old_parent_value, false);
+        const new_rec = try stageParentUpdate(t, p.new_parent, new_delta == 0, new_delta, p.now, p.new_parent_value, false);
         plan.inode(p.old_parent, parentGuardFor(old_rec));
         plan.inode(p.new_parent, parentGuardFor(new_rec));
     } else {
-        try (SharedTimes{ .parent = p.old_parent, .now = p.now }).stage(t);
-        if (cross_dir) try (SharedTimes{ .parent = p.new_parent, .now = p.now }).stage(t);
-        plan.inode(p.old_parent, .shared);
-        plan.inode(p.new_parent, .shared);
+        const rec = try stageParentUpdate(t, p.old_parent, new_delta == 0, new_delta, p.now, p.old_parent_value, false);
+        plan.inode(p.old_parent, parentGuardFor(rec));
+        plan.inode(p.new_parent, parentGuardFor(rec));
     }
 
     var dest_replaced: ?u64 = null;
@@ -778,9 +785,9 @@ pub fn stageRename(t: *tx.KvTx, p: Rename) RenameError!RenameOutcome {
             if (p.dest_value) |dv0| {
                 var dv = dv0;
                 if (isDirMode(dv.mode)) {
-                    if (p.dest_has_entries) return error.TargetNotEmpty;
                     // A replaced directory is REMOVED: its `.` self-link and
-                    // its parent entry vanish together (generic/035).
+                    // its parent entry vanish together (generic/035); its
+                    // `..` left the parent's count above.
                     dv.nlink = 0;
                 } else if (dv.nlink > 0) {
                     dv.nlink -= 1;
@@ -1892,6 +1899,44 @@ test "rename replacing a target: dest Put (nlink − 1 / dir ⇒ 0, ctime) befor
     defer t7.deinit();
     _ = try stageRename(&t7, .{ .name_key = &seed, .now = t_now, .old_parent = 1, .old_name = "a", .new_parent = 1, .new_name = "b", .old_pos = old, .new_pos = new, .src_local = 42 });
     try expectShape(&t7, &.{ .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
+}
+
+test "rename replacing a directory: the parent that held it loses its `..` (fstests generic/510: `mv -T A B` left testdir at nlink 4 over one subdirectory, fsck C10)" {
+    // Same parent: testdir (ino 1) holds A (60) and B (61), nlink 4.
+    // `mv -T A B` removes B: the parent's Put carries nlink 3, exclusive.
+    const a = pos(1, "A", 0, 60, S.IFDIR);
+    const b = pos(1, "B", 0, 61, S.IFDIR);
+    var t = newTx();
+    defer t.deinit();
+    const out = try stageRename(&t, .{ .name_key = &seed, .now = t_now, .old_parent = 1, .old_name = "A", .new_parent = 1, .new_name = "B", .old_pos = a, .new_pos = b, .src_local = 60, .dest_local = 61, .old_parent_value = dirValue(4), .new_parent_value = dirValue(4), .dest_value = dirValue(2) });
+    try expectShape(&t, &.{ .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
+    try testing.expectEqual(@as(u64, 1), try key.decodeInodeKey(t.staged.items[0].key));
+    try testing.expectEqual(@as(u32, 3), (try stagedInode(&t, 0)).nlink);
+    try testing.expectEqual(t_now, (try stagedInode(&t, 0)).mtime);
+    try testing.expectEqual(@as(u32, 0), out.dest_nlink.?);
+    try testing.expectEqual(dlm.Mode.exclusive, out.guards.inodeMode(1).?);
+    try testing.expectEqual(@as(u64, 1), try entriesOf(&t));
+
+    // Across parents: X (ino 1, nlink 3, holds A) and Y (ino 2, nlink 3,
+    // holds B). `mv -T X/A Y/B`: X loses A's `..` (nlink 2); Y gains A's and
+    // loses B's — unchanged, so Y takes the Δtimes under SHARED.
+    const b2 = pos(2, "B", 0, 61, S.IFDIR);
+    var t2 = newTx();
+    defer t2.deinit();
+    const o2 = try stageRename(&t2, .{ .name_key = &seed, .now = t_now, .old_parent = 1, .old_name = "A", .new_parent = 2, .new_name = "B", .old_pos = a, .new_pos = b2, .src_local = 60, .dest_local = 61, .old_parent_value = dirValue(3), .new_parent_value = dirValue(3), .dest_value = dirValue(2) });
+    try expectShape(&t2, &.{ .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
+    try testing.expectEqual(@as(u64, 1), try key.decodeInodeKey(t2.staged.items[0].key));
+    try testing.expectEqual(@as(u32, 2), (try stagedInode(&t2, 0)).nlink);
+    _ = try stagedDelta(&t2, 1, 2, record.DELTA_TIMES);
+    try testing.expectEqual(dlm.Mode.exclusive, o2.guards.inodeMode(1).?);
+    try testing.expectEqual(dlm.Mode.shared, o2.guards.inodeMode(2).?);
+    try testing.expectEqual(@as(u32, 0), o2.dest_nlink.?);
+
+    // A replaced FILE moves no `..`: the parent stays on the Δtimes.
+    var t3 = newTx();
+    defer t3.deinit();
+    const o3 = try stageRename(&t3, .{ .name_key = &seed, .now = t_now, .old_parent = 1, .old_name = "a", .new_parent = 1, .new_name = "b", .old_pos = pos(1, "a", 0, 42, S.IFREG), .new_pos = pos(1, "b", 0, 43, S.IFREG), .src_local = 42, .dest_local = 43, .old_parent_value = dirValue(2), .new_parent_value = dirValue(2), .dest_value = fileValue(1) });
+    try testing.expectEqual(dlm.Mode.shared, o3.guards.inodeMode(1).?);
 }
 
 test "rename EXCHANGE: two Deletes, two Puts re-occupying the vacated slots, both parents' Δtimes (deduped), both inodes' Δctimes (deduped); flag combos refuse" {

@@ -140,6 +140,30 @@ binary `7bb79dc9`, `SUITE_RUNS=1`, logs `~/tmp/suites/`):**
   build script's own cache, with only `fs/` extracted to
   `/build/kernel/linux-7.3.1/fs`, which the corpus search scans.
 
+## v0.2.0 is tagged (2026-11-29)
+
+`c8671bea` `release: train v0.2.0` on `dev`, tag `v0.2.0` pushed to origin
+with the verdict in its message (the `v0.1.0` shape). The act is
+`scripts/release.sh 0.2.0` after its dry run; two script fixes landed
+first (`77738c2b`, `540a7ec6`): the pairing judgement read the venue's
+`failed command:` footer and the runner's own `0 failed` as reds, and a
+dry run that stopped early left a root-owned worktree the user-side
+teardown could not remove (it now goes through the venue). The hook
+pushes `dev`; the tag is pushed by hand (`git push origin v0.2.0`).
+
+**Next: kernel 7.4.** Upstream on 2026-11-29: stable 7.3.6, mainline
+7.4-rc4 (2026-11-22). `scripts/kernel/build-host-kernel` pins
+`KVER=7.3.1` and checks the signed release tarball from
+`cdn.kernel.org/pub/linux/kernel/v7.x/`; an rc is an unsigned snapshot
+(`git.kernel.org/torvalds/t/linux-7.4-rc4.tar.gz`) — the script needs
+an rc path (tarball + a recorded sha256 instead of the signature, the
+`stock` flavour only: Omarchy's series is 7.3's). Then a third boot
+entry, and on it: the per-commit gate (the 7 `FUSE_SYNCFS` rows run for
+real), the suites with `fuse_syncfs_reaches 1` (generic/065, 341, 342
+run), and the release gate's in-process half — still short of
+`multipath=Y` (PR-7's posture) and the 5 seam rows unless their knobs
+are set for the release act.
+
 ## The release window (v0.2.0)
 
 Every row the charter names for a release stands on one binary,

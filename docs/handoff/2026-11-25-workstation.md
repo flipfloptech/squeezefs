@@ -102,11 +102,34 @@ binary `7bb79dc9`, `SUITE_RUNS=1`, logs `~/tmp/suites/`):**
   run by their requirements, 6 failures all existing by-design rows
   (424, 441, 484, 563, 741, 798), the 3 syncfs-law rows skipped by the
   probe, and ONE unadjudicated failure — generic/510, fixed above. So
-  the release gate on this kernel has no known red left: next is
-  `scripts/venue zig build -Drelease-gate=true gate-release` (full
-  pjdfstest, LTP, fstests `-g auto`, mdtest, tar-x; 3 clean runs each;
-  hours; venue-exclusive, so with the train stopped) once the 510 fix
-  has landed and its train greens stand.
+  the external suites have no known red left on this kernel.
+- **The release gate cannot pass on THIS venue, by design.**
+  `-Drelease-gate=true` turns every skip into a failure except
+  `other_step` and `needs_reference_hardware` (`core/testkit.zig`,
+  charter §11), and the per-commit gate here carries 13 others: 7
+  `no_kernel_feature` rows on `FUSE_SYNCFS` (upstream from 7.4; stock
+  7.3.1 is the floor, decision 0003 §DB), 1 on `nvme_core.multipath=Y`
+  (the PR-7 posture; the venue runs `N`, §DF), and 5 `no_seam` rows that
+  a harness knob arms (`SQUEEZEFS_TEST_SMOKE_STAGE_LOOPS`,
+  `_RECOVERY_RACE_LOOPS`, the kill-9 matrix marker,
+  `_NVMET_FATAL_TEARDOWN` — disposable venues only —, `_SOAK_CYCLES`).
+  So `gate-release` was NOT launched. **Owner's call:** (a) a 7.4 kernel
+  for the venue (no `build-host-kernel` recipe yet) plus the
+  multipath=Y posture and the seam knobs set for the release act; or
+  (b) a ruling that probe-named kernel-floor skips are exempt in release
+  mode on the floor kernel.
+- **The suites' half of the release gate stands on `b205c487`
+  (2026-11-29, `~/tmp/suites/count3/`):** pjdfstest 3 consecutive clean
+  runs; LTP `fs` + `syscalls` 3 consecutive clean runs per file (`fs`
+  0 failures ×3, `syscalls` the same 2 adjudicated rows ×3); fstests
+  `-g auto` 3 consecutive clean runs (each 795 ran, 498 not run by their
+  requirements, the 6 adjudicated by-design rows, 0 unadjudicated; the
+  3 syncfs-law rows skipped by the probe). Mechanics: the count is per
+  invocation, and `scripts/venue` kills a command at `SQZ_VENUE_TIMEOUT`
+  (default 2 h) — LTP's three runs need ~2.5 h (`14400`), fstests' ~4.5 h
+  (`28800`); the first LTP attempt was cut at 2 h after four clean
+  verdicts, not by a failure. mdtest and tar-x were not run (the
+  `gate-release` step wires them; `scripts/suites/{mdtest,tarx}.sh`).
 
 **Residual hazard, not fixed:** `SESSION_IDLE_TIMEOUT_MS` (60 s) reaps a
 quiet membership session; the dialer's EOF fires `on_lost`, and

@@ -488,6 +488,16 @@ pub const Steps = struct {
     seam: *Seam,
 };
 
+/// Step 1b's bound: an admitted commit at the door reaches its outcome
+/// within the conveyor's latency, or — parked at ring admission — within
+/// the tick that grows the ring, which the checkpoint's max age bounds. One
+/// still admitted past this is parked behind a growth the device refuses
+/// (a member held unregistered through a succession, F12/F14): the release
+/// defers like step 2's bound does, the door reopens, and the one cadence
+/// thread is free for the next tick instead of held for the hold's whole
+/// duration (`kickCadence`: "a wait here would hide every later release").
+pub const HANDOVER_DRAIN_MS: u64 = checkpoint.CHECKPOINT_MAX_AGE_MS;
+
 /// Run the holder's flush-then-transfer of `slot` (held by `holder`) to
 /// nobody (the cadence) or to a requester (the accept — the grant follows
 /// under the caller's handover hold). Answers the phases. Abort at any
@@ -501,8 +511,14 @@ pub fn transfer(gpa: Allocator, door: *Door, table: *LeaseTable, steps: Steps, i
     const g = door.beginRelease(slot, holder, false) orelse return error.Busy;
     var committed = false;
     defer if (!committed) door.endRelease(slot);
-    // Step 1b: every admitted commit at its terminal outcome.
-    _ = door.drain(slot, std.math.maxInt(u64));
+    // Step 1b: every admitted commit at its terminal outcome, bounded
+    // (`HANDOVER_DRAIN_MS`): one still admitted past the bound is parked
+    // behind a growth the device refuses — the release defers, the door
+    // reopens (the `defer` above), the cadence tries again next tick.
+    if (door.drain(slot, clock.monotonicNs() + HANDOVER_DRAIN_MS * std.time.ns_per_ms) == .deadline) {
+        stats.slot_handover_deferrals.inc();
+        return error.HandoverDeferred;
+    }
     // Step 2: cycle until the tail passes the slot's frontier, the root
     // is published and no node of the tree is dirty (an SMO's pointer
     // records lie past the frontier: the cycle that moved a leaf leaves
@@ -820,6 +836,49 @@ test "a release waits for its tree's last dirty node (decision 0003 §DI): past 
         try testing.expect(f.table.view(4).leasedBy(1) and f.table.view(4).state == .leased);
     }
     try testing.expectEqual(@as(u32, 1), f.released);
+}
+
+test "a release's drain of the admitted commits is bounded (fstests F12/F14 under load): a commit parked at ring admission behind a Held growth never reaches its outcome, the transfer defers at HANDOVER_DRAIN_MS with the door reopened — the one cadence thread is not held for the hold's duration — and lands once the commit is out" {
+    const gpa = testing.allocator;
+    const f = try TransferFixture.init(gpa);
+    defer f.deinit();
+    _ = try f.table.acquire(3, 1, false);
+    f.table.noteFrontier(3, 5);
+    f.tail = 10;
+    // One admitted commit, its token held: the burst's write parked at
+    // ring admission while the growth is Held.
+    var tok: door_mod.Tokens = .{};
+    try f.door.enter(&.{3}, 1, &tok);
+    try testing.expectEqual(@as(u32, 1), f.table.inflightOf(3));
+    const Runner = struct {
+        fn run(door: *Door, table: *LeaseTable, steps: Steps, out: *?(Error || Seam.Died)!Phases, done: *std.atomic.Value(bool)) void {
+            out.* = transfer(testing.allocator, door, table, steps, testing.io, 1, 3);
+            done.store(true, .release);
+        }
+    };
+    var out: ?(Error || Seam.Died)!Phases = null;
+    var done: std.atomic.Value(bool) = .init(false);
+    const d0 = stats.slot_handover_deferrals.load();
+    const th = try std.Thread.spawn(.{}, Runner.run, .{ &f.door, f.table, f.steps(), &out, &done });
+    // The bound plus slack; an unbounded drain never comes back.
+    const deadline = clock.monotonicNs() + (HANDOVER_DRAIN_MS + 3000) * std.time.ns_per_ms;
+    while (!done.load(.acquire) and clock.monotonicNs() < deadline) testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+    if (!done.load(.acquire)) {
+        std.debug.print("\n--- the transfer did not return within {d} ms: the drain is unbounded ---\n", .{HANDOVER_DRAIN_MS + 3000});
+        th.detach();
+        return error.TransferNeverReturned;
+    }
+    th.join();
+    try testing.expectError(error.HandoverDeferred, out.?);
+    try testing.expectEqual(d0 + 1, stats.slot_handover_deferrals.load());
+    // The door reopened: the slot is leased again, the commit still in.
+    try testing.expect(f.table.view(3).leasedBy(1) and f.table.view(3).state == .leased);
+    try testing.expectEqual(@as(u32, 1), f.table.inflightOf(3));
+    // The commit out (the ring grew, the parker landed): the release lands.
+    f.door.exit(&tok);
+    _ = try transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 3);
+    try testing.expectEqual(@as(u32, 1), f.released);
+    try testing.expectEqual(lt.State.unleased, f.table.view(3).state);
 }
 
 test "flush-then-transfer: the steps run in order (times drained, gate, drain, cycles until the tail passes the frontier and the root is published, page Releasing, tree 0, page drop); the phases are exact-sum; a slot not the holder's is Busy; a moving tail at the bound defers (door reopened), a stuck one is Corrupt; the kill seams stop after the page / after tree 0" {

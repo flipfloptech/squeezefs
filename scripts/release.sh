@@ -116,9 +116,13 @@ echo "-- the SDK's sqz_version text:"; v "strings zig-out-linux/lib/libsqueezefs
 grep -q "squeezefs-sdk $TRAIN wire-abi" /tmp/release-sdk.txt || { echo "release: the SDK does not name train $TRAIN" >&2; exit 1; }
 echo "-- the daemon<->shim pairing refuses across builds (the existing tests) and the SDK window law:"
 v "$ZB test -Dtest-filter='every HELLO refusal' -Dtest-filter='degenerate identities' -Dtest-filter='sdk e2e: the ABI window' --summary all 2>&1 | grep -E 'squeezefs-unit|^error' | head -4" | tee /tmp/release-pairing.txt
-if grep -q "fail\|^error" /tmp/release-pairing.txt; then
+# Judge the runner's summary line, never a loose "fail": a non-TTY
+# scripts/venue appends `failed command: …` even when the command passed
+# (the `head -4` above closes the pipe), and that word is in it.
+if grep -v '^failed command:' /tmp/release-pairing.txt | grep -qE '[0-9]+ fail|^error|TestUnexpectedResult'; then
   echo "release: the pairing / ABI-window tests do not pass on the bumped tree — an ABI bump must land WITH the window tests' new values before the act (the act is one commit, not two)" >&2; exit 1
 fi
+grep -qE 'run test squeezefs-unit [0-9]+ pass \([0-9]+ total\)' /tmp/release-pairing.txt || { echo "release: the pairing / ABI-window tests did not report a summary" >&2; exit 1; }
 echo "-- the dist profile: split debug info + debuglink:"
 v "$ZB -Dprofile=dist dist && readelf -p .gnu_debuglink zig-out-linux/bin/squeezefs | grep -F squeezefs.debug && test -s zig-out-linux/bin/squeezefs.debug && zig-out-linux/bin/squeezefs --version" | tee /tmp/release-dist.txt
 grep -q "dist profile" /tmp/release-dist.txt || { echo "release: the dist binary does not name its profile" >&2; exit 1; }

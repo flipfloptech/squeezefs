@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# The Y rig (decision 0004 §8.4, PR-7): Incus VMs that run the venue's kernel with
+# mainline's default nvme_core.multipath=Y — one NVMe host identity each, which an
+# Incus or Docker container can never be (every container shares the host's one
+# NVMe host stack). The single-identity nvmet rows and multipath-tcp run inside one
+# guest against shares the row creates on the guest's own nvmet; the cross-host
+# rows run across two guests. The laptop stays on its N posture.
+#
+#   scripts/dev/y-rig image [--kernel-pkg P]   build the guest image sqz-y-guest once: images:archlinux
+#                                              (VM) + the venue's kernel package (the newest
+#                                              /build/kernel/*/linux-mainline-sqz*-x86_64.pkg.tar.zst,
+#                                              or P) + GRUB + root's zig + the harness's packages
+#   scripts/dev/y-rig up [N]                   launch sqz-y1..N (default 2) from the image: 8 vCPU,
+#                                              8 GiB, secure boot off, this repo shared at the same
+#                                              path, a 40 GiB ext4 /build each, a second NIC on
+#                                              incusbr1 (the second tcp path), the modules loaded
+#   scripts/dev/y-rig exec <n> <command…>       run a command in sqz-y<n> as root in this repo's
+#                                              directory, SQZ_VENUE_MULTIPATH=Y and the caches on /build
+#   scripts/dev/y-rig status                   the guests, their kernels, multipath and addresses
+#   scripts/dev/y-rig down [--volumes]         stop and delete the guests (and their /build volumes)
+#
+# e.g.  scripts/dev/y-rig up 1
+#       scripts/dev/y-rig exec 1 zig build nvmet-smoke --summary all          # the Y subset; the
+#                                                                            # two-identity rows skip by name
+#       scripts/dev/y-rig exec 1 zig build nvmet-smoke -Dnvmet-filter=multipath-tcp
+set -euo pipefail
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+IMAGE=sqz-y-guest
+POOL=default
+BR2=incusbr1
+CPUS=${Y_RIG_CPUS:-8}
+MEM=${Y_RIG_MEM:-8GiB}
+BUILD_GIB=${Y_RIG_BUILD_GIB:-40}
+PKGS="fio nvme-cli fuse3 util-linux e2fsprogs rsync curl git python openssl openmpi attr acl bc gawk xfsprogs libaio liburing ripgrep"
+die() { echo "y-rig: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null || die "$1 is not installed"; }
+need incus
+guest() { echo "sqz-y$1"; }
+
+# Wait for the agent, then run a root shell line in the guest.
+gexec() { local g=$1; shift; incus exec "$g" -- bash -c "$*"; }
+await_agent() {
+  local g=$1 i
+  for i in $(seq 1 90); do incus exec "$g" -- true 2>/dev/null && return 0; sleep 2; done
+  die "$g: the agent did not answer in 180 s"
+}
+
+cmd_image() {
+  local pkg=""
+  while [ $# -gt 0 ]; do case "$1" in --kernel-pkg) pkg=$2; shift 2 ;; *) die "image: unknown option $1" ;; esac; done
+  [ -n "$pkg" ] || pkg=$(ls -t /build/kernel/*/linux-mainline-sqz*-x86_64.pkg.tar.zst 2>/dev/null | grep -v headers | head -1)
+  [ -f "${pkg:-}" ] || die "no kernel package: build one (scripts/kernel/build-host-kernel --local --flavour stock [--kver V]) or name it with --kernel-pkg"
+  local zigbin zigdir base=sqz-y-base
+  zigbin=$(sudo bash -lc 'command -v zig') || die "root has no zig on its PATH (the venue's)"
+  zigdir=$(dirname "$(readlink -f "$zigbin")")
+  echo "== image: $pkg, zig $zigdir"
+  incus info "$base" >/dev/null 2>&1 && incus delete -f "$base"
+  incus launch images:archlinux "$base" --vm -c limits.cpu="$CPUS" -c limits.memory="$MEM" -c security.secureboot=false
+  await_agent "$base"
+  incus file push "$pkg" "$base/root/"
+  gexec "$base" "pacman -Syu --noconfirm >/tmp/pac.log 2>&1 && pacman -S --needed --noconfirm $PKGS >>/tmp/pac.log 2>&1 && pacman -U --noconfirm /root/$(basename "$pkg") >>/tmp/pac.log 2>&1 && grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 && rm -f /root/*.pkg.tar.zst && pacman -Scc --noconfirm >/dev/null 2>&1"
+  incus file push -r "$zigdir" "$base/opt/"
+  # Every virtio NIC by DHCP (the image matches enp5s0 alone; the second path's NIC is enp6s0).
+  gexec "$base" "ln -sf /opt/$(basename "$zigdir")/zig /usr/local/bin/zig && zig version && printf 'nvmet\nnvmet_tcp\nnvme_loop\nnvme_tcp\nnvme_fabrics\nbrd\nnull_blk\nfuse\n' > /etc/modules-load.d/sqz.conf && printf '[Match]\nName=en*\n\n[Network]\nDHCP=ipv4\n\n[DHCPv4]\nUseMTU=true\n\n[DHCP]\nClientIdentifier=mac\n' > /etc/systemd/network/enp5s0.network"
+  incus stop "$base" --timeout 60
+  incus publish "$base" --alias "$IMAGE" --reuse description="squeezefs Y-rig guest: Arch + $(basename "$pkg" | sed 's/-x86_64.pkg.tar.zst//') (multipath=Y), zig $(basename "$zigdir"), the harness packages"
+  incus delete "$base"
+  incus image list "$IMAGE" -c l,t,s,d
+}
+
+ensure_bridge() {
+  incus network show "$BR2" >/dev/null 2>&1 || incus network create "$BR2" ipv4.address=10.41.167.1/24 ipv4.nat=true ipv6.address=none
+}
+
+cmd_up() {
+  local n=${1:-2} i g vol
+  incus image info "$IMAGE" >/dev/null 2>&1 || die "no image $IMAGE: scripts/dev/y-rig image"
+  ensure_bridge
+  for i in $(seq 1 "$n"); do
+    g=$(guest "$i"); vol="sqz-y$i-build"
+    incus info "$g" >/dev/null 2>&1 && { echo "== $g exists"; continue; }
+    incus storage volume show "$POOL" "$vol" >/dev/null 2>&1 || incus storage volume create "$POOL" "$vol" --type=block size="${BUILD_GIB}GiB"
+    incus init "$IMAGE" "$g" --vm -c limits.cpu="$CPUS" -c limits.memory="$MEM" -c security.secureboot=false
+    incus config device add "$g" repo disk source="$REPO" path="$REPO"
+    incus config device add "$g" build disk pool="$POOL" source="$vol"
+    incus config device add "$g" eth1 nic network="$BR2" name=eth1
+    incus start "$g"
+    await_agent "$g"
+    # The build disk: ext4 once, mounted at /build (the venue's build root inside the guest).
+    gexec "$g" 'dev=$(lsblk -dno NAME,SIZE,TYPE | awk "\$3==\"disk\" && \$1!=\"sda\"{print \$1; exit}"); [ -n "$dev" ] || exit 1; blkid /dev/$dev >/dev/null 2>&1 || mkfs.ext4 -q -F /dev/$dev; mkdir -p /build; grep -q " /build " /etc/fstab || echo "/dev/$dev /build ext4 defaults,noatime 0 2" >> /etc/fstab; mountpoint -q /build || mount /build; mkdir -p /build/tmp/zig-testing /build/zig-cache /build/zig-global-cache; chmod 1777 /build/tmp/zig-testing; modprobe nvmet nvmet_tcp nvme_loop nvme_tcp nvme_fabrics brd null_blk fuse 2>/dev/null; printf "[Match]\nName=en*\n\n[Network]\nDHCP=ipv4\n\n[DHCPv4]\nUseMTU=true\n\n[DHCP]\nClientIdentifier=mac\n" > /etc/systemd/network/enp5s0.network; networkctl reload >/dev/null 2>&1; for i in $(seq 1 20); do ip -4 -br a | grep -q "enp6s0 .*UP .*10\." && break; sleep 1; done'
+    echo "== $g up: $(gexec "$g" 'echo $(uname -r) multipath=$(cat /sys/module/nvme_core/parameters/multipath)')"
+  done
+  cmd_status
+}
+
+cmd_exec() {
+  local i=$1; shift
+  [ $# -gt 0 ] || die "exec: a command is needed"
+  # One argument is a shell line as written; several are a command and its arguments.
+  local q; if [ $# -eq 1 ]; then q=$1; else q=$(printf '%q ' "$@"); fi
+  incus exec "$(guest "$i")" --env SQZ_VENUE_MULTIPATH=Y --env SQZ_BUILD_ROOT=/build --env ZIG_GLOBAL_CACHE_DIR=/build/zig-global-cache -- bash -lc "cd '$REPO' && $q"
+}
+
+cmd_status() {
+  incus list 'sqz-y' -c ns4 --format table 2>/dev/null || true
+  local g
+  for g in $(incus list 'sqz-y' --format csv -c n 2>/dev/null); do
+    case "$g" in sqz-y[0-9]*) incus exec "$g" -- bash -c 'printf "%s: %s multipath=%s fuse_uring=%s /build=%s\n" "$(hostname)" "$(uname -r)" "$(cat /sys/module/nvme_core/parameters/multipath 2>/dev/null)" "$(cat /sys/module/fuse/parameters/enable_uring 2>/dev/null)" "$(df -h /build 2>/dev/null | awk "NR==2{print \$4\" free\"}")"' 2>/dev/null || true ;; esac
+  done
+}
+
+cmd_down() {
+  local vols=0 g i
+  [ "${1:-}" = --volumes ] && vols=1
+  for g in $(incus list 'sqz-y' --format csv -c n 2>/dev/null); do
+    case "$g" in sqz-y[0-9]*) incus delete -f "$g" && echo "== $g deleted" ;; esac
+  done
+  if [ "$vols" = 1 ]; then
+    for i in $(seq 1 9); do incus storage volume show "$POOL" "sqz-y$i-build" >/dev/null 2>&1 && incus storage volume delete "$POOL" "sqz-y$i-build" && echo "== sqz-y$i-build deleted"; done
+  fi
+}
+
+case "${1:-}" in
+  image) shift; cmd_image "$@" ;;
+  up) shift; cmd_up "$@" ;;
+  exec) shift; cmd_exec "$@" ;;
+  status) cmd_status ;;
+  down) shift; cmd_down "$@" ;;
+  *) sed -n '2,25p' "$0"; exit 2 ;;
+esac

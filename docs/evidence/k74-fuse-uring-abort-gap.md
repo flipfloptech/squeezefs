@@ -77,32 +77,45 @@ while idle, then `stat` anything on the mount from another process.
   request it held (4. above). The hang is bounded at ~32 s + ε, below the
   lattice's 135 s abort either way.
 - Foreground mounts have no such belt: a frozen one holds its callers, and
-  every host-wide `sync`, until it resumes or is killed. That is the kernel's
-  defect to fix (decision 0003 §DB: no kernel patches here); the report is
-  below. The row's posture on a kernel with the gap is an owner call (the
-  handoff names the options).
+  every host-wide `sync`, until it resumes or is killed. Owner rulings
+  (2026-11-30): the row stays red until the kernel is fixed locally; we
+  author the fix and send it upstream. The repo carries no patch (decision
+  0003 §DB); this host runs the fix as one swapped module until a kernel with
+  it ships.
 
-## Upstream report (draft; linux-fsdevel, fuse-devel, Bernd Schubert, Joanne Koong, Miklos Szeredi)
+## The fix (`/build/kernel/mainline-rc/fix`, branch `fuse-uring-abort-pending-send`, `0001-fuse-io-uring-end-the-request-of-a-pending-send-on-a.patch`)
 
-Subject: fuse: io-uring: request timeout abort cannot end a request bound to
-a ring entry whose task work is pending (stopped server)
+On v7.4-rc5, `fs/fuse/dev_uring.c` + `dev_uring_i.h`, 80/15 lines,
+`checkpatch --strict` clean, builds clean with `W=1`:
 
-On v7.4-rc5 (CONFIG_FUSE_IO_URING=y, enable_uring=Y) a FUSE-over-io_uring
-server that negotiated FUSE_REQUEST_TIMEOUT and is then SIGSTOPped while idle
-holds every new request past the timeout. fuse_uring_queue_fuse_req binds the
-request to an available entry (ent_w_req_queue, FRRS_FUSE_REQ) and dispatches
-via io_uring_cmd_complete_in_task; the stopped task runs no task work.
-fuse_check_timeout sees it (ent_list_request_expired on ent_w_req_queue) and
-aborts, but fuse_uring_abort_end_requests ends only fuse_req_queue and
-fuse_uring_teardown_entries handles only ent_in_userspace / ent_avail_queue,
-so the request is never ended; fuse_uring_async_stop_queues logs
-" ent-req-queue … state=3" every 50 ms until SIGCONT. With FUSE_HAS_SYNCFS
-(989db66818a4) the caller is sync(2), so one stopped server pins every
-host-wide sync in D state. Killing the server frees it (the tw.cancel branch
-ends the request). Reproducer: libfuse example with --io-uring and a request
-timeout; kill -STOP it while idle; `sync` or `stat` from another shell; wait
-past the timeout + fuse_timeout_timer_freq. Expected: the caller returns
-ENOTCONN after the abort, as on the classic transport. A fix would end (or
-detach and end) the fuse_req of ent_w_req_queue entries in
-fuse_uring_abort_end_requests and let the later task work see ent->fuse_req
-== NULL / queue->stopped and release the entry with -ENOTCONN.
+- a state `FRRS_FUSE_REQ_PENDING_SEND` for an entry whose send waits on the
+  server's task work, set under the queue lock by the two dispatching paths
+  (`fuse_uring_queue_fuse_req`, `fuse_uring_queue_bq_req`); the synchronous
+  send (`fuse_uring_get_next_fuse_req`) keeps `FRRS_FUSE_REQ`;
+- `fuse_uring_abort_end_requests` detaches and ends those entries' requests
+  (`fuse_dev_end_requests`, as for `fuse_req_queue`); the entries stay for
+  their task work;
+- `fuse_uring_send_in_task` takes the queue lock first: on a live queue it
+  claims the entry (`FRRS_FUSE_REQ`) and proceeds; on a stopped queue, or on
+  cancel, it releases the entry as the cancel branch did, ending the request
+  only if the abort has not;
+- `ent_list_request_expired` tolerates a detached entry (a fusectl abort can
+  race the timeout check).
+
+`Fixes: c2c9af9a0b13` (the ring's fg dispatch, 6.14), `Cc: stable`. The
+`Signed-off-by` address is a placeholder the owner replaces before
+`git send-email` (To: Bernd Schubert, Joanne Koong, Miklos Szeredi; Cc:
+fuse-devel@lists.linux.dev, linux-fsdevel@vger.kernel.org, io-uring@vger.kernel.org).
+
+Installed on strixhalo as a module swap (`fuse.ko.zst` built in the
+package's tree with `make M=fs/fuse`, stripped, signed with the build key;
+stock kept as `fuse.ko.zst.stock`; `~/tmp/k74/fuse-patched/restore.sh`),
+active since the reboot of 2026-11-30 17:01 EST (`srcversion
+2EDFECACFAF96CEFF627B2E`, the module carries the out-of-tree taint).
+
+**Proof**: `kill-frees2.sh` — the sync returned **15.07 s** after it began
+waiting, the daemon still stopped (the abort at the 15 s timeout ended it);
+SIGKILL afterwards released the entry in 1.5 ms; no kernel warning. The row
+(`-Dfresh=true`): "the host-wide sync returned 15101 ms after it began
+waiting on the frozen mount (bound 45 s)", 41/41. The train runs on the
+patched module from `26878356` on.

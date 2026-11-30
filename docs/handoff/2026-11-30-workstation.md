@@ -154,22 +154,22 @@ owner picks the third entry.**
      Reproducer and captures: `~/tmp/k74/frozen/` (`kill-frees.sh`,
      `capture.sh`, `cap2.log`, `run{1,2,3}.log`).
      **Owner rulings (2026-11-30 evening)**: the row stays red until the
-     kernel is fixed locally; we author the fix and the report. **The fix is
-     written** (worktree `/build/kernel/mainline-rc/fix`, branch
-     `fuse-uring-abort-pending-send` on v7.4-rc5: a `FRRS_FUSE_REQ_PENDING_SEND`
-     state for entries whose send waits on the server's task work; the abort
-     ends their requests; the task work claims an entry under the queue lock
-     or releases it when the queue is stopped) and **installed as a module
-     swap on this host**: `/usr/lib/modules/7.4.0-rc5-1-mainline-sqz-rc/kernel/fs/fuse/fuse.ko.zst`
-     is the patched build (stock kept as `fuse.ko.zst.stock`;
-     `~/tmp/k74/fuse-patched/restore.sh`); a live reload failed on one
-     unattributable module reference, so it takes effect at the next boot of
-     the same entry — verify `/sys/module/fuse/srcversion` ≠
-     `407E63A3ACE7E5B53DCF595`, then `kill-frees.sh` (sync must return at
-     ~30 s, before the kill) and the row. So this host's 7.4 venue runs ONE
-     patched module until a kernel with the fix ships; the repo carries no
-     patch (decision 0003 §DB). Next: the patch mail (`git format-patch` in
-     the worktree; `Fixes:`, `Cc: stable`, the reproducer).
+     kernel is fixed locally; we author the fix and the report. **Done**:
+     the fix (`/build/kernel/mainline-rc/fix`, branch
+     `fuse-uring-abort-pending-send`, the `0001-*.patch` beside it;
+     described in the evidence note) runs on this host as a swapped
+     `fuse.ko.zst` since the 17:01 EST reboot (stock kept as
+     `fuse.ko.zst.stock`; `~/tmp/k74/fuse-patched/restore.sh`), and the row
+     passes on it (sync back after 15.1 s; bound 45 s). So this host's 7.4
+     venue runs ONE patched module until a kernel with the fix ships; the
+     repo carries no patch (decision 0003 §DB). **Owed to the owner**: send
+     the patch — replace the placeholder `Signed-off-by` address (the
+     worktree's `git config user.email` too), then from the worktree
+     `git send-email --to "Bernd Schubert <bernd@bsbernd.com>" --to "Joanne
+     Koong <joannelkoong@gmail.com>" --to "Miklos Szeredi <miklos@szeredi.hu>"
+     --cc fuse-devel@lists.linux.dev --cc linux-fsdevel@vger.kernel.org
+     --cc io-uring@vger.kernel.org 0001-*.patch` (the `Cc: stable` trailer
+     rides along).
   2. `THE JOBS MATRIX` (`479a4bde`, 18:31Z; the 18:00Z-start log): after
      `kill -9 mid-drain` and a clean `umount2`, the remount printed
      "mounted at" (pid 878946) and at the same millisecond its supervisor's

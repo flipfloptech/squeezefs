@@ -6431,6 +6431,17 @@ test "nvmet fidelity: pr5 F13 — a registry-blind superseded manager (decision 
     try expectNoResidue(rig, set.data_nqn);
 }
 
+/// The slot cadence's view when a row waited in vain for its handover
+/// attempt (F12, F14): the counters the cadence moves and J's slot-lease
+/// and membership needles (the rig deletes its directory afterwards).
+fn printNoHandoverDiagnostics(rig: *Rig, j: usize, label: []const u8) void {
+    const names = [_][]const u8{ "slot_rotor", "slot_acquires", "slot_forced_shrinks", "slot_lru_releases", "slot_handovers", "slot_handover_deferrals", "slot_offers", "slot_door_parks", "slot_door_resumed", "joined_ring_grows", "joined_ring_grow_deferrals", "meta_kv_journal_full_stalls" };
+    std.debug.print("\n--- {s}: no handover attempt:", .{label});
+    for (names) |name| std.debug.print(" {s} {d}", .{ name, f12Stat(rig, j, name) catch 0 });
+    std.debug.print(" ---\n", .{});
+    printLogNeedles(rig, rig.daemons.items[j].log_path);
+}
+
 fn f12Stat(rig: *Rig, d: usize, key: []const u8) !u64 {
     const text = try rig.stats(d);
     defer rig.gpa.free(text);
@@ -6688,12 +6699,8 @@ test "nvmet fidelity: pr5 F12 — a member held unregistered through a slot hand
     const now_idle = clock.monotonicNs();
     if (now_idle < idle_at) sleepMs((idle_at - now_idle) / std.time.ns_per_ms);
     rig.awaitLog(j, "did not land this tick (HandoverDeferred)", 20 * std.time.ns_per_s) catch |e| {
-        // The cadence releases an idle rotor slot past M; what it saw.
-        const names = [_][]const u8{ "slot_rotor", "slot_acquires", "slot_forced_shrinks", "slot_lru_releases", "slot_handovers", "slot_handover_deferrals", "slot_offers", "slot_door_parks", "slot_door_resumed", "joined_ring_grows", "joined_ring_grow_deferrals", "meta_kv_journal_full_stalls" };
-        std.debug.print("\n--- F12: no handover attempt by burst_end+{d} s / stop+{d} s:", .{ (clock.monotonicNs() - burst_end) / std.time.ns_per_s, (clock.monotonicNs() - stop_ns) / std.time.ns_per_s });
-        for (names) |name| std.debug.print(" {s} {d}", .{ name, f12Stat(rig, j, name) catch 0 });
-        std.debug.print(" ---\n", .{});
-        printLogNeedles(rig, rig.daemons.items[j].log_path);
+        std.debug.print("\n--- F12: burst_end+{d} s / stop+{d} s ---", .{ (clock.monotonicNs() - burst_end) / std.time.ns_per_s, (clock.monotonicNs() - stop_ns) / std.time.ns_per_s });
+        printNoHandoverDiagnostics(rig, j, "F12");
         return e;
     };
     if (try f12LogHas(rig, j, "released by appender")) return error.SlotReleasedEarly;
@@ -7075,7 +7082,7 @@ test "nvmet fidelity: pr5 F14 — a held handover beside the member's carriage a
         }
     }
     if (!handover_seen) {
-        rig.printLogTail(j, 40);
+        printNoHandoverDiagnostics(rig, j, "F14");
         return error.Timeout;
     }
     if (try f12LogHas(rig, j, "released by appender")) return error.SlotReleasedEarly;

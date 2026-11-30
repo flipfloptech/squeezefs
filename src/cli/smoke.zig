@@ -8191,7 +8191,7 @@ test "smoke: A RE-JOIN WHOSE MEMBERSHIP JOIN IS REFUSED LEAVES ITS SUCCESSOR CLE
     }
 }
 
-test "shim smoke: A RE-JOIN IN PLACE UNDER THE INTERPOSER (decision 0003 §BS) — B JOINED with `-o interception`; two processes under LD_PRELOAD hold ring sessions on B: a `dd` WRITER fed through a FIFO overwriting `own/w` (1 MiB, written before; `conv=notrunc,fsync`) — 8 × 64 KiB before the eviction — and a `dd` READER of `own/r` (1 MiB) stalled on a full pipe after its first blocks → B idle-clean (syncfs), its beat held past T_owner, A evicts and recovers it → B RE-JOINS IN PLACE → both processes carry on through the SAME sessions, no error surfacing: 8 more blocks written and fsync'd, the reader drains the rest — both exit 0, every byte equal (`own/w` on A = the 16 blocks fed; the reader's stream = `own/r`), the ring served the post-re-join ops (`ipc_ops_write`/`ipc_ops_read` grew on B, the session count unchanged) → umount B, A (exit 0), fsck clean" {
+test "shim smoke: A RE-JOIN IN PLACE UNDER THE INTERPOSER (decision 0003 §BS) — B JOINED with `-o interception`; two processes under LD_PRELOAD hold ring sessions on B: a `dd` WRITER fed through a FIFO overwriting `own/w` (1 MiB, written before; `conv=notrunc,fsync`) — 16 × 32 KiB before the eviction (32 KiB is the lane gate's floor: it rings on every class, where a 64 KiB op routes kernel past a 60 KiB gate) — and a `dd` READER of `own/r` (1 MiB) stalled on a full pipe after its first blocks → B idle-clean (syncfs), its beat held past T_owner, A evicts and recovers it → B RE-JOINS IN PLACE → both processes carry on through the SAME sessions, no error surfacing: 8 more blocks written and fsync'd, the reader drains the rest — both exit 0, every byte equal (`own/w` on A = the 16 blocks fed; the reader's stream = `own/r`), the ring served the post-re-join ops (`ipc_ops_write`/`ipc_ops_read` grew on B, the session count unchanged) → umount B, A (exit 0), fsck clean" {
     const io = testing.io;
     if (testkit.venue.mount(io, &.{ "squeezefs", "libsqueezefs_il.so" })) |why| return testkit.skipWhy(@src(), why);
     const gpa = testing.allocator;
@@ -8231,7 +8231,7 @@ test "shim smoke: A RE-JOIN IN PLACE UNDER THE INTERPOSER (decision 0003 §BS) �
     defer _ = linux.close(rfd);
     var ab: [linux.PATH_MAX]u8 = undefined;
     var of_buf: [linux.PATH_MAX]u8 = undefined;
-    var writer = try std.process.spawn(io, .{ .argv = &.{ "dd", try std.fmt.bufPrint(&ab, "if={s}", .{wfifo}), try std.fmt.bufPrint(&of_buf, "of={s}/own/w", .{b.mp}), "bs=65536", "iflag=fullblock", "conv=notrunc,fsync", "status=none" }, .environ_map = &preload_env, .stdin = .ignore });
+    var writer = try std.process.spawn(io, .{ .argv = &.{ "dd", try std.fmt.bufPrint(&ab, "if={s}", .{wfifo}), try std.fmt.bufPrint(&of_buf, "of={s}/own/w", .{b.mp}), "bs=32768", "iflag=fullblock", "conv=notrunc,fsync", "status=none" }, .environ_map = &preload_env, .stdin = .ignore });
     var writer_done = false;
     defer if (!writer_done) {
         _ = linux.kill(writer.id.?, .KILL);
@@ -8239,7 +8239,7 @@ test "shim smoke: A RE-JOIN IN PLACE UNDER THE INTERPOSER (decision 0003 §BS) �
     };
     var rb: [linux.PATH_MAX]u8 = undefined;
     var rof: [linux.PATH_MAX]u8 = undefined;
-    var reader = try std.process.spawn(io, .{ .argv = &.{ "dd", try std.fmt.bufPrint(&rb, "if={s}/own/r", .{b.mp}), try std.fmt.bufPrint(&rof, "of={s}", .{rfifo}), "bs=65536", "status=none" }, .environ_map = &preload_env, .stdin = .ignore });
+    var reader = try std.process.spawn(io, .{ .argv = &.{ "dd", try std.fmt.bufPrint(&rb, "if={s}/own/r", .{b.mp}), try std.fmt.bufPrint(&rof, "of={s}", .{rfifo}), "bs=32768", "status=none" }, .environ_map = &preload_env, .stdin = .ignore });
     var reader_done = false;
     defer if (!reader_done) {
         _ = linux.kill(reader.id.?, .KILL);
@@ -8247,13 +8247,13 @@ test "shim smoke: A RE-JOIN IN PLACE UNDER THE INTERPOSER (decision 0003 §BS) �
     };
     var fed = std.crypto.hash.sha2.Sha256.init(.{});
     var prng = std.Random.DefaultPrng.init(0x5eed_4e7a);
-    var block: [65536]u8 = undefined;
-    for (0..8) |_| {
+    var block: [32768]u8 = undefined;
+    for (0..16) |_| {
         prng.random().bytes(&block);
         fed.update(&block);
         try fifoWriteAll(wfd, &block);
     }
-    // The writer's 8 blocks reached B (over the file's first half); the
+    // The writer's 16 blocks reached B (over the file's first half); the
     // reader stalls on its full pipe.
     {
         var expect: [64]u8 = undefined;
@@ -8281,7 +8281,7 @@ test "shim smoke: A RE-JOIN IN PLACE UNDER THE INTERPOSER (decision 0003 §BS) �
     const st1 = try b.stats();
     defer gpa.free(st1);
     // After the re-join: the same sessions carry on.
-    for (0..8) |_| {
+    for (0..16) |_| {
         prng.random().bytes(&block);
         fed.update(&block);
         try fifoWriteAll(wfd, &block);
@@ -8328,7 +8328,7 @@ test "shim smoke: A RE-JOIN IN PLACE UNDER THE INTERPOSER (decision 0003 §BS) �
         const w_ops = (numberAfter(st2, "\"ipc_ops_write\":") orelse 0) -| (numberAfter(st1, "\"ipc_ops_write\":") orelse 0);
         const r_ops = (numberAfter(st2, "\"ipc_ops_read\":") orelse 0) -| (numberAfter(st1, "\"ipc_ops_read\":") orelse 0);
         std.debug.print("smoke[interposer]: after the re-join the ring served {d} write op(s), {d} read op(s); sessions {d} → {d}\n", .{ w_ops, r_ops, sessions, numberAfter(st2, "\"ipc_sessions_total\":") orelse 0 });
-        try testing.expect(w_ops >= 8);
+        try testing.expect(w_ops >= 16);
         try testing.expect(r_ops >= 1);
         try testing.expectEqual(@as(?u64, 1), numberAfter(st2, "\"meta_rejoins_in_place\":"));
         try testing.expectEqual(@as(?u64, 0), numberAfter(st2, "\"invariant_tripwires\":"));

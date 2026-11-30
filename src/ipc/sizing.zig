@@ -74,20 +74,31 @@ pub fn ipcArenaBytesFromEnv(env: *const std.process.Environ.Map, arena_cap_bytes
 /// The D14 field bracket: ring 594 k vs kernel ≈ 253 k IOPS rand-4k ⇒
 /// `1/253k − 1/594k ≈ 2.27 µs` — a MEASURED class constant, not tuning.
 pub const KERNEL_LANE_RTT_DELTA_NS: u64 = 2300;
-/// Daemon serve-into-arena + client arena→app. Writes pay one copy; their
-/// crossover is 2× and collapses to the same floor.
+/// Daemon serve-into-arena + client arena→app: the read's two copies set
+/// the model; writes measured the same crossover (below).
 pub const KERNEL_LANE_RING_COPIES: u64 = 2;
 
 /// `size* = memBW × Δrtt / copies`, rounded DOWN to the 4 KiB grain, floored
-/// at the slab (at or below it a ring op is the single-flight allocation-
-/// free path the gate exists to protect), capped at `max_op` (past it an op
-/// must chunk into multiple flights). Strictly-greater routes kernel.
-/// Values: 15 GB/s → 64 KiB (the slab floor); 100 GB/s → 112 KiB; the
-/// charter's "≈ 140–164 KiB" corresponds to probed 125–147 GB/s clients.
+/// at HALF the slab, capped at `max_op` (past it an op must chunk into
+/// multiple flights). Strictly-greater routes kernel, both directions.
+///
+/// The floor was the slab itself ("at or below it a ring op is the
+/// single-flight allocation-free path"); the 2026-11-29 block-size sweep on
+/// the 54 GB/s class (psync, 32 jobs, RAM-backed NVMe, stock 7.3.1) put the
+/// ring ÷ kernel crossover between 32 KiB (1.22× reads, 1.23× writes) and
+/// 64 KiB, and the model's raw value there (≈ 60 KiB) already said so — the
+/// slab floor was overriding it. Single-flight holds for any op ≤ slab, so
+/// the floor need not be the slab. Routed kernel, the 64k rows gained:
+/// reads 517 k → 653 k, writes 411 k → 470 k (an A-B-B-A on the row; the
+/// one-copy argument for writes does not survive the measurement — the
+/// kernel's zero-copy leg wins the 64k write as well).
+/// Values: 15 GB/s → 32 KiB (the floor); 54 GB/s → 60 KiB (64k routes
+/// kernel, 32k rings); 100 GB/s → 112 KiB; the charter's "≈ 140–164 KiB"
+/// corresponds to probed 125–147 GB/s clients.
 pub fn kernelLaneMinDefault(membw_bytes_per_s: u64, slab: u64, max_op: u64) u64 {
     const raw: u64 = @intCast(@as(u128, membw_bytes_per_s) * KERNEL_LANE_RTT_DELTA_NS / std.time.ns_per_s / KERNEL_LANE_RING_COPIES);
     const grained = derive.alignDown(raw, layout.PAGE_BYTES);
-    return derive.clamp(grained, slab, max_op);
+    return derive.clamp(grained, slab / 2, max_op);
 }
 
 /// `SQUEEZEFS_IL_KERNEL_LANE_MIN` verbatim (0 = off: every op rings) else
@@ -105,7 +116,7 @@ pub fn kernelLaneMinFromEnv(env: *const std.process.Environ.Map, membw_bytes_per
 /// is DRAM-class bandwidth, not a cache hit; one copy costs ≈ 5–10 ms.
 pub const MEMBW_PROBE_BYTES: usize = 64 * MiB;
 /// The floor a degenerate probe (a 0 ns clock delta) resolves to: the 15
-/// GB/s row, which maps to the slab floor anyway.
+/// GB/s row, which maps to the gate's own floor (half the slab) anyway.
 pub const MEMBW_PROBE_FLOOR_BYTES_PER_S: u64 = 15_000_000_000;
 
 var membw_cache: std.atomic.Value(u64) = .init(0);
@@ -234,12 +245,17 @@ test "drain lanes dominate sessions pointwise (1..=4096): every default session 
     while (c <= 4096) : (c += 1) try testing.expect(ilDrainLanesDefault(c) >= ilSessionsDefault(c));
 }
 
-test "kernel_lane_min = clamp(round_down(memBW × 2.3 µs / 2, 4 KiB), slab, max_op): the spec's values; 0 = off verbatim" {
+test "kernel_lane_min = clamp(round_down(memBW × 2.3 µs / 2, 4 KiB), slab / 2, max_op): the spec's values; the 54 GB/s class routes 64k kernel and 32k ring, both directions (the 2026-11-29 sweep and A-B-B-A); 0 = off verbatim" {
     const slab: u64 = 64 * KiB;
     const max_op: u64 = 1 * MiB;
     try testing.expectEqual(@as(u64, 2300), KERNEL_LANE_RTT_DELTA_NS);
     try testing.expectEqual(@as(u64, 2), KERNEL_LANE_RING_COPIES);
-    try testing.expectEqual(64 * KiB, kernelLaneMinDefault(15_000_000_000, slab, max_op));
+    try testing.expectEqual(32 * KiB, kernelLaneMinDefault(15_000_000_000, slab, max_op));
+    // The workstation's probe (two sides of a 26.8 GB/s copy): 60 KiB —
+    // a 64 KiB op is strictly greater and routes kernel, a 32 KiB op rings.
+    try testing.expectEqual(60 * KiB, kernelLaneMinDefault(53_600_000_000, slab, max_op));
+    try testing.expect(64 * KiB > kernelLaneMinDefault(53_600_000_000, slab, max_op));
+    try testing.expect(32 * KiB <= kernelLaneMinDefault(53_600_000_000, slab, max_op));
     try testing.expectEqual(112 * KiB, kernelLaneMinDefault(100_000_000_000, slab, max_op));
     // The charter's ≈ 140–164 KiB band at probed 125–147 GB/s.
     try testing.expectEqual(140 * KiB, kernelLaneMinDefault(125_000_000_000, slab, max_op));

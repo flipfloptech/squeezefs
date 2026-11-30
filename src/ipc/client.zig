@@ -1336,7 +1336,7 @@ test "e2e: the HELLO ladder admits a shim over a real SEQPACKET socket, SCM_RIGH
     try testing.expect(fx.host.accepted != null);
     try testing.expectEqual(@as(u64, 4 * layout.PAGE_BYTES), s.layout.slab);
     try testing.expectEqual(s.lane_gate_min, s.statsPage().lane_gate_threshold_bytes.load(.monotonic));
-    try testing.expect(s.lane_gate_min >= s.layout.slab and s.lane_gate_min <= s.layout.geometry.max_op_bytes);
+    try testing.expect(s.lane_gate_min >= s.layout.slab / 2 and s.lane_gate_min <= s.layout.geometry.max_op_bytes);
     const b = try s.bind(fx.file_fd, .mount);
     try testing.expect(b.rights.read and b.rights.write);
     try testing.expectEqual(@as(u64, 1), b.id);

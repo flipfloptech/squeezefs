@@ -95,6 +95,18 @@ sw4m-q4j4 write 4m 4 4"
 # direct arm's lease turnover case, rung-10-client-direct-writes.md); not in the default set.
 [ "${MX_MIX:-0}" = 1 ] && ROWTAB="$ROWTAB
 rwmix4k-q32j1 randrw 4k 32 1"
+# MX_SWEEP=1 appends the block-size sweep between the 4k and 64k rows and one past them, both
+# directions in the 64k row's shape (q16 × j4): where the ring and kernel FUSE cross, per direction,
+# for the hybrid lane gate (SQUEEZEFS_IL_KERNEL_LANE_MIN); not in the default set.
+[ "${MX_SWEEP:-0}" = 1 ] && ROWTAB="$ROWTAB
+rr8k-q16j4 randread 8k 16 4
+rr16k-q16j4 randread 16k 16 4
+rr32k-q16j4 randread 32k 16 4
+rr128k-q16j4 randread 128k 16 4
+rw8k-q16j4 randwrite 8k 16 4
+rw16k-q16j4 randwrite 16k 16 4
+rw32k-q16j4 randwrite 32k 16 4
+rw128k-q16j4 randwrite 128k 16 4"
 
 # A snapshot: wall clock, /proc/stat's cpu line, diskstats of $devnames, the daemon's threads.
 snap() {

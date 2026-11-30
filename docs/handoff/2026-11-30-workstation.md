@@ -115,8 +115,86 @@ owner picks the third entry.**
 5. The release gate's in-process half (`-Drelease-gate=true`) then wants
    only `multipath=Y` (PR-7's posture) and the 5 seam knobs.
 
+## On 7.4.0-rc5 (rebooted 2026-11-30 11:34 EST): what the first gates found
+
+- The seven `FUSE_SYNCFS` rows run for real and pass (the per-commit gate's
+  skip ledger: 1 `no_kernel_feature`, multipath-tcp). The provisioning
+  check is clean; `fuse.enable_uring=Y`, `multipath=N` held.
+- **nvmet 7.4 changed P7** (`pr.c`: `holder == reg` → `holder == reg &&
+  prkey == holder->rkey`): a holder's PRKEY-0 preempt under a single-holder
+  type is Invalid Field now (the spec's arms) where 7.3 re-typed the hold.
+  No product path sends that shape (takeovers are a non-holder's
+  preempt-all under rtype 5 or keyed; convert-pr re-types with its own
+  key); the matrix leg names the arm it finds (`edefdb2e`).
+- **PR-7 step 1 and 2 landed** (`9aa48f68`, `cf83ca63`, `479a4bde`): the Y
+  posture rule, provisioning, `scripts/dev/y-rig`, the image `sqz-y-guest`;
+  `sqz-y1` runs 7.4.0-rc5 with native `multipath=Y`; **multipath-tcp
+  passed in it** (the production posture's first green; R7 closed).
+- **Two reds in the train's 7.4 runs** (the train is parked: red twice on
+  `479a4bde`, it waits for `dev` to move):
+  1. `[venue-exclusive] A FROZEN DAEMON NEVER HANGS THE HOST'S sync`
+     (`edefdb2e` 18:00Z, `479a4bde` 18:56Z, and twice alone) — **diagnosed,
+     a kernel defect**: `docs/evidence/k74-fuse-uring-abort-gap.md`. On the
+     ring transport a request to an idle, stopped server is bound to a ring
+     entry and dispatched as task work in the server's thread; the timeout
+     abort sees it but tears down only `ent_in_userspace`/`ent_avail_queue`,
+     so the sync is held until SIGCONT (the kernel's own ` ent-req-queue …
+     state=3` log every 50 ms says so). The gap is older than 7.4 (6 lines
+     differ in `dev_uring.c`); 7.4's FUSE_SYNCFS reach (`989db66818a4`) made
+     a host-wide `sync` the caller. SIGKILL frees it in 45 ms, so a
+     supervised mount's ladder bounds it (~32 s); a foreground mount is
+     exposed. No classic-transport control is possible with our daemon (it
+     writes `enable_uring=Y` itself). **Owner calls owed**: (a) send the
+     upstream report (drafted at the end of the evidence note); (b) the
+     row's posture on a kernel with the gap — recommended: when the hold
+     passes the bound AND SIGCONT frees the sync AND the daemon logs the
+     abort, the row names the gap and skips `no_kernel_feature` (the train
+     tolerates it, `-Drelease-gate` does not: a release on such a kernel
+     stays an explicit ruling); the contract stays live for a fixed kernel.
+     Reproducer and captures: `~/tmp/k74/frozen/` (`kill-frees.sh`,
+     `capture.sh`, `cap2.log`, `run{1,2,3}.log`).
+     **Owner rulings (2026-11-30 evening)**: the row stays red until the
+     kernel is fixed locally; we author the fix and the report. **The fix is
+     written** (worktree `/build/kernel/mainline-rc/fix`, branch
+     `fuse-uring-abort-pending-send` on v7.4-rc5: a `FRRS_FUSE_REQ_PENDING_SEND`
+     state for entries whose send waits on the server's task work; the abort
+     ends their requests; the task work claims an entry under the queue lock
+     or releases it when the queue is stopped) and **installed as a module
+     swap on this host**: `/usr/lib/modules/7.4.0-rc5-1-mainline-sqz-rc/kernel/fs/fuse/fuse.ko.zst`
+     is the patched build (stock kept as `fuse.ko.zst.stock`;
+     `~/tmp/k74/fuse-patched/restore.sh`); a live reload failed on one
+     unattributable module reference, so it takes effect at the next boot of
+     the same entry — verify `/sys/module/fuse/srcversion` ≠
+     `407E63A3ACE7E5B53DCF595`, then `kill-frees.sh` (sync must return at
+     ~30 s, before the kill) and the row. So this host's 7.4 venue runs ONE
+     patched module until a kernel with the fix ships; the repo carries no
+     patch (decision 0003 §DB). Next: the patch mail (`git format-patch` in
+     the worktree; `Fixes:`, `Cc: stable`, the reproducer).
+  2. `THE JOBS MATRIX` (`479a4bde`, 18:31Z; the 18:00Z-start log): after
+     `kill -9 mid-drain` and a clean `umount2`, the remount printed
+     "mounted at" (pid 878946) and at the same millisecond its supervisor's
+     first `stat(mp)` failed and the daemon's sideband `/dev/fuse` read
+     returned a disconnect under the live mount ("the kernel ended the FUSE
+     connection", the 135 s timeout nowhere near) — fail-stopped. (The
+     `errno 19 (NODEV) is outside the table` lines in that log are the zcrx
+     unit tests', unrelated.) Once in five 7.4 runs; the timeout machinery
+     (`req_timeout.c`) is identical to 7.3.1, so no kernel-side lead yet.
+     A 20-iteration loop (`~/tmp/k74/jobs/loop.log`) reproduced it twice
+     (runs 2 and 15, same signature) — most iterations were served from
+     Zig's cache, so the next loop needs `-Dfresh=true`. Lead under
+     inspection: FUSE connection minors are recycled at umount; whether
+     anything of the killed daemon's supervisor can reach the new
+     connection's number (it writes `abort` only in `escalate`, so far not
+     the path taken).
+- `~/tmp/k74/gate1.log` (the first gate), `.gate-train/local-edefdb2e*`,
+  `local-479a4bde*` (the train's runs).
+
 ## Next
 
-1. The post-reboot checklist above.
-2. The inode-layout cache (perf step 3).
-3. F12/F14's next miss, with the diagnostics.
+1. The frozen row's posture (the owner's call above), then the jobs-matrix
+   loop's verdict; the train re-runs once `dev` moves.
+2. The rest of the post-reboot checklist: the suites with
+   `fuse_syncfs_reaches 1`, the perf row set on 7.4.
+3. PR-7 item 3's second half: the cross-host rows across two guests
+   (`y-rig up 2`; the target on the laptop's bridges or in a guest).
+4. The inode-layout cache (perf step 3); F12/F14's next miss.

@@ -63,6 +63,7 @@ const log = @import("../core/log.zig");
 const thread_name = @import("../core/thread_name.zig");
 const sync = @import("../sync/sync.zig");
 const jc = @import("journal_core.zig");
+const journal_lane = @import("journal_lane.zig");
 const journal = @import("journal.zig");
 const ledger = @import("ledger.zig");
 const node_cache = @import("node_cache.zig");
@@ -368,6 +369,13 @@ pub const CacheFlusher = struct {
 
     fn flush(ctx: *anyopaque, n: *CachedNode, opts: FlushOpts) FlushResult {
         const self: *CacheFlusher = @ptrCast(@alignCast(ctx));
+        // The replay rows' seam (`SQUEEZEFS_TEST_JOURNAL_HOLD_LANDING`):
+        // acked metadata lives in the journal tail alone, so no delta
+        // leaves RAM either — the node stays dirty, its floor clamps the
+        // tail. Without this the checkpoint's flush carried an acked create
+        // to the device ahead of its held journal window, and the proof's
+        // foreground arm found it kept after the kill (2026-11-30).
+        if (journal_lane.test_seams.delay_issue.load(.acquire) != 0) return .{ .disposition = .declined };
         const io = self.cache.io;
         const layout = self.cache.config().layout;
         // The lock window: freeze (or get the parked delta back); the
@@ -1802,6 +1810,28 @@ test "the slot wraps at seq % 32 and newest-valid-wins follows the seq; a direct
     try testing.expectEqual(@as(u64, 1), got.slotIndex());
     // Two barriers per direct cycle.
     try testing.expectEqual(@as(u64, 64), v.barriers);
+}
+
+test "under SQUEEZEFS_TEST_JOURNAL_HOLD_LANDING no delta leaves RAM: the checkpoint's flush declines every dirty node (its floor clamps the tail) while journal writes are held, and flushes once the seam clears (the replay proof's premise, 2026-11-30)" {
+    const v = try TestVol.create(50, 1000);
+    defer v.destroy();
+    try v.writeLeaf(0, 1);
+    const a = (try v.cache.load(TestVol.addrOf(0))).?;
+    defer a.release();
+    _ = try v.commit(a, &.{"a1"}, 200);
+    try testing.expectEqual(@as(u64, 1), v.cp.dirtyNodeCount());
+    const appends0 = v.ram.appends.load(.monotonic);
+    journal_lane.test_seams.delay_issue.store(1, .release);
+    defer journal_lane.test_seams.delay_issue.store(0, .release);
+    try v.cp.checkpointCadence();
+    // Held: nothing appended, the node still dirty, its floor in place.
+    try testing.expectEqual(appends0, v.ram.appends.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), v.cp.dirtyNodeCount());
+    try testing.expect(a.dirtyFloor() != node_cache.no_floor);
+    journal_lane.test_seams.delay_issue.store(0, .release);
+    try v.cp.checkpointCadence();
+    try testing.expectEqual(appends0 + 1, v.ram.appends.load(.monotonic));
+    try testing.expectEqual(node_cache.no_floor, a.dirtyFloor());
 }
 
 test "the tail is an ENTRY START rounded down below the still-dirty node's records and the in-flight reservation; a bounded pass flushes the oldest first" {

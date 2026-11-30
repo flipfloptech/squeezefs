@@ -112,12 +112,21 @@ if [ -d /etc/default/grub.d ]; then mp_dropin=/etc/default/grub.d/sqz-venue.cfg;
 elif [ -d /etc/limine-entry-tool.d ] && command -v limine-mkinitcpio >/dev/null; then mp_dropin=/etc/limine-entry-tool.d/sqz-venue.conf; mp_fix="scripts/dev/provision-local-venue --apply (persists it in Limine: $mp_dropin, then limine-mkinitcpio rebuilds the boot image), then reboot"
 elif [ -f /etc/default/grub ]; then mp_dropin=""; mp_fix="append nvme_core.multipath=N to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub && sudo grub-mkconfig -o /boot/grub/grub.cfg, then reboot"
 else mp_dropin=""; mp_fix="append nvme_core.multipath=N to the kernel command line in your bootloader's config (neither GRUB drop-ins nor limine-entry-tool here), then reboot"; fi
-case $(cat /sys/module/nvme_core/parameters/multipath 2>/dev/null || echo absent) in
-  N) ok "nvme_core.multipath=N (each host identity its own namespace node: the nvmet two-identity rows run; multipath-tcp skips by name)" ;;
-  Y) miss "nvme_core.multipath=N (running Y: two host identities on one subsystem merge under one head, which the product refuses — the nvmet two-identity rows cannot connect)" "$mp_fix" ;;
+# The Y POSTURE (decision 0004 §8.4, PR-7): `SQZ_VENUE_MULTIPATH=Y` says this boot runs the
+# production default, mainline's nvme_core.multipath=Y. The single-identity nvmet rows and
+# multipath-tcp run; a row that stands a second host identity up on this kernel skips by name
+# (fidelity.zig `secondIdentityUnderY`) and runs cross-host on the Y rig. Nothing is persisted
+# for it: a Y boot is a boot entry without the venue's N (`scripts/kernel/build-host-kernel`).
+mp_posture=${SQZ_VENUE_MULTIPATH:-N}
+case "$mp_posture" in N|Y) ;; *) miss "SQZ_VENUE_MULTIPATH is N or Y, not '$mp_posture'" "unset it, or export SQZ_VENUE_MULTIPATH=Y for a Y-posture boot"; mp_posture=N ;; esac
+case $(cat /sys/module/nvme_core/parameters/multipath 2>/dev/null || echo absent)/$mp_posture in
+  N/N) ok "nvme_core.multipath=N (each host identity its own namespace node: the nvmet two-identity rows run; multipath-tcp skips by name)" ;;
+  Y/Y) ok "nvme_core.multipath=Y — the Y posture (SQZ_VENUE_MULTIPATH=Y): multipath-tcp and the single-identity rows run; the two-identity rows skip by name and run cross-host" ;;
+  Y/N) miss "nvme_core.multipath=N (running Y: two host identities on one subsystem merge under one head, which the product refuses — the nvmet two-identity rows cannot connect; for the Y posture export SQZ_VENUE_MULTIPATH=Y)" "$mp_fix" ;;
+  N/Y) miss "nvme_core.multipath=Y for the Y posture (SQZ_VENUE_MULTIPATH=Y is set, this boot runs N)" "boot an entry without the venue's nvme_core.multipath=N, or unset SQZ_VENUE_MULTIPATH" ;;
   *) ok "no native NVMe multipath (CONFIG_NVME_MULTIPATH unset): each host identity its own namespace node; multipath-tcp skips by name" ;;
 esac
-if [ -n "$mp_dropin" ]; then
+if [ -n "$mp_dropin" ] && [ "$mp_posture" = N ]; then
   if [ -f "$mp_dropin" ] && grep -qF nvme_core.fabrics_host_scoped_subsystems "$mp_dropin"; then
     miss "$mp_dropin without the retired sqz-only nvme_core.fabrics_host_scoped_subsystems (decision 0003 §DB)" "$mp_fix"
   elif [ -f "$mp_dropin" ] && grep -qF nvme_core.multipath=N "$mp_dropin"; then

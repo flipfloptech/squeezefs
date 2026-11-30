@@ -96,6 +96,9 @@ const hostid_knob = "SQUEEZEFS_HOSTID";
 /// `/etc/machine-id`, so the derived default refuses there by design —
 /// the first mount's identity is explicit here), B is the second
 /// association's.
+/// The rig's name for the host's default identity (`ident` null) in the Y
+/// posture's first-identity rule.
+const host_default_ident = "<host default>";
 const ident_a: initiator.HostPair = .{ .hostnqn = "nqn.2014-08.org.nvmexpress:uuid:a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0", .hostid = "a0a0a0a0-a0a0-4a0a-8a0a-a0a0a0a0a0a0" };
 const ident_b: initiator.HostPair = .{ .hostnqn = "nqn.2014-08.org.nvmexpress:uuid:b0b0b0b0-b0b0-4b0b-8b0b-b0b0b0b0b0b0", .hostid = "b0b0b0b0-b0b0-4b0b-8b0b-b0b0b0b0b0b0" };
 
@@ -143,6 +146,27 @@ const Connected = struct {
     }
 };
 
+/// The Y posture (decision 0004 §8.4): under `nvme_core.multipath=Y` the
+/// kernel merges every path to a subsystem into one head whatever host
+/// identity opened it, so a row that stands TWO identities up on this
+/// kernel cannot be what it says it is — it skips by name and runs
+/// cross-host on the Y rig. The first identity a rig connects (the host
+/// default counts as one) is free; a different one under Y is the skip.
+fn secondIdentityUnderY(param: multipath.MultipathParam, first: ?[]const u8, this: []const u8) bool {
+    if (param != .on) return false;
+    const f = first orelse return false;
+    return !std.mem.eql(u8, f, this);
+}
+
+test "the Y posture: a second host identity on one kernel skips under multipath=Y only; the first identity, the same identity again, and any identity under N or an absent parameter run" {
+    try testing.expect(!secondIdentityUnderY(.on, null, "a"));
+    try testing.expect(!secondIdentityUnderY(.on, "a", "a"));
+    try testing.expect(secondIdentityUnderY(.on, "a", "b"));
+    try testing.expect(secondIdentityUnderY(.on, "default", "b"));
+    try testing.expect(!secondIdentityUnderY(.off, "a", "b"));
+    try testing.expect(!secondIdentityUnderY(.absent, "a", "b"));
+}
+
 const Rig = struct {
     gpa: Allocator,
     io: Io,
@@ -157,6 +181,9 @@ const Rig = struct {
     /// Shares removed during the leg: their NQN strings, freed at teardown.
     unshared: std.ArrayList([]u8) = .empty,
     connects: std.ArrayList(Connected) = .empty,
+    /// The hostnqn of the first identity this rig connected (the host
+    /// default as `host_default_ident`); the Y posture's reference.
+    first_ident: ?[]const u8 = null,
     /// Live daemons (foreground mounts) with their log files.
     daemons: std.ArrayList(Daemon) = .empty,
     /// The probe sockets holding this run's TCP service ports (`tcpPort`).
@@ -437,6 +464,11 @@ const Rig = struct {
     /// `nvmeof connect` to one listener address (a second path of a share
     /// connected by hand — the metadata volume's multipath).
     fn connectAt(self: *Rig, nqn: []const u8, transport: configfs.Trtype, ip: []const u8, port: u16, ident: ?initiator.HostPair, extra: []const []const u8) !Connected {
+        const this_ident: []const u8 = if (ident) |i| i.hostnqn else host_default_ident;
+        if (secondIdentityUnderY(multipath.readMultipathParam(), self.first_ident, this_ident)) {
+            return testkit.skip(@src(), .no_kernel_feature, "nvme_core.multipath=Y: a second host identity on this kernel would merge into the first's head; this row runs cross-host on the Y rig (decision 0004 §8.4)");
+        }
+        if (self.first_ident == null) self.first_ident = this_ident;
         var env_b: ?std.process.Environ.Map = if (ident) |i| try self.envWith(i) else null;
         defer if (env_b) |*e| e.deinit();
         var argv: [16][]const u8 = undefined;

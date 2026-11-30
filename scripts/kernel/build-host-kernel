@@ -26,9 +26,10 @@
 #     from that commit by name, each checked by its b2sum) — plus BORE's own $KVER patch and
 #     Omarchy's AMD/VESA display fixes ported to $KVER (vendored in that directory, whose README
 #     has the table and the refresh steps). uname -r: $KVER-1-omarchy-mainline.
-#   stock — pkgbase linux-mainline-sqz, the SECOND boot entry: $KVER UNPATCHED, Omarchy's CURRENT
-#     config.x86_64 as the seed, none of its patches (they are for its own base), its PKGBUILD's
-#     build/package functions verbatim. uname -r: $KVER-1-mainline-sqz.
+#   stock — pkgbase linux-mainline-sqz, the SECOND boot entry: $KVER UNPATCHED, the config.x86_64
+#     of Omarchy's recipe at the commit the series pins as the seed, none of its patches (they
+#     are for its own base), that commit's build/package functions verbatim (HEAD's grew
+#     out-of-tree modules the derived package does not carry). uname -r: $KVER-1-mainline-sqz.
 #
 # Arch and derivatives (Omarchy) only: makepkg builds, pacman -U installs, which fires the
 # mkinitcpio/Limine hooks (the UKI, the boot entry). pkgrel 1; bump it when a rebuild of the
@@ -118,6 +119,9 @@ case " $FLAVOURS " in *" omarchy "*)
   skver=$(awk '$1 == "kernel" { print $2 }' "$SERIES/series")
   [ "$skver" = "$KVER" ] || { echo "build-host-kernel: $SERIES/series is for linux '$skver', this script builds $KVER — refresh the series (README.md there)" >&2; exit 2; }
 esac
+# The omarchy-pkgs commit both flavours take the recipe from.
+OREV=$(awk '$1 == "omarchy-pkgs" { print $2 }' "$SERIES/series")
+[ -n "$OREV" ] || { echo "build-host-kernel: $SERIES/series names no omarchy-pkgs commit" >&2; exit 2; }
 
 # The target's half: one flavour, in its directory (runs under nohup; its log is build.log there).
 IFS= read -r -d '' BUILD_SH <<'REMOTE' || true
@@ -141,7 +145,11 @@ case "${FLAVOUR:?}" in
     desc="Linux (kernel.org) with Omarchy patches, BORE and the squeezefs venue config fragment (sqz)" ;;
   stock)
     PKGBASE=linux-mainline-sqz
-    rev=HEAD
+    # The series' pin for the recipe's shape here too: omarchy-pkgs HEAD grew out-of-tree
+    # modules (NVIDIA, Intel IPU7, v4l2loopback, openrazer) as extra sources in build() and
+    # package() on 2026-11, which the derived package does not carry — a 7.4-rc5 build ran the
+    # kernel to completion and died in `make modules` of a source that was not there.
+    rev=${OMARCHY_REV:?}
     desc="Linux (kernel.org, unpatched) with the squeezefs venue config fragment (sqz)"
     case "$KVER" in *-rc*) PKGBASE=linux-mainline-sqz-rc; desc="Linux (kernel.org mainline rc $KVER, unpatched) with the squeezefs venue config fragment (sqz)" ;; esac ;;
 esac
@@ -329,7 +337,7 @@ if [ "$STAGE" = prepare ]; then
   for f in $FLAVOURS; do
     d=$(fdir "$f")
     echo "== $f: prepare in $d"
-    on "set -o pipefail; cd $d && STAGE=prepare FLAVOUR=$f KVER=$KVER SQZ_BUILD_ROOT=$ROOT ./build.sh 2>&1 | tee prepare.log"
+    on "set -o pipefail; cd $d && STAGE=prepare FLAVOUR=$f KVER=$KVER OMARCHY_REV=$OREV SQZ_BUILD_ROOT=$ROOT ./build.sh 2>&1 | tee prepare.log"
   done
   exit
 fi
@@ -340,7 +348,7 @@ chain=
 for f in $FLAVOURS; do
   d=$(fdir "$f")
   on "echo '== queued $(date)' > $d/build.log"
-  chain+="cd $d && INSTALL=$INSTALL FLAVOUR=$f KVER=$KVER SQZ_BUILD_ROOT=$ROOT ./build.sh > build.log 2>&1 < /dev/null || exit 1; "
+  chain+="cd $d && INSTALL=$INSTALL FLAVOUR=$f KVER=$KVER OMARCHY_REV=$OREV SQZ_BUILD_ROOT=$ROOT ./build.sh > build.log 2>&1 < /dev/null || exit 1; "
 done
 on "{ nohup bash -c '$chain' > /dev/null 2>&1 < /dev/null & } && echo started"
 echo "build started on $WHERE ($FLAVOURS) — follow with: scripts/kernel/build-host-kernel ${HOST:---local} --status (logs $(for f in $FLAVOURS; do printf '%s ' "$(fdir "$f")/build.log"; done)— the host needs a reboot after the install)"

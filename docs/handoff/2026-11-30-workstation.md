@@ -78,12 +78,45 @@ root per touched mint slot, outside the budget); the optional 16-loop
 load; mdtest/tar-x ran at `SUITE_RUNS=3` (clean) but outside
 `gate-release`.
 
+## Kernel 7.4-rc5 is installed as the third boot entry (2026-11-30)
+
+`scripts/kernel/build-host-kernel --local --flavour stock --kver 7.4-rc5`
+(`921991f9`: an rc builds from the git tag Linus signs, verified by
+makepkg's `?signed`; `c3f05838`: the stock flavour takes Omarchy's recipe
+at the series' pin — HEAD grew out-of-tree modules and the first build
+died in `make modules` of a source the derived package does not carry).
+Installed: `linux-mainline-sqz-rc 7.4rc5-1` (+ headers), modules under
+`/usr/lib/modules/7.4.0-rc5-1-mainline-sqz-rc`, the UKI
+`/boot/EFI/Linux/omarchy_linux-mainline-sqz-rc.efi`, Limine's order
+`linux-omarchy-mainline` (7.3.1, the default), `linux-mainline-sqz`
+(7.3.1 stock), `linux-mainline-sqz-rc`. The venue's config checklist held
+on 7.4 (FUSE_DAX is FUSE_VDAX there; 77 new options took defaults). The
+build log: `/build/kernel/mainline-rc/build.log`. **Nothing rebooted: the
+owner picks the third entry.**
+
+**After the reboot into 7.4.0-rc5-1-mainline-sqz-rc, in this order:**
+1. `uname -r`; `cat /sys/module/fuse/parameters/enable_uring` (Y);
+   `cat /sys/module/nvme_core/parameters/multipath` (N — the drop-in is a
+   cmdline, so it should hold); `scripts/venue status`;
+   `scripts/dev/provision-local-venue` (the nvmet/brd/null_blk modules of
+   the new kernel; it should no longer say the kernel lacks FUSE_SYNCFS).
+2. `scripts/venue zig build --cache-dir /build/zig-cache-v2 gate --summary all`:
+   the 7 `no_kernel_feature` rows on `FUSE_SYNCFS` run for real now (the
+   two host-wide `sync` rows among them are `[venue-exclusive]`); the
+   skip ledger should show 1 `no_kernel_feature` (multipath=Y). Then
+   `scripts/gate-train` for the count.
+3. The suites: pjdfstest, LTP, fstests `-g auto` once each (`SUITE_RUNS=1`,
+   `SQZ_VENUE_TIMEOUT=28800` for fstests) — the probe should read
+   `fuse_syncfs_reaches 1`, so generic/065, 341, 342 run; expect them to
+   pass (their bytes were persisted by the sync alone).
+4. The perf row set (`quiet.sh ram-ext4 / ram-sqz / ram-sqz-il /
+   ram-sqz-il-direct`, psync): whether plain FUSE recovers any of the 4k
+   ground lost since October (683 k against 1.19 M on the patched 7.2.8).
+5. The release gate's in-process half (`-Drelease-gate=true`) then wants
+   only `multipath=Y` (PR-7's posture) and the 5 seam knobs.
+
 ## Next
 
-1. Kernel 7.4 (rc4 upstream): an rc path in `scripts/kernel/build-host-kernel`
-   (unsigned snapshot + recorded sha256, `stock` flavour), a third boot
-   entry, then the gate (the 7 `FUSE_SYNCFS` rows live), the suites with
-   `fuse_syncfs_reaches 1`, the perf row set, and the release gate's
-   in-process half.
+1. The post-reboot checklist above.
 2. The inode-layout cache (perf step 3).
 3. F12/F14's next miss, with the diagnostics.

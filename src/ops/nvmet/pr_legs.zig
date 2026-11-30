@@ -452,18 +452,33 @@ pub fn legPreemptAll(p: *Pair, r: *LegResult) void {
 }
 
 /// P7 on the real target: under a single-holder type a non-holder's PRKEY 0
-/// preempt is Invalid Field; the holder's own preempt only re-types its
-/// hold (to the command's rtype 5) and removes nobody — nvmet's `holder ==
-/// reg` arm ignores PRKEY.
+/// preempt is Invalid Field. The holder's own PRKEY 0 preempt is the arm
+/// that moved between kernels, and the leg names which it found:
+/// - nvmet ≤ 7.3: `nvmet_pr_preempt` answers `holder == reg` before it
+///   compares the key — the hold is re-typed to the command's rtype 5 and
+///   nobody is removed (the quirk; the fake's `holder_preempt_retypes`);
+/// - nvmet ≥ 7.4 (`pr.c`: `holder == reg && prkey == holder->rkey`): the
+///   specification's arms — PRKEY 0 under a single-holder type is Invalid
+///   Field and nothing changes (the hold stays Write Exclusive under A).
+/// The product sends neither shape: a takeover is a non-holder's
+/// preempt-all under rtype 5 (P4) or a keyed preempt, and convert-pr
+/// re-types with its own key, which both kernels take.
 pub fn legPreemptAllSingleHolder(p: *Pair, r: *LegResult) void {
     _ = p.a.registerLadder() catch |e| return set(r, false, "a register failed: {s}", .{errName(e)});
     p.a.acquire() catch |e| return set(r, false, "a Write Exclusive acquire failed: {s}", .{errName(e)});
     _ = p.b.registerLadder() catch |e| return set(r, false, "b register failed: {s}", .{errName(e)});
     const invalid = if (p.b.preemptAllAndAbort()) false else |e| e == error.DeviceStatus and p.b.last_status == nvme.SC_INVALID_FIELD;
     const status = p.b.last_status;
-    p.a.preemptAllAndAbort() catch |e| return set(r, false, "the holder's own preempt-all failed: {s}", .{errName(e)});
-    const s = seen(p.a) catch |e| return set(r, false, "report failed: {s}", .{errName(e)});
-    set(r, invalid and s.rtype == nvme.RTYPE_WEAR and s.a and s.b and s.regctl == 2, "P7: a non-holder's PRKEY 0 preempt under Write Exclusive answered status 0x{x:0>3} (Invalid Field); the holder's own re-typed the hold to rtype {d} and removed nobody (regctl {d})", .{ status, s.rtype, s.regctl });
+    if (p.a.preemptAllAndAbort()) |_| {
+        const s = seen(p.a) catch |e| return set(r, false, "report failed: {s}", .{errName(e)});
+        set(r, invalid and s.rtype == nvme.RTYPE_WEAR and s.a and s.b and s.regctl == 2, "P7: a non-holder's PRKEY 0 preempt under Write Exclusive answered status 0x{x:0>3} (Invalid Field); the holder's own re-typed the hold to rtype {d} and removed nobody (regctl {d}) — nvmet ≤ 7.3's `holder == reg` arm", .{ status, s.rtype, s.regctl });
+    } else |e| {
+        const own_status = p.a.last_status;
+        const spec_arm = e == error.DeviceStatus and own_status == nvme.SC_INVALID_FIELD;
+        const s = seen(p.a) catch |e2| return set(r, false, "report failed: {s}", .{errName(e2)});
+        if (!spec_arm) return set(r, false, "the holder's own preempt-all failed: {s} (status 0x{x:0>3})", .{ errName(e), own_status });
+        set(r, invalid and s.rtype == nvme.RTYPE_WRITE_EXCLUSIVE and s.a and s.b and s.regctl == 2, "P7: a non-holder's PRKEY 0 preempt under Write Exclusive answered status 0x{x:0>3} (Invalid Field); the holder's own answered 0x{x:0>3} (Invalid Field) and changed nothing (rtype {d}, regctl {d}) — nvmet ≥ 7.4's `holder == reg && prkey == holder->rkey`", .{ status, own_status, s.rtype, s.regctl });
+    }
 }
 
 /// THE CANARY (decision 0004 KD22, DC21; `pr.c:450-452`): nvmet answers a

@@ -2,10 +2,15 @@
 # build-host-kernel — build the squeezefs venue kernels natively on a Linux HOST — one reached
 # over ssh, or this one (--local) — as the host's distro packages, and install them.
 #
-#   scripts/kernel/build-host-kernel <ssh-host> [--flavour F] [--no-install | --status | --prepare-only]
-#   scripts/kernel/build-host-kernel --local    [--flavour F] [--no-install | --status | --prepare-only]
+#   scripts/kernel/build-host-kernel <ssh-host> [--flavour F] [--kver V] [--no-install | --status | --prepare-only]
+#   scripts/kernel/build-host-kernel --local    [--flavour F] [--kver V] [--no-install | --status | --prepare-only]
 #
 #   F: omarchy | stock | both (the default: omarchy, then stock, one after the other)
+#   V: a kernel.org release (the default below) or a MAINLINE RC such as 7.4-rc5 — stock flavour
+#      only (Omarchy's series is for its release), pkgbase linux-mainline-sqz-rc, the THIRD boot
+#      entry, uname -r $V-1-mainline-sqz-rc (7.4.0-rc5-…). kernel.org publishes no signed rc
+#      tarball; the source is the git tag, which Linus signs, verified by makepkg (`?signed`,
+#      the recipe's keys). The clone is linux.git in full (≈ 5 GiB, cached under sources/).
 #
 # The product needs Linux >= 7.3 with FUSE-over-io_uring buffer pools (owner ruling 2026-10-29)
 # and the venue carries none of OUR kernel patches (owner ruling 2026-11-02: no kernel patches of
@@ -54,12 +59,13 @@ ROOT=${SQZ_BUILD_ROOT:-/build}
 # scripts/kernel/omarchy-7.3/series and a rebuild).
 KVER=7.3.1
 SERIES=$REPO/scripts/kernel/omarchy-7.3
+RC=0
 # A shell command on the target: over ssh, or here.
 on() { if [ -n "$HOST" ]; then "${SSH[@]}" "$HOST" "$1"; else bash -c "$1"; fi; }
 at() { echo "${HOST:+$HOST:}$1"; }
 WHERE=${HOST:-this host}
 # A flavour's build directory on the target.
-fdir() { case "$1" in omarchy) echo "$ROOT/kernel/omarchy-mainline" ;; stock) echo "$ROOT/kernel/mainline" ;; esac; }
+fdir() { case "$1" in omarchy) echo "$ROOT/kernel/omarchy-mainline" ;; stock) [ "$RC" = 1 ] && echo "$ROOT/kernel/mainline-rc" || echo "$ROOT/kernel/mainline" ;; esac; }
 
 INSTALL=1
 STAGE=build
@@ -74,13 +80,23 @@ while [ $# -gt 0 ]; do
         *) echo "build-host-kernel: --flavour takes omarchy | stock | both, not '${2:-}'" >&2; exit 2 ;;
       esac
       shift ;;
+    --kver)
+      case "${2:-}" in
+        [0-9]*.[0-9]*) KVER=$2 ;;
+        *) echo "build-host-kernel: --kver takes a kernel.org version (7.3.1, 7.4-rc5), not '${2:-}'" >&2; exit 2 ;;
+      esac
+      shift ;;
     --status) STAGE=status ;;
     --no-install) INSTALL=0 ;;
     --prepare-only) STAGE=prepare ;;
-    *) echo "build-host-kernel: unknown option '$1' (--flavour omarchy|stock|both | --no-install | --status | --prepare-only)" >&2; exit 2 ;;
+    *) echo "build-host-kernel: unknown option '$1' (--flavour omarchy|stock|both | --kver V | --no-install | --status | --prepare-only)" >&2; exit 2 ;;
   esac
   shift
 done
+case "$KVER" in *-rc*) RC=1 ;; esac
+if [ "$RC" = 1 ]; then
+  case "$FLAVOURS" in stock) ;; *) echo "build-host-kernel: a mainline rc ($KVER) builds the stock flavour only (--flavour stock): Omarchy's series is for its release" >&2; exit 2 ;; esac
+fi
 
 if [ "$STAGE" = status ]; then
   for f in $FLAVOURS; do
@@ -126,8 +142,12 @@ case "${FLAVOUR:?}" in
   stock)
     PKGBASE=linux-mainline-sqz
     rev=HEAD
-    desc="Linux (kernel.org, unpatched) with the squeezefs venue config fragment (sqz)" ;;
+    desc="Linux (kernel.org, unpatched) with the squeezefs venue config fragment (sqz)"
+    case "$KVER" in *-rc*) PKGBASE=linux-mainline-sqz-rc; desc="Linux (kernel.org mainline rc $KVER, unpatched) with the squeezefs venue config fragment (sqz)" ;; esac ;;
 esac
+# An rc: no signed tarball on kernel.org — the signed git tag is the source (makepkg verifies
+# it against validpgpkeys); pkgver may not carry the hyphen.
+RCTAG=; case "$KVER" in *-rc*) RCTAG=v$KVER ;; esac
 # makepkg caches the kernel tarball here across rebuilds and drops the packages beside the log.
 export SRCDEST=$PWD/sources PKGDEST=$PWD
 mkdir -p "$SRCDEST"
@@ -166,7 +186,7 @@ fi
   echo "# ${#patches[@]} patches, configured with the venue's fragment (scripts/kernel/config-fragment);"
   echo "# Omarchy's PKGBUILD ($omarchy_rev) lends its config as the seed and its build/package functions."
   echo "pkgbase=$PKGBASE"
-  echo "pkgver=$KVER"
+  echo "pkgver=${KVER//-/}"
   echo "pkgrel=1"
   echo "pkgdesc='$desc'"
   echo "url='https://kernel.org'"
@@ -175,16 +195,27 @@ fi
   sed -n '/^makedepends=(/,/^)/p' "$up/PKGBUILD"
   echo "options=(!debug !strip)"
   echo '_major=${pkgver%%.*}'
-  echo '_srcname=linux-$pkgver'
-  echo "source=("
-  echo '  https://cdn.kernel.org/pub/linux/kernel/v${_major}.x/${_srcname}.tar.{xz,sign}'
+  if [ -n "$RCTAG" ]; then
+    echo "_srcname=linux"
+    echo "source=("
+    echo "  linux::git+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git#tag=$RCTAG?signed"
+  else
+    echo '_srcname=linux-$pkgver'
+    echo "source=("
+    echo '  https://cdn.kernel.org/pub/linux/kernel/v${_major}.x/${_srcname}.tar.{xz,sign}'
+  fi
   for p in "${patches[@]}"; do echo "  $p"; done
   echo "  sqz-config-fragment"
   echo ")"
   echo "source_x86_64=(config.x86_64)"
   sed -n '/^validpgpkeys=(/,/^)/p' "$up/PKGBUILD"
-  # The tarball is checked by its signature (the keys above); the files beside the PKGBUILD by hash.
-  echo "b2sums=('SKIP' 'SKIP' ${sums[*]} '$(b2sum sqz-config-fragment | cut -d' ' -f1)')"
+  # The tarball is checked by its signature (the keys above), the rc's git tag likewise (one
+  # source entry, not two); the files beside the PKGBUILD by hash.
+  if [ -n "$RCTAG" ]; then
+    echo "b2sums=('SKIP' ${sums[*]} '$(b2sum sqz-config-fragment | cut -d' ' -f1)')"
+  else
+    echo "b2sums=('SKIP' 'SKIP' ${sums[*]} '$(b2sum sqz-config-fragment | cut -d' ' -f1)')"
+  fi
   echo "b2sums_x86_64=('$(b2sum config.x86_64 | cut -d' ' -f1)')"
   echo
   # Omarchy's exports, prepare() (it applies every *.patch of source=() in order at --fuzz=0),
@@ -235,7 +266,7 @@ if [ "${STAGE:-build}" = prepare ]; then
   # -s here too: olddefconfig keeps CONFIG_RUST only with rustc present, so the dry pass
   # configures what the build will.
   makepkg -o -s --noconfirm
-  echo "== prepared: $(cat src/linux-*/version) — no package built (--prepare-only)"
+  echo "== prepared: $(cat src/linux*/version) — no package built (--prepare-only)"
   echo "PREPARE-OK"
   exit 0
 fi
@@ -252,7 +283,7 @@ fi
 "${locks[@]}" bash -c 'echo "== build ($(nproc) jobs) $(date)"; makepkg -s --noconfirm >../make.log 2>&1' \
   || { tail -30 ../make.log; exit 1; }
 echo "== built $(date)"
-ver=$(cat src/linux-*/version)
+ver=$(cat src/linux*/version)
 pkgver=$(grep -m1 '^pkgver=' PKGBUILD | cut -d= -f2)-$(grep -m1 '^pkgrel=' PKGBUILD | cut -d= -f2)
 image=$(readlink -e "../$PKGBASE-$pkgver-$(uname -m).pkg.tar.zst")
 headers=$(readlink -e "../$PKGBASE-headers-$pkgver-$(uname -m).pkg.tar.zst")
@@ -264,7 +295,7 @@ fi
 # the omarchy flavour, the stock one, then Omarchy's own order (its kernels are the fallbacks).
 # The drop-in sorts after a sqz-kernel.conf a 7.2-era install left (the last BOOT_ORDER wins).
 dropin=/etc/limine-entry-tool.d/sqz-mainline-kernel.conf
-order='BOOT_ORDER="linux-omarchy-mainline, linux-mainline-sqz, linux-t2, linux-omarchy, linux-omarchy-*, *, *fallback, Snapshots"'
+order='BOOT_ORDER="linux-omarchy-mainline, linux-mainline-sqz, linux-mainline-sqz-rc, linux-t2, linux-omarchy, linux-omarchy-*, *, *fallback, Snapshots"'
 if [ "${INSTALL:-1}" = 0 ]; then
   echo "== not installed (--no-install); install, then reboot:"
   [ -d "${dropin%/*}" ] && echo "   echo '$order' | sudo tee $dropin"
@@ -274,7 +305,7 @@ if [ "${INSTALL:-1}" = 0 ]; then
 fi
 echo "== install"
 if [ -d "${dropin%/*}" ]; then
-  printf '%s\n' "# squeezefs venue kernels (scripts/kernel/build-host-kernel): the omarchy flavour boots by default, the stock one is the second entry" \
+  printf '%s\n' "# squeezefs venue kernels (scripts/kernel/build-host-kernel): the omarchy flavour boots by default, the stock one is the second entry, a mainline rc the third" \
     "$order" | sudo tee "$dropin" >/dev/null
 fi
 sudo pacman -U --noconfirm "$image" "$headers"

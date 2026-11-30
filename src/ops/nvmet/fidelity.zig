@@ -4437,7 +4437,7 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
     // 60 KiB xattrs spill into leaves. The second batch's publish evicts the
     // first batch's clean leaf, and getxattr re-reads it.
     //
-    // The two files the drain reads (`f7a_reader`: mine/t and mine/u) carry
+    // The four files the drain reads (`f7a_reader`: mine/t, u, v, w) carry
     // twelve such xattrs, 720 KiB: on a forest every mint slot is its own
     // tree with a PINNED root, and the rotor spreads these files over ~60
     // slots, so a file's slot tree is a single root-leaf — 3–4 values,
@@ -4452,7 +4452,7 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
         \\    fd = os.open(p, os.O_CREAT | os.O_WRONLY, 0o644)
         \\    os.close(fd)
         \\    os.setxattr(p, "user.p", blob)
-        \\for p in ("mine/t", "mine/u"):
+        \\for p in ("mine/t", "mine/u", "mine/v", "mine/w"):
         \\    put(p)
         \\    for i in range(11):
         \\        os.setxattr(p, "user.f%d" % i, blob)
@@ -4691,15 +4691,21 @@ fn memberClockMs(text: []const u8, mark: []const u8) ?u64 {
 /// the read issued inside it is the barrier and the retry. One stream per
 /// leaf — four threads on one fd made 20,077 reads a second with 2
 /// evictions: the concurrent holders kept the leaf referenced and the seam
-/// could not evict it. Two leaves (two files), so the stream whose read
-/// closes the drain is never the only one. Every read must return.
+/// could not evict it. One stream per file, four files (four leaves),
+/// each started 15 ms after the last: streams started together run in
+/// lockstep — every read takes the device's 60 ms, so their submissions
+/// cluster once per 60 ms and a ~60 ms drain catches the cluster or
+/// misses it (the train, 2026-11-30: two streams, 9 real reads, barriers
+/// 0; four streams, 24 reads, barriers 0 one run in three). Staggered,
+/// a submission lands every ~15 ms. Every read must return.
 const f7a_reader =
     \\import os, sys, threading, time
-    \\fds = [os.open("mine/t", os.O_RDONLY), os.open("mine/u", os.O_RDONLY)]
+    \\fds = [os.open(p, os.O_RDONLY) for p in ("mine/t", "mine/u", "mine/v", "mine/w")]
     \\os.close(os.open(os.environ["F7A_READY"], os.O_CREAT | os.O_WRONLY, 0o600))
     \\os.read(os.open(os.environ["F7A_GO"], os.O_RDONLY), 1)
-    \\failed, reads = [], [0, 0]
+    \\failed, reads = [], [0, 0, 0, 0]
     \\def stream(i):
+    \\    time.sleep(i * 0.015)
     \\    end = time.monotonic() + 1.0
     \\    while time.monotonic() < end and not failed:
     \\        try:
@@ -4707,7 +4713,7 @@ const f7a_reader =
     \\            reads[i] += 1
     \\        except OSError as e:
     \\            failed.append(e)
-    \\threads = [threading.Thread(target=stream, args=(i,)) for i in range(2)]
+    \\threads = [threading.Thread(target=stream, args=(i,)) for i in range(4)]
     \\for t in threads: t.start()
     \\for t in threads: t.join()
     \\print(f"--- F7a reader: {reads} reads, failed {failed} ---", file=sys.stderr)

@@ -215,7 +215,9 @@ while the daemon stops, and a render handed to the pool before
 Fixed by `stats.Renderer.quiesce(io)` (an in-flight count + a closed latch,
 Dekker-paired SeqCst; a unit test holds a render and proves the ordering)
 called right after `session.close()` in the teardown, before any source a
-render reads is stopped. The row ×3 green after.
+render reads is stopped. The row ×3 green after. **`7b08d513` 3/3 on the
+train (07:44Z)**: `dev` carries all three fixes with the release criterion
+met on 7.4-rc5 (the swapped fuse module).
 
 ## Next
 

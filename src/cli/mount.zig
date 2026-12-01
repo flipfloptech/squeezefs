@@ -905,7 +905,7 @@ fn mountMain(ctx: *Ctx) u8 {
     //     0002 row 309) through the kernel's own view of the root.
     var host: ?*ipc_host.IpcHost = null;
     if (ctx.opts.interception and !reader) {
-        const mount_dev = mountDevice(ctx.mountpoint) orelse return ctx.failed("the mount's device could not be resolved for the interception host", .{});
+        const mount_dev = mountDevice(ctx.sqz, ctx.mountpoint) orelse return ctx.failed("the mount's device could not be resolved for the interception host", .{});
         host = ipc_host.IpcHost.arm(.{
             .gpa = gpa,
             .io = io,
@@ -1059,9 +1059,9 @@ fn mountMain(ctx: *Ctx) u8 {
     if (ctx.heartbeat) |h| h.beat();
     // The session's posture, not the knob's: a mainline zero-copy session
     // serves opens (decision 0003 §BE) and has nothing to latch.
-    if (session.noOpen()) latchNoOpen(ctx.mountpoint);
+    if (session.noOpen()) latchNoOpen(ctx.sqz, ctx.mountpoint);
     // Whether syncfs(2) reaches this daemon, observed (charter §3).
-    probeSyncfs(&binding.d, ctx.mountpoint, ctx.opts.read_only);
+    probeSyncfs(ctx.sqz, &binding.d, ctx.mountpoint, ctx.opts.read_only);
     // The classes the law serves now, and its posture (decision 0003 §AB.2).
     const ttls_now = coherence.law.current();
     log.info("ready: {s} mounted at {s} (pid {d}; {d} queue(s) × depth {d}; budget {d} MiB; TTLs attr {d} ms entry {d} ms dir_entry {d} ms negative {d} ms, {s})", .{ ctx.meta_uri, ctx.mountpoint, linux.getpid(), session.plan.nqueues, session.plan.depth, ctx.budget_bytes >> 20, ttls_now.attr_ns / std.time.ns_per_ms, ttls_now.entry_ns / std.time.ns_per_ms, ttls_now.dir_entry_ns / std.time.ns_per_ms, ttls_now.negative_ns / std.time.ns_per_ms, if (coherence.law.peered.load(.acquire)) "peered" else "isolated" });
@@ -2022,8 +2022,6 @@ fn invalAttrsThunk(ctx: ?*anyopaque, ino: u64) void {
     session.notifyAttrs(ino);
 }
 
-/// The mounted root's `st_dev` (the fd screen's mount authority): an
-/// `O_PATH` open of the mountpoint served by our own lanes.
 /// Zero-message opens (decision 0003 §AF): the kernel latches `no_open` at
 /// the connection's first OPEN answered ENOSYS, and until then a file a
 /// CREATE opened still sends a RELEASE at its last close. The daemon opens
@@ -2034,19 +2032,58 @@ fn invalAttrsThunk(ctx: ?*anyopaque, ino: u64) void {
 /// carries the kernel's own `FOPEN_KEEP_CACHE` — no reply could add
 /// `FOPEN_NOFLUSH` — so its FLUSH answered ENOSYS sets `fc->no_flush` and
 /// every later close(2) on the connection is local.
-fn latchNoOpen(mountpoint: [:0]const u8) void {
+fn latchNoOpen(sqz: *SqzIo, mountpoint: [:0]const u8) void {
     var buf: [linux.PATH_MAX:0]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ mountpoint, handler.virtual_inodes.STATS_NAME }, 0) catch {
         log.warn("mount: the no-open latch's path does not fit PATH_MAX under {s}; the first application open latches it", .{mountpoint});
         return;
     };
-    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) {
-        log.warn("mount: {s} could not be opened to latch no-open ({t}); the first application open latches it", .{ path, linux.errno(rc) });
+    const e = sqz.runBlocking(SelfRequest.openClose, .{ path.ptr, linux.O{ .ACCMODE = .RDONLY, .CLOEXEC = true } }) catch {
+        log.warn("mount: no blocking thread for the no-open latch's open of {s}; the first application open latches it", .{path});
         return;
-    }
-    _ = linux.close(@intCast(rc));
+    };
+    if (e != .SUCCESS) log.warn("mount: {s} could not be opened to latch no-open ({t}); the first application open latches it", .{ path, e });
 }
+
+/// A syscall INTO OUR OWN MOUNT from the daemon's main task (the kernel
+/// answers it through our workers): it runs on the blocking pool and this
+/// fiber parks, so the main lane's thread keeps scheduling its other
+/// fibers while the answer is awaited. Blocking the thread itself
+/// deadlocks when a sibling fiber of the main lane holds something the
+/// answer waits behind — the job fabric's workers live there, and one that
+/// committed a record and parked for its conveyor turn can only take it
+/// once the thread runs again; the request's own commit then waits in the
+/// ring behind that window. Seen on 7.4, where `syncfs(2)` reaches the
+/// daemon as FUSE_SYNCFS: the probe below wedged one remount in ten until
+/// the kernel's request timeout ended the connection.
+const SelfRequest = struct {
+    /// open + close; the open's errno.
+    fn openClose(path: [*:0]const u8, flags: linux.O) linux.E {
+        const rc = linux.open(path, flags, 0);
+        if (linux.errno(rc) != .SUCCESS) return linux.errno(rc);
+        _ = linux.close(@intCast(rc));
+        return .SUCCESS;
+    }
+
+    /// open + syncfs + close; the open's errno (the syncfs's errno is the
+    /// drain's and no verdict).
+    fn openSyncfsClose(path: [*:0]const u8) linux.E {
+        const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return linux.errno(rc);
+        _ = linux.syncfs(@intCast(rc));
+        _ = linux.close(@intCast(rc));
+        return .SUCCESS;
+    }
+
+    /// An `O_PATH` open's device id, or null.
+    fn deviceOf(path: [*:0]const u8) ?u64 {
+        const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+        return ipc_rl.deviceOf(fd);
+    }
+};
 
 /// THE FUSE_SYNCFS PROBE (charter §3: a kernel capability is observed,
 /// never inferred from a version): one syncfs(2) on the mount, judged by
@@ -2055,19 +2092,24 @@ fn latchNoOpen(mountpoint: [:0]const u8) void {
 /// when it arrives (a host-wide sync beside it loses nothing). A read-only
 /// mount is not probed: the kernel skips a read-only superblock's sync, and
 /// there is nothing for syncfs to make durable.
-fn probeSyncfs(d: *handler.ring.RingDispatcher, mountpoint: [:0]const u8, read_only: bool) void {
+fn probeSyncfs(sqz: *SqzIo, d: *handler.ring.RingDispatcher, mountpoint: [:0]const u8, read_only: bool) void {
     if (read_only) return;
     d.armSyncfsProbe();
-    const rc = linux.open(mountpoint, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) {
+    // On the blocking pool (`SelfRequest`): this fiber parks while our own
+    // workers answer. Its errno is the drain's (a FAILED member's EIO);
+    // arrival is the verdict.
+    const e = sqz.runBlocking(SelfRequest.openSyncfsClose, .{mountpoint.ptr}) catch {
         _ = d.endSyncfsProbe();
         handler.kv_fs.publishSyncfsProbe(false);
-        log.warn("mount: {s} could not be opened for the FUSE_SYNCFS probe ({t}): syncfs/sync are not shown to make staged data durable; fsync does", .{ mountpoint, linux.errno(rc) });
+        log.warn("mount: no blocking thread for the FUSE_SYNCFS probe of {s}: syncfs/sync are not shown to make staged data durable; fsync does", .{mountpoint});
+        return;
+    };
+    if (e != .SUCCESS) {
+        _ = d.endSyncfsProbe();
+        handler.kv_fs.publishSyncfsProbe(false);
+        log.warn("mount: {s} could not be opened for the FUSE_SYNCFS probe ({t}): syncfs/sync are not shown to make staged data durable; fsync does", .{ mountpoint, e });
         return;
     }
-    // Its errno is the drain's (a FAILED member's EIO); arrival is the verdict.
-    _ = linux.syncfs(@intCast(rc));
-    _ = linux.close(@intCast(rc));
     const arrived = d.endSyncfsProbe();
     handler.kv_fs.publishSyncfsProbe(arrived);
     if (arrived) {
@@ -2077,12 +2119,11 @@ fn probeSyncfs(d: *handler.ring.RingDispatcher, mountpoint: [:0]const u8, read_o
     }
 }
 
-fn mountDevice(mountpoint: [:0]const u8) ?u64 {
-    const rc = linux.openat(linux.AT.FDCWD, mountpoint.ptr, .{ .ACCMODE = .RDONLY, .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return null;
-    const fd: linux.fd_t = @intCast(rc);
-    defer _ = linux.close(fd);
-    return ipc_rl.deviceOf(fd);
+/// The mounted root's `st_dev` (the fd screen's mount authority): an
+/// `O_PATH` open of the mountpoint served by our own lanes (a
+/// `SelfRequest`).
+fn mountDevice(sqz: *SqzIo, mountpoint: [:0]const u8) ?u64 {
+    return sqz.runBlocking(SelfRequest.deviceOf, .{mountpoint.ptr}) catch null;
 }
 
 /// The plane's `write_fixed` face: the session's `storeHeld`.

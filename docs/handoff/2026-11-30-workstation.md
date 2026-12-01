@@ -179,13 +179,22 @@ owner picks the third entry.**
      `errno 19 (NODEV) is outside the table` lines in that log are the zcrx
      unit tests', unrelated.) Once in five 7.4 runs; the timeout machinery
      (`req_timeout.c`) is identical to 7.3.1, so no kernel-side lead yet.
-     A 20-iteration loop (`~/tmp/k74/jobs/loop.log`) reproduced it twice
-     (runs 2 and 15, same signature) — most iterations were served from
-     Zig's cache, so the next loop needs `-Dfresh=true`. Lead under
-     inspection: FUSE connection minors are recycled at umount; whether
-     anything of the killed daemon's supervisor can reach the new
-     connection's number (it writes `abort` only in `escalate`, so far not
-     the path taken).
+     **Diagnosed and fixed (2026-12-01 early)**:
+     `docs/evidence/k74-bringup-self-request-deadlock.md`. The bring-up's
+     FUSE_SYNCFS probe (a `syncfs(2)` on our own mountpoint from the main
+     task) blocked the main lane's OS thread while a job-fabric worker
+     fiber on that same lane held a conveyor turn the probe's own commit
+     then queued behind in the ring: a fiber/thread deadlock the kernel's
+     135 s request timeout ended as a connection abort. 7.3 never
+     forwarded the syscall. The three self-requests of the bring-up
+     (`probeSyncfs`, `latchNoOpen`, `mountDevice`) now run on the
+     blocking pool (`SelfRequest`, `sqz.runBlocking`): 40/40 green against
+     13 hangs in ~110 runs before; the `SYNCFS_UNOFFERED` control was
+     20/20. **Owner call owed**: the job fabric's fibers live on the main
+     lane (`pickLane` keeps a `concurrent` spawn on its caller's lane) —
+     any blocking call from `mountMain` freezes them; the note names two
+     placement options. Captures and the temporary conveyor diagnostics:
+     `~/tmp/k74/jobs/` (`hangs/`, `diag.patch`).
 - `~/tmp/k74/gate1.log` (the first gate), `.gate-train/local-edefdb2e*`,
   `local-479a4bde*` (the train's runs).
 

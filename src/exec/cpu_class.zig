@@ -341,6 +341,7 @@ test "the class table covers every charter name; other is last" {
     try testing.expectEqual(className(classIndex("sqz-fuse-ur3")), "sqz-fuse-ur");
     try testing.expectEqualStrings("sqz-meta", className(classIndex("sqz-meta1")));
     try testing.expectEqualStrings("sqz-jrnl", className(classIndex("sqz-jrnl0")));
+    try testing.expectEqualStrings("sqz-jobs", className(classIndex("sqz-jobs")));
     try testing.expectEqualStrings("sqz-blk", className(classIndex("sqz-blk17")));
     try testing.expectEqualStrings("sqz-timer", className(classIndex("sqz-timer")));
     try testing.expectEqualStrings("other", className(classIndex("squeezefs")));

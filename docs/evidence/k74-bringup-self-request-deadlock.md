@@ -87,6 +87,8 @@ sweeper, the fleet task — stay there by `pickLane`'s same-lane rule and the
 node needs no change. The unit test runs a `start`-shaped task on the lane
 and proves 10 of 10 spawns land on `sqz-jobs` and none on `main`. Live: one
 `sqz-jobs` thread; `exec_fibers_live` `jobs: 9, main: 3` (from 12). The
-jobs-matrix row 5/5. The thread keeps the `other` CPU accounting class
-(`thread_name.classes` is charter §9's list); a `sqz-jobs` class there is
-a charter amendment for the owner.
+jobs-matrix row 5/5. Owner ruling the same day ("accounting jobs
+separately is important"): `sqz-jobs` joins charter §9's naming contract
+as a CPU accounting class of its own (decision 0003 §DO.44); live,
+`daemon_cpu_ns_by_class` books it (`sqz-jobs: 436172` ns after a 64 MiB
+write), where `sqz-lease` stays under `other`.

@@ -225,8 +225,8 @@ met on 7.4-rc5 (the swapped fuse module).
    relay (`b4 send`, identity `joberdorf@ddn.com`; the worktree
    `/build/kernel/mainline-rc/fix` is b4-enrolled; the O365 tenant blocks
    SMTP basic auth, so `sendemail.*` stays unset); the job fabric moved to
-   its own `sqz-jobs` lane (the evidence note's last section). Open for the
-   owner: a `sqz-jobs` CPU accounting class (charter §9's list).
+   its own `sqz-jobs` lane (the evidence note's last section), and
+   `sqz-jobs` is a CPU accounting class (charter §9 amended, §DO.44).
 2. The rest of the post-reboot checklist: the suites with
    `fuse_syncfs_reaches 1`, the perf row set on 7.4.
 3. PR-7 item 3's second half: the cross-host rows across two guests

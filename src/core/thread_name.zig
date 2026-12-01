@@ -46,7 +46,8 @@ pub fn nameCurrentThread(buf: *CommBuf, base: []const u8) [:0]const u8 {
 
 /// The CPU accounting classes (charter §9, amended 2026-10-05: the
 /// per-core FUSE handler lanes are `sqz-fuse-ln<N>`, the ring workers
-/// `sqz-fuse-ur<qid>`), first prefix match wins; `other` catches the rest
+/// `sqz-fuse-ur<qid>`; amended 2026-12-01, decision 0003 §DO.44: `sqz-jobs`,
+/// the job fabric's lane), first prefix match wins; `other` catches the rest
 /// (main, `sqz-lease*`, `sqz-clw-*`, `sqz-fdwatch`, `sqz-signal`).
 pub const Class = struct { prefix: []const u8, class: []const u8 };
 
@@ -57,6 +58,7 @@ pub const classes = [_]Class{
     .{ .prefix = "sqz-ipc-dd", .class = "sqz-ipc-dd" },
     .{ .prefix = "sqz-meta", .class = "sqz-meta" },
     .{ .prefix = "sqz-jrnl", .class = "sqz-jrnl" },
+    .{ .prefix = "sqz-jobs", .class = "sqz-jobs" },
     .{ .prefix = "sqz-blk", .class = "sqz-blk" },
     .{ .prefix = "sqz-nvme", .class = "sqz-nvme" },
     .{ .prefix = "sqz-zcrx", .class = "sqz-zcrx" },
@@ -95,6 +97,7 @@ test "classification: the amended charter names; first prefix wins; other catche
     try testing.expectEqualStrings("sqz-fuse-ln", classify("sqz-fuse-ln3"));
     try testing.expectEqualStrings("sqz-nvme", classify("sqz-nvme0"));
     try testing.expectEqualStrings("sqz-jrnl", classify("sqz-jrnl1"));
+    try testing.expectEqualStrings("sqz-jobs", classify("sqz-jobs"));
     try testing.expectEqualStrings("other", classify("sqz-lease-io"));
     try testing.expectEqualStrings("other", classify("sqz-uring-fs3"));
     try testing.expectEqualStrings("other", classify("squeezefs"));

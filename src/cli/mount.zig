@@ -425,6 +425,7 @@ pub fn run(p: cli.Process, m: args.Mount) u8 {
         .budget_bytes = budget_bytes,
         .budget = &mem_budget.authority,
         .fuse = .{ .nqueues = facts.possible_cpus, .q_depth = fuse_geometry.Q_DEPTH_DESIRED, .rings_per_queue = fuse_geometry.MAX_RINGS_PER_QUEUE },
+        .jobs_lane = true,
     }) catch |e| {
         p.stderr.print("squeezefs mount: executor init failed ({s})\n", .{@errorName(e)}) catch {};
         if (reporter) |*r| {
@@ -743,7 +744,12 @@ fn mountMain(ctx: *Ctx) u8 {
         n.setManager(if (wire) |wp| wp.posture == .manager else true);
         n.bindFsck(be, &fs, env, ctx.budget_bytes) catch |e| return ctx.failed("the fsck engine could not bind over the live set ({s})", .{@errorName(e)});
         mem_budget.authority.register(n.budgetComponent());
-        n.start(if (wire) |wp| &wp.svc else null) catch |e| return ctx.failed("the job fabric could not start ({s}) — see the log", .{@errorName(e)});
+        // On the jobs lane: the fabric's spawns through the portable `Io`
+        // (its workers, sweeper, fleet task) stay there by the same-lane
+        // rule, off the main lane whose thread the daemon's blocking calls
+        // stop (`k74-bringup-self-request-deadlock.md`).
+        var start_fut = ctx.sqz.spawnJobs(jobs.coordinator.Node.start, .{ n, if (wire) |wp| &wp.svc else null }) catch return ctx.failed("the job fabric could not start (no jobs lane)", .{});
+        start_fut.await(io) catch |e| return ctx.failed("the job fabric could not start ({s}) — see the log", .{@errorName(e)});
         // A remote worker's connection ending expires its shard leases.
         if (wire) |wp| wp.listener.bindDeparture(n.departure());
         n.openAdmission();

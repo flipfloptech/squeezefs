@@ -70,11 +70,23 @@ risking the thread. 40 runs of the row with the fix: 40 green
 (`~/tmp/k74/jobs/loop8.log`); the probe still answers within ~90 ms of INIT
 (`FUSE_SYNCFS reaches this daemon`).
 
-## Open (owner's call)
+## The placement (owner ruling 2026-12-01: "jobs lane")
 
-The job fabric's fibers on the main lane are the deeper exposure: any
+The job fabric's fibers on the main lane were the deeper exposure: any
 blocking call from `mountMain` (`holders.censusAt`'s `/proc` walk at a stop
-request, `umount2`, a stats dump) freezes them for its duration. Options:
-`pickLane` never returns the main lane for a `concurrent` spawn (meta lanes
-take them), or `Node.start` spawns its workers on a lane of its own class.
-Either is a placement change worth its own model row.
+request, `umount2`, a stats dump) froze them for its duration, and the
+census of a hang showed the main lane at 12 live fibers, ten of them the
+fabric's (8 workers, the sweeper, the fleet task). Chosen over re-homing
+onto the meta lanes: a lane class of its own, `jobs` (`sqz-jobs`, capacity
+64, 8× stack floor — the fleet worker runs the fsck body's read runner),
+built by the daemon (`jobs_lane = true`; a CLI verb has none and
+`spawnJobs` refuses with `ConcurrencyUnavailable`). `Node.start` itself
+runs on it (`sqz.spawnJobs(Node.start, …)`, awaited from `mountMain`), so
+its spawns through the portable `Io` — the `TaskSet` of workers, the
+sweeper, the fleet task — stay there by `pickLane`'s same-lane rule and the
+node needs no change. The unit test runs a `start`-shaped task on the lane
+and proves 10 of 10 spawns land on `sqz-jobs` and none on `main`. Live: one
+`sqz-jobs` thread; `exec_fibers_live` `jobs: 9, main: 3` (from 12). The
+jobs-matrix row 5/5. The thread keeps the `other` CPU accounting class
+(`thread_name.classes` is charter §9's list); a `sqz-jobs` class there is
+a charter amendment for the owner.

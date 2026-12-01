@@ -77,8 +77,9 @@ pub fn stackSizeFor(class: LaneClass, page_size: usize) usize {
         .fuse, .fuse_ur, .meta, .lease => 2 * stack_floor_bytes,
         // The journal lane's conveyor passes fold a whole batch
         // (`META_COMMIT_BATCH_TXS` ≥ 64 entries) on frame; `main` runs the
-        // CLI's deepest paths (format, fsck): 8× the floor.
-        .journal, .main => 8 * stack_floor_bytes,
+        // CLI's deepest paths (format, fsck), and the jobs lane's fleet
+        // worker runs the fsck body's read runner: 8× the floor.
+        .journal, .main, .jobs => 8 * stack_floor_bytes,
     };
     return @intCast(derive.alignUp(want, page_size));
 }

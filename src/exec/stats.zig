@@ -11,13 +11,17 @@ const counters = @import("../core/counters.zig");
 /// The lane classes (charter §9's venues). `fuse` = `sqz-fuse-ln<N>`
 /// handler lanes; `fuse_ur` = the `sqz-fuse-ur<qid>` transport workers
 /// (rung 3's drain-group lanes, poll budget 1); `meta` = `sqz-meta<i>`;
-/// `lease` = the heartbeat lane; `journal` = `sqz-jrnl<N>`; `main` = the
-/// calling thread of `SqzIo.run`.
+/// `lease` = the heartbeat lane; `jobs` = `sqz-jobs`, the job fabric's
+/// lane (its workers, sweeper and fleet task: long-lived committers that
+/// must not share the main lane's thread with the daemon's blocking
+/// calls); `journal` = `sqz-jrnl<N>`; `main` = the calling thread of
+/// `SqzIo.run`.
 pub const LaneClass = enum(u8) {
     fuse,
     fuse_ur,
     meta,
     lease,
+    jobs,
     journal,
     main,
 

@@ -221,9 +221,12 @@ met on 7.4-rc5 (the swapped fuse module).
 
 ## Next
 
-1. Owner calls owed: send the kernel patch (replace the placeholder
-   `Signed-off-by`); the job fabric's fiber placement off the main lane
-   (`k74-bringup-self-request-deadlock.md` "Open").
+1. Done 2026-12-01: the kernel patch went out through b4's kernel.org
+   relay (`b4 send`, identity `joberdorf@ddn.com`; the worktree
+   `/build/kernel/mainline-rc/fix` is b4-enrolled; the O365 tenant blocks
+   SMTP basic auth, so `sendemail.*` stays unset); the job fabric moved to
+   its own `sqz-jobs` lane (the evidence note's last section). Open for the
+   owner: a `sqz-jobs` CPU accounting class (charter §9's list).
 2. The rest of the post-reboot checklist: the suites with
    `fuse_syncfs_reaches 1`, the perf row set on 7.4.
 3. PR-7 item 3's second half: the cross-host rows across two guests

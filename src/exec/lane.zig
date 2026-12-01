@@ -357,8 +357,8 @@ pub const Lane = struct {
     }
 
     /// The charter's names: `sqz-fuse-ln<N>` (decision 0003 Q-A),
-    /// `sqz-fuse-ur<qid>`, `sqz-meta<i>`, `sqz-lease`, `sqz-jrnl<N>`; `main`
-    /// keeps the process's own comm.
+    /// `sqz-fuse-ur<qid>`, `sqz-meta<i>`, `sqz-lease`, `sqz-jobs`,
+    /// `sqz-jrnl<N>`; `main` keeps the process's own comm.
     pub fn commNameFor(buf: *thread_name.CommBuf, class: LaneClass, index: u16) []const u8 {
         var tmp: [32]u8 = undefined;
         const base = switch (class) {
@@ -366,6 +366,7 @@ pub const Lane = struct {
             .fuse_ur => std.fmt.bufPrint(&tmp, "sqz-fuse-ur{d}", .{index}) catch unreachable,
             .meta => std.fmt.bufPrint(&tmp, "sqz-meta{d}", .{index}) catch unreachable,
             .lease => "sqz-lease",
+            .jobs => "sqz-jobs",
             .journal => std.fmt.bufPrint(&tmp, "sqz-jrnl{d}", .{index}) catch unreachable,
             .main => return "",
         };
@@ -1850,6 +1851,7 @@ test "comm names: every class at its widest index fits the 15-char budget" {
     try testing.expectEqualStrings("sqz-fuse-ur8191", Lane.commNameFor(&buf, .fuse_ur, 8191));
     try testing.expectEqualStrings("sqz-meta1", Lane.commNameFor(&buf, .meta, 1));
     try testing.expectEqualStrings("sqz-lease", Lane.commNameFor(&buf, .lease, 0));
+    try testing.expectEqualStrings("sqz-jobs", Lane.commNameFor(&buf, .jobs, 0));
     try testing.expectEqualStrings("sqz-jrnl9999", Lane.commNameFor(&buf, .journal, 9999));
     try testing.expectEqualStrings("", Lane.commNameFor(&buf, .main, 0));
 }

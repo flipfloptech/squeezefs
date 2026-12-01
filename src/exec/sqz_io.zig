@@ -83,6 +83,9 @@ pub const spawn_slack: u32 = 16;
 /// Default populations (a handful of mostly-parked loops — tie-tested).
 pub const meta_capacity_default: u32 = 256;
 pub const lease_capacity_default: u32 = 16;
+/// The job fabric: its local workers (`SQUEEZEFS_JOB_WORKERS`, default 8),
+/// the sweeper, the fleet task, and the helpers a running job spawns.
+pub const jobs_capacity_default: u32 = 64;
 pub const main_capacity_default: u32 = 16;
 
 /// The fiber-stack virtual reserve may claim at most an eighth of the R5
@@ -130,6 +133,8 @@ pub const Options = struct {
     meta_lanes: ?u16 = null,
     meta_capacity: u32 = meta_capacity_default,
     lease_lane: bool = false,
+    /// The job fabric's lane (`sqz-jobs`): a daemon's; a CLI verb has none.
+    jobs_lane: bool = false,
     /// null = `blocking.poolCapFrom(cpus)`.
     blocking_cap: ?u32 = null,
     blocking_idle_reap_ns: ?u64 = blocking.idle_reap_ns,
@@ -154,6 +159,7 @@ pub const SqzIo = struct {
     meta_start: u16,
     meta_count: u16,
     lease_index: ?u16,
+    jobs_index: ?u16,
     main_index: u16,
     fuse_placement: placement.Placement,
     meta_next: std.atomic.Value(u32) = .init(0),
@@ -254,6 +260,7 @@ pub const SqzIo = struct {
             .meta_start = 0,
             .meta_count = 0,
             .lease_index = null,
+            .jobs_index = null,
             .main_index = 0,
             .fuse_placement = undefined,
             .timer = undefined,
@@ -301,7 +308,8 @@ pub const SqzIo = struct {
         const fuse_count: u16 = @intCast(lane_cpus.count());
         const meta_count: u16 = options.meta_lanes orelse placement.metaLanesFrom(self.facts.cpus);
         const lease_count: u16 = @intFromBool(options.lease_lane);
-        const total: usize = @as(usize, fuse_count) + meta_count + lease_count + 1;
+        const jobs_count: u16 = @intFromBool(options.jobs_lane);
+        const total: usize = @as(usize, fuse_count) + meta_count + lease_count + jobs_count + 1;
         const lanes = try gpa.alloc(*Lane, total);
         errdefer gpa.free(lanes);
         var built: usize = 0;
@@ -359,6 +367,19 @@ pub const SqzIo = struct {
             self.lease_io = try blocking.BlockingPool.init(gpa, self.timer, .{ .cap = 1, .idle_reap_ns = null, .name = "sqz-lease-io", .numbered = false });
         }
         errdefer if (self.lease_io) |p| p.deinit();
+        if (options.jobs_lane) {
+            const stack_size = fiber_mod.stackSizeFor(.jobs, page);
+            lanes[built] = try Lane.init(gpa, .{
+                .index = 0,
+                .class = .jobs,
+                .fiber_capacity = capacityFromBudget(jobs_capacity_default, options.budget_bytes, stack_size),
+                .stack_size = stack_size,
+                .page = page,
+                .drop_first_wake = knobs.boolKnob("SQUEEZEFS_TEST_EXEC_DROP_WAKE", self.env),
+            });
+            self.jobs_index = @intCast(built);
+            built += 1;
+        }
         {
             const stack_size = fiber_mod.stackSizeFor(.main, page);
             lanes[built] = try Lane.init(gpa, .{
@@ -609,6 +630,16 @@ pub const SqzIo = struct {
     /// The lease lane (the heartbeat venue).
     pub fn spawnLease(self: *SqzIo, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) Io.ConcurrentError!Io.Future(ReturnOf(function)) {
         const idx = self.lease_index orelse return error.ConcurrencyUnavailable;
+        return spawnTyped(self.lanes[idx], function, args, .unblocked);
+    }
+
+    /// The jobs lane (`sqz-jobs`): the job fabric's `start` runs here, so
+    /// its workers, sweeper and fleet task — spawned through the portable
+    /// `Io` — stay on this lane by the same-lane rule and never on `main`,
+    /// whose thread the daemon's blocking calls stop (the bring-up's
+    /// self-request deadlock, `k74-bringup-self-request-deadlock.md`).
+    pub fn spawnJobs(self: *SqzIo, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) Io.ConcurrentError!Io.Future(ReturnOf(function)) {
+        const idx = self.jobs_index orelse return error.ConcurrencyUnavailable;
         return spawnTyped(self.lanes[idx], function, args, .unblocked);
     }
 
@@ -1729,6 +1760,59 @@ test "run: the calling thread becomes the main lane, drives the root to completi
     try testing.expectEqual(@as(u32, 13), try sqz.run(S.root, .{ io, sqz }));
     try testing.expect(lane_mod.current_lane == null);
     waitQuiescent(sqz);
+}
+
+test "the jobs lane: a start task on it keeps its portable spawns (Group.spawn, concurrent) on sqz-jobs — none reach main; without the lane spawnJobs refuses loudly" {
+    const sqz = try SqzIo.init(std.testing.allocator, .{ .budget_bytes = derive.GiB, .meta_lanes = 1, .blocking_cap = 4, .jobs_lane = true });
+    defer sqz.deinit();
+    const io = sqz.io();
+    const Fabric = struct {
+        on_jobs: std.atomic.Value(u32) = .init(0),
+        on_main: std.atomic.Value(u32) = .init(0),
+        workers: @import("../sync/taskset.zig").TaskSet = .init,
+
+        fn note(f: *@This()) void {
+            const l = lane_mod.current_lane.?;
+            _ = switch (l.class) {
+                .jobs => f.on_jobs.fetchAdd(1, .acq_rel),
+                .main => f.on_main.fetchAdd(1, .acq_rel),
+                else => unreachable,
+            };
+        }
+        fn worker(io_: Io, f: *@This()) void {
+            f.note();
+            io_.sleep(.fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+        }
+        fn sweeper(f: *@This()) void {
+            f.note();
+        }
+        // `Node.start`'s shape: the portable Io only.
+        fn start(io_: Io, f: *@This()) !void {
+            f.note();
+            var i: u32 = 0;
+            while (i < 8) : (i += 1) try f.workers.spawn(io_, worker, .{ io_, f });
+            var s = try io_.concurrent(sweeper, .{f});
+            s.await(io_);
+            f.workers.wait(io_) catch return error.Unexpected;
+        }
+        fn root(io_: Io, s: *SqzIo, f: *@This()) anyerror!void {
+            std.debug.assert(lane_mod.current_lane.?.class == .main);
+            var fut = try s.spawnJobs(start, .{ io_, f });
+            try fut.await(io_);
+        }
+    };
+    var f: Fabric = .{};
+    try (try sqz.run(Fabric.root, .{ io, sqz, &f }));
+    try testing.expectEqual(@as(u32, 10), f.on_jobs.load(.acquire)); // start + 8 workers + the sweeper
+    try testing.expectEqual(@as(u32, 0), f.on_main.load(.acquire));
+    try testing.expectEqualStrings("sqz-jobs", sqz.lanes[sqz.jobs_index.?].name);
+    waitQuiescent(sqz);
+
+    // A CLI verb's instance has no jobs lane: the refusal is a typed error.
+    const bare = try SqzIo.testInstance();
+    defer bare.deinit();
+    try testing.expectError(error.ConcurrencyUnavailable, bare.spawnJobs(Fabric.sweeper, .{&f}));
+    waitQuiescent(bare);
 }
 
 test "spawnUncancelable: a committer's park survives a cancel request; the request is observed only after it unblocks" {

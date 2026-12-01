@@ -198,10 +198,19 @@ owner picks the third entry.**
 - `~/tmp/k74/gate1.log` (the first gate), `.gate-train/local-edefdb2e*`,
   `local-479a4bde*` (the train's runs).
 
+## 7.4 train: 3/3 (2026-12-01 ~04:20Z)
+
+`89213ca2` green three times in a row on `7.4.0-rc5-1-mainline-sqz-rc` with
+the swapped fuse module (75/75 steps, 3904/4134 passed, 230 skipped each:
+1945 s, 1506 s, 1549 s) — the release criterion on the new kernel, with
+both 7.4 reds closed (the kernel's ring-abort gap by the local fix, the
+bring-up's self-request deadlock by `89213ca2`). `.gate-train/ledger-v2.tsv`.
+
 ## Next
 
-1. The frozen row's posture (the owner's call above), then the jobs-matrix
-   loop's verdict; the train re-runs once `dev` moves.
+1. Owner calls owed: send the kernel patch (replace the placeholder
+   `Signed-off-by`); the job fabric's fiber placement off the main lane
+   (`k74-bringup-self-request-deadlock.md` "Open").
 2. The rest of the post-reboot checklist: the suites with
    `fuse_syncfs_reaches 1`, the perf row set on 7.4.
 3. PR-7 item 3's second half: the cross-host rows across two guests

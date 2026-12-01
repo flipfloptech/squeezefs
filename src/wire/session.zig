@@ -244,9 +244,14 @@ pub const Link = struct {
 };
 
 /// A TCP stream as a `Link` (the `Io`'s blocking posix path on an OS
-/// thread; `TCP_NODELAY` set by the dialer and the listener so a
-/// pipelined session's back-to-back frames never wait for a delayed ACK —
-/// measured 40 ms steps per reply without it).
+/// thread). `tune` is set by the dialer and the listener: `TCP_NODELAY`,
+/// so a pipelined session's back-to-back frames never wait for a delayed
+/// ACK (measured 40 ms steps per reply without it), and
+/// `TCP_NOTSENT_LOWAT` back to the kernel's default (unlimited), so a
+/// frame's write is admitted up to the socket buffer — a host's desktop
+/// tuning (`net.ipv4.tcp_notsent_lowat`, 128 KiB on Omarchy) must not pace
+/// the wire's writers, and it wedged the kTLS e2e row's single-threaded
+/// 1 MiB frame (2026-12-01).
 pub const TcpLink = struct {
     io: Io,
     stream: net.Stream,
@@ -255,10 +260,14 @@ pub const TcpLink = struct {
         return .{ .ctx = self, .vtable = &vtable };
     }
 
-    pub fn setNoDelay(stream: net.Stream) void {
+    pub fn tune(stream: net.Stream) void {
         const one: c_int = 1;
         std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch |e| {
             log.warn("cluster wire: TCP_NODELAY refused ({t}) — pipelined replies will pace at the delayed-ACK step", .{e});
+        };
+        const unlimited: u32 = std.math.maxInt(u32);
+        std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NOTSENT_LOWAT, std.mem.asBytes(&unlimited)) catch |e| {
+            log.warn("cluster wire: TCP_NOTSENT_LOWAT refused ({t}) — the host's net.ipv4.tcp_notsent_lowat paces this socket's writes", .{e});
         };
     }
 

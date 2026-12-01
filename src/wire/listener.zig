@@ -335,7 +335,7 @@ pub const Listener = struct {
                 },
             };
             backoff_ms = ACCEPT_BACKOFF_MIN_MS;
-            session.TcpLink.setNoDelay(stream);
+            session.TcpLink.tune(stream);
             const slot = self.tryAdmit() orelse {
                 stats.cluster_wire_connections_refused.inc();
                 stream.close(self.io);

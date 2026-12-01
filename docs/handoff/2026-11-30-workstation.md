@@ -219,6 +219,19 @@ render reads is stopped. The row ×3 green after. **`7b08d513` 3/3 on the
 train (07:44Z)**: `dev` carries all three fixes with the release criterion
 met on 7.4-rc5 (the swapped fuse module).
 
+**2026-12-01 ~14:00 EST: an Omarchy update and reboot (not a crash)** applied
+Omarchy's `99-omarchy-desktop.conf` for the first time: `net.ipv4.tcp_notsent_lowat
+= 131072` (default unlimited). The kTLS e2e unit row (a single-threaded
+1 MiB + 80 B frame written before it is read) then hung in
+`sk_stream_wait_memory` every time (the train red twice on `5f2e9764`, whose
+code was green before the reboot). Fixed by the wire owning its write
+admission: `TcpLink.tune` (was `setNoDelay`; the dialer, the listener and
+the e2e pairs all use it) sets `TCP_NOTSENT_LOWAT` back to unlimited per
+socket beside `TCP_NODELAY`. The TLS e2e rows 3/3 under the host's 128 KiB
+sysctl; the jobs-matrix row (remote worker over TCP) green. Lesson for the
+venue: Omarchy's sysctl drop-ins apply at the next boot, after the update
+that installs them.
+
 ## Next
 
 1. Done 2026-12-01: the kernel patch went out through b4's kernel.org

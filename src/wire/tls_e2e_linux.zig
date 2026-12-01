@@ -154,7 +154,7 @@ fn clientAgainstSServer(layer: tls.RecordLayer) !void {
     var reaped = false;
     defer if (!reaped) child.kill(io);
     const stream = try dialRetry(io, port);
-    session.TcpLink.setNoDelay(stream);
+    session.TcpLink.tune(stream);
     var tcp: session.TcpLink = .{ .io = io, .stream = stream };
     const tickets0 = stats.cluster_wire_tls_tickets_ignored.load();
     const conn = tls.clientHandshake(gpa, tcp.link(), &id_b, io, layerOpts(layer, stream.socket.handle, now)) catch |e| {
@@ -221,7 +221,7 @@ const EchoServer = struct {
             self.result = error.Transport;
             return;
         };
-        session.TcpLink.setNoDelay(stream);
+        session.TcpLink.tune(stream);
         var tcp: session.TcpLink = .{ .io = self.io, .stream = stream };
         const conn = tls.serverHandshake(self.gpa, tcp.link(), self.identity, self.io, layerOpts(self.layer, stream.socket.handle, self.now)) catch |e| {
             self.result = e;
@@ -336,7 +336,7 @@ const KtlsPair = struct {
                 self.err = e;
                 return;
             };
-            session.TcpLink.setNoDelay(stream);
+            session.TcpLink.tune(stream);
             self.tcp = .{ .io = self.io, .stream = stream };
             self.conn = tls.serverHandshake(self.gpa, self.tcp.link(), self.identity, self.io, layerOpts(.ktls, stream.socket.handle, self.now)) catch |e| {
                 self.err = e;
@@ -353,7 +353,7 @@ const KtlsPair = struct {
         var acc: Accept = .{ .gpa = gpa, .io = io, .server = &server, .identity = server_id, .now = now };
         const t = try std.Thread.spawn(.{}, Accept.run, .{&acc});
         const stream = try dialer.connectTimeout(.{ .ip4 = .loopback(port) }, 2000);
-        session.TcpLink.setNoDelay(stream);
+        session.TcpLink.tune(stream);
         var tcp: session.TcpLink = .{ .io = io, .stream = stream };
         const client = tls.clientHandshake(gpa, tcp.link(), client_id, io, layerOpts(.ktls, stream.socket.handle, now)) catch |e| {
             tcp.link().close();
@@ -489,7 +489,7 @@ const Sink = struct {
                 self.err = e;
                 return;
             };
-            session.TcpLink.setNoDelay(stream);
+            session.TcpLink.tune(stream);
             var tcp: session.TcpLink = .{ .io = self.io, .stream = stream };
             var conn: ?*tls.Conn = null;
             defer if (conn) |c| c.destroy(self.gpa);
@@ -542,7 +542,7 @@ fn scopingRow(gpa: std.mem.Allocator, io: Io, identity: ?*const tls.Identity, la
     while (i < connections) : (i += 1) {
         const t0 = clock.monotonicNs();
         const stream = try dialer.connectTimeout(.{ .ip4 = .loopback(port) }, 2000);
-        session.TcpLink.setNoDelay(stream);
+        session.TcpLink.tune(stream);
         var tcp: session.TcpLink = .{ .io = io, .stream = stream };
         var conn: ?*tls.Conn = null;
         defer if (conn) |c| c.destroy(gpa);

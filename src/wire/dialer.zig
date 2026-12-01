@@ -147,7 +147,7 @@ pub fn connectTimeout(addr: net.IpAddress, timeout_ms: u32) error{Unreachable}!n
 pub fn connectOnce(gpa: std.mem.Allocator, io: Io, ep: endpoint.EndpointWire, secret: *const auth.Secret, peer_id: []const u8, posture: tls.Posture) DialError!*Mux {
     const addr = ep.toIp() orelse return error.Unreachable;
     const stream = try connectTimeout(addr, session.DIAL_TIMEOUT_MS);
-    session.TcpLink.setNoDelay(stream);
+    session.TcpLink.tune(stream);
     const mux = gpa.create(Mux) catch {
         stream.close(io);
         return error.OutOfMemory;

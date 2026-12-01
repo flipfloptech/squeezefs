@@ -60,14 +60,21 @@ waits for the server's own thread. Classic `/dev/fuse` leaves the request on
 on the classic transport is not possible with our daemon: it writes `Y` to
 `enable_uring` itself and refuses a kernel without the ring's buffer pools.
 
-## Reproducer outside the harness (`~/tmp/k74/frozen/kill-frees.sh`)
+## Reproducers
 
-format → `mount` with `SQUEEZEFS_TEST_FUSE_REQUEST_TIMEOUT_S=15` → `kill -STOP`
-→ `sync &` → `/proc/<sync>/stack` shows `fuse_sync_fs` after 53 ms → at +38 s
-still held, 54 ` ent-req-queue` lines in dmesg → `kill -KILL` → sync returns
-in 45 ms. Any FUSE-over-io_uring server reproduces it with
-`FUSE_REQUEST_TIMEOUT` negotiated (libfuse ≥ 3.17 `--io-uring`): stop it
-while idle, then `stat` anything on the mount from another process.
+Ours (`~/tmp/k74/frozen/kill-frees.sh`): format → `mount` with
+`SQUEEZEFS_TEST_FUSE_REQUEST_TIMEOUT_S=15` → `kill -STOP` → `sync &` →
+`/proc/<sync>/stack` shows `fuse_sync_fs` after 53 ms → at +38 s still held,
+54 ` ent-req-queue` lines in dmesg → `kill -KILL` → sync returns in 45 ms.
+
+Generic (`~/tmp/k74/libfuse/repro2.sh`, in the patch mail): libfuse 3.18's
+`example/passthrough_ll -f -o io_uring` (its io-uring runs in the
+multi-threaded loop — `hello_ll`'s single-threaded loop never uses the
+ring), the timeout from `fs.fuse.default_request_timeout=10`, `kill -STOP`
+while idle, `stat` from another shell. Stock 7.4-rc5 (the `sqz-y1` VM,
+`enable_uring=Y`): held 45 s until SIGCONT, 484 ` ent-req-queue` lines;
+ftrace shows queue 5's `fuse_uring_send_in_task` only after SIGCONT.
+Patched (this host): ECONNABORTED after 15.4 s, the server still stopped.
 
 ## What it means for the product
 

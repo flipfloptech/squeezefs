@@ -1388,10 +1388,13 @@ test "quiesce: a render in flight holds the latch (quiesce returns only after it
             h.entered.store(true, .release);
             while (!h.release.load(.acquire)) std.Thread.yield() catch {};
             try writeEmptyCensus(w);
-        }
-        fn renderThread(r: *Renderer, h: *@This(), out: *Allocator.Error!Payload) void {
-            out.* = r.render();
+            // Stamped INSIDE the render (before its `leave`): quiesce may
+            // return the instant the render leaves, ahead of anything the
+            // render thread does after `render()` returns.
             h.finished_at = h.seq.fetchAdd(1, .seq_cst);
+        }
+        fn renderThread(r: *Renderer, out: *Allocator.Error!Payload) void {
+            out.* = r.render();
         }
         fn quiesceThread(r: *Renderer, h: *@This()) void {
             r.quiesce(testing.io);
@@ -1402,7 +1405,7 @@ test "quiesce: a render in flight holds the latch (quiesce returns only after it
     var r = Renderer.init(testing.allocator, .{ .env = &env, .key_census = .{ .ctx = &hold, .write = Hold.write }, .io = testing.io });
     defer r.deinit();
     var held: Allocator.Error!Payload = error.OutOfMemory;
-    const t = try std.Thread.spawn(.{}, Hold.renderThread, .{ &r, &hold, &held });
+    const t = try std.Thread.spawn(.{}, Hold.renderThread, .{ &r, &held });
     while (!hold.entered.load(.acquire)) std.Thread.yield() catch {};
     const q = try std.Thread.spawn(.{}, Hold.quiesceThread, .{ &r, &hold });
     // The latch closes first thing; a render arriving now is refused while
@@ -1416,7 +1419,7 @@ test "quiesce: a render in flight holds the latch (quiesce returns only after it
     const p = try held;
     defer p.deinit(testing.allocator);
     try testing.expect(p.len > 2);
-    // quiesce returned only after the held render left.
+    // quiesce returned only after the held render's body ran and it left.
     try testing.expectEqual(@as(u32, 0), hold.finished_at);
     try testing.expectEqual(@as(u32, 1), hold.quiesced_at);
     try testing.expectEqual(@as(u32, 0), r.inflight.load(.seq_cst));

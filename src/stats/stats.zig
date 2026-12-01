@@ -33,6 +33,7 @@ const knobs = @import("../core/knobs.zig");
 const clock = @import("../core/clock.zig");
 const log = @import("../core/log.zig");
 const testkit = @import("../core/testkit.zig");
+const sync = @import("../sync/sync.zig");
 // ---- the families' modules ----
 const session = if (is_linux) @import("../fuse/transport/session.zig") else struct {};
 const slot = @import("../fuse/transport/slot.zig");
@@ -962,6 +963,16 @@ pub const Renderer = struct {
     last_len: std.atomic.Value(usize) = .init(0),
     cpu: cpu_class.Ledger,
     cpu_sample: SampledCpu = .{},
+    /// Renders in flight (any thread: the blocking pool's for a lookup,
+    /// the signal loop's for a log dump) and the teardown latch. `quiesce`
+    /// closes the latch and waits the flight out, so no source a render
+    /// reads is torn down under one: the `umount` verb polls `.stats` while
+    /// the daemon stops, and a render handed to the pool before the session
+    /// closed once outlived the wire plane's stop (its count over the freed
+    /// peer maps overflowed — the control arm's close-drain row, 2026-12-01).
+    inflight: std.atomic.Value(u32) = .init(0),
+    closed: std.atomic.Value(bool) = .init(false),
+    drained: sync.Notify = .init,
 
     pub fn init(gpa: Allocator, src: Sources) Renderer {
         var r: Renderer = .{ .gpa = gpa, .sources = src, .cpu = .{} };
@@ -997,9 +1008,48 @@ pub const Renderer = struct {
         self.sample();
     }
 
+    /// Enter a render; false once quiesced (nothing renders). SeqCst on
+    /// both words, paired with `quiesce`'s SeqCst store-then-load (Dekker):
+    /// a render either sees the latch closed or is counted before `quiesce`
+    /// reads the count.
+    fn enter(self: *Renderer) bool {
+        _ = self.inflight.fetchAdd(1, .seq_cst);
+        if (self.closed.load(.seq_cst)) {
+            self.leave();
+            return false;
+        }
+        return true;
+    }
+
+    fn leave(self: *Renderer) void {
+        if (self.inflight.fetchSub(1, .seq_cst) == 1 and self.closed.load(.seq_cst)) {
+            if (self.sources.io) |io| self.drained.notifyWaiters(io);
+        }
+    }
+
+    /// Teardown: close the latch and wait every render in flight out. From
+    /// here a lookup's render answers out-of-memory and a log dump renders
+    /// nothing; the sources may go. Register-then-check against `leave`'s
+    /// notify, so the last render's wake is never missed; the 1 ms tick is
+    /// the backstop for sources without an `Io` (`leave` cannot notify).
+    pub fn quiesce(self: *Renderer, io: Io) void {
+        self.closed.store(true, .seq_cst);
+        while (self.inflight.load(.seq_cst) != 0) {
+            var n = self.drained.notified();
+            _ = n.enable(io);
+            if (self.inflight.load(.seq_cst) == 0) {
+                n.cancel(io);
+                break;
+            }
+            _ = n.waitUntilUncancelable(io, clock.monotonicNs() + std.time.ns_per_ms);
+        }
+    }
+
     /// The `.stats` document. One allocation when the hint holds
     /// (`stats_build_regrows` counts the renders it did not).
     pub fn render(self: *Renderer) Allocator.Error!Payload {
+        if (!self.enter()) return error.OutOfMemory;
+        defer self.leave();
         // The snapshot pointer must follow the renderer (a moved Renderer).
         self.sources.cpu = &self.cpu_sample;
         var out: Writer.Allocating = try .initCapacity(self.gpa, capacityHint(self.last_len.load(.monotonic)));
@@ -1013,6 +1063,8 @@ pub const Renderer = struct {
 
     /// `.config`: the live twin of `status`' set summary.
     pub fn renderConfig(self: *Renderer, write_set: *const fn (*anyopaque, *Writer) Error!void, ctx: *anyopaque) Allocator.Error!Payload {
+        if (!self.enter()) return error.OutOfMemory;
+        defer self.leave();
         var out: Writer.Allocating = try .initCapacity(self.gpa, 4096);
         errdefer out.deinit();
         const w = &out.writer;
@@ -1047,6 +1099,8 @@ pub const Renderer = struct {
 /// The SIGUSR1 dump: one log line per family (`stats <name>: {…}`), the
 /// daemon line last. The same writers as the inode — there is ONE source.
 pub fn logFamilies(self: *Renderer) void {
+    if (!self.enter()) return;
+    defer self.leave();
     self.sources.cpu = &self.cpu_sample;
     logFamiliesOf(&self.sources, self.gpa);
 }
@@ -1315,6 +1369,62 @@ test "the key census is opt-in: the keys are present-and-empty off, read live (n
     const p = try r.render();
     defer p.deinit(testing.allocator);
     try testing.expect(std.mem.indexOf(u8, p.bytes(), "\"stats_key_census\":false") != null);
+}
+
+test "quiesce: a render in flight holds the latch (quiesce returns only after it left); past the latch a render is refused and a log dump renders nothing" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("SQUEEZEFS_STATS_KEY_CENSUS", "1");
+    // The census seam holds the render inside its write until released.
+    const Hold = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        seq: std.atomic.Value(u32) = .init(0),
+        finished_at: u32 = undefined,
+        quiesced_at: u32 = undefined,
+
+        fn write(ctx: *anyopaque, w: *Writer) Error!void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            h.entered.store(true, .release);
+            while (!h.release.load(.acquire)) std.Thread.yield() catch {};
+            try writeEmptyCensus(w);
+        }
+        fn renderThread(r: *Renderer, h: *@This(), out: *Allocator.Error!Payload) void {
+            out.* = r.render();
+            h.finished_at = h.seq.fetchAdd(1, .seq_cst);
+        }
+        fn quiesceThread(r: *Renderer, h: *@This()) void {
+            r.quiesce(testing.io);
+            h.quiesced_at = h.seq.fetchAdd(1, .seq_cst);
+        }
+    };
+    var hold: Hold = .{};
+    var r = Renderer.init(testing.allocator, .{ .env = &env, .key_census = .{ .ctx = &hold, .write = Hold.write }, .io = testing.io });
+    defer r.deinit();
+    var held: Allocator.Error!Payload = error.OutOfMemory;
+    const t = try std.Thread.spawn(.{}, Hold.renderThread, .{ &r, &hold, &held });
+    while (!hold.entered.load(.acquire)) std.Thread.yield() catch {};
+    const q = try std.Thread.spawn(.{}, Hold.quiesceThread, .{ &r, &hold });
+    // The latch closes first thing; a render arriving now is refused while
+    // the held one is still in flight.
+    while (!r.closed.load(.seq_cst)) std.Thread.yield() catch {};
+    try testing.expectError(error.OutOfMemory, r.render());
+    try testing.expectEqual(@as(u32, 1), r.inflight.load(.seq_cst));
+    hold.release.store(true, .release);
+    t.join();
+    q.join();
+    const p = try held;
+    defer p.deinit(testing.allocator);
+    try testing.expect(p.len > 2);
+    // quiesce returned only after the held render left.
+    try testing.expectEqual(@as(u32, 0), hold.finished_at);
+    try testing.expectEqual(@as(u32, 1), hold.quiesced_at);
+    try testing.expectEqual(@as(u32, 0), r.inflight.load(.seq_cst));
+    try testing.expectError(error.OutOfMemory, r.render());
+    // A log dump past the latch enters nothing (no family logged: the
+    // renderer's count stays 0 throughout).
+    logFamilies(&r);
+    try testing.expectEqual(@as(u32, 0), r.inflight.load(.seq_cst));
 }
 
 test "op_profile is the ONE armed-only family: absent off, present on; the disarmed `ops` family's bytes are identical across a toggle" {

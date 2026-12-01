@@ -1101,6 +1101,11 @@ fn mountMain(ctx: *Ctx) u8 {
     }
     host_live = false;
     session.close();
+    // No `.stats` lookup arrives past the close; a render one handed to the
+    // blocking pool before it may still be reading every source below (the
+    // `umount` verb polls `.stats` while the daemon stops). Wait it out
+    // before any of them is stopped.
+    vs.renderer.quiesce(io);
     reclaim.requestStop();
     reclaim_fut.cancel(io);
     if (membership_fut) |*f| {

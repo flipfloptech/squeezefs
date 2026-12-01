@@ -206,6 +206,17 @@ the swapped fuse module (75/75 steps, 3904/4134 passed, 230 skipped each:
 both 7.4 reds closed (the kernel's ring-abort gap by the local fix, the
 bring-up's self-request deadlock by `89213ca2`). `.gate-train/ledger-v2.tsv`.
 
+**One more red on the docs head `edba1116` (05:00Z), then 3/3 on it**: `THE
+CONTROL ARM'S CLOSE DRAIN` — the remounted daemon panicked (integer
+overflow) in `wire_plane.zig` `PeerLinks.count()` while rendering `.stats`
+on a blocking-pool thread during its stop: the `umount` verb polls `.stats`
+while the daemon stops, and a render handed to the pool before
+`session.close()` outlived `wp.stop()` (the peer maps freed under it).
+Fixed by `stats.Renderer.quiesce(io)` (an in-flight count + a closed latch,
+Dekker-paired SeqCst; a unit test holds a render and proves the ordering)
+called right after `session.close()` in the teardown, before any source a
+render reads is stopped. The row ×3 green after.
+
 ## Next
 
 1. Owner calls owed: send the kernel patch (replace the placeholder

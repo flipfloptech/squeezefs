@@ -290,10 +290,16 @@ FAILED** (fail-early at test 618 of 998) — a DATA-INTEGRITY defect, open:
   for the daemons a run starts, through the helpers' env file) and no
   stale-row verdict for an `FSTESTS_TESTS` subset.
 
+**fstests `-g auto` 3/3 on 7.4 with `99c0f745` (16:16Z)**: 798 tests per run
+(84–87 min each), the 6 adjudicated by-design rows each time, 0
+unadjudicated; generic/627 and the syncfs-law rows pass. Every release suite
+row is 3/3 on 7.4-rc5 (the swapped fuse module): pjdfstest, LTP fs +
+syscalls, fstests, mdtest, tar-x. `~/tmp/suites/k74/*.log`.
+
 ## Next
 
-1. fstests `-g auto` 3/3 on 7.4 with the 627 fix (the chain's last row
-   never completed: it stopped at 627); then the perf rows.
+1. The perf row set on 7.4 (`scripts/perf/quiet.sh`, the four arms,
+   A-B-B-A; a quiet venue — park the train between gates).
 2. Done 2026-12-01: the kernel patch went out through b4's kernel.org
    relay (`b4 send`, identity `joberdorf@ddn.com`; the worktree
    `/build/kernel/mainline-rc/fix` is b4-enrolled; the O365 tenant blocks

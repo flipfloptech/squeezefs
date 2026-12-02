@@ -296,10 +296,23 @@ unadjudicated; generic/627 and the syncfs-law rows pass. Every release suite
 row is 3/3 on 7.4-rc5 (the swapped fuse module): pjdfstest, LTP fs +
 syscalls, fstests, mdtest, tar-x. `~/tmp/suites/k74/*.log`.
 
+**Perf on 7.4 (19:07Z, `c4a0ca20`, sessions `*-rk74` in
+`/build/perf/mx/results.tsv`)**: the direct arm at parity with ext4 on every
+row but 4k randwrite QD1 (81 %, as on 7.3.1) — 4k randread ×32 2.56M vs
+2.61M, 64k randread 1.19M vs 1.24M, 64k randwrite 1.13M vs 1.04M, 1 MiB
+seq read 95.4 vs 95.1 GB/s, seq write 81.2 vs 79.8; the ring 505k 4k QD1,
+3.06M ×32×4; FUSE's 4k rows ~10 % above 7.3.1 (7.4's FUSE work). 4 MiB seq
+write is down ~12 % in EVERY arm, ext4 included (host/kernel, not ours).
+**The 7.4 re-verification is complete**: every suite row 3/3, perf at
+parity, `dev` 3/3 on the train.
+
 ## Next
 
-1. The perf row set on 7.4 (`scripts/perf/quiet.sh`, the four arms,
-   A-B-B-A; a quiet venue — park the train between gates).
+1. The F12/F14 no-handover miss (`docs/gates/flakes.md`: the grow loop's
+   deferrals starve the slot handover under a full journal).
+2. PR-7 item 3's second half: cross-host rows on two guests (`y-rig up 2`).
+3. A v0.3.0 window when the owner wants one: the 7.4 rows above, the three
+   fixes since v0.2.0 and the kernel patch's status upstream.
 2. Done 2026-12-01: the kernel patch went out through b4's kernel.org
    relay (`b4 send`, identity `joberdorf@ddn.com`; the worktree
    `/build/kernel/mainline-rc/fix` is b4-enrolled; the O365 tenant blocks

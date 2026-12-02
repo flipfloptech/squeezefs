@@ -1,10 +1,12 @@
-# Known flaky gate rows — each has ONE owner
+# Known rare bugs seen as gate rows — each has ONE owner and is owed a FIX
 
-A row listed here still runs and reports in every gate; a failure of it does not block an
-unrelated landing, and nobody but its owner investigates it. A row leaves this list when its
-owner lands the fix and the gate train (`scripts/gate-train`) shows it green in three
-consecutive runs. Add a row the first time a failure is attributed away from the change that
-met it (with the repro rate and where it was seen).
+Owner ruling 2026-12-02: a "known flake" is a known rare bug, and a known bug gets fixed. A
+row listed here is a DEFECT under investigation, never a tolerance: it still runs and reports
+in every gate, a failure of it does not block an unrelated landing, and its owner is working
+it (the row names the lead). A row leaves this list when its owner lands the fix with a red
+test and the gate train (`scripts/gate-train`) shows it green in three consecutive runs. Add
+a row the first time a failure is attributed away from the change that met it (with the repro
+rate, where it was seen and the lead); a row without a lead is the next thing to reproduce.
 
 Retired 2026-10-17: 20 rows whose fixes the train gated green three times in a row on `0d6633b`
 (the Omarchy workstation, x86_64: 75/75 steps, 3,010 tests); their causes, red tests and numbers

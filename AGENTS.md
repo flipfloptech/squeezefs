@@ -136,7 +136,8 @@ lands like this:
   your own, never force-push.
 - **The train goes red on your commit**: fix it within the hour or revert it — `dev` stays
   green. A row in `docs/gates/flakes.md` failing is reported, not yours to chase: its owner
-  has it.
+  has it. Every row there is a known rare BUG owed a fix (owner ruling 2026-12-02), never a
+  tolerance: the list is a defect queue, and an empty list is the goal.
 - Evidence notes stay under a page: what changed, why, the red test, the numbers.
 - **Venue resources**: `scripts/venue` admits ONE full gate at a time (it holds every build
   slot) and at most two other builds (three on kamrui; `nproc`/4 and GiB/8 locally). A heavy command that is not a

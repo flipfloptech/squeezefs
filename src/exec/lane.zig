@@ -264,6 +264,10 @@ pub const Lane = struct {
     /// `exec_lane_queue_depth`: ready + inbox depth as of the last pass.
     queue_depth: counters.Gauge = .{},
     tick_rescues: std.atomic.Value(u64) = .init(0),
+    /// This lane's eventfd writes (the process-wide `stats.wake_writes`
+    /// sums every lane's: a per-lane law is asserted on this one — another
+    /// lane's wake in the same process, a budget sampler's, is not ours).
+    wake_writes: std.atomic.Value(u64) = .init(0),
 
     stop: std.atomic.Value(bool) = .init(false),
     /// False once the thread exited or the ring died (placement skips it).
@@ -716,6 +720,7 @@ pub const Lane = struct {
         if (self.drop_next_wake.load(.monotonic) and self.drop_next_wake.swap(false, .acq_rel)) return .elided;
         if (self.ring.wake()) {
             stats.wake_writes.inc();
+            _ = self.wake_writes.fetchAdd(1, .monotonic);
             return .written;
         }
         stats.wake_elided.inc();
@@ -1118,9 +1123,9 @@ test "a DRIVEN lane (decision 0003 §AB.3): no thread of its own — its owner's
             var g1 = membersGroup(1);
             var g2 = membersGroup(1);
             // A same-thread spawn: the ready FIFO, no eventfd write.
-            self.writes_before = stats.wake_writes.load();
+            self.writes_before = self.lane.wake_writes.load(.monotonic);
             const f = try spawnTest(self.lane, &g1, parkRun, .{ .probe = &self.p_park, .lane = self.lane });
-            self.writes_after_spawn = stats.wake_writes.load();
+            self.writes_after_spawn = self.lane.wake_writes.load(.monotonic);
             self.lane.pumpDriven();
             if (self.p_park.polled.load(.acquire) != 1) return error.NotRun;
             self.parked_fiber.store(f, .release);
@@ -1270,12 +1275,15 @@ test "pluggable_park_never_loses_a_wake: 2000 spawns from 4 threads all complete
         }
         fn parent(context: *const anyopaque) void {
             const c = ctxOf(context);
-            const writes = stats.wake_writes.load();
+            // The lane's own eventfd count: the process-wide counters sum
+            // every lane's (an earlier test's budget sampler woke its lane
+            // inside this window once — the train's red of 2026-12-02).
+            const writes = c.lane.wake_writes.load(.monotonic);
             const same = stats.same_lane_wakes.load();
             var grp = membersGroup(1);
             _ = c.lane.spawn(.group, .{ .group = child }, std.mem.asBytes(&c), &grp, .unblocked) catch unreachable;
-            std.debug.assert(stats.wake_writes.load() == writes);
-            std.debug.assert(stats.same_lane_wakes.load() == same + 1);
+            std.debug.assert(c.lane.wake_writes.load(.monotonic) == writes);
+            std.debug.assert(stats.same_lane_wakes.load() >= same + 1);
             // The child ran only after we switched out: its group is drained below.
             while (group_mod.load(&grp).num_running != 0) currentFiber().?.yieldNow();
         }

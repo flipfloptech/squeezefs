@@ -31,6 +31,10 @@ unset LD_PRELOAD
 
 ENV_FILE=${SQZ_SUITES_ENV:-/run/squeezefs-suites.env}
 [ -f "$ENV_FILE" ] && source "$ENV_FILE"
+# Knobs for the daemons this run starts (`SUITE_DAEMON_ENV`, space-separated
+# K=V pairs; a triage lever — mount(8) hands helpers a scrubbed environment).
+# shellcheck disable=SC2086
+[ -z "${SUITE_DAEMON_ENV:-}" ] || export $SUITE_DAEMON_ENV
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/setpaths.sh"
 SQZ_BIN=${SQZ_BIN:-squeezefs}
 SUITE_MOUNT_OPTS=${SUITE_MOUNT_OPTS:-default_permissions,allow_other}

@@ -23,6 +23,7 @@
 #   scripts/venue scripts/suites/fstests.sh                     # -g auto, SUITE_RUNS
 #   SUITE_RUNS=1 FSTESTS_GROUPS="-g quick" scripts/venue scripts/suites/fstests.sh
 #   FSTESTS_TESTS="generic/001 generic/003" …                   # a subset (triage)
+#   SUITE_DAEMON_ENV='SQUEEZEFS_FUSE_ZC_OPEN=0' …               # knobs for the daemons the run starts
 #   FSTESTS_AFTER=generic/683 …                                   # resume discovery after a failure (never the release verdict)
 #   FSTESTS_PRELOAD=1 …                                          # every test process under libsqueezefs_il.so (below)
 set -euo pipefail
@@ -186,6 +187,7 @@ SUITE_DATA_MIN_MIB=$SUITE_DATA_MIN_MIB
 SUITE_SINGLE_WRITER=$SUITE_SINGLE_WRITER
 SUITE_META_MEMBERS=$SUITE_META_MEMBERS
 SUITE_SETS_DIR=$SETS/sets
+SUITE_DAEMON_ENV=${SUITE_DAEMON_ENV:-}
 ENV
   cp "$SETS/suites.env" /run/squeezefs-suites.env
   truncate -s "$(suite_set_bytes)" "$SETS/set-test/meta.img" "$SETS/set-scratch/meta.img"
@@ -554,6 +556,9 @@ main() {
     local failures="$RESULTS/run$n.failures"
     local run_rc=0 jrc=0
     fstests_run "$n" "$failures" || run_rc=$?
+    # A subset (FSTESTS_TESTS, triage) never reaches the ledger's other
+    # rows: no stale verdict for it, as for a pass stopped early.
+    [ -z "${FSTESTS_TESTS:-}" ] || SUITE_JUDGE_NO_STALE=1
     suite_judge fstests "$failures" || jrc=$?
     if [ "$run_rc" != 0 ] || [ "$jrc" != 0 ]; then
       suite_log "run $n did NOT pass (run rc $run_rc, ledger rc $jrc): the count aborts"

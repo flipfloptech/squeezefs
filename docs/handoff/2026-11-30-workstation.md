@@ -232,9 +232,52 @@ sysctl; the jobs-matrix row (remote worker over TCP) green. Lesson for the
 venue: Omarchy's sysctl drop-ins apply at the next boot, after the update
 that installs them.
 
+## 7.4 re-verification (2026-12-02, chain `~/tmp/suites/k74/`)
+
+pjdfstest, mdtest, tar-x 3/3 clean; LTP fs 3/3 and syscalls 3/3 (after a
+venue artifact: an amdgpu `WARNING` tainted the kernel under `setsockopt06`,
+a taint-watching test — not ours). fstests `-g auto`: the syncfs-law rows
+(generic/065, 341, 342) ran for the first time and PASSED; **generic/627
+FAILED** (fail-early at test 618 of 998) — a DATA-INTEGRITY defect, open:
+
+- The test: fio libaio DIO random writes 4 KiB–8 MiB at iodepth 128 into a
+  5 GiB `fallocate`d file with concurrent async verify. The verify read
+  finds a 4 KiB header of ZEROS inside a block that was written. Four
+  instances so far, every one a portion of ONE sub-4-MiB-block write
+  (e.g. the last 64 KiB of a 940 KiB write; a stretch from +620 KiB of a
+  2340 KiB write), the rest of the write intact.
+- Not the kernel: the FUSE DIO path is identical between 7.3.1 and
+  7.4-rc5 (a rename and one attr_version line); the ring code differs by a
+  SETXATTR errno. Not the shim (the suite runs without `FSTESTS_PRELOAD`).
+  Not the zero-copy hold-in-slot arm (`SQUEEZEFS_ZC_HOLD_OVERLAY=0` fails
+  too: 1/60). Rate: ~1 in 7 under the harness's first-run-on-a-fresh-set
+  (loop2 run 7), ~1 in 60 in the standalone fresh-format-per-iteration
+  loop (`~/tmp/suites/k74/fio627.sh`), 0 in 41 on one persistent mount.
+  So it is a latent race of ours that 3 clean v0.2.0 runs on 7.3.1 did not
+  disprove (p ≈ 0.63 of three clean passes at 1/7).
+- Fingerprint at failure (`.stats` kept under
+  `/build/suites-disk/g627-manual-*/fail-*/`): every failing daemon logged
+  the ONE `transport_lease_overlong` episode (a FUSE_WRITE payload lease
+  held ≥ 1 s = admission backpressure), `write_pipeline_admission_waits`
+  ~700, `mem_budget_pressure_bytes` 2.5 GB, overlay-class writes with ~500
+  `overlay_gap_seeds` (150–175 MB of them RANGED from the device),
+  `read_view_stale` ~1400, `rewrite_shadow_swaps` 3–4. The epoch module's
+  own history names the shape ("its gap seeded zeros over acked bytes").
+- The fork being decided now: LOST write vs STALE DIO read. The reproducer
+  re-reads the bad 4 KiB at failure (buffered, direct, after `sync -f`,
+  after a remount): `ca ac` (fio's 0xacca magic) after remount = the bytes
+  were resident and the DIO verify read was served stale; zeros = lost.
+- Harness levers added for this (uncommitted): `SUITE_DAEMON_ENV` (knobs
+  for the daemons a run starts, through the helpers' env file) and no
+  stale-row verdict for an `FSTESTS_TESTS` subset.
+
 ## Next
 
-1. Done 2026-12-01: the kernel patch went out through b4's kernel.org
+1. **generic/627 first** (above): the lost-vs-stale verdict, then the race
+   with a red test (a seam that parks a write in admission while a second
+   write to the same block publishes), then the fix; 3/3 fstests after.
+   Perf rows after that.
+2. Done 2026-12-01: the kernel patch went out through b4's kernel.org
    relay (`b4 send`, identity `joberdorf@ddn.com`; the worktree
    `/build/kernel/mainline-rc/fix` is b4-enrolled; the O365 tenant blocks
    SMTP basic auth, so `sendemail.*` stays unset); the job fabric moved to

@@ -263,20 +263,36 @@ FAILED** (fail-early at test 618 of 998) — a DATA-INTEGRITY defect, open:
   `overlay_gap_seeds` (150–175 MB of them RANGED from the device),
   `read_view_stale` ~1400, `rewrite_shadow_swaps` 3–4. The epoch module's
   own history names the shape ("its gap seeded zeros over acked bytes").
-- The fork being decided now: LOST write vs STALE DIO read. The reproducer
-  re-reads the bad 4 KiB at failure (buffered, direct, after `sync -f`,
-  after a remount): `ca ac` (fio's 0xacca magic) after remount = the bytes
-  were resident and the DIO verify read was served stale; zeros = lost.
+- **Decided (09:10Z): a STALE DIO READ, the data is intact.** At the moment
+  fio reports the zeros the same 4 KiB reads back correctly (`ca ac 81 05
+  …`, fio's header) buffered, direct, after `sync -f` and after a remount —
+  two failures, both the same. No write is lost; a DIO read of an already
+  ACKNOWLEDGED write (fio verifies completed I/Os) returned zeros for part
+  of it: a read-after-write visibility defect on the DIO read path.
+- **The trigger is concurrent host load**, not the kernel and not heat:
+  0 in 210 fresh-mount iterations on an idle host (dense or sparse image,
+  write cache 100 % or 1 %), then 4/80 and 2/80 with a gate running beside
+  the loop. Reproducer: `~/tmp/suites/k74/fio627.sh 80` while
+  `scripts/gate-train` (or any full gate) runs; each failure keeps the
+  daemon log, `.stats` and the re-read verdict under
+  `/build/suites-disk/g627-manual-<pid>/fail-<i>/`.
+- Where to look: the overlay read serve vs the publish/evict order
+  (`overlay_read_gap_serves` — the part of a read the overlay record does
+  not cover is served from the device, zeros for a fallocated block;
+  `read_view_stale`; the reader-order law in `write_epoch.zig`): a window
+  in which an acked record is neither served from RAM nor yet readable
+  from the device (a publish that drops its RAM copy before the device
+  write is visible, or a read view that misses a record in transition).
 - Harness levers added for this (uncommitted): `SUITE_DAEMON_ENV` (knobs
   for the daemons a run starts, through the helpers' env file) and no
   stale-row verdict for an `FSTESTS_TESTS` subset.
 
 ## Next
 
-1. **generic/627 first** (above): the lost-vs-stale verdict, then the race
-   with a red test (a seam that parks a write in admission while a second
-   write to the same block publishes), then the fix; 3/3 fstests after.
-   Perf rows after that.
+1. **generic/627 first** (above): the read-side window with a red test (a
+   seam that holds a publish between its RAM eviction and its device
+   visibility while a DIO read of the range is issued), then the fix; 3/3
+   fstests after. Perf rows after that.
 2. Done 2026-12-01: the kernel patch went out through b4's kernel.org
    relay (`b4 send`, identity `joberdorf@ddn.com`; the worktree
    `/build/kernel/mainline-rc/fix` is b4-enrolled; the O365 tenant blocks

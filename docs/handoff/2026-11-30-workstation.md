@@ -276,23 +276,24 @@ FAILED** (fail-early at test 618 of 998) — a DATA-INTEGRITY defect, open:
   `scripts/gate-train` (or any full gate) runs; each failure keeps the
   daemon log, `.stats` and the re-read verdict under
   `/build/suites-disk/g627-manual-<pid>/fail-<i>/`.
-- Where to look: the overlay read serve vs the publish/evict order
-  (`overlay_read_gap_serves` — the part of a read the overlay record does
-  not cover is served from the device, zeros for a fallocated block;
-  `read_view_stale`; the reader-order law in `write_epoch.zig`): a window
-  in which an acked record is neither served from RAM nor yet readable
-  from the device (a publish that drops its RAM copy before the device
-  write is visible, or a read view that misses a record in transition).
+- **Found and fixed (11:5xZ)**: `docs/evidence/k74-generic-627-stale-dio-read.md`.
+  A reader that had acquired the block's overlay record before its settle
+  and saw it terminal after got `settle` from `Overlay.serve` for EVERY
+  terminal state, including `fed` (the bytes now the epoch's shadow, the
+  map flipped only at the epoch's save); the plane drained nothing and
+  read the MAP — a fallocated block's reservation, zeros. Fix: a terminal
+  record answers `none` (the seam's next step, the shadow's redirect, is
+  the authority), and the plane asks the write side again after a drain.
+  Red test in `write_side_view.zig`; the reproducer under a gate 0/200
+  (4/80, 2/80 before); the full gate 75/75.
 - Harness levers added for this (uncommitted): `SUITE_DAEMON_ENV` (knobs
   for the daemons a run starts, through the helpers' env file) and no
   stale-row verdict for an `FSTESTS_TESTS` subset.
 
 ## Next
 
-1. **generic/627 first** (above): the read-side window with a red test (a
-   seam that holds a publish between its RAM eviction and its device
-   visibility while a DIO read of the range is issued), then the fix; 3/3
-   fstests after. Perf rows after that.
+1. fstests `-g auto` 3/3 on 7.4 with the 627 fix (the chain's last row
+   never completed: it stopped at 627); then the perf rows.
 2. Done 2026-12-01: the kernel patch went out through b4's kernel.org
    relay (`b4 send`, identity `joberdorf@ddn.com`; the worktree
    `/build/kernel/mainline-rc/fix` is b4-enrolled; the O365 tenant blocks

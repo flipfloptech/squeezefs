@@ -4780,7 +4780,12 @@ pub const DataPlane = struct {
         @memset(out, 0);
         // A try-only probe (the uring worker) serves RAM alone: a gap fill,
         // a shadow read or the settle is a device act — `busy`, the lane's.
-        switch (view.serve(self.io, .{ .ino = ino, .block = b, .rel = @intCast(rel_s), .out = out, .try_only = try_only })) {
+        // A `settle` runs the serialized settle and ASKS AGAIN: what the
+        // settle left (the epoch's shadow of a fed record, a newer record)
+        // is the seam's to answer before the map is (the second pass of a
+        // settled block answers from the map's new key or redirects).
+        var passes: u32 = 0;
+        while (true) : (passes += 1) switch (view.serve(self.io, .{ .ino = ino, .block = b, .rel = @intCast(rel_s), .out = out, .try_only = try_only })) {
             .served => return .{ .served = want },
             .partial => |p| {
                 const base = p.base orelse return .{ .served = want };
@@ -4803,11 +4808,15 @@ pub const DataPlane = struct {
                 if (try_only) return .busy;
                 // The serialized settle: under (3), on the write arm's ladder.
                 self.wp.overlay.drainBlock(self.io, &self.wp.locks, ino, b, false, self.wp.closeSeams());
-                return .none;
+                // Bounded: a block that settles into another settle is the
+                // map's (the drain's own ladder answered what it could).
+                if (passes >= 1) return .none;
+                @memset(out, 0);
+                continue;
             },
             .busy => return .busy,
             .none => return .none,
-        }
+        };
     }
 
     /// `[rel, rel + out.len)` of the block `base` names, from the device

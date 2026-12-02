@@ -1742,10 +1742,18 @@ pub const Overlay = struct {
         /// `out` holds the window: covered ranges from dest, gaps from the
         /// old binding or zeros.
         served,
-        /// No open record for the block.
+        /// No open record for the block — none registered, or the one the
+        /// reader holds went TERMINAL (its settle done: fed, the bytes in
+        /// the epoch's shadow; published, in the map; superseded or
+        /// fence-dropped, the map's). Nothing is left to settle: the read
+        /// seam's next steps own the answer (the shadow's redirect, then
+        /// the map). Until 2026-12-02 a terminal record answered `settle`,
+        /// the plane drained nothing and read the MAP — a fallocated
+        /// block's reservation, zeros, for a FED record's acked bytes
+        /// (generic/627 on 7.4; `write_side_view.zig`'s red).
         none,
-        /// Validation failed past the bounded retries, or the record went
-        /// terminal mid-read: the caller takes the serialized settle.
+        /// Validation failed past the bounded retries: the caller takes the
+        /// serialized settle.
         settle,
     };
 
@@ -1767,11 +1775,11 @@ pub const Overlay = struct {
         var attempt: u32 = 0;
         while (attempt < SETTLE_RETRIES) : (attempt += 1) {
             const st = rec.core.stateNow();
-            if (st.isTerminal()) return .settle;
+            if (st.isTerminal()) return .none;
             const snap = rec.core.readBegin();
             self.awaitPages(io, rec, first_page, pages);
             if (self.serve_hold.load(.acquire)) self.holdServe(io);
-            if (rec.core.stateNow().isTerminal()) return .settle;
+            if (rec.core.stateNow().isTerminal()) return .none;
             // Covered runs from dest; gaps collected between them.
             var runs_buf: [CoverageUnion.max_runs]cov.Run = undefined;
             rec.core.union_lock.lock();
@@ -1800,7 +1808,7 @@ pub const Overlay = struct {
             }
             if (!ok) return .settle;
             // REVALIDATE.
-            if (rec.core.stateNow().isTerminal()) return .settle;
+            if (rec.core.stateNow().isTerminal()) return .none;
             if (!rec.core.readValid(snap) or rec.core.rangeInflight(first_page, pages)) continue;
             stats.overlay_read_serves.inc();
             stats.overlay_read_serve_bytes.add(out.len);
@@ -2875,7 +2883,10 @@ test "A SERVE OWNS THE RECORD IT READS: a serve of block 0 parked between its sn
     // The law: the serve never answers block 1's bytes for block 0, and
     // the slot it held is not block 1's (its retire waited for the serve).
     if (res == .served) std.debug.print("the serve of block 0 answered served with {s}\n", .{if (std.mem.eql(u8, &out, &b)) "block 1's bytes" else if (std.mem.eql(u8, &out, &a)) "its own bytes" else "other bytes"});
-    try testing.expectEqual(Overlay.ServeOutcome.settle, res);
+    // Its record went terminal under it: `none` (the seam's next step is
+    // the authority; until 2026-12-02 `settle`, which the plane answered
+    // from the map).
+    try testing.expectEqual(Overlay.ServeOutcome.none, res);
     try testing.expect(rec1 != rec0);
     try testing.expectEqual(behind0 + 1, stats.overlay_retires_behind_readers.load());
     // The released slot is the free list's again.

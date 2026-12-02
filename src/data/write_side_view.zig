@@ -530,6 +530,50 @@ test "precedence: an open overlay record serves (composed over the old binding) 
     try testing.expect(stats.write_side_redirects.load() >= 1);
 }
 
+// generic/627 on 7.4 (2026-12-02): fio's DIO verify read of an ACKED write
+// returned zeros while the bytes were intact — the reader had acquired the
+// block's overlay record before its settle, saw it terminal (fed) after, and
+// the terminal verdict was `settle`: the plane drained (nothing left to
+// settle) and fell to the MAP, whose key for a fallocated block is the
+// reservation (zeros) until the epoch's save lands. The bytes were in the
+// epoch's shadow all along — the step after the overlay's.
+test "A READER THAT HOLDS THE RECORD ACROSS ITS FEED IS REDIRECTED: a serve parked in the overlay (serve_hold) while the block drains into the epoch answers the shadow's redirect — never a settle the plane would answer from the map (red: settle; the plane read the map's old key and a DIO read of acked bytes returned zeros, generic/627)" {
+    const io = testing.io;
+    const w = try ViewWorld.init(testing.allocator);
+    defer w.deinit(testing.allocator);
+    const v = w.comp.view();
+    const a = try w.f.publishBlock(4, 0, 0xAA);
+    var p: [wt.BS / 2]u8 align(4096) = @splat(0x66);
+    _ = try w.ov.store(io, .{ .ino = 4, .block = 0, .rel = 0, .vehicle = .{ .bytes = &p }, .file = .{ .kind = .striped, .size = wt.BS, .map_resident = true } });
+    const Reader = struct {
+        fn run(io_: Io, view: WriteSideView, out: *[wt.BS]u8, res: *Outcome) void {
+            res.* = view.serve(io_, .{ .ino = 4, .block = 0, .rel = 0, .out = out });
+        }
+    };
+    // The reader acquires the record and parks before its device reads.
+    w.ov.serve_hold.store(true, .release);
+    defer w.ov.serve_release.notifyWaiters(io);
+    var out: [wt.BS]u8 = undefined;
+    var res: Outcome = .none;
+    const th = try std.Thread.spawn(.{}, Reader.run, .{ io, v, &out, &res });
+    while (w.ov.serve_held.load(.acquire) == 0) try std.Thread.yield();
+    w.ov.serve_hold.store(false, .release);
+    // The block drains: the record feeds the epoch and is torn down behind
+    // the reader (retire pending); the shadow B key holds the bytes.
+    const cs: epoch_mod.Epochs.CloseSeams = .{ .map = w.f.map.seam(), .free = w.f.frees.seam(), .purge = .none };
+    w.ov.drainBlock(io, &w.locks, 4, 0, false, cs);
+    try testing.expect(w.ov.registry.get(.{ .ino = 4, .block = 0 }) == null);
+    const shadow = v.shadowBinding(4, 0).?;
+    try testing.expect(!shadow.eql(a));
+    w.ov.serve_release.notifyWaiters(io);
+    th.join();
+    // The law: the reader is redirected to the shadow, the authority now.
+    if (res == .settle) std.debug.print("the parked reader answered settle: the plane would drain nothing and read the map's old key\n", .{});
+    try testing.expect(res == .redirect);
+    try testing.expect(res.redirect.eql(shadow));
+    _ = w.epochs.close(io, 4, cs);
+}
+
 test "try-only (the uring worker's warm-ladder probe): a held block lock answers `busy` at once — never a park on the reap thread; an open overlay record answers `busy` (its serve awaits pages and reads the device); a free lock serves as before (repro-port: LTP rwtest03 wedged a FUSE queue worker in BlockLocks.acquire(read) under a write that held the lock while awaiting that worker's ring)" {
     const io = testing.io;
     const w = try ViewWorld.init(testing.allocator);

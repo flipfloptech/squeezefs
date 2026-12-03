@@ -423,7 +423,12 @@ test "an admission stamped at the op's ARRIVAL: a committer admitted one epoch a
     _ = try h.table.acquire(3, 0, false);
     const t_idle: u64 = h.door.t_idle_ns;
     const half = t_idle / 2;
-    const now = clock.monotonicNs();
+    // A synthetic clock: `enterSince` and `holderOps` take their times, and
+    // a real `now` sits anywhere in its epoch — in its first quarter the
+    // arrival below falls TWO epochs back and reads 0 (the train's red of
+    // 2026-12-03T22:33Z, one run in four). Mid-epoch, the arrival is in
+    // the previous one.
+    const now = 10 * half + half / 2;
     var tok: Tokens = .{};
     // The op arrived a little over one epoch ago; the door admits it now.
     const arrival = now - half - half / 4;

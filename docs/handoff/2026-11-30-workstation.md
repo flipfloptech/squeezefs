@@ -314,34 +314,22 @@ consumes the wake first and both drains name cells through `cellOf` (inside
 the cells' range, never a cast of a foreign user_data). Red test in
 `session.zig`; the row's binary ×1051 under contention clean (2/781 before).
 
-**F12/F14 in progress (2026-12-03)**: the miss is the slots' IDLE FLIP
-landing after the row's window. The cadence releases a held slot (forced
-shrink to M=1 / LRU) only once `holderOps` is 0, and `holderOps` is
-quantized in two T_idle/2 = 40 s epochs: a slot turns idle 40–80 s after
-its last credited op. Passing runs (64/64 standalone, even beside a load
-loop; `~/tmp/suites/k74/f12logs/`): the last op is the burst's, both slots
-flip idle ~79 s later, the release is attempted on the next tick
-("HandoverDeferred" under the hold) — inside burst_end + 102 s. The failing
-train run (`local-99c0f7453fb9-20261202T112135Z.log`, "burst_end+102 s /
-stop+112 s", 1128 drain deferrals vs ~730 in a pass) shows what passes do
-not: J's wire calls to the STOPPED manager timing out in series (renew,
-census, extent_grant, job_enroll, grow_ring, join — 10 s each) before the
-T_self park and the reclaim against S. Hypothesis: ops credited AFTER the
-burst (FUSE committers released from the succession park, or the reclaim's
-own traffic) refresh the slots' idle clock late, so the flip lands past the
-window. Needs a failing run with the per-tick trace: diagnostics are in the
-tree (UNCOMMITTED, revert before any commit: `plane.zig` change-only
-cadence trace, `handover.zig` credit-site trace, `door.zig` door-op
-trace) and the whole nvmet tier loops with them beside a log copier
-(`~/tmp/suites/k74/tier-loop.sh`, `f12-logcopy.sh`, logs under
-`f12logs/fideli-<pid>/`). Candidate fixes once confirmed: the idle clock
-must not count succession/reclaim traffic as holder ops (a product law), or
-the row's window must cover T_idle + an epoch of jitter.
+**F12/F14 fixed (2026-12-03 20:5xZ)**: `docs/evidence/f12-f14-idle-clock-at-admission.md`.
+The door stamped a holder op at ADMISSION; a committer that had waited on
+a dead manager's wire timeouts (10 s each, in series under a gate's
+contention) before its commit refreshed the slot's idle clock tens of
+seconds after its client's op, so the idle flip (two 40 s epochs) landed
+past the row's window and the cadence never attempted the release. The
+note now carries the op's ARRIVAL (`tx.DoorTokens.since_ns` from the first
+take, `Door.enterSince`, `noteHolderOp` counting a past stamp in `prev` and
+never rolling the window back). Two red tests; the slot plane green; the
+F12/F14 rows 5/5; the full gate 75/75. The ledger row leaves after the
+train's three greens.
 
 ## Next
 
-1. The F12/F14 no-handover miss (`docs/gates/flakes.md`: the grow loop's
-   deferrals starve the slot handover under a full journal).
+1. The two older ledger rows ("A DEAD MANAGER HOLDING A STRIPED HOT
+   DIRECTORY"; "THE TWO-DAEMON MATRIX … umount A wedged 32 s").
 2. PR-7 item 3's second half: cross-host rows on two guests (`y-rig up 2`).
 3. A v0.3.0 window when the owner wants one: the 7.4 rows above, the three
    fixes since v0.2.0 and the kernel patch's status upstream.

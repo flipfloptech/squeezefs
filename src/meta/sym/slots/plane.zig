@@ -437,7 +437,8 @@ pub const Plane = struct {
         if (n != 0) {
             if (out.len + n > out.slots.len) return error.Corrupt;
             var tokens: door_mod.Tokens = .{};
-            self.door.enter(set[0..n], me, &tokens) catch |e| return switch (e) {
+            const since = if (out.since_ns != 0) out.since_ns else clock.monotonicNs();
+            self.door.enterSince(set[0..n], me, &tokens, since) catch |e| return switch (e) {
                 error.SlotBusy => error.SlotBusy,
                 error.SlotMoved => error.SlotMoved,
                 error.Deferred => error.Deferred,
@@ -448,7 +449,7 @@ pub const Plane = struct {
             if (out.isHeld()) {
                 @memcpy(out.slots[out.len..][0..tokens.len], tokens.slots[0..tokens.len]);
                 out.len += tokens.len;
-            } else out.* = .{ .ctx = self, .release_fn = doorReleaseFn, .slots = tokens.slots, .len = tokens.len };
+            } else out.* = .{ .ctx = self, .release_fn = doorReleaseFn, .slots = tokens.slots, .len = tokens.len, .since_ns = since };
         }
         if (self.armed and self.memo != null) {
             const now = clock.monotonicNs();
@@ -468,7 +469,8 @@ pub const Plane = struct {
     pub fn enterSlot(self: *Plane, slot: u16, out: *tx.DoorTokens) conveyor.DoorError!void {
         std.debug.assert(!out.isHeld());
         var tokens: door_mod.Tokens = .{};
-        self.door.enter(&.{slot}, self.me, &tokens) catch |e| return switch (e) {
+        const since = clock.monotonicNs();
+        self.door.enterSince(&.{slot}, self.me, &tokens, since) catch |e| return switch (e) {
             error.SlotBusy => error.SlotBusy,
             error.SlotMoved => error.SlotMoved,
             error.Deferred => error.Deferred,
@@ -476,7 +478,7 @@ pub const Plane = struct {
             error.Corrupt => error.Corrupt,
             error.OutOfMemory => error.OutOfMemory,
         };
-        out.* = .{ .ctx = self, .release_fn = doorReleaseFn, .slots = tokens.slots, .len = tokens.len };
+        out.* = .{ .ctx = self, .release_fn = doorReleaseFn, .slots = tokens.slots, .len = tokens.len, .since_ns = since };
     }
 
     /// The subtree memo over the filesystem's parent map: global inos,

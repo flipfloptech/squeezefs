@@ -219,15 +219,23 @@ pub const Door = struct {
     /// held in `out` to the terminal outcome. A refusal returns every
     /// token taken so far. `me` is the committing region's appender id.
     pub fn enter(self: *Door, slots: []const u16, me: AppenderId, out: *Tokens) Error!void {
+        return self.enterSince(slots, me, out, clock.monotonicNs());
+    }
+
+    /// `enter` with the op's ARRIVAL for the holder-ops note: a committer
+    /// admitted after a wait (a dead manager's wire timeouts ahead of its
+    /// commit) counts in the epoch its client's op arrived, not the one
+    /// the door opened in — the slot's idle clock is the client's.
+    pub fn enterSince(self: *Door, slots: []const u16, me: AppenderId, out: *Tokens, since_ns: u64) Error!void {
         assert(out.len == 0);
         errdefer self.exit(out);
         for (slots) |slot| {
             if (out.holds(slot)) continue;
-            try self.enterOne(slot, me, out);
+            try self.enterOne(slot, me, out, since_ns);
         }
     }
 
-    fn enterOne(self: *Door, slot: u16, me: AppenderId, out: *Tokens) Error!void {
+    fn enterOne(self: *Door, slot: u16, me: AppenderId, out: *Tokens, since_ns: u64) Error!void {
         var parked: ?ParkWhy = null;
         while (true) {
             // Register BEFORE the try: a reopen between a failed try and
@@ -239,7 +247,7 @@ pub const Door = struct {
                 .admitted => {
                     n.cancel(self.io);
                     out.push(slot);
-                    if (self.armed) self.table.noteHolderOp(slot, now, self.t_idle_ns);
+                    if (self.armed) self.table.noteHolderOp(slot, since_ns, self.t_idle_ns);
                     if (parked != null) stats.slot_door_resumed.inc();
                     return;
                 },
@@ -403,6 +411,30 @@ const Harness = struct {
         @as(*Harness, @ptrCast(@alignCast(ctx))).foreign += 1;
     }
 };
+
+// F12/F14 (2026-12-03): a committer that waited on a dead manager's wire
+// timeouts before its commit was admitted — and stamped — tens of seconds
+// after its client's op, keeping the slot's idle clock running past the
+// cadence's release window.
+test "an admission stamped at the op's ARRIVAL: a committer admitted one epoch after its client's op counts in the previous bucket, and the slot is idle at arrival + T_idle, not admission + T_idle" {
+    const gpa = testing.allocator;
+    const h = try Harness.init(gpa, true);
+    defer h.deinit(gpa);
+    _ = try h.table.acquire(3, 0, false);
+    const t_idle: u64 = h.door.t_idle_ns;
+    const half = t_idle / 2;
+    const now = clock.monotonicNs();
+    var tok: Tokens = .{};
+    // The op arrived a little over one epoch ago; the door admits it now.
+    const arrival = now - half - half / 4;
+    try h.door.enterSince(&.{3}, 0, &tok, arrival);
+    h.door.exit(&tok);
+    // Read against now: the op is in prev (the window counts it).
+    try testing.expectEqual(@as(u64, 1), h.table.holderOps(3, now, t_idle));
+    // One epoch on from NOW it would still count had it been stamped at
+    // admission; stamped at arrival it has rolled out: the slot is idle.
+    try testing.expectEqual(@as(u64, 0), h.table.holderOps(3, now + half + 1, t_idle));
+}
 
 test "the verdict table: own lease ⇒ token + a holder op; unleased ⇒ first touch then the token; a foreign lease ⇒ SlotBusy (counted, the window noted) with every earlier token returned; a deferred first touch ⇒ Deferred; not hosted ⇒ SlotMoved; an unarmed volume admits unleased slots" {
     const gpa = testing.allocator;

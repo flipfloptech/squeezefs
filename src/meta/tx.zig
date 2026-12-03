@@ -94,6 +94,10 @@ pub const DoorTokens = struct {
     release_fn: ?*const fn (*anyopaque, *DoorTokens) void = null,
     slots: [MAX_DOOR_SLOTS]u16 = undefined,
     len: u8 = 0,
+    /// The op's arrival: the committer's first door take (`enterSlot`),
+    /// reused by the commit-time entry so every holder-ops note on this
+    /// path carries the client's time, not the admission's (0 = unset).
+    since_ns: u64 = 0,
 
     /// A namespace op names ≤ 6 slots (rename's two parents, two inodes
     /// and a whiteout mint, plus a mint); the reclaim's destroy batch

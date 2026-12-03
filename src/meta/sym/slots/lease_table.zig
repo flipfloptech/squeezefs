@@ -761,10 +761,16 @@ pub const LeaseTable = struct {
 
     /// One bump per commit on the lessee's hot path: align the epoch by
     /// CAS, then count. A rotation by one step moves `cur → prev`; by two
-    /// or more zeroes both.
-    pub fn noteHolderOp(self: *LeaseTable, slot: u16, now_ns: u64, t_idle_ns: u64) void {
+    /// or more zeroes both. `at_ns` is the op's ARRIVAL (the committer's
+    /// first door take), which may lie behind the window's epoch when the
+    /// admission waited — on a dead manager's wire timeouts, say: one
+    /// epoch back counts in `prev`; older has no bearing on idleness and is
+    /// dropped. The window never rolls backwards (F12/F14, 2026-12-03: the
+    /// stamp at admission kept a slot busy tens of seconds past its last
+    /// client op, and the cadence's release missed the row's window).
+    pub fn noteHolderOp(self: *LeaseTable, slot: u16, at_ns: u64, t_idle_ns: u64) void {
         const c = &self.cells[slot];
-        const epoch: u32 = @truncate(now_ns / @max(t_idle_ns / 2, 1));
+        const epoch: u32 = @truncate(at_ns / @max(t_idle_ns / 2, 1));
         var cur = c.ops_cur.load(.acquire);
         while (true) {
             const e: u32 = @truncate(cur >> 32);
@@ -775,6 +781,13 @@ pub const LeaseTable = struct {
             } else if (e +% 1 == epoch) {
                 c.ops_prev.store(n, .release);
                 next = packOps(epoch, 1);
+            } else if (epoch +% 1 == e and n != 0) {
+                // An arrival one epoch behind a window that already counts:
+                // the previous bucket's.
+                _ = c.ops_prev.fetchAdd(1, .acq_rel);
+                return;
+            } else if (epoch < e and n != 0) {
+                return;
             } else {
                 c.ops_prev.store(0, .release);
                 next = packOps(epoch, 1);
@@ -1146,6 +1159,35 @@ test "pick prefers never-written, then the least recently written, ties by index
     try testing.expectEqualSlices(u16, &.{ 13, 14, 12, 10 }, t.pickUnleased(&.{ 10, 11, 12, 13, 14 }, &out));
     try testing.expectEqualSlices(u16, &.{ 13, 14 }, t.pickUnleased(&.{ 10, 11, 12, 13, 14 }, out[0..2]));
     try testing.expectEqualSlices(u16, &.{12}, t.pickUnleased(&.{ 10, 11, 12 }, out[0..1]));
+}
+
+// F12/F14 (2026-12-03): a committer admitted at the door after waiting on
+// a dead manager's wire timeouts was stamped at ADMISSION; the stamp refreshed
+// the slot's idle clock tens of seconds after the client's op, and the
+// cadence's release (the row's handover) landed past its window. The note
+// carries the op's ARRIVAL, which may lie in an epoch before the current one.
+test "holder ops stamped in the past: an op one epoch back counts in `prev` and never rolls the window backwards; one older than that has no bearing on idleness" {
+    const gpa = testing.allocator;
+    const t = try LeaseTable.init(gpa);
+    defer t.deinit();
+    const half: u64 = 500;
+    const t_idle = 2 * half;
+    // The window is at epoch 3 (t = 1600) with one op in cur.
+    t.noteHolderOp(5, 1600, t_idle);
+    try testing.expectEqual(@as(u64, 1), t.holderOps(5, 1600, t_idle));
+    // An op that ARRIVED in epoch 2 (t = 1100), admitted now: it belongs to
+    // prev — the window reads 2 and still rolls forward from epoch 3.
+    t.noteHolderOp(5, 1100, t_idle);
+    try testing.expectEqual(@as(u64, 2), t.holderOps(5, 1600, t_idle));
+    try testing.expectEqual(@as(u64, 1), t.holderOps(5, 2100, t_idle));
+    try testing.expectEqual(@as(u64, 0), t.holderOps(5, 2600, t_idle));
+    // An op from epoch 1 (t = 600) admitted at epoch 3: older than the
+    // window — dropped, the window untouched.
+    t.noteHolderOp(5, 600, t_idle);
+    try testing.expectEqual(@as(u64, 2), t.holderOps(5, 1600, t_idle));
+    // The idle verdict follows the arrival: the slot admitted late at 1600
+    // for an op from 1100 is idle at 1100 + T_idle + an epoch, not later.
+    try testing.expectEqual(@as(u64, 0), t.holderOps(5, 2600, t_idle));
 }
 
 test "settle: row 5 completes the release from the page's words; row 6 drops; a Live entry below g is stale; at g under another lessee a conflict; at g under the owner adopted; one slot Live on two pages is named" {

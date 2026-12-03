@@ -306,26 +306,20 @@ write is down ~12 % in EVERY arm, ext4 included (host/kernel, not ours).
 **The 7.4 re-verification is complete**: every suite row 3/3, perf at
 parity, `dev` 3/3 on the train.
 
-**Open (2026-12-02 21:04Z, once in ~25 gates)**: smoke "A RE-JOINED MEMBER
-RELEASES ITS RETIRED INCARNATION'S NODE CACHE" — daemon B PANICKED at
-"stop requested … unmounting" right after its eviction + re-join in place:
-`integer does not fit in destination type` in the sideband's `armRead`
-(`session.zig:773` → `prep_rw`'s `@intCast(buf.len)`), i.e. the sideband
-thread re-armed its read on a `buf` slice already carrying the allocator's
-poison. `Session.close` joins that thread before anything is freed, so a
-second owner of the Sideband's memory, or a second `start`, is in play on
-the re-join + unmount path. Evidence: `.gate-train/local-db942f80*.log`
-lines 2120–2210 (the row's output, B's last 6 KiB). Reproduce: the row
-alone in a loop (`-Dtest-filter='A RE-JOINED MEMBER RELEASES'`), ideally
-under load, with `SQUEEZEFS_TEST_MEMBERSHIP_BEAT_HOLD` as the row uses it.
+**Fixed (2026-12-03 01:2xZ)**: the sideband panic at unmount after a
+re-join — `docs/evidence/sideband-finish-wake-cqe.md`. `finish`'s drain met
+the ring's own wake CQE (requestStop's eventfd write landing after the
+loop's last reap) and cast its `user_data` as a write cell. `finish` now
+consumes the wake first and both drains name cells through `cellOf` (inside
+the cells' range, never a cast of a foreign user_data). Red test in
+`session.zig`; the row's binary ×1051 under contention clean (2/781 before).
 
 ## Next
 
-1. The sideband panic above (a crash at unmount after a re-join).
-2. The F12/F14 no-handover miss (`docs/gates/flakes.md`: the grow loop's
+1. The F12/F14 no-handover miss (`docs/gates/flakes.md`: the grow loop's
    deferrals starve the slot handover under a full journal).
-3. PR-7 item 3's second half: cross-host rows on two guests (`y-rig up 2`).
-4. A v0.3.0 window when the owner wants one: the 7.4 rows above, the three
+2. PR-7 item 3's second half: cross-host rows on two guests (`y-rig up 2`).
+3. A v0.3.0 window when the owner wants one: the 7.4 rows above, the three
    fixes since v0.2.0 and the kernel patch's status upstream.
 2. Done 2026-12-01: the kernel patch went out through b4's kernel.org
    relay (`b4 send`, identity `joberdorf@ddn.com`; the worktree
@@ -335,6 +329,6 @@ under load, with `SQUEEZEFS_TEST_MEMBERSHIP_BEAT_HOLD` as the row uses it.
    `sqz-jobs` is a CPU accounting class (charter §9 amended, §DO.44).
 2. The rest of the post-reboot checklist: the suites with
    `fuse_syncfs_reaches 1`, the perf row set on 7.4.
-3. PR-7 item 3's second half: the cross-host rows across two guests
+2. PR-7 item 3's second half: the cross-host rows across two guests
    (`y-rig up 2`; the target on the laptop's bridges or in a guest).
 4. The inode-layout cache (perf step 3); F12/F14's next miss.

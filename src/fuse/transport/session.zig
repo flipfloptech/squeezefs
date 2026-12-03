@@ -383,6 +383,17 @@ const CellPool = struct {
 const Sideband = struct {
     const read_ud: u64 = 1;
     const cancel_ud: u64 = 2;
+
+    /// The cell a write CQE names, or null for any other user_data (the
+    /// READ's, the cancel's, the ring's own wake above every cell's): the
+    /// index is computed only inside the cells' range — never a cast of a
+    /// foreign user_data (the panic at unmount, 2026-12-02).
+    fn cellOf(user_data: u64, ncells: usize) ?u32 {
+        if (user_data < write_ud_base) return null;
+        const rel = user_data - write_ud_base;
+        if (rel >= ncells) return null;
+        return @intCast(rel);
+    }
     const write_ud_base: u64 = 1 << 32;
 
     session: *Session,
@@ -869,9 +880,8 @@ const Sideband = struct {
                         }
                         self.disconnected = true;
                     }
-                } else if (cqe.user_data >= write_ud_base) {
-                    const idx: u32 = @intCast(cqe.user_data - write_ud_base);
-                    if (idx < self.cells.len) self.completeCell(idx, cqe.res);
+                } else if (cellOf(cqe.user_data, self.cells.len)) |idx| {
+                    self.completeCell(idx, cqe.res);
                 }
             }
             if (n < cqes.len) return;
@@ -945,12 +955,13 @@ const Sideband = struct {
                 while (!(seen_read and seen_cancel) and rounds < 64) : (rounds += 1) {
                     const n = self.ring.ring.copy_cqes(&cqes, 1) catch break;
                     for (cqes[0..n]) |cqe| {
+                        // The wake READ's CQE lands here when `requestStop`'s
+                        // eventfd write completed after the loop's last reap
+                        // (its user_data is the ring's, above every cell's).
+                        if (self.ring.consumeWake(cqe)) continue;
                         if (cqe.user_data == read_ud) seen_read = true;
                         if (cqe.user_data == cancel_ud) seen_cancel = true;
-                        if (cqe.user_data >= write_ud_base) {
-                            const idx: u32 = @intCast(cqe.user_data - write_ud_base);
-                            if (idx < self.cells.len) self.completeCell(idx, cqe.res);
-                        }
+                        if (cellOf(cqe.user_data, self.cells.len)) |idx| self.completeCell(idx, cqe.res);
                     }
                 }
             }
@@ -963,6 +974,35 @@ const Sideband = struct {
         self.ring.quiesce();
     }
 };
+
+// The train's red of 2026-12-02 (the re-join row, ~1 in 400 under contention):
+// at stop, `requestStop` wrote the eventfd; the wake READ's CQE landed after
+// the loop's last `reap` and before its `stop` check, so `finish`'s drain met
+// it — and treated every `user_data >= write_ud_base` as a write cell:
+// `@intCast(maxInt - 1 << 32)` to u32, a panic at unmount.
+test "the sideband's finish meets a wake CQE the loop never reaped (requestStop's eventfd write landing after the last reap): consumed, never a write cell — no panic at unmount" {
+    const gpa = testing.allocator;
+    // A fd the READ never completes on: a pipe's read end with no writer data.
+    var fds: [2]linux.fd_t = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    var sb = try Sideband.init(undefined, gpa, fds[0], 4096, 4);
+    defer sb.deinit(gpa);
+    // The loop's shape at the stop: the READ and the wake armed, then the
+    // eventfd written (requestStop) — and no reap before finish.
+    sb.armRead();
+    try testing.expect(sb.ring.armWake());
+    sb.ring.flush();
+    sb.ring.forceWake();
+    // The wake CQE lands (the kernel completes the eventfd READ): wait for it
+    // without consuming it.
+    var spins: u32 = 0;
+    while (sb.ring.ring.cq_ready() == 0 and spins < 1_000_000) : (spins += 1) std.Thread.yield() catch {};
+    try testing.expect(sb.ring.ring.cq_ready() > 0);
+    sb.finish();
+    try testing.expect(sb.disconnected);
+}
 
 /// `/proc/self/mountinfo` into `buf` by raw syscalls (procfs reports size 0:
 /// read until EOF or the buffer is full); empty when unreadable.

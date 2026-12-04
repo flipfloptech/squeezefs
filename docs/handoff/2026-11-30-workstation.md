@@ -60,7 +60,9 @@ block-size rows.
   `M` moved, the cadence not running, `transfer` blocked past step 1b
   (`drainTimes`, `beginRelease`).
 - **The shared-hot-directory kill row**, once (2026-11-29T14:26Z,
-  `c418023e`): its phase-4 entry-count bound.
+  `c418023e`): its phase-4 entry-count bound. 2026-12-03: a ledger row
+  (`docs/gates/flakes.md`) and a diagnostic (below); most likely a LOST
+  acked name after the supplier's kill.
 - **The replay proof's foreground arm**, once (2026-11-30T08:11Z,
   `66256d50`): fixed by `75bcfd22` if the cause was the flush; watch it.
 - Rate: about one flake per 8–10 train runs across these; none repeats
@@ -323,13 +325,48 @@ past the row's window and the cadence never attempted the release. The
 note now carries the op's ARRIVAL (`tx.DoorTokens.since_ns` from the first
 take, `Door.enterSince`, `noteHolderOp` counting a past stamp in `prev` and
 never rolling the window back). Two red tests; the slot plane green; the
-F12/F14 rows 5/5; the full gate 75/75. The ledger row leaves after the
-train's three greens.
+F12/F14 rows 5/5; the full gate 75/75. Landed as `1932d3fe` (+ `126283d1`,
+the row's hash); the ledger row leaves after the train's three greens.
+
+**The ledger is a defect queue (owner ruling 2026-12-02), audited
+2026-12-03.** The train's 22 reds in the 124 runs since 2026-10-24 all have
+a landed fix except ONE: the shared-hot-directory row's phase-4 bound
+(above). Of the two old rows: "A DEAD MANAGER HOLDING A STRIPED HOT
+DIRECTORY" — 0 of 131 logs since its fix `13e3334` (124 runs, 101 green,
+43 heads) — is retired on those numbers (owner: "no objections run with
+it"); "THE TWO-DAEMON MATRIX … umount A wedged 32 s" was never seen on the
+local venue (218 logs) — its three sightings were the aarch64 VM's, after
+the clock-read cuts (`57d9090`, `fa3fe60`, reverted for the move in
+`286152b9` and owed a re-landing). The shared-hot row: in 101 passing runs
+the phase-4 listing exceeds the counted names by 0 (57) or 1 (44), never
+2, so the red most likely fell SHORT — a counted (acked) name missing
+after C's kill, the C17 class; the failing run printed nothing, so
+`reportHotCounts` now names each storm's missing and the uncounted
+entries, stats the missing on A and prints A's recovery/cross-owner
+counters when a bound fails (red-first is not possible without a repro:
+the diagnostic is the first step). The clock cuts are re-applied on
+`fix/clock-read-cuts` (`~/tmp/wt-clockcuts`; the conflicts were `dev`'s
+`boottimeNs`, the RELEASE-never-meets-a-full-lane test, and three stamps
+`dev` added — resolved to `dev`'s code on the coarse clock); `dev` has
+added fine reads on the hot path since (`worker.zig:2934` stamps each
+pass fine while the other pass stamps are coarse), so expect the budget
+test red there first. Plan: after the train's 3/3, loop the shared-hot
+row (~35 s each) with the diagnostic; build the clock-cuts branch, run its
+budget test and the clock tests, loop both matrix rows a few hundred times
+(the rig captures every thread's user stack on a wedge); a sighting names
+the step, a clean loop retires the row and re-lands the cuts (full tier).
+The row alone passed twice with the diagnostic in (phase 4 at 100–106 k
+entries; `~/tmp/suites/k74/hotrow/`); its one red came under a full gate's
+contention, which every train run supplies — so the diagnostic rides the
+train. Observation: `zig build smoke -Dtest-filter="smoke: THE SHARED HOT
+…"` ended "failed command" with every test passing and no error text,
+while the same binary run directly exits 0 (41/41): a runner/listen-mode
+quirk with a filtered smoke step, not chased.
 
 ## Next
 
-1. The two older ledger rows ("A DEAD MANAGER HOLDING A STRIPED HOT
-   DIRECTORY"; "THE TWO-DAEMON MATRIX … umount A wedged 32 s").
+1. The shared-hot row's loop (and its fix); the clock-cuts branch (the
+   matrix-wedge loop; the budget test; re-land).
 2. PR-7 item 3's second half: cross-host rows on two guests (`y-rig up 2`).
 3. A v0.3.0 window when the owner wants one: the 7.4 rows above, the three
    fixes since v0.2.0 and the kernel patch's status upstream.

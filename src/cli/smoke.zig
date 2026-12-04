@@ -6877,6 +6877,42 @@ fn lsEqualsFind(view: []const u8) bool {
     return std.mem.eql(u8, ls_n, find_n);
 }
 
+/// One storm's names: its one-character prefix and the count it reported
+/// (`{prefix}0 .. {prefix}{count-1}` are the names it saw land).
+const StormNames = struct { prefix: u8, count: u64 };
+
+/// The entry-count bound failed: name the entries. Against `tag`'s `ls`
+/// listing (`hotView` left it in the work directory) each storm's counted
+/// names that are NOT listed (a lost acked create — the C17 class), the
+/// listed names no storm counted (an in-flight create that landed), and
+/// any other name; then `stat` of every missing name on `mp` now, and the
+/// recovery and cross-owner counters of the daemon at `mp`. The train's
+/// 2026-11-29 red (`c418023e`) failed this bound with nothing to say.
+fn reportHotCounts(rig: *Rig, host: anytype, tag: []const u8, storms: []const StormNames, listed: u64, counted: u64, slack: u64) void {
+    std.debug.print("\n--- hot entry count outside the bound at {s}: listed {d}, counted {d} (+{d} allowed) ---\n", .{ tag, listed, counted, slack });
+    var spec: std.Io.Writer.Allocating = .init(rig.gpa);
+    defer spec.deinit();
+    for (storms) |s| spec.writer.print("{c}:{d} ", .{ s.prefix, s.count }) catch return;
+    var script: std.Io.Writer.Allocating = .init(rig.gpa);
+    defer script.deinit();
+    script.writer.print(
+        \\awk -v spec="{s}" 'BEGIN {{ n = split(spec, s, " "); for (i = 1; i <= n; i++) if (s[i] != "") {{ split(s[i], kv, ":"); cnt[kv[1]] = kv[2] + 0 }} }}
+        \\{{ p = substr($0, 1, 1); idx = substr($0, 2); if (p in cnt && idx ~ /^[0-9]+$/) {{ if (idx + 0 < cnt[p]) seen[p, idx] = 1; else extra[++ne] = $0 }} else other[++no] = $0 }}
+        \\END {{ for (p in cnt) {{ m = 0; miss = ""; for (i = 0; i < cnt[p]; i++) if (!((p, i) in seen)) {{ m++; if (m <= 20) miss = miss " " p i }}; printf "storm %s: counted %d, missing %d:%s\n", p, cnt[p], m, miss; if (m > 0) printf "%s\n", miss > "missing.lst" }}
+        \\printf "listed but uncounted %d:", ne; for (i = 1; i <= ne && i <= 20; i++) printf " %s", extra[i]; printf "\n"; printf "other names %d:", no; for (i = 1; i <= no && i <= 20; i++) printf " %s", other[i]; printf "\n" }}' view-{s}.ls
+        \\[ -s missing.lst ] && for n in $(cat missing.lst); do echo "{s}/hot/$n: $(stat -c '%i %h %s' "{s}/hot/$n" 2>&1)"; done; rm -f missing.lst; true
+    , .{ spec.written(), tag, host.mp, host.mp }) catch return;
+    const r = rig.sh(rig.work, script.written()) catch return;
+    defer rig.freeRun(r);
+    std.debug.print("{s}{s}", .{ r.stdout, r.stderr });
+    const tail = (host.statsTry() catch null) orelse return;
+    defer testing.allocator.free(tail);
+    for ([_][]const u8{ "appender_recoveries", "appender_recovery_rollbacks", "recovered_regions_released", "recovery_intents_adopted", "xv_started", "xv_completed", "xv_recovered", "xv_compensated", "xv_recovered_compensated", "xv_abandoned", "xv_resumed", "xv_resumed_completed", "xv_resumed_gone", "xv_steps_applied", "xv_steps_already_applied", "xv_steps_foreign_skipped", "xv_cross_owner_mints_destroyed", "xv_cross_owner_guards_swept_dead", "dir_stripe_ships", "dir_stripe_routed_mutations", "fuse_op_watchdog_overdue" }) |k| {
+        var kbuf: [64]u8 = undefined;
+        std.debug.print("{s} {?d}\n", .{ k, numberAfter(tail, std.fmt.bufPrint(&kbuf, "\"{s}\":", .{k}) catch unreachable) });
+    }
+}
+
 test "smoke: THE SHARED HOT DIRECTORY ACROSS DAEMONS — A (the manager) mkdirs `hot`; B JOINED storms creates into it ⇒ A's judge: B dominates past N_floor, the OFFER rides B's renewal grant, B accepts, the slot MOVES (slot_offers_pushed ≥ 1, slot_handovers 1 at A; A's census flips nothing — one creator) → A and a THIRD daemon C storm into `hot`, now B's ⇒ two creators past N_floor: B FLIPS it over K = 64 stripes, 21 supplied by A and 21 by C over `SupplyStripeInos` (one batch each), 22 minted by B; every later create keys a stripe and ships into a striping domain feed no window (handovers stay 1) → `ls | wc -l`, `find` and the (name, ino) digest of every entry EQUAL from A, B and C → kill -9 B (the holder of `hot` and 22 stripes) mid-storm ⇒ A evicts B at T_owner and recovers its region (hot's slot and B's stripes the manager's), every open intent rolls forward (stuck 0), the storms continue → the view equal from A and C → kill -9 C (a SUPPLIER: 21 stripes are records in its slot) mid-storm, C storming too (it dies holding guard scopes parked at A) ⇒ A evicts it, sweeps its scopes and recovers its region, the supplied stripes stand, every name listed → umount A → fsck --offline --scrub 0 findings (C17 clean: no mapped stripe lost)" {
     const io = testing.io;
     if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
@@ -7086,6 +7122,7 @@ test "smoke: THE SHARED HOT DIRECTORY ACROSS DAEMONS — A (the manager) mkdirs 
         // create refused EAGAIN after it landed (the reply lost to the
         // death) is counted only when the retry meets it, and a storm
         // stopped between the two leaves it uncounted.
+        if (listed < total1 + na2 + nc2 or listed > total1 + na2 + nc2 + 2) reportHotCounts(rig, rig, "a", &.{ .{ .prefix = 'b', .count = nb }, .{ .prefix = 'a', .count = na1 }, .{ .prefix = 'c', .count = nc1 }, .{ .prefix = 'x', .count = na2 }, .{ .prefix = 'y', .count = nc2 } }, listed, total1 + na2 + nc2, 2);
         try testing.expect(listed >= total1 + na2 + nc2 and listed <= total1 + na2 + nc2 + 2);
         try testing.expectEqualStrings(std.mem.trim(u8, lines.next().?, " "), std.mem.trim(u8, std.mem.sliceTo(va, '\n'), " "));
         std.debug.print("smoke: shared hot dir: phase 3 — B killed; A recovered its region {d} ms after (evictions 1, recoveries 1, rollbacks 0); A created {d} and C {d} more across the death (retried, never counted twice); {d} entries listed (ls = find), digests equal from A and C; open intents 0 on both {d} ms after the storms stopped, stuck 0\n", .{ recovered_ms, na2, nc2, listed, open_ms });
@@ -7140,7 +7177,9 @@ test "smoke: THE SHARED HOT DIRECTORY ACROSS DAEMONS — A (the manager) mkdirs 
         // Phase 3's names (≤ 2 uncounted), A's and C's new ones (≤ 1 more
         // each: C's create in flight at its kill lands if its step reached
         // A before the death).
-        try testing.expect(listed >= total1 + na2 + nc2 + na3 + nc3 and listed <= total1 + na2 + nc2 + na3 + nc3 + 4);
+        const counted4 = total1 + na2 + nc2 + na3 + nc3;
+        if (listed < counted4 or listed > counted4 + 4) reportHotCounts(rig, rig, "a", &.{ .{ .prefix = 'b', .count = nb }, .{ .prefix = 'a', .count = na1 }, .{ .prefix = 'c', .count = nc1 }, .{ .prefix = 'x', .count = na2 }, .{ .prefix = 'y', .count = nc2 }, .{ .prefix = 'z', .count = na3 }, .{ .prefix = 'w', .count = nc3 } }, listed, counted4, 4);
+        try testing.expect(listed >= counted4 and listed <= counted4 + 4);
         try testing.expectEqualStrings(std.mem.trim(u8, lines.next().?, " "), std.mem.trim(u8, std.mem.sliceTo(va, '\n'), " "));
         std.debug.print("smoke: shared hot dir: phase 4 — C (a supplier of 21 stripes) killed mid-storm; A recovered its region {d} ms after (evictions 2, recoveries 2, rollbacks 0); A created {d} more and C {d} before its kill; {d} entries listed (ls = find); open intents 0\n", .{ recovered_c_ms, na3, nc3, listed });
     }

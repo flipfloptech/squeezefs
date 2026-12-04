@@ -379,12 +379,15 @@ pub fn build(b: *std.Build) void {
     // ---- the shim smoke (Linux): the LD_PRELOAD battery with the staged
     //      .so beside the binary under test (its rig pid-tagged: it runs
     //      beside the other test steps) ----
+    // `-Dshim-filter=<text>` narrows the battery to the rows whose name
+    // contains the text (spell `shim smoke: <row>`).
+    const shim_filter = b.option([]const u8, "shim-filter", "Run only the shim smoke rows whose name contains this text");
     const shim_smoke_step = b.step("shim-smoke", "Run the LD_PRELOAD shim battery against a mount the step creates");
     if (shim_dir) |dir| {
         const shim_smoke_tests = b.addTest(.{
             .name = "squeezefs-shim-smoke",
             .root_module = squeezefs_mod,
-            .filters = &.{"shim smoke:"},
+            .filters = &.{shim_filter orelse "shim smoke:"},
             .test_runner = test_runner,
         });
         const shim_smoke_runs = shards.add(shim_smoke_tests, 1, .{});

@@ -62,7 +62,9 @@ with Zig 0.17.0 and the repo at the same absolute path, and runs commands as roo
   `scripts/dev/y-rig cross` runs F1–F5, F7a and F13 with the rig and the nvmet target on this
   host (identity A) and identities B and C in the guests over tcp
   (`SQUEEZEFS_TEST_FIDELITY_HOSTS`; `docs/evidence/pr7-cross-host-y-rig.md`). Green once per
-  release on the shipped kernel is the Y posture's release criterion (§8.4 item 4).
+  release on the shipped kernel is the Y posture's release criterion (§8.4 item 4). `cross` starts
+  stopped guests and stops them after: an idle guest costs the host a third of a core, which the
+  venue's timing-window rows feel — keep the guests STOPPED between runs.
 - `vm` (the default on the Mac): the macOS `container` `sqz-zig` — aarch64, Ubuntu 24.04,
   this repo mounted rw at the same path. Its kernel was the 7.2-sqz container build; it needs
   a ≥ 7.3 arm64 kernel (no recipe exists yet) before it is a venue again.

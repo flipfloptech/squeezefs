@@ -9632,7 +9632,7 @@ test "smoke: 32 CONCURRENT READERS OF .stats UNDER A CREATE STORM NEVER WEDGE TH
         \\mkdir -p herd
         \\for c in 0 1 2 3 4 5 6 7; do ( i=0; while [ ! -e "$1/stop" ] && [ $i -lt 4000 ]; do : > "herd/f$c-$i"; i=$((i+1)); done ) & done
         \\r=0; while [ $r -lt {d} ]; do
-        \\  bash -c 'n=0; while [ ! -e "$1/stop" ] || [ $n -lt {d} ]; do n=$((n+1)); t0=${{EPOCHREALTIME//[!0-9]/}}; if doc=$(< .stats) && [[ $doc == \{{*\}} && $doc =~ \"transport_pass_stalest_ms\":([0-9]+) ]]; then echo "ok $(( ${{EPOCHREALTIME//[!0-9]/}} - t0 )) ${{BASH_REMATCH[1]}}"; last=$doc; else echo bad; fi; done >> "$1/herd-$2"; printf "%s\n" "$last" > "$1/last-$2"' herd "$1" $r &
+        \\  bash -c 'n=0; while [ ! -e "$1/stop" ] || [ $n -lt {d} ]; do n=$((n+1)); t0=${{EPOCHREALTIME//[!0-9]/}}; if doc=$(< .stats) && [[ $doc == \{{*\}} && $doc =~ \"transport_pass_stalest_ms\":([0-9]+) ]]; then echo "ok $(( ${{EPOCHREALTIME//[!0-9]/}} - t0 )) ${{BASH_REMATCH[1]}}"; last=$doc; else echo "bad $(cat .stats 2>&1 >/dev/null | head -c 60 | tr -c "[:alnum:]:/_-" _)"; fi; done >> "$1/herd-$2"; printf "%s\n" "$last" > "$1/last-$2"' herd "$1" $r &
         \\  r=$((r+1))
         \\done
         \\sleep 8; : > "$1/stop"; wait
@@ -9656,6 +9656,23 @@ test "smoke: 32 CONCURRENT READERS OF .stats UNDER A CREATE STORM NEVER WEDGE TH
     const shares = (numberAfter(st, "\"stats_generation_shares\":") orelse 0) -| shares0;
     const overdue = numberAfter(st, "\"fuse_op_watchdog_overdue\":") orelse 0;
     std.debug.print("\nsmoke[stats herd]: {d} readers, {d} reads (fewest by one reader {d}), {d} failed; walls p50 {d} ms, max {d} ms (printed, not judged); longest worker pass seen {d} ms; {d} renders for {d} shared lookups ({d}.{d:0>2} renders a read); probe misses {d}; watchdog overdue {d}; daemon document {s}\n", .{ readers, reads + bad, min_reads, bad, p50_us / 1000, max_us / 1000, held, builds, shares, builds / @max(reads, 1), builds * 100 / @max(reads, 1) % 100, misses, overdue, if (st.len == 0) "UNREADABLE" else "read" });
+    // A failed herd (2026-12-04, `c84b5fc3`: 922188 of 923171 reads bad,
+    // 0 renders, the document unreadable at the end — the daemon stopped
+    // serving `.stats` and nothing said how): the bad reads' error texts
+    // and the daemon's log tail, before the rig's cleanup takes them.
+    if (bad != 0 or st.len == 0) {
+        var hb: [512]u8 = undefined;
+        if (rig.sh(rig.work, std.fmt.bufPrint(&hb, "echo '--- the bad reads by error text:'; cat herd-* | awk '$1 != \"ok\" {{ c[$2]++ }} END {{ for (k in c) print c[k], k }}' | sort -rn | head -6; echo '--- the first bad reads in reader 0:'; awk '$1 != \"ok\"' herd-0 | head -3", .{}) catch "true")) |r| {
+            defer rig.freeRun(r);
+            std.debug.print("{s}{s}", .{ r.stdout, r.stderr });
+        } else |_| {}
+        var start = text.len;
+        var lines: usize = 0;
+        while (start > 0 and lines <= 80) : (start -= 1) {
+            if (text[start - 1] == '\n') lines += 1;
+        }
+        std.debug.print("--- the daemon's last 80 log lines ---\n{s}\n", .{text[start..]});
+    }
     // Progress: every reader completed its reads, each one a whole document.
     try testing.expectEqual(stats_herd_readers, readers);
     try testing.expect(min_reads >= stats_herd_min_reads);

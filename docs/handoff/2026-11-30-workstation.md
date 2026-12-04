@@ -475,6 +475,19 @@ misordered across the eviction (§BS). A ledger row; a product durability
 class to chase next: the row looped under load with the image dumped on a
 miss. The two Y guests stay up (the venue's load now includes them).
 
+**20:00–21:00Z, the loops:** the shim row 660 runs and the cross-member
+delete row 150 runs, both directly beside the train's gates (the
+`matrix-loop.sh` pattern; `~/tmp/suites/k74/{shimring,estale}/`): ALL
+clean. Neither reproduces alone under load; both single sightings were
+inside a gate SHARD, so the next lever is the shard's context — the
+neighbouring rows in the same process (the shim shard's eviction and kill
+rows; the smoke shard's) — looped whole when the train idles. The cost:
+while those loops ran beside the train, `c84b5fc3`'s third gate went red
+on **F3** ("writer_guard_fenced never reached 1" 30 s after M0's SIGCONT,
+M0's log silent after bring-up): one sighting under the author's extra
+load, not a ledger row unless the train sees it unloaded. Lesson re-learnt:
+do not loop beside a train that is counting a head's three greens.
+
 **PR-7 item 3's second half landed (2026-12-04):** the cross-host Y rig —
 `docs/evidence/pr7-cross-host-y-rig.md`. The rig and the nvmet target on the
 laptop (identity A), identities B and C in `sqz-y1`/`sqz-y2` (one NVMe host

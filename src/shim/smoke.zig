@@ -900,6 +900,25 @@ test "shim smoke: RING APPENDS ACROSS TWO MEMBERS LOSE NOTHING — A (the manage
         defer rig.freeRun(r);
         if (!std.mem.eql(u8, r.stdout, "same\n")) {
             std.debug.print("\n--- ring appends through {s}: {s}{s}\n", .{ mp, r.stdout, r.stderr });
+            // The miss named (2026-12-04, `e4adf7f2`: the first differing
+            // byte was the first of `a-line-2` — B's append landed where A's
+            // had): the appended tails of both, the sizes, and each mount's
+            // coherence counters.
+            const tails = std.process.run(gpa, io, .{ .argv = &.{ "sh", "-c", "echo \"sizes: own/f $(stat -c %s own/f) mirror $(stat -c %s \"$0/m/f\")\"; echo '--- own/f tail:'; tail -c +1048577 own/f | od -c | tail -n 12; echo '--- mirror tail:'; tail -c +1048577 \"$0/m/f\" | od -c | tail -n 12", rig.work }, .cwd = .{ .path = mp }, .environ_map = &rig.env }) catch null;
+            if (tails) |t| {
+                defer rig.freeRun(t);
+                std.debug.print("{s}{s}", .{ t.stdout, t.stderr });
+            }
+            for ([_][:0]const u8{ mp_b, rig.mp }) |m2| {
+                const st = std.process.run(gpa, io, .{ .argv = &.{ "cat", ".stats" }, .cwd = .{ .path = m2 }, .environ_map = &rig.env }) catch continue;
+                defer rig.freeRun(st);
+                std.debug.print("--- {s} coherence counters:", .{m2});
+                for ([_][]const u8{ "dlm_token_grants", "dlm_token_grants_served", "dlm_token_recalls", "dlm_token_recalls_received", "dlm_token_recalls_acked", "dlm_token_recall_timeouts_live", "dlm_token_kernel_invals", "dlm_token_kernel_epochs", "dlm_token_kernel_notify_dropped", "dlm_token_hits", "dlm_token_local_reads", "record_ships", "ipc_ops_write", "ipc_ops_read" }) |k| {
+                    var kb: [64]u8 = undefined;
+                    std.debug.print(" {s} {?d}", .{ k, numberAfter(st.stdout, std.fmt.bufPrint(&kb, "\"{s}\":", .{k}) catch unreachable) });
+                }
+                std.debug.print("\n", .{});
+            }
             return error.RingAppendBytesLost;
         }
     }

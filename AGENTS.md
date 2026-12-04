@@ -56,7 +56,13 @@ with Zig 0.17.0 and the repo at the same absolute path, and runs commands as roo
   0004 §8.4, PR-7): a boot entry WITHOUT the venue's `nvme_core.multipath=N` runs mainline's
   default `Y`; `SQZ_VENUE_MULTIPATH=Y` tells provisioning so, and in the nvmet rows a rig that
   asks for a second host identity on that kernel skips by name (`secondIdentityUnderY`) — those
-  rows run cross-host on the Y rig; multipath-tcp and the single-identity rows run.
+  rows run cross-host on the Y rig; multipath-tcp and the single-identity rows run. **The
+  cross-host Y rig** (decision 0004 §8.4 item 3): `scripts/dev/y-rig up 2` stands two Incus
+  guests up (one NVMe host identity each under Y, this repo shared at the same path), and
+  `scripts/dev/y-rig cross` runs F1–F5, F7a and F13 with the rig and the nvmet target on this
+  host (identity A) and identities B and C in the guests over tcp
+  (`SQUEEZEFS_TEST_FIDELITY_HOSTS`; `docs/evidence/pr7-cross-host-y-rig.md`). Green once per
+  release on the shipped kernel is the Y posture's release criterion (§8.4 item 4).
 - `vm` (the default on the Mac): the macOS `container` `sqz-zig` — aarch64, Ubuntu 24.04,
   this repo mounted rw at the same path. Its kernel was the 7.2-sqz container build; it needs
   a ≥ 7.3 arm64 kernel (no recipe exists yet) before it is a venue again.

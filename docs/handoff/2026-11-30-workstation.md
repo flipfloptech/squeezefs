@@ -448,12 +448,22 @@ ledger row.
 causes) and the racing-mount row retired; the ledger holds ONE row, the
 shared-hot directory's phase 4, its diagnostic riding the train.
 
+**PR-7 item 3's second half landed (2026-12-04):** the cross-host Y rig —
+`docs/evidence/pr7-cross-host-y-rig.md`. The rig and the nvmet target on the
+laptop (identity A), identities B and C in `sqz-y1`/`sqz-y2` (one NVMe host
+identity each under Y) over tcp on `incusbr0`'s address; a `Host` routing
+tag on the fidelity rig's connections and daemons, every guest action
+through `incus exec`; one knob `SQUEEZEFS_TEST_FIDELITY_HOSTS` (off in the
+gate); `scripts/dev/y-rig cross` runs F1–F5, F7a, F13. All seven green
+across the hosts and in the gate's shape; no product defect surfaced. The
+release criterion (§8.4 item 4): `y-rig cross` green once per release on
+the shipped kernel. The guests stay up (`y-rig down` removes them).
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names
    (`reportHotCounts`); then the fix, red-first.
-2. PR-7 item 3's second half: cross-host rows on two guests (`y-rig up 2`).
-3. The clock budget (a perf rung): a call-site histogram of fine clock
+2. The clock budget (a perf rung): a call-site histogram of fine clock
    reads in test builds, the ~27 reads per request named and cut, the
    budget test green, `fix/clock-read-cuts` (`~/tmp/wt-clockcuts`)
    re-landed on top (full tier).

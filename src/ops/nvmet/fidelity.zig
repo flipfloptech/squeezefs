@@ -84,6 +84,7 @@ comptime {
 const testing = std.testing;
 
 const root_knob = "SQUEEZEFS_TEST_FIDELITY_ROOT";
+const hosts_knob = "SQUEEZEFS_TEST_FIDELITY_HOSTS";
 const soak_cycles_knob = "SQUEEZEFS_TEST_SOAK_CYCLES";
 const soak_journal_mb_knob = "SQUEEZEFS_TEST_SOAK_JOURNAL_MB";
 const soak_log_dir_knob = "SQUEEZEFS_TEST_SOAK_LOG_DIR";
@@ -130,6 +131,8 @@ const Connected = struct {
     hostnqn_len: usize = 0,
     hostid_buf: [64]u8 = undefined,
     hostid_len: usize = 0,
+    /// Where the controller lives (its device name is that host's).
+    host: Host = .local,
 
     fn ident(self: *const Connected) ?initiator.HostPair {
         if (self.hostnqn_len == 0) return null;
@@ -168,6 +171,88 @@ test "the Y posture: a second host identity on one kernel skips under multipath=
     try testing.expect(!secondIdentityUnderY(.absent, "a", "b"));
 }
 
+/// Where an identity's processes run (decision 0004 §8.4 item 3, the
+/// cross-host Y rig): this kernel, or an Incus guest — one NVMe host
+/// identity each under `nvme_core.multipath=Y` — reached through
+/// `incus exec`. Every per-identity action of the rig is a `squeezefs`
+/// process or a shell in the mountpoint, so the host is a routing tag on
+/// the connection and the daemon; the target and the rig stay here.
+const Host = union(enum) {
+    local,
+    guest: []const u8,
+
+    fn name(self: Host) []const u8 {
+        return switch (self) {
+            .local => "local",
+            .guest => |g| g,
+        };
+    }
+};
+
+/// `SQUEEZEFS_TEST_FIDELITY_HOSTS` parsed: `guests=<B>,<C> ip=<addr>
+/// share=<dir>`.
+const Hosts = struct {
+    guest_b: []u8,
+    guest_c: []u8,
+    /// The address the shares listen on and every identity connects to.
+    listen_ip: []u8,
+    /// A directory the guests see at the same path; the staged binary's
+    /// copy lives under it for this run.
+    share_dir: []u8,
+    shared_bin: [:0]u8,
+    /// Guests whose run root (`<root>/state`, `<root>/hosts`) exists.
+    rooted_b: bool = false,
+    rooted_c: bool = false,
+
+    fn parse(gpa: Allocator, text: []const u8, pid: linux.pid_t) !Hosts {
+        var guests: ?[]const u8 = null;
+        var ip: ?[]const u8 = null;
+        var share: ?[]const u8 = null;
+        var it = std.mem.tokenizeScalar(u8, text, ' ');
+        while (it.next()) |word| {
+            const eq = std.mem.indexOfScalar(u8, word, '=') orelse return error.HostsSyntax;
+            const k = word[0..eq];
+            const v = word[eq + 1 ..];
+            if (std.mem.eql(u8, k, "guests")) guests = v else if (std.mem.eql(u8, k, "ip")) ip = v else if (std.mem.eql(u8, k, "share")) share = v else return error.HostsSyntax;
+        }
+        const g = guests orelse return error.HostsSyntax;
+        const comma = std.mem.indexOfScalar(u8, g, ',') orelse return error.HostsSyntax;
+        if (comma == 0 or comma + 1 >= g.len) return error.HostsSyntax;
+        const b = try gpa.dupe(u8, g[0..comma]);
+        errdefer gpa.free(b);
+        const c = try gpa.dupe(u8, g[comma + 1 ..]);
+        errdefer gpa.free(c);
+        const li = try gpa.dupe(u8, ip orelse return error.HostsSyntax);
+        errdefer gpa.free(li);
+        const sd = try std.fmt.allocPrint(gpa, "{s}/fideli-{d}", .{ share orelse return error.HostsSyntax, pid });
+        errdefer gpa.free(sd);
+        const sb = try std.fmt.allocPrintSentinel(gpa, "{s}/squeezefs", .{sd}, 0);
+        return .{ .guest_b = b, .guest_c = c, .listen_ip = li, .share_dir = sd, .shared_bin = sb };
+    }
+
+    fn deinit(self: *Hosts, gpa: Allocator) void {
+        gpa.free(self.guest_b);
+        gpa.free(self.guest_c);
+        gpa.free(self.listen_ip);
+        gpa.free(self.share_dir);
+        gpa.free(self.shared_bin);
+    }
+};
+
+test "the cross-host rig's knob parses `guests=B,C ip=ADDR share=DIR` in any order and refuses a missing or malformed part" {
+    var h = try Hosts.parse(testing.allocator, "ip=10.41.166.1 guests=sqz-y1,sqz-y2 share=/repo/.zig-cache/tmp", 7);
+    defer h.deinit(testing.allocator);
+    try testing.expectEqualStrings("sqz-y1", h.guest_b);
+    try testing.expectEqualStrings("sqz-y2", h.guest_c);
+    try testing.expectEqualStrings("10.41.166.1", h.listen_ip);
+    try testing.expectEqualStrings("/repo/.zig-cache/tmp/fideli-7", h.share_dir);
+    try testing.expectEqualStrings("/repo/.zig-cache/tmp/fideli-7/squeezefs", h.shared_bin);
+    try testing.expectError(error.HostsSyntax, Hosts.parse(testing.allocator, "guests=sqz-y1 ip=1.2.3.4 share=/d", 7));
+    try testing.expectError(error.HostsSyntax, Hosts.parse(testing.allocator, "guests=a,b share=/d", 7));
+    try testing.expectError(error.HostsSyntax, Hosts.parse(testing.allocator, "guests=a,b ip=1.2.3.4", 7));
+    try testing.expectError(error.HostsSyntax, Hosts.parse(testing.allocator, "guests=a,b ip=1.2.3.4 share=/d bogus", 7));
+}
+
 const Rig = struct {
     gpa: Allocator,
     io: Io,
@@ -177,6 +262,8 @@ const Rig = struct {
     env: std.process.Environ.Map,
     pool: *uring_fs.Pool,
     pid: linux.pid_t,
+    /// The cross-host Y rig when `SQUEEZEFS_TEST_FIDELITY_HOSTS` is set.
+    hosts: ?Hosts = null,
     /// The manifest: what this leg made and must remove.
     shares: std.ArrayList([]u8) = .empty,
     /// Shares removed during the leg: their NQN strings, freed at teardown.
@@ -189,15 +276,24 @@ const Rig = struct {
     daemons: std.ArrayList(Daemon) = .empty,
     /// The probe sockets holding this run's TCP service ports (`tcpPort`).
     port_probes: std.ArrayList(linux.fd_t) = .empty,
+    /// Each share's tcp port (0 on loop): a connect asked for port 0 on a
+    /// tcp leg — a loop row under the cross-host rig — is given the share's.
+    share_ports: std.ArrayList(struct { nqn: []const u8, port: u16 }) = .empty,
 
     const Daemon = struct {
         child: std.process.Child,
+        /// The local child: the daemon itself, or the `incus exec` that
+        /// streams a guest daemon's output into the log.
         pid: linux.pid_t,
         log_path: [:0]u8,
         mp: [:0]u8,
         log_file: Io.File,
         /// Already waited (killed, umounted or died on its own).
         reaped: bool = false,
+        host: Host = .local,
+        /// The daemon's pid on its guest (the shell prelude's `$$`, read
+        /// from the log once it prints), the target of its signals.
+        remote_pid: ?linux.pid_t = null,
     };
 
     fn init(gpa: Allocator, io: Io) !*Rig {
@@ -232,25 +328,249 @@ const Rig = struct {
         try self.env.put(hostid_knob, ident_a.hostid);
         self.pool = try uring_fs.Pool.init(gpa, uring_fs.Config.fixed(1, uring_fs.nofileSoftAsFound()));
         _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
+        if (knobs.present(proc_env.get(hosts_knob))) |text| {
+            self.hosts = try Hosts.parse(gpa, text, pid);
+            // The staged binary, where the guests see it at the same path.
+            try Io.Dir.cwd().createDirPath(io, self.hosts.?.share_dir);
+            const cp = try std.process.run(gpa, io, .{ .argv = &.{ "cp", self.bin, self.hosts.?.shared_bin }, .environ_map = &self.env });
+            defer self.freeRun(cp);
+            if (!cp.term.success()) return error.SharedBinCopy;
+        }
         return self;
     }
+
+    // ---- the cross-host Y rig: hosts and routing ----
+
+    /// The host an identity's processes run on: the rig's own identity (and
+    /// the host default) here; B and C in their guests when the knob is set.
+    fn hostOf(self: *Rig, ident: ?initiator.HostPair) Host {
+        return self.hostOfHostnqn(if (ident) |i| i.hostnqn else null);
+    }
+
+    /// The same from an environment's `SQUEEZEFS_HOSTNQN` (a row that
+    /// spawns under an explicit env: the identity beside a seam knob).
+    fn hostOfHostnqn(self: *Rig, hostnqn: ?[]const u8) Host {
+        const h = &(self.hosts orelse return .local);
+        const nqn = hostnqn orelse return .local;
+        if (std.mem.eql(u8, nqn, ident_b.hostnqn)) return .{ .guest = h.guest_b };
+        if (std.mem.eql(u8, nqn, ident_c.hostnqn)) return .{ .guest = h.guest_c };
+        return .local;
+    }
+
+    /// The address the shares listen on and every identity connects to.
+    fn listenIp(self: *Rig) []const u8 {
+        return if (self.hosts) |h| h.listen_ip else "127.0.0.1";
+    }
+
+    /// A row's transport under the cross-host rig: loop has no second host,
+    /// so a loop leg runs on tcp there.
+    fn hostTransport(self: *Rig, wanted: configfs.Trtype) configfs.Trtype {
+        return if (self.hosts != null) .tcp else wanted;
+    }
+
+    /// `argv` as a process on `host`: itself here; through `incus exec`
+    /// with `env` passed row by row on a guest (`cwd` the guest's working
+    /// directory when given). The local env for `incus` itself is the rig's.
+    fn runOn(self: *Rig, host: Host, argv: []const []const u8, env: *const std.process.Environ.Map, cwd: ?[]const u8) !std.process.RunResult {
+        switch (host) {
+            .local => return std.process.run(self.gpa, self.io, .{ .argv = argv, .environ_map = env, .cwd = if (cwd) |c| .{ .path = c } else .inherit }),
+            .guest => |g| {
+                var full: std.ArrayList([]const u8) = .empty;
+                defer full.deinit(self.gpa);
+                var owned: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (owned.items) |o| self.gpa.free(o);
+                    owned.deinit(self.gpa);
+                }
+                try self.incusExecPrefix(&full, &owned, g, env, cwd);
+                try full.appendSlice(self.gpa, argv);
+                return std.process.run(self.gpa, self.io, .{ .argv = full.items, .environ_map = &self.env });
+            },
+        }
+    }
+
+    /// `incus exec <guest> [--cwd DIR] --env K=V… --` with the run root
+    /// made on the guest once.
+    fn incusExecPrefix(self: *Rig, full: *std.ArrayList([]const u8), owned: *std.ArrayList([]u8), guest: []const u8, env: *const std.process.Environ.Map, cwd: ?[]const u8) !void {
+        try self.ensureGuestRoot(guest);
+        try full.appendSlice(self.gpa, &.{ "incus", "exec", guest, "--force-noninteractive" });
+        if (cwd) |c| try full.appendSlice(self.gpa, &.{ "--cwd", c });
+        var it = env.iterator();
+        while (it.next()) |kv| {
+            const kvs = try std.fmt.allocPrint(self.gpa, "{s}={s}", .{ kv.key_ptr.*, kv.value_ptr.* });
+            try owned.append(self.gpa, kvs);
+            try full.appendSlice(self.gpa, &.{ "--env", kvs });
+        }
+        try full.append(self.gpa, "--");
+    }
+
+    /// The guest's copy of this run's root — the state dir, the host
+    /// registries, the mountpoints — under ITS `/build` (a real host's
+    /// own `/run` semantics; nothing of it is shared).
+    fn ensureGuestRoot(self: *Rig, guest: []const u8) !void {
+        const h = &self.hosts.?;
+        const flag = if (std.mem.eql(u8, guest, h.guest_b)) &h.rooted_b else &h.rooted_c;
+        if (flag.*) return;
+        var hb: [linux.PATH_MAX]u8 = undefined;
+        const hosts_dir = try std.fmt.bufPrint(&hb, "{s}/hosts", .{self.root});
+        const r = try std.process.run(self.gpa, self.io, .{ .argv = &.{ "incus", "exec", guest, "--force-noninteractive", "--", "mkdir", "-p", self.state, hosts_dir }, .environ_map = &self.env });
+        defer self.freeRun(r);
+        if (!r.term.success()) {
+            std.debug.print("\n--- {s}: the run root could not be made ({f}) ---\n{s}\n", .{ guest, r.term, r.stderr });
+            return error.GuestRoot;
+        }
+        flag.* = true;
+    }
+
+    /// A signal to a daemon wherever it runs.
+    fn signal(self: *Rig, d: usize, sig: linux.SIG) !void {
+        const dm = &self.daemons.items[d];
+        switch (dm.host) {
+            .local => _ = linux.kill(dm.pid, sig),
+            .guest => {
+                const rp = try self.remotePid(d);
+                var sb: [8]u8 = undefined;
+                var pb: [16]u8 = undefined;
+                const r = try self.runOn(dm.host, &.{ "kill", try std.fmt.bufPrint(&sb, "-{d}", .{@backingInt(sig)}), try std.fmt.bufPrint(&pb, "{d}", .{rp}) }, &self.env, null);
+                self.freeRun(r);
+            },
+        }
+    }
+
+    /// A helper process beside a daemon, on its host (a row's reader or
+    /// writer in the mountpoint): the local child is the process itself,
+    /// or the `incus exec` that ends with it.
+    fn spawnOn(self: *Rig, host: Host, argv: []const []const u8, env: *const std.process.Environ.Map, cwd: []const u8) !std.process.Child {
+        switch (host) {
+            .local => return std.process.spawn(self.io, .{ .argv = argv, .cwd = .{ .path = cwd }, .environ_map = env, .stdin = .ignore }),
+            .guest => |g| {
+                var full: std.ArrayList([]const u8) = .empty;
+                defer full.deinit(self.gpa);
+                var owned: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (owned.items) |o| self.gpa.free(o);
+                    owned.deinit(self.gpa);
+                }
+                try self.incusExecPrefix(&full, &owned, g, env, cwd);
+                try full.appendSlice(self.gpa, argv);
+                return std.process.spawn(self.io, .{ .argv = full.items, .environ_map = &self.env, .stdin = .ignore });
+            },
+        }
+    }
+
+    /// `path` exists on `host`.
+    fn existsOn(self: *Rig, host: Host, path: [:0]const u8) bool {
+        switch (host) {
+            .local => return linux.errno(linux.access(path.ptr, linux.F_OK)) == .SUCCESS,
+            .guest => {
+                const r = self.runOn(host, &.{ "test", "-e", path }, &self.env, null) catch return false;
+                defer self.freeRun(r);
+                return r.term.success();
+            },
+        }
+    }
+
+    /// A seam's FIFO for the daemon under `ident`: made on ITS host (a
+    /// path under the run root exists on every host of the run).
+    fn mkfifoFor(self: *Rig, ident: ?initiator.HostPair, path: [:0]const u8) !void {
+        switch (self.hostOf(ident)) {
+            .local => if (linux.errno(linux.mknodat(linux.AT.FDCWD, path.ptr, linux.S.IFIFO | 0o600, 0)) != .SUCCESS) return error.Fifo,
+            .guest => |g| {
+                const r = try self.runOn(.{ .guest = g }, &.{ "mkfifo", "-m", "600", path }, &self.env, null);
+                defer self.freeRun(r);
+                if (!r.term.success()) return error.Fifo;
+            },
+        }
+    }
+
+    /// The seam released: the FIFO opened for writing on the daemon's host
+    /// (its holder's read side is open, so the open completes at once);
+    /// bounded by `deadline_ns` — `Timeout` past it, nothing released.
+    fn releaseFifoFor(self: *Rig, ident: ?initiator.HostPair, path: [:0]const u8, deadline_ns: u64) !void {
+        switch (self.hostOf(ident)) {
+            .local => return releaseFifoBounded(path, deadline_ns),
+            .guest => |g| {
+                var tb: [16]u8 = undefined;
+                const secs = try std.fmt.bufPrint(&tb, "{d}", .{@max(deadline_ns / std.time.ns_per_s, 1)});
+                const r = try self.runOn(.{ .guest = g }, &.{ "timeout", secs, "sh", "-c", "exec 3>\"$0\"", path }, &self.env, null);
+                defer self.freeRun(r);
+                if (!r.term.success()) return error.Timeout;
+            },
+        }
+    }
+
+    /// Live controllers of `nqn` on every host of the rig — the census a
+    /// row states as "the rig's connect and host B's".
+    fn controllersOfEverywhere(self: *Rig, nqn: []const u8) !u32 {
+        var n = try self.controllersOf(nqn, null);
+        const h = &(self.hosts orelse return n);
+        for ([_][]const u8{ h.guest_b, h.guest_c }) |g| {
+            const r = try self.runOn(.{ .guest = g }, &.{ "sh", "-c", "grep -lxF \"$0\" /sys/class/nvme/nvme*/subsysnqn 2>/dev/null | wc -l", nqn }, &self.env, null);
+            defer self.freeRun(r);
+            n += std.fmt.parseInt(u32, std.mem.trim(u8, r.stdout, " \n"), 10) catch 0;
+        }
+        return n;
+    }
+
+    /// The daemon alive on its host (`kill -0` on a guest: its `incus exec`
+    /// here outlives it by a beat).
+    fn daemonAlive(self: *Rig, d: usize) bool {
+        const dm = &self.daemons.items[d];
+        switch (dm.host) {
+            .local => return alive(dm.pid),
+            .guest => {
+                const rp = self.remotePid(d) catch return false;
+                var pb: [16]u8 = undefined;
+                const r = self.runOn(dm.host, &.{ "kill", "-0", std.fmt.bufPrint(&pb, "{d}", .{rp}) catch unreachable }, &self.env, null) catch return false;
+                defer self.freeRun(r);
+                return r.term.success();
+            },
+        }
+    }
+
+    fn remotePid(self: *Rig, d: usize) !linux.pid_t {
+        if (self.daemons.items[d].remote_pid) |p| return p;
+        try self.readRemotePid(d);
+        return self.daemons.items[d].remote_pid.?;
+    }
+
+    /// The guest daemon's pid: the shell prelude's line in its log.
+    fn readRemotePid(self: *Rig, d: usize) !void {
+        try self.awaitLog(d, remote_pid_needle, ready_wait_ns);
+        const text = try self.readLog(d);
+        defer self.gpa.free(text);
+        const line = lineAfter(text, remote_pid_needle) orelse return error.NoRemotePid;
+        self.daemons.items[d].remote_pid = std.fmt.parseInt(linux.pid_t, std.mem.trim(u8, line, " \r"), 10) catch return error.NoRemotePid;
+    }
+
+    const remote_pid_needle = "rig: remote pid ";
 
     /// Teardown by manifest: daemons killed, controllers disconnected,
     /// shares unshared; then the residue census.
     fn deinit(self: *Rig) void {
-        for (self.daemons.items) |*d| {
+        for (self.daemons.items, 0..) |*d, i| {
             if (!d.reaped) {
-                _ = linux.kill(d.pid, .KILL);
+                switch (d.host) {
+                    .local => _ = linux.kill(d.pid, .KILL),
+                    .guest => self.signal(i, .KILL) catch {},
+                }
                 _ = d.child.wait(self.io) catch {};
                 d.reaped = true;
             }
-            _ = linux.umount2(d.mp.ptr, linux.MNT.DETACH);
+            switch (d.host) {
+                .local => _ = linux.umount2(d.mp.ptr, linux.MNT.DETACH),
+                .guest => if (self.runOn(d.host, &.{ "umount", "-l", d.mp }, &self.env, null)) |r| self.freeRun(r) else |_| {},
+            }
             d.log_file.close(self.io);
             self.gpa.free(d.log_path);
             self.gpa.free(d.mp);
         }
         self.daemons.deinit(self.gpa);
-        for (self.connects.items) |*c| disconnectQuiet(c);
+        for (self.connects.items) |*c| switch (c.host) {
+            .local => disconnectQuiet(c),
+            // The guest's controller: the verb under the identity, quietly.
+            .guest => self.disconnectVerbQuiet(c),
+        };
         self.connects.deinit(self.gpa);
         for (self.shares.items) |s| {
             // Every controller of a harness subsystem is the harness's own
@@ -278,8 +598,17 @@ const Rig = struct {
         self.unshared.deinit(self.gpa);
         for (self.port_probes.items) |fd| _ = linux.close(fd);
         self.port_probes.deinit(self.gpa);
+        self.share_ports.deinit(self.gpa);
         self.pool.deinit();
         Io.Dir.cwd().deleteTree(self.io, self.root) catch {};
+        if (self.hosts) |*h| {
+            for ([_]struct { g: []const u8, rooted: bool }{ .{ .g = h.guest_b, .rooted = h.rooted_b }, .{ .g = h.guest_c, .rooted = h.rooted_c } }) |e| {
+                if (!e.rooted) continue;
+                if (std.process.run(self.gpa, self.io, .{ .argv = &.{ "incus", "exec", e.g, "--force-noninteractive", "--", "rm", "-rf", self.root }, .environ_map = &self.env })) |r| self.freeRun(r) else |_| {}
+            }
+            Io.Dir.cwd().deleteTree(self.io, h.share_dir) catch {};
+            h.deinit(self.gpa);
+        }
         self.env.deinit();
         self.gpa.free(self.bin);
         self.gpa.free(self.root);
@@ -313,10 +642,31 @@ const Rig = struct {
     }
 
     fn sqzEnv(self: *Rig, argv_tail: []const []const u8, env: *const std.process.Environ.Map) !std.process.RunResult {
+        return self.sqzEnvOn(.local, argv_tail, env);
+    }
+
+    /// The verb on `host`: the staged binary here, its shared copy on a guest.
+    fn sqzEnvOn(self: *Rig, host: Host, argv_tail: []const []const u8, env: *const std.process.Environ.Map) !std.process.RunResult {
         var argv: [24][]const u8 = undefined;
-        argv[0] = self.bin;
+        argv[0] = self.binOn(host);
         for (argv_tail, 0..) |a, i| argv[i + 1] = a;
-        return std.process.run(self.gpa, self.io, .{ .argv = argv[0 .. argv_tail.len + 1], .environ_map = env });
+        return self.runOn(host, argv[0 .. argv_tail.len + 1], env, null);
+    }
+
+    fn binOn(self: *Rig, host: Host) []const u8 {
+        return switch (host) {
+            .local => self.bin,
+            .guest => self.hosts.?.shared_bin,
+        };
+    }
+
+    /// The teardown's disconnect of a guest's controller: the verb under
+    /// its identity, nothing judged.
+    fn disconnectVerbQuiet(self: *Rig, c: *const Connected) void {
+        var env_b: ?std.process.Environ.Map = if (c.ident()) |i| (self.envWith(i) catch null) else null;
+        defer if (env_b) |*e| e.deinit();
+        const r = self.sqzEnvOn(c.host, &.{ "nvmeof", "disconnect", "--identity-only", c.nqn() }, if (env_b) |*e| e else &self.env) catch return;
+        self.freeRun(r);
     }
 
     fn freeRun(self: *Rig, r: std.process.RunResult) void {
@@ -420,7 +770,7 @@ const Rig = struct {
         }
         const tail: []const []const u8 = switch (transport) {
             .loop => &.{ "--transport", "loop" },
-            .tcp => &.{ "--ip", "127.0.0.1", "--port", port_text },
+            .tcp => &.{ "--ip", self.listenIp(), "--port", port_text },
         };
         for (tail) |a| {
             argv[n] = a;
@@ -439,7 +789,16 @@ const Rig = struct {
         try testing.expect(std.mem.indexOf(u8, out, "resv_enable=1") != null);
         const owned = try self.gpa.dupe(u8, nqn);
         try self.shares.append(self.gpa, owned);
+        try self.share_ports.append(self.gpa, .{ .nqn = owned, .port = port });
         return owned;
+    }
+
+    /// The port `connect` uses: the caller's, or the share's own when a
+    /// loop-written row runs on tcp under the cross-host rig.
+    fn portFor(self: *Rig, nqn: []const u8, transport: configfs.Trtype, port: u16) u16 {
+        if (port != 0 or transport == .loop) return port;
+        for (self.share_ports.items) |sp| if (std.mem.eql(u8, sp.nqn, nqn)) return sp.port;
+        return port;
     }
 
     /// The NQN string stays the rig's until its teardown: the caller still
@@ -459,17 +818,19 @@ const Rig = struct {
     }
 
     fn connect(self: *Rig, nqn: []const u8, transport: configfs.Trtype, port: u16, ident: ?initiator.HostPair, extra: []const []const u8) !Connected {
-        return self.connectAt(nqn, transport, "127.0.0.1", port, ident, extra);
+        return self.connectAt(nqn, transport, self.listenIp(), self.portFor(nqn, transport, port), ident, extra);
     }
 
     /// `nvmeof connect` to one listener address (a second path of a share
     /// connected by hand — the metadata volume's multipath).
     fn connectAt(self: *Rig, nqn: []const u8, transport: configfs.Trtype, ip: []const u8, port: u16, ident: ?initiator.HostPair, extra: []const []const u8) !Connected {
         const this_ident: []const u8 = if (ident) |i| i.hostnqn else host_default_ident;
-        if (secondIdentityUnderY(multipath.readMultipathParam(), self.first_ident, this_ident)) {
+        const host = self.hostOf(ident);
+        // A guest is a kernel of its own: the Y rule judges this kernel's identities.
+        if (host == .local and secondIdentityUnderY(multipath.readMultipathParam(), self.first_ident, this_ident)) {
             return testkit.skip(@src(), .no_kernel_feature, "nvme_core.multipath=Y: a second host identity on this kernel would merge into the first's head; this row runs cross-host on the Y rig (decision 0004 §8.4)");
         }
-        if (self.first_ident == null) self.first_ident = this_ident;
+        if (host == .local and self.first_ident == null) self.first_ident = this_ident;
         var env_b: ?std.process.Environ.Map = if (ident) |i| try self.envWith(i) else null;
         defer if (env_b) |*e| e.deinit();
         var argv: [16][]const u8 = undefined;
@@ -495,13 +856,13 @@ const Rig = struct {
         }
         argv[n] = nqn;
         n += 1;
-        const r = try self.sqzEnv(argv[0..n], if (env_b) |*e| e else &self.env);
+        const r = try self.sqzEnvOn(host, argv[0..n], if (env_b) |*e| e else &self.env);
         defer self.freeRun(r);
         if (!r.term.success()) {
-            std.debug.print("\n--- connect {s} failed ({f}) ---\n{s}\n{s}\n", .{ nqn, r.term, r.stdout, r.stderr });
+            std.debug.print("\n--- connect {s} on {s} failed ({f}) ---\n{s}\n{s}\n", .{ nqn, host.name(), r.term, r.stdout, r.stderr });
             return error.ConnectFailed;
         }
-        var c: Connected = .{};
+        var c: Connected = .{ .host = host };
         if (ident) |i| {
             @memcpy(c.hostnqn_buf[0..i.hostnqn.len], i.hostnqn);
             c.hostnqn_len = i.hostnqn.len;
@@ -525,10 +886,10 @@ const Rig = struct {
     fn disconnect(self: *Rig, c: *const Connected) !void {
         var env_b: ?std.process.Environ.Map = if (c.ident()) |i| try self.envWith(i) else null;
         defer if (env_b) |*e| e.deinit();
-        const r = try self.sqzEnv(&.{ "nvmeof", "disconnect", "--identity-only", c.nqn() }, if (env_b) |*e| e else &self.env);
+        const r = try self.sqzEnvOn(c.host, &.{ "nvmeof", "disconnect", "--identity-only", c.nqn() }, if (env_b) |*e| e else &self.env);
         defer self.freeRun(r);
         if (!r.term.success()) {
-            std.debug.print("\n--- disconnect {s} failed ({f}) ---\n{s}\n", .{ c.nqn(), r.term, r.stderr });
+            std.debug.print("\n--- disconnect {s} on {s} failed ({f}) ---\n{s}\n", .{ c.nqn(), c.host.name(), r.term, r.stderr });
             return error.DisconnectFailed;
         }
         self.forget(c);
@@ -560,7 +921,7 @@ const Rig = struct {
         const tag = json_scan.string(show, "vol_tag") orelse return error.NoVolTag;
         var spec: [400]u8 = undefined;
         const word = switch (transport) {
-            .tcp => try std.fmt.bufPrint(&spec, "{s}=tcp:127.0.0.1:{d}:{s}", .{ tag, port, data_nqn }),
+            .tcp => try std.fmt.bufPrint(&spec, "{s}=tcp:{s}:{d}:{s}", .{ tag, self.listenIp(), port, data_nqn }),
             .loop => try std.fmt.bufPrint(&spec, "{s}=loop:::{s}", .{ tag, data_nqn }),
         };
         const out = try self.sqzOk(&.{ "config", "set-fabric-endpoints", meta_uri, word });
@@ -571,6 +932,24 @@ const Rig = struct {
     /// The controllers of `nqn` under `ident`, deleted (a daemon's
     /// leftovers after a kill -9 are the rig's to sweep); the count.
     fn disconnectIdentity(self: *Rig, nqn: []const u8, ident: initiator.HostPair) !u32 {
+        const host = self.hostOf(ident);
+        if (host == .guest) {
+            // The guest's sysfs is its own: the verb there, its count read
+            // ("disconnected N controller(s) of …"); it waits the controllers out itself.
+            var env_b = try self.envWith(ident);
+            defer env_b.deinit();
+            const r = try self.sqzEnvOn(host, &.{ "nvmeof", "disconnect", "--identity-only", nqn }, &env_b);
+            defer self.freeRun(r);
+            if (!r.term.success()) {
+                // Nothing under the identity: 0, as the sysfs walk answers here.
+                if (std.mem.indexOf(u8, r.stderr, "no connected controller found") != null) return 0;
+                std.debug.print("\n--- disconnect {s} on {s} failed ({f}) ---\n{s}\n", .{ nqn, host.name(), r.term, r.stderr });
+                return error.DisconnectFailed;
+            }
+            const after = lineAfter(r.stdout, "disconnected ") orelse return error.DisconnectOutput;
+            const sp = std.mem.indexOfScalar(u8, after, ' ') orelse return error.DisconnectOutput;
+            return std.fmt.parseInt(u32, after[0..sp], 10) catch return error.DisconnectOutput;
+        }
         const n = try initiator.disconnect(self.gpa, .{ .subsysnqn = nqn, .identity = .{ .hostnqn = ident.hostnqn, .hostid = ident.hostid } });
         const deadline = clock.monotonicNs() + initiator.DISCONNECT_WAIT_S * std.time.ns_per_s;
         while (clock.monotonicNs() < deadline) {
@@ -647,33 +1026,55 @@ const Rig = struct {
     fn spawnMount(self: *Rig, name: []const u8, meta_uri: []const u8, ident: ?initiator.HostPair, extra: []const []const u8) !usize {
         var env_b: ?std.process.Environ.Map = if (ident) |i| try self.envWith(i) else null;
         defer if (env_b) |*e| e.deinit();
-        return self.spawnMountEnv(name, meta_uri, if (env_b) |*e| e else &self.env, extra);
+        return self.spawnMountEnvOn(self.hostOf(ident), name, meta_uri, if (env_b) |*e| e else &self.env, extra);
     }
 
     /// A foreground mount under an explicit environment (a knob row set
     /// beside the rig's identity).
     fn spawnMountEnv(self: *Rig, name: []const u8, meta_uri: []const u8, env: *const std.process.Environ.Map, extra: []const []const u8) !usize {
+        return self.spawnMountEnvOn(self.hostOfHostnqn(env.get(hostnqn_knob)), name, meta_uri, env, extra);
+    }
+
+    /// The daemon on `host`. On a guest: `incus exec` runs a shell that
+    /// prints its pid (the daemon's, `exec` keeps it), makes the
+    /// mountpoint under the guest's own run root and execs the shared
+    /// binary; its output streams into the local log, so the log readers
+    /// are the same, and the local child is the `incus exec`.
+    fn spawnMountEnvOn(self: *Rig, host: Host, name: []const u8, meta_uri: []const u8, env: *const std.process.Environ.Map, extra: []const []const u8) !usize {
         const mp = try std.fmt.allocPrintSentinel(self.gpa, "{s}/mnt-{s}", .{ self.root, name }, 0);
         errdefer self.gpa.free(mp);
-        _ = linux.mkdir(mp.ptr, 0o755);
+        if (host == .local) _ = linux.mkdir(mp.ptr, 0o755);
         const log_path = try std.fmt.allocPrintSentinel(self.gpa, "{s}/{s}.log", .{ self.root, name }, 0);
         errdefer self.gpa.free(log_path);
         const log_file = try Io.Dir.cwd().createFile(self.io, log_path, .{ .truncate = false });
         errdefer log_file.close(self.io);
-        var argv: [16][]const u8 = undefined;
-        var n: usize = 0;
-        argv[n] = self.bin;
-        argv[n + 1] = "mount";
-        n += 2;
-        for (extra) |e| {
-            argv[n] = e;
-            n += 1;
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.gpa);
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |o| self.gpa.free(o);
+            owned.deinit(self.gpa);
         }
-        argv[n] = meta_uri;
-        argv[n + 1] = mp;
-        n += 2;
-        const child = try std.process.spawn(self.io, .{ .argv = argv[0..n], .environ_map = env, .stdin = .ignore, .stdout = .{ .file = log_file }, .stderr = .{ .file = log_file } });
-        try self.daemons.append(self.gpa, .{ .child = child, .pid = child.id.?, .log_path = log_path, .mp = mp, .log_file = log_file });
+        switch (host) {
+            .local => {
+                try argv.appendSlice(self.gpa, &.{ self.bin, "mount" });
+                try argv.appendSlice(self.gpa, extra);
+                try argv.appendSlice(self.gpa, &.{ meta_uri, mp });
+            },
+            .guest => |g| {
+                try self.incusExecPrefix(&argv, &owned, g, env, null);
+                var line: Io.Writer.Allocating = .init(self.gpa);
+                defer line.deinit();
+                try line.writer.print("echo '{s}'$$; mkdir -p '{s}'; exec '{s}' mount", .{ remote_pid_needle, mp, self.hosts.?.shared_bin });
+                for (extra) |e| try line.writer.print(" '{s}'", .{e});
+                try line.writer.print(" '{s}' '{s}'", .{ meta_uri, mp });
+                const script = try self.gpa.dupe(u8, line.written());
+                try owned.append(self.gpa, script);
+                try argv.appendSlice(self.gpa, &.{ "sh", "-c", script });
+            },
+        }
+        const child = try std.process.spawn(self.io, .{ .argv = argv.items, .environ_map = if (host == .local) env else &self.env, .stdin = .ignore, .stdout = .{ .file = log_file }, .stderr = .{ .file = log_file } });
+        try self.daemons.append(self.gpa, .{ .child = child, .pid = child.id.?, .log_path = log_path, .mp = mp, .log_file = log_file, .host = host });
         return self.daemons.items.len - 1;
     }
 
@@ -947,9 +1348,21 @@ const Rig = struct {
 
     /// The mount's `.stats` document.
     fn stats(self: *Rig, d: usize) ![]u8 {
+        const dm = &self.daemons.items[d];
         var pb: [linux.PATH_MAX]u8 = undefined;
-        const p = try std.fmt.bufPrint(&pb, "{s}/.stats", .{self.daemons.items[d].mp});
-        return Io.Dir.cwd().readFileAlloc(self.io, p, self.gpa, .limited(16 << 20));
+        const p = try std.fmt.bufPrint(&pb, "{s}/.stats", .{dm.mp});
+        switch (dm.host) {
+            .local => return Io.Dir.cwd().readFileAlloc(self.io, p, self.gpa, .limited(16 << 20)),
+            .guest => {
+                const r = try self.runOn(dm.host, &.{ "cat", p }, &self.env, null);
+                defer self.gpa.free(r.stderr);
+                if (!r.term.success()) {
+                    self.gpa.free(r.stdout);
+                    return error.FileNotFound;
+                }
+                return r.stdout;
+            },
+        }
     }
 
     /// Poll `.stats` until `key == want` (bounded).
@@ -974,25 +1387,44 @@ const Rig = struct {
 
     fn kill9(self: *Rig, d: usize) !void {
         const dm = &self.daemons.items[d];
-        _ = linux.kill(dm.pid, .KILL);
+        try self.signal(d, .KILL);
         _ = try dm.child.wait(self.io);
         dm.reaped = true;
-        _ = linux.umount2(dm.mp.ptr, linux.MNT.DETACH);
+        switch (dm.host) {
+            .local => _ = linux.umount2(dm.mp.ptr, linux.MNT.DETACH),
+            .guest => {
+                const r = try self.runOn(dm.host, &.{ "umount", "-l", dm.mp }, &self.env, null);
+                self.freeRun(r);
+            },
+        }
     }
 
     fn umount(self: *Rig, d: usize) !void {
         const dm = &self.daemons.items[d];
-        const out = try self.sqzOk(&.{ "umount", dm.mp });
-        self.gpa.free(out);
+        const r = try self.sqzEnvOn(dm.host, &.{ "umount", dm.mp }, &self.env);
+        defer self.freeRun(r);
+        if (!r.term.success()) {
+            std.debug.print("\n--- squeezefs umount {s} on {s} failed ({f}) ---\n--- stdout ---\n{s}\n--- stderr ---\n{s}\n", .{ dm.mp, dm.host.name(), r.term, r.stdout, r.stderr });
+            return error.VerbFailed;
+        }
+        // The local child: the daemon, or the `incus exec` that ends with it.
         const deadline = clock.monotonicNs() + exit_wait_ns;
         while (alive(dm.pid) and clock.monotonicNs() < deadline) sleepMs(20);
         _ = try dm.child.wait(self.io);
         dm.reaped = true;
     }
 
-    /// `sh -e -c script` with the mount as cwd.
+    /// `sh -c script` with the mount as cwd, on the daemon's host; the
+    /// result as it is (a row that judges the exit itself).
+    fn shOn(self: *Rig, d: usize, script: []const u8) !std.process.RunResult {
+        const dm = &self.daemons.items[d];
+        return self.runOn(dm.host, &.{ "sh", "-c", script }, &self.env, dm.mp);
+    }
+
+    /// `sh -e -c script` with the mount as cwd, on the daemon's host.
     fn onMount(self: *Rig, d: usize, script: []const u8) ![]u8 {
-        const r = try std.process.run(self.gpa, self.io, .{ .argv = &.{ "sh", "-e", "-c", script }, .cwd = .{ .path = self.daemons.items[d].mp }, .environ_map = &self.env });
+        const dm = &self.daemons.items[d];
+        const r = try self.runOn(dm.host, &.{ "sh", "-e", "-c", script }, &self.env, dm.mp);
         defer self.gpa.free(r.stderr);
         if (!r.term.success()) {
             std.debug.print("\n--- mount script failed ({f}): {s}\n{s}\n{s}\n", .{ r.term, script, r.stdout, r.stderr });
@@ -2051,6 +2483,11 @@ fn daemonSetKeepingData(rig: *Rig, prefix: []const u8, transport: configfs.Trtyp
 /// instance numbers after a disconnect, so bind the live namespace over
 /// that path when they differ. Returns whether a bind is mounted.
 fn bindDataForFsck(rig: *Rig, set: *const DaemonSet, transport: configfs.Trtype) !bool {
+    // On tcp an identity's association to a target is one (EALREADY for a
+    // second): the set's own, REUSED by the daemon, is still the stored
+    // device after the daemon's death — nothing to connect or bind. Loop
+    // gives every connect a controller of its own, hence the bind below.
+    if (transport == .tcp and (try rig.controllersOf(set.data_nqn, ident_a)) > 0) return false;
     const live = try rig.connect(set.data_nqn, transport, 0, null, &.{});
     if (std.mem.eql(u8, live.dev(), set.dataDev())) return false;
     var live_buf: [64]u8 = undefined;
@@ -2684,8 +3121,15 @@ test "nvmet fidelity: g2-restore-tcp — the PTPL lapse: the subsystem wiped by 
 
 /// `sh -c script` on a daemon's mount: whether it exited 0 (a refused
 /// write is the expected answer of a fenced mount).
+/// `path` exists and contains `needle` (a marker file a guest process writes).
+fn fileHas(rig: *Rig, path: []const u8, needle: []const u8) bool {
+    const text = Io.Dir.cwd().readFileAlloc(rig.io, path, rig.gpa, .limited(1 << 20)) catch return false;
+    defer rig.gpa.free(text);
+    return std.mem.indexOf(u8, text, needle) != null;
+}
+
 fn scriptSucceeds(rig: *Rig, d: usize, script: []const u8) !bool {
-    const r = try std.process.run(rig.gpa, rig.io, .{ .argv = &.{ "sh", "-c", script }, .cwd = .{ .path = rig.daemons.items[d].mp }, .environ_map = &rig.env });
+    const r = try rig.shOn(d, script);
     defer rig.freeRun(r);
     return r.term.success();
 }
@@ -2793,7 +3237,7 @@ test "nvmet fidelity: pr5 F2 — two successors (decision 0004 §8.2) — one ma
     const gpa = testing.allocator;
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
-    const transport: configfs.Trtype = .loop;
+    const transport = rig.hostTransport(.loop);
     const set = try symmetricSet(rig, "ss", transport, try rig.servicePorts(transport));
     const cm = set.cm;
     const cm_b = try rig.connect(set.meta_nqn, transport, 0, ident_b, &.{});
@@ -2824,13 +3268,12 @@ test "nvmet fidelity: pr5 F2 — two successors (decision 0004 §8.2) — one ma
     defer gpa.free(before);
     try testing.expectEqualStrings("before\n", before);
     // B frozen: its claim ages past the TTL (its beats stop).
-    const pid_b = rig.daemons.items[b].pid;
-    _ = linux.kill(pid_b, .STOP);
+    try rig.signal(b, .STOP);
     sleepMs(lease_clock.T_OWNER_MS + 5_000);
     // Two successors race for the manager role.
     var fb: [128]u8 = undefined;
     const fifo = try std.fmt.bufPrintSentinel(&fb, "{s}/p1-arbitrated.fifo", .{rig.root}, 0);
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo.ptr, linux.S.IFIFO | 0o600, 0)));
+    try rig.mkfifoFor(ident_b, fifo);
     var env_p1 = try rig.envWith(ident_b);
     defer env_p1.deinit();
     try env_p1.put("SQUEEZEFS_TEST_GATE_ARBITRATED_HOLD", fifo);
@@ -2838,7 +3281,7 @@ test "nvmet fidelity: pr5 F2 — two successors (decision 0004 §8.2) — one ma
     try rig.awaitLog(p1, "SQUEEZEFS_TEST_GATE_ARBITRATED_HOLD — the gate holds", ready_wait_ns);
     const p2 = try rig.spawnMount("ss-p2", meta_uri_c, ident_c, &.{});
     const p2_ready = try readyOrDead(rig, p2);
-    releaseFifo(fifo);
+    try rig.releaseFifoFor(ident_b, fifo, 10 * std.time.ns_per_s);
     const p1_ready = try readyOrDead(rig, p1);
     // ONE manager: P2's preempt-all removed P1's host; P1 never binds.
     try testing.expect(p2_ready);
@@ -2870,7 +3313,7 @@ test "nvmet fidelity: pr5 F2 — two successors (decision 0004 §8.2) — one ma
         const named = std.mem.indexOf(u8, text, "REFUSING to register this host: the stale sibling pid ") != null;
         if (!named) std.debug.print("\n--- the refused mount's log ---\n{s}\n", .{text});
         try testing.expect(named);
-        try testing.expect(alive(pid_b));
+        try testing.expect(rig.daemonAlive(b));
         // P2's preempt-all left host C; the refused mount registered nothing.
         const rr = try rig.resvReportJson(cm.dev());
         defer gpa.free(rr);
@@ -2881,14 +3324,14 @@ test "nvmet fidelity: pr5 F2 — two successors (decision 0004 §8.2) — one ma
     // 0004 §4.5.5). Host C and host A are the registrants.
     // ls separates a lookup of da from the create. The shell's exit is the
     // create's, or the sync's once the create lands.
-    const wrote = std.process.run(gpa, rig.io, .{ .argv = &.{ "sh", "-c", "ls -d da; echo LS:$?; echo x > da/z; cr=$?; echo CR:$cr; if [ \"$cr\" -ne 0 ]; then exit \"$cr\"; fi; sync -d da/z; sy=$?; echo SY:$sy; exit $sy" }, .cwd = .{ .path = rig.daemons.items[a].mp }, .environ_map = &rig.env }) catch |e| {
+    const wrote = rig.shOn(a, "ls -d da; echo LS:$?; echo x > da/z; cr=$?; echo CR:$cr; if [ \"$cr\" -ne 0 ]; then exit \"$cr\"; fi; sync -d da/z; sy=$?; echo SY:$sy; exit $sy") catch |e| {
         std.debug.print("\n--- A's fsync spawn failed: {s} ---\n", .{@errorName(e)});
         return e;
     };
     defer rig.freeRun(wrote);
     if (!wrote.term.success()) {
         std.debug.print("\n--- A's fsync failed ({f}) ---\n--- stdout ---\n{s}\n--- stderr ---\n{s}\n", .{ wrote.term, wrote.stdout, wrote.stderr });
-        std.debug.print("--- B alive {any} ---\n", .{alive(pid_b)});
+        std.debug.print("--- B alive {any} ---\n", .{rig.daemonAlive(b)});
         if (rig.stats(a)) |sa| {
             defer gpa.free(sa);
             std.debug.print("--- A kills {?d} regs {?d} adopts {?d} parked {?d} parks {?d} fenced {?d} ---\n", .{
@@ -2911,7 +3354,7 @@ test "nvmet fidelity: pr5 F2 — two successors (decision 0004 §8.2) — one ma
         } else |e| std.debug.print("--- A's log unreadable: {s} ---\n", .{@errorName(e)});
     }
     try testing.expect(wrote.term.success());
-    try testing.expect(!alive(pid_b));
+    try testing.expect(!rig.daemonAlive(b));
     {
         const sa = try rig.stats(a);
         defer gpa.free(sa);
@@ -2925,7 +3368,7 @@ test "nvmet fidelity: pr5 F2 — two successors (decision 0004 §8.2) — one ma
     try rig.kill9(a);
     const a2 = try rig.spawnMount("ss-a2", set.metaUri(), null, &.{});
     try rig.awaitLog(a2, "ready: ", ready_wait_ns);
-    try testing.expect(!alive(pid_b));
+    try testing.expect(!rig.daemonAlive(b));
     {
         const s2 = try rig.stats(a2);
         defer gpa.free(s2);
@@ -3004,7 +3447,7 @@ test "nvmet fidelity: pr5 F3 — a superseded manager never wins the hold back (
     const gpa = testing.allocator;
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
-    const transport: configfs.Trtype = .loop;
+    const transport = rig.hostTransport(.loop);
     const set = try symmetricSet(rig, "lp", transport, try rig.servicePorts(transport));
     const cm = set.cm;
     const cm_b = try rig.connect(set.meta_nqn, transport, 0, ident_b, &.{});
@@ -3016,8 +3459,7 @@ test "nvmet fidelity: pr5 F3 — a superseded manager never wins the hold back (
     // Unsynced: M0's checkpoint has nodes, bitmap pages and a ledger record
     // to land when it resumes.
     try testing.expect(try scriptSucceeds(rig, m0, "mkdir d0 && for i in $(seq 1 200); do echo $i > d0/f$i; done"));
-    const pid_m0 = rig.daemons.items[m0].pid;
-    _ = linux.kill(pid_m0, .STOP);
+    try rig.signal(m0, .STOP);
     sleepMs(lease_clock.T_OWNER_MS + 5_000);
     const s = try rig.spawnMount("lp-s", meta_uri_b, ident_b, &.{});
     try rig.awaitLog(s, "ready: ", ready_wait_ns);
@@ -3034,7 +3476,7 @@ test "nvmet fidelity: pr5 F3 — a superseded manager never wins the hold back (
     try testing.expect(try scriptSucceeds(rig, s2, "echo t > ds/t && sync -d ds/t"));
     try rig.umount(s2);
     try expectHoldStands(rig, cm.dev());
-    _ = linux.kill(pid_m0, .CONT);
+    try rig.signal(m0, .CONT);
     const st = try rig.awaitStat(m0, "writer_guard_fenced", 1, 30 * std.time.ns_per_s);
     defer gpa.free(st);
     try testing.expectEqual(@as(?u64, 1), json_scan.number(st, "writer_guard_fenced"));
@@ -3235,7 +3677,7 @@ test "nvmet fidelity: pr5 F4 — member death, no fencer (decision 0004 §4.8, �
     const gpa = testing.allocator;
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
-    const transport: configfs.Trtype = .loop;
+    const transport = rig.hostTransport(.loop);
     const set = try symmetricSet(rig, "f4", transport, try rig.servicePorts(transport));
     const cm = set.cm;
     var tb: [16]u8 = undefined;
@@ -3273,7 +3715,7 @@ test "nvmet fidelity: pr5 F4 — member death, no fencer (decision 0004 §4.8, �
         try testing.expectEqual(@as(?u64, 2), json_scan.number(rr, "regctl"));
         try testing.expect(std.mem.indexOf(u8, rr, key_x) != null);
     }
-    _ = linux.kill(rig.daemons.items[x].pid, .STOP);
+    try rig.signal(x, .STOP);
     const sm = try rig.awaitStat(m, "appender_recoveries", 1, ready_wait_ns);
     defer gpa.free(sm);
     try testing.expectEqual(@as(u64, 1), try statNumber(sm, "appender_recoveries"));
@@ -3292,7 +3734,7 @@ test "nvmet fidelity: pr5 F4 — member death, no fencer (decision 0004 §4.8, �
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rr, "\"holds_reservation\":true"));
     }
     releaseFifo(fifo);
-    _ = linux.kill(rig.daemons.items[x].pid, .CONT);
+    try rig.signal(x, .CONT);
     try rig.awaitLog(x, "SQUEEZEFS_TEST_LANDING_HOLD_RELEASE released", 30 * std.time.ns_per_s);
     try rig.awaitLog(x, "journal: reservation-conflict errno at", 30 * std.time.ns_per_s);
     try rig.kill9(x);
@@ -3303,8 +3745,8 @@ test "nvmet fidelity: pr5 F4 — member death, no fencer (decision 0004 §4.8, �
         try testing.expectEqual(@as(?u64, 1), json_scan.number(rr, "regctl"));
         try testing.expectEqualStrings(key_m, json_scan.string(rr, "holder_key") orelse return error.StatMissing);
     }
-    // The rig's connect and host B's. No fencing-registrant controller.
-    try testing.expectEqual(@as(u32, 2), try rig.controllersOf(set.meta_nqn, null));
+    // The rig's connect and host B's (on its host). No fencing-registrant controller.
+    try testing.expectEqual(@as(u32, 2), try rig.controllersOfEverywhere(set.meta_nqn));
     _ = try rig.disconnectIdentity(set.data_nqn, ident_a);
     _ = try rig.disconnectIdentity(set.data_nqn, ident_b);
     try rig.disconnect(&cm_b);
@@ -4009,7 +4451,7 @@ test "nvmet fidelity: pr5 F1 — succession re-registration (decision 0004 §8.2
     const gpa = testing.allocator;
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
-    const transport: configfs.Trtype = .loop;
+    const transport = rig.hostTransport(.loop);
     const set = try symmetricSet(rig, "f1", transport, try rig.servicePorts(transport));
     const cm = set.cm;
     const cm_b = try rig.connect(set.meta_nqn, transport, 0, ident_b, &.{});
@@ -4023,8 +4465,7 @@ test "nvmet fidelity: pr5 F1 — succession re-registration (decision 0004 §8.2
     const j = try rig.spawnMount("f1-j", meta_uri_c, ident_c, &.{});
     try rig.awaitLog(j, "ready: ", ready_wait_ns);
     try testing.expect(try scriptSucceeds(rig, j, "mkdir dj && echo j > dj/j && sync -d dj/j"));
-    const pid_m = rig.daemons.items[m].pid;
-    _ = linux.kill(pid_m, .STOP);
+    try rig.signal(m, .STOP);
     sleepMs(lease_clock.T_OWNER_MS + 5_000);
     const s = try rig.spawnMount("f1-s", meta_uri_b, ident_b, &.{});
     try rig.awaitLog(s, "ready: ", ready_wait_ns);
@@ -4178,8 +4619,8 @@ test "nvmet fidelity: pr5 F5 — a lapse inside the succession window (decision 
     try testing.expect(try scriptSucceeds(rig, j, "mkdir dj && echo j > dj/j && sync -d dj/j"));
     // Stopped before S binds, so the succession re-registration cannot land
     // before the target restart. Stats of a stopped daemon would block.
-    _ = linux.kill(rig.daemons.items[j].pid, .STOP);
-    _ = linux.kill(rig.daemons.items[m].pid, .STOP);
+    try rig.signal(j, .STOP);
+    try rig.signal(m, .STOP);
     sleepMs(lease_clock.T_OWNER_MS + 5_000);
     var env_s = try rig.envWith(ident_b);
     defer env_s.deinit();
@@ -4221,7 +4662,7 @@ test "nvmet fidelity: pr5 F5 — a lapse inside the succession window (decision 
             sleepMs(200);
         }
     }
-    _ = linux.kill(rig.daemons.items[j].pid, .CONT);
+    try rig.signal(j, .CONT);
     const deadline = clock.monotonicNs() + g2_wait_ns;
     var lapses: u64 = 0;
     var settles: u64 = 0;
@@ -4351,6 +4792,40 @@ test "nvmet fidelity: pr5 F6 — two metadata volumes (decision 0004 §8.2) — 
 /// pre-kill window admits one whose 50 ms timer starts after the ioctl
 /// (decision 0004 §8.2 F7a, A7). Offsets sit at the end of the volume: a
 /// fresh format's live nodes are at the front of the heap.
+/// `metaWriteFlood` for a joiner on a GUEST (the cross-host rig): 32
+/// threads of 4 KiB O_DIRECT `pwrite`s at the flood's offsets — the GIL
+/// drops around the syscall, so ~32 writes stay in flight — `FLOODING`
+/// once every thread runs and `REFUSED <errno>` at the first EIO/EBADE
+/// into argv[3] (a file under the shared directory, read here at once);
+/// argv[4] appearing stops it. argv[1] the device, argv[2] the base offset.
+const f7a_guest_flood =
+    \\import os, sys, threading, mmap
+    \\dev, base, out, stop = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    \\fd = os.open(dev, os.O_WRONLY | os.O_DIRECT)
+    \\buf = mmap.mmap(-1, 4096)
+    \\lock = threading.Lock()
+    \\state = {"refused": False}
+    \\def note(line):
+    \\    with lock:
+    \\        with open(out, "a") as f:
+    \\            f.write(line + "\n")
+    \\def w(i):
+    \\    while not os.path.exists(stop):
+    \\        try:
+    \\            os.pwrite(fd, buf, base + i * 4096)
+    \\        except OSError as e:
+    \\            with lock:
+    \\                first = not state["refused"]
+    \\                state["refused"] = True
+    \\            if first:
+    \\                note("REFUSED %d" % e.errno)
+    \\            return
+    \\ths = [threading.Thread(target=w, args=(i,)) for i in range(32)]
+    \\for t in ths: t.start()
+    \\note("FLOODING")
+    \\for t in ths: t.join()
+;
+
 const FloodCtl = struct {
     stop: std.atomic.Value(bool) = .init(false),
     /// Set once the pipeline is full, just before the preempt-all is released.
@@ -4501,7 +4976,7 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
         \\    os.setxattr(p, "user.p", blob)
         \\' && sync -f mine
     ;
-    const filled = try std.process.run(rig.gpa, rig.io, .{ .argv = &.{ "sh", "-c", fill }, .cwd = .{ .path = rig.daemons.items[j].mp }, .environ_map = &rig.env });
+    const filled = try rig.shOn(j, fill);
     defer rig.freeRun(filled);
     if (!filled.term.success()) {
         std.debug.print("\n--- F7a fill failed ({f}) ---\n{s}\n{s}\n", .{ filled.term, filled.stdout, filled.stderr });
@@ -4525,7 +5000,7 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
         \\    os.setxattr(p, "user.p", blob)
         \\' && sync -f mine
     ;
-    const again = try std.process.run(rig.gpa, rig.io, .{ .argv = &.{ "sh", "-c", more }, .cwd = .{ .path = rig.daemons.items[j].mp }, .environ_map = &rig.env });
+    const again = try rig.shOn(j, more);
     defer rig.freeRun(again);
     if (!again.term.success()) {
         std.debug.print("\n--- F7a second fill failed ({f}) ---\n{s}\n{s}\n", .{ again.term, again.stdout, again.stderr });
@@ -4544,23 +5019,20 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
     const ready = try std.fmt.bufPrintSentinel(&ready_buf, "{s}/f7a-ready", .{rig.root}, 0);
     var go_buf: [linux.PATH_MAX]u8 = undefined;
     const go = try std.fmt.bufPrintSentinel(&go_buf, "{s}/f7a-go.fifo", .{rig.root}, 0);
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, go.ptr, linux.S.IFIFO | 0o600, 0)));
+    // The reader, its ready file and its go FIFO live on J's host.
+    const host_j = rig.daemons.items[j].host;
+    try rig.mkfifoFor(ident_c, go);
     var renv = try rig.envWithKnob("F7A_READY", ready);
     defer renv.deinit();
     try renv.put("F7A_GO", go);
-    var reader = try std.process.spawn(rig.io, .{
-        .argv = &.{ "python3", "-c", f7a_reader },
-        .cwd = .{ .path = rig.daemons.items[j].mp },
-        .environ_map = &renv,
-        .stdin = .ignore,
-    });
+    var reader = try rig.spawnOn(host_j, &.{ "python3", "-c", f7a_reader }, &renv, rig.daemons.items[j].mp);
     var reader_done = false;
     defer if (!reader_done) {
         if (reader.id) |pid| _ = linux.kill(pid, .KILL);
         _ = reader.wait(rig.io) catch {};
     };
     const ready_deadline = clock.monotonicNs() + 30 * std.time.ns_per_s;
-    while (linux.errno(linux.access(ready.ptr, linux.F_OK)) != .SUCCESS) {
+    while (!rig.existsOn(host_j, ready)) {
         if (reader.id) |pid| if (!alive(pid)) {
             printLogTailFile(rig, rig.daemons.items[j].log_path, 40);
             return error.ReaderDiedBeforeReady;
@@ -4571,7 +5043,7 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
         }
         sleepMs(20);
     }
-    _ = linux.kill(rig.daemons.items[m].pid, .STOP);
+    try rig.signal(m, .STOP);
     sleepMs(lease_clock.T_OWNER_MS + 5_000);
 
     const cm_b = try rig.connect(meta_nqn, .tcp, ports[0], ident_b, &.{});
@@ -4579,7 +5051,7 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
     const meta_uri_b = try std.fmt.bufPrint(&mu_b, "sqmeta://{s}", .{cm_b.dev()});
     var fb: [linux.PATH_MAX]u8 = undefined;
     const fifo = try std.fmt.bufPrintSentinel(&fb, "{s}/f7a-preempt.fifo", .{rig.root}, 0);
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo.ptr, linux.S.IFIFO | 0o600, 0)));
+    try rig.mkfifoFor(ident_b, fifo);
     var env_s = try rig.envWith(ident_b);
     defer env_s.deinit();
     try env_s.put("SQUEEZEFS_TEST_PREEMPT_ALL_HOLD", fifo);
@@ -4587,10 +5059,22 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
     var flood: FloodCtl = .{};
     var flood_thread: ?std.Thread = null;
     var flood_joined = false;
+    // J on a guest (the cross-host rig): the flood is a python writer there
+    // (`f7a_guest_flood`), its markers in a file under the shared directory
+    // this process reads at once, its stop a file there too.
+    var flood_proc: ?std.process.Child = null;
+    var flood_out_buf: [linux.PATH_MAX]u8 = undefined;
+    var flood_stop_buf: [linux.PATH_MAX]u8 = undefined;
+    const flood_out: [:0]const u8 = if (rig.hosts) |h| try std.fmt.bufPrintSentinel(&flood_out_buf, "{s}/f7a-flood.out", .{h.share_dir}, 0) else "";
+    const flood_stop: [:0]const u8 = if (rig.hosts) |h| try std.fmt.bufPrintSentinel(&flood_stop_buf, "{s}/f7a-flood.stop", .{h.share_dir}, 0) else "";
     defer if (!flood_joined) {
         if (flood_thread) |t| {
             flood.stop.store(true, .release);
             t.join();
+        }
+        if (flood_proc) |*fp| {
+            touchPath(flood_stop) catch {};
+            _ = fp.wait(rig.io) catch {};
         }
     };
 
@@ -4603,10 +5087,16 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
 
     var devz: [linux.PATH_MAX]u8 = undefined;
     const zpath = try std.fmt.bufPrintSentinel(&devz, "{s}", .{cm_c.dev()}, 0);
-    flood_thread = try std.Thread.spawn(.{}, metaWriteFlood, .{ &flood, zpath });
+    switch (host_j) {
+        .local => flood_thread = try std.Thread.spawn(.{}, metaWriteFlood, .{ &flood, zpath }),
+        .guest => {
+            var base_buf: [24]u8 = undefined;
+            flood_proc = try rig.spawnOn(host_j, &.{ "python3", "-c", f7a_guest_flood, zpath, try std.fmt.bufPrint(&base_buf, "{d}", .{meta_len - 32 * 4096}), flood_out, flood_stop }, &rig.env, rig.root);
+        },
+    }
     const wr_deadline = clock.monotonicNs() + 30 * std.time.ns_per_s;
     while (true) {
-        const queued = flood.submitted.load(.monotonic) >= 32;
+        const queued = if (host_j == .local) flood.submitted.load(.monotonic) >= 32 else fileHas(rig, flood_out, "FLOODING");
         const in_flight = if (nb_slot) |*nb| (nb.inflightWrites() orelse 0) > 0 else false;
         if (queued and in_flight) break;
         if (clock.monotonicNs() >= wr_deadline) {
@@ -4625,10 +5115,10 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
         std.debug.print("\n--- F7a: reader died before the drain read ({f}) ---\n", .{dead});
         return error.ReadSurfaced;
     };
-    try releaseFifoBounded(go, 5 * std.time.ns_per_s);
-    releaseFifo(fifo);
+    try rig.releaseFifoFor(ident_c, go, 5 * std.time.ns_per_s);
+    try rig.releaseFifoFor(ident_b, fifo, 10 * std.time.ns_per_s);
     const refuse_deadline = clock.monotonicNs() + 5 * std.time.ns_per_s;
-    while (!flood.refused.load(.acquire)) {
+    while (if (host_j == .local) !flood.refused.load(.acquire) else !fileHas(rig, flood_out, "REFUSED")) {
         if (clock.monotonicNs() >= refuse_deadline) return error.DrainRefusedNeverSeen;
         sleepMs(1);
     }
@@ -4646,6 +5136,10 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
     }
     flood.stop.store(true, .release);
     if (flood_thread) |t| t.join();
+    if (flood_proc) |*fp| {
+        try touchPath(flood_stop);
+        _ = try fp.wait(rig.io);
+    }
     flood_joined = true;
     if (!reader_finished) return error.ReadSurfaced;
     const read_term = try reader.wait(rig.io);
@@ -6292,7 +6786,7 @@ test "nvmet fidelity: pr5 F13 — a registry-blind superseded manager (decision 
     const gpa = testing.allocator;
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
-    const transport: configfs.Trtype = .loop;
+    const transport = rig.hostTransport(.loop);
     const set = try symmetricSet(rig, "f13", transport, try rig.servicePorts(transport));
     const cm = set.cm;
     const cm_b = try rig.connect(set.meta_nqn, transport, 0, ident_b, &.{});
@@ -6344,8 +6838,7 @@ test "nvmet fidelity: pr5 F13 — a registry-blind superseded manager (decision 
     for (mutation_names, 0..) |name, i| {
         frozen[i] = try statNumber(pre, name);
     }
-    const pid_m0 = rig.daemons.items[m0].pid;
-    _ = linux.kill(pid_m0, .STOP);
+    try rig.signal(m0, .STOP);
     sleepMs(lease_clock.T_OWNER_MS + 5_000);
     const s = try rig.spawnMount("f13-s", meta_uri_b, ident_b, &.{});
     try rig.awaitLog(s, "ready: ", ready_wait_ns);
@@ -6372,7 +6865,7 @@ test "nvmet fidelity: pr5 F13 — a registry-blind superseded manager (decision 
     const kills = try statNumber(jst, "pr_stale_sibling_kills");
     const parked = try statNumber(jst, "appender_parked");
     std.debug.print("\n--- F13: JA re-registered kills {d} parked {d} ---\n", .{ kills, parked });
-    if (kills != 0 or !alive(pid_m0)) {
+    if (kills != 0 or !rig.daemonAlive(m0)) {
         rig.printLogTail(ja, 40);
         return error.RuleSawM0;
     }
@@ -6381,7 +6874,7 @@ test "nvmet fidelity: pr5 F13 — a registry-blind superseded manager (decision 
         defer gpa.free(jp);
         try testing.expectEqual(@as(u64, 0), try statNumber(jp, "appender_parked"));
     }
-    _ = linux.kill(pid_m0, .CONT);
+    try rig.signal(m0, .CONT);
     const st = try rig.awaitStat(m0, "writer_guard_identity_failures", 1, 30 * std.time.ns_per_s);
     defer gpa.free(st);
     const failures = try statNumber(st, "writer_guard_identity_failures");
@@ -6476,7 +6969,7 @@ fn printNoHandoverDiagnostics(rig: *Rig, j: usize, label: []const u8) void {
     // A cadence pass in flight (`slot_cadence_busy` 1) is stuck in its
     // release attempt: J's threads name the step (2026-12-04, F14).
     const d = rig.daemons.items[j];
-    if (!d.reaped) testkit_threads.printWedge(rig.io, "j", d.pid, d.log_path, rig.gpa);
+    if (!d.reaped and d.host == .local) testkit_threads.printWedge(rig.io, "j", d.pid, d.log_path, rig.gpa);
 }
 
 fn f12Stat(rig: *Rig, d: usize, key: []const u8) !u64 {

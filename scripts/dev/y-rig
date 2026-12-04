@@ -16,6 +16,11 @@
 #                                              incusbr1 (the second tcp path), the modules loaded
 #   scripts/dev/y-rig exec <n> <command…>       run a command in sqz-y<n> as root in this repo's
 #                                              directory, SQZ_VENUE_MULTIPATH=Y and the caches on /build
+#   scripts/dev/y-rig cross [ROW…]             the cross-host rows (decision 0004 §8.4 item 3) from the
+#                                              laptop through the venue: identity B in sqz-y1, C in
+#                                              sqz-y2, the shares on incusbr0's address, loop legs on
+#                                              tcp (SQUEEZEFS_TEST_FIDELITY_HOSTS); F1 F2 F3 F4 F5 F7a
+#                                              F13 by default; one line per row, non-zero on any red
 #   scripts/dev/y-rig status                   the guests, their kernels, multipath and addresses
 #   scripts/dev/y-rig down [--volumes]         stop and delete the guests (and their /build volumes)
 #
@@ -101,6 +106,26 @@ cmd_exec() {
   incus exec "$(guest "$i")" --env SQZ_VENUE_MULTIPATH=Y --env SQZ_BUILD_ROOT=/build --env ZIG_GLOBAL_CACHE_DIR=/build/zig-global-cache -- bash -lc "cd '$REPO' && $q"
 }
 
+# The cross-host rows: the rig and the nvmet target stay on the laptop (identity A,
+# the N posture); B and C are the guests, one host identity each under Y.
+cmd_cross() {
+  local rows=("$@"); [ ${#rows[@]} -gt 0 ] || rows=(F1 F2 F3 F4 F5 F7a F13)
+  local ip; ip=$(ip -4 -o addr show incusbr0 | awk '{print $4}' | cut -d/ -f1)
+  [ -n "$ip" ] || die "incusbr0 has no IPv4 address (is the rig up?)"
+  local g; for g in 1 2; do incus exec "$(guest $g)" -- true 2>/dev/null || die "$(guest $g) is not running: scripts/dev/y-rig up 2"; done
+  local knob="guests=$(guest 1),$(guest 2) ip=$ip share=$REPO/.zig-cache"
+  local r rc=0 t0 log
+  for r in "${rows[@]}"; do
+    t0=$(date +%s); log=$(mktemp -t y-rig-cross-XXXX.log)
+    if "$REPO/scripts/venue" "SQUEEZEFS_TEST_FIDELITY_HOSTS='$knob' timeout 3000 zig build --cache-dir \"\$SQZ_BUILD_ROOT\"/zig-cache-v2 nvmet-smoke -Dnvmet-filter='nvmet fidelity: pr5 $r —' --summary all" >"$log" 2>&1; then
+      echo "cross $r: green $(( $(date +%s) - t0 )) s"; rm -f "$log"
+    else
+      echo "cross $r: RED $(( $(date +%s) - t0 )) s — $log"; rc=1
+    fi
+  done
+  return $rc
+}
+
 cmd_status() {
   incus list 'sqz-y' -c ns4 --format table 2>/dev/null || true
   local g
@@ -124,6 +149,7 @@ case "${1:-}" in
   image) shift; cmd_image "$@" ;;
   up) shift; cmd_up "$@" ;;
   exec) shift; cmd_exec "$@" ;;
+  cross) shift; cmd_cross "$@" ;;
   status) cmd_status ;;
   down) shift; cmd_down "$@" ;;
   *) sed -n '2,25p' "$0"; exit 2 ;;

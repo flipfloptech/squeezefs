@@ -444,6 +444,10 @@ store exactly as full as the fill left it); the row passes with `hole: dd:
 error writing 'hole': No space left on device`. Not a product defect; no
 ledger row.
 
+**12:45Z: the train 3/3 on `1e123a3c`** (`eca44a7f`). F12/F14 (three
+causes) and the racing-mount row retired; the ledger holds ONE row, the
+shared-hot directory's phase 4, its diagnostic riding the train.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

@@ -91,6 +91,19 @@ pub const stats = struct {
     pub var slot_lru_releases: counters.ShardedCounter = .{};
     pub var slot_forced_shrinks: counters.ShardedCounter = .{};
     pub var slot_region_releases: counters.ShardedCounter = .{};
+    /// The cadence's passes (`runCadence` entries). After a burst, 0 says
+    /// the tick never kicked it; `slot_cadence_busy` 1 says a pass is
+    /// stuck (F12's misses: no release attempt in 100 s, 2026-12-04).
+    pub var slot_cadence_passes: counters.ShardedCounter = .{};
+    /// Held slots a pass judged IDLE (`holderOps == 0`) — the forced
+    /// shrink's victims are idle ROTOR slots beyond `M`, the LRU arm's the
+    /// idle rest — summed over passes.
+    pub var slot_cadence_idle_candidates: counters.ShardedCounter = .{};
+    /// The cadence's release attempts (`releaseForCadence`): a transfer
+    /// that answers Busy or defers counts here and in no arm.
+    pub var slot_cadence_release_attempts: counters.ShardedCounter = .{};
+    /// 1 while a cadence pass is in flight.
+    pub var slot_cadence_busy: counters.Gauge = .{};
     /// `Live` page entries below tree 0's `g` dropped at the arm.
     pub var slot_lease_stale_entries: counters.ShardedCounter = .{};
     /// A joiner's tree-0 projection rows naming its OWN appender id at the

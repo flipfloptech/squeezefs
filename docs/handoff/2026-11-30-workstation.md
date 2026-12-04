@@ -390,8 +390,23 @@ write on the full store not refused); the second (rebased onto
 `bac04e2c`) red on the budget test alone. The FALLOCATE sighting is not
 attributable to the cuts (`dev` 0/124 gates; an A/B of the shard under
 load 8/8 vs 8/8); the stage's script now says how the hole's write ended
-and runs the reservation's write either way. F12/F14 retired after 3/3
-on `bac04e2c`. The queue holds one row: the shared-hot directory's phase 4.
+and runs the reservation's write either way. F12/F14 were retired after
+3/3 on `bac04e2c` — and **F12 missed again on `cd1e0cf9`
+(2026-12-04T05:54Z)**, after 13 consecutive greens on `1932d3fe`: the
+same diagnostics, so a second cause. Read from the code
+(`docs/evidence/f12-f14-cadence-kick-under-park.md`): on a joiner the
+cadence's kick rides `onCheckpoint`, which a HELD page write ends before
+the kick; the tick kicked only under `succession_reassert_growth`, set by
+the member-fence beat only when `wantsRegister` (a readable report AND no
+writes outstanding) — with growth deferred the flag never set and the
+cadence got NO pass during the hold. Fix: `JoinedSet.tickKicksCadence`
+(pure; tie test red→green) — a tick under a succession park with no landed
+cycle kicks the cadence. Counters `slot_cadence_passes /
+idle_candidates / release_attempts / busy` ride the row's diagnostics and
+its done line; the row alone with the fix: "cadence under the hold: passes
+120 -> 850, release attempts 322". The row is back in the ledger until the
+train's three greens on the fix. The queue: that row and the shared-hot
+directory's phase 4.
 
 ## Next
 

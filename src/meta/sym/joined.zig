@@ -1366,12 +1366,26 @@ pub const JoinedSet = struct {
         if (cycle_landed or succession_pending) {
             if (!self.membershipHoldActive()) self.censusBeat();
         }
+        if (tickKicksCadence(cycle_landed, succession_pending, self.succession_reassert_growth)) self.be.slots.kickCadence();
         if (!cycle_landed and !self.succession_reassert_growth) return;
         if (cycle_landed) self.grow_judged_at_seq = seq;
-        // Held returns before onCheckpoint, and wantsRegister is false while
-        // the report is unreadable, so the hold kicks off the flag.
-        if (self.succession_reassert_growth) self.be.slots.kickCadence();
         self.growRingIfDue();
+    }
+
+    /// Whether a tick kicks the slot cadence. On a joiner the kick rides
+    /// `onCheckpoint`, and a HELD page write (the member fenced or
+    /// unregistered) ends `onCheckpoint` before it — so while the member is
+    /// parked for succession and no cycle landed, the tick kicks it. The
+    /// cadence is the resource law (the forced shrink to `M`, the LRU
+    /// release past the page budget) and owes the registration path
+    /// nothing: a held member's transfer defers (`HandoverDeferred`). Until
+    /// 2026-12-04 the tick kicked only under `succession_reassert_growth`,
+    /// which the member-fence beat sets only when `wantsRegister` — a
+    /// readable report AND no writes outstanding — so with ring growth
+    /// deferred the cadence got no pass for the whole hold and the idle
+    /// surplus slot was never offered (F12, ~1 in 15 gates).
+    pub fn tickKicksCadence(cycle_landed: bool, succession_pending: bool, growth_hold: bool) bool {
+        return growth_hold or (!cycle_landed and succession_pending);
     }
 
     /// The member-fence beat: every appender page as the device holds it,
@@ -2338,6 +2352,22 @@ const testing = std.testing;
 
 test "member fence: JoinedSet.writePages names Held" {
     try testing.expect(member_fence.fnErrorSetHas(JoinedSet.writePages, "Held"));
+}
+
+test "the tick kicks the slot cadence under a succession park when no cycle landed, with or without the growth hold (F12: the checkpoint's kick is missing while the page write is held; the growth hold needs a quiet pool)" {
+    // A landed cycle kicked it from `onCheckpoint`: the tick owes nothing.
+    try testing.expect(!JoinedSet.tickKicksCadence(true, false, false));
+    // Running, no cycle this tick: the next checkpoint's kick serves.
+    try testing.expect(!JoinedSet.tickKicksCadence(false, false, false));
+    // Parked for succession, no cycle landed: the tick kicks — a held page
+    // write ended every `onCheckpoint` before its kick, and the growth hold
+    // may never set (it needs `wantsRegister`: a readable report and no
+    // writes outstanding, which deferred ring growth denies). Red before
+    // 2026-12-04: the idle surplus slot was never offered (~1 in 15 gates).
+    try testing.expect(JoinedSet.tickKicksCadence(false, true, false));
+    // The growth hold kicks as before.
+    try testing.expect(JoinedSet.tickKicksCadence(false, false, true));
+    try testing.expect(JoinedSet.tickKicksCadence(false, true, true));
 }
 
 test "member fence: a held membership beat does not park for succession" {

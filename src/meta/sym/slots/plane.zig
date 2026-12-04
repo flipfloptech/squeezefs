@@ -1790,6 +1790,8 @@ pub const Plane = struct {
     }
 
     fn cadenceRun(self: *Plane) Io.Cancelable!void {
+        acquire.stats.slot_cadence_busy.set(1);
+        defer acquire.stats.slot_cadence_busy.set(0);
         defer self.cadence_busy.store(false, .release);
         // A FUSE committer waits out a succession park. This thread is the
         // only cadence: a wait here would hide every later release.
@@ -1805,6 +1807,7 @@ pub const Plane = struct {
         const gpa = self.gpa;
         const be = self.be;
         const now = clock.monotonicNs();
+        acquire.stats.slot_cadence_passes.inc();
         var lapsed: [16]lt.LapsedOffer = undefined;
         const n_lapsed = self.table.expireOffers(now, &lapsed);
         handover.stats.slot_offers_expired.add(n_lapsed);
@@ -1842,7 +1845,9 @@ pub const Plane = struct {
                 const v = self.table.view(s);
                 if (v.state != .leased) continue;
                 const t = be.slotTree(s);
-                held.append(gpa, .{ .slot = s, .idle = self.table.holderOps(s, now, self.t_idle_ns) == 0, .rotor = v.rotor, .native = be.stamp.native_slot == s, .extents = @intCast(@min(if (t) |tt| tt.nodeCount() else 0, std.math.maxInt(u32))) }) catch return;
+                const idle = self.table.holderOps(s, now, self.t_idle_ns) == 0;
+                if (idle) acquire.stats.slot_cadence_idle_candidates.inc();
+                held.append(gpa, .{ .slot = s, .idle = idle, .rotor = v.rotor, .native = be.stamp.native_slot == s, .extents = @intCast(@min(if (t) |tt| tt.nodeCount() else 0, std.math.maxInt(u32))) }) catch return;
             }
             var victims: [lt.LeaseTable.PICK_MAX]u16 = undefined;
             for (acquire.forcedShrinkVictims(held.items, m, &victims)) |s| {
@@ -1861,6 +1866,7 @@ pub const Plane = struct {
 
     /// The handover's own sequence to nobody; `Busy`/deferred = not this tick.
     fn releaseForCadence(self: *Plane, holder: AppenderId, slot: u16) bool {
+        acquire.stats.slot_cadence_release_attempts.inc();
         const lock = self.handoverLock();
         lock.lockUncancelable(self.io);
         defer lock.unlock(self.io);

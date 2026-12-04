@@ -6467,7 +6467,7 @@ test "nvmet fidelity: pr5 F13 — a registry-blind superseded manager (decision 
 /// attempt (F12, F14): the counters the cadence moves and J's slot-lease
 /// and membership needles (the rig deletes its directory afterwards).
 fn printNoHandoverDiagnostics(rig: *Rig, j: usize, label: []const u8) void {
-    const names = [_][]const u8{ "slot_rotor", "slot_acquires", "slot_forced_shrinks", "slot_lru_releases", "slot_handovers", "slot_handover_deferrals", "slot_offers", "slot_door_parks", "slot_door_resumed", "joined_ring_grows", "joined_ring_grow_deferrals", "meta_kv_journal_full_stalls" };
+    const names = [_][]const u8{ "slot_rotor", "slot_acquires", "slot_forced_shrinks", "slot_lru_releases", "slot_handovers", "slot_handover_deferrals", "slot_offers", "slot_door_parks", "slot_door_resumed", "slot_cadence_passes", "slot_cadence_idle_candidates", "slot_cadence_release_attempts", "slot_cadence_busy", "joined_ring_grows", "joined_ring_grow_deferrals", "meta_kv_journal_full_stalls" };
     std.debug.print("\n--- {s}: no handover attempt:", .{label});
     for (names) |name| std.debug.print(" {s} {d}", .{ name, f12Stat(rig, j, name) catch 0 });
     std.debug.print(" ---\n", .{});
@@ -6724,6 +6724,12 @@ test "nvmet fidelity: pr5 F12 — a member held unregistered through a slot hand
     };
 
     const shrinks0 = try f12Stat(rig, j, "slot_forced_shrinks");
+    // The cadence's passes under the hold: on a joiner the kick rides the
+    // checkpoint, which a held page write ends before the kick, and the
+    // tick's kick needs `succession_reassert_growth` — so the passes between
+    // the burst's end and the deferral say whether the cadence ran at all
+    // (the 2026-12-04 miss: no attempt in 100 s).
+    const passes0 = try f12Stat(rig, j, "slot_cadence_passes");
 
     // The park poisons at 90 s. T_idle is 80 s, so the rotor slot is quiet
     // inside that budget and not while the host is still registered.
@@ -6735,6 +6741,9 @@ test "nvmet fidelity: pr5 F12 — a member held unregistered through a slot hand
         printNoHandoverDiagnostics(rig, j, "F12");
         return e;
     };
+    const passes_hold = try f12Stat(rig, j, "slot_cadence_passes");
+    const candidates_hold = try f12Stat(rig, j, "slot_cadence_idle_candidates");
+    const attempts_hold = try f12Stat(rig, j, "slot_cadence_release_attempts");
     if (try f12LogHas(rig, j, "released by appender")) return error.SlotReleasedEarly;
 
     const misses0 = try f12Stat(rig, j, "meta_kv_node_cache_misses");
@@ -6777,7 +6786,7 @@ test "nvmet fidelity: pr5 F12 — a member held unregistered through a slot hand
     }
     const shrinks = try f12Stat(rig, j, "slot_forced_shrinks");
     const misses = try f12Stat(rig, j, "meta_kv_node_cache_misses");
-    std.debug.print("\n--- F12 done: grows {d} -> {d} shrinks {d} -> {d} misses {d} -> {d} ---\n", .{ grows_hold, grows, shrinks0, shrinks, misses0, misses });
+    std.debug.print("\n--- F12 done: grows {d} -> {d} shrinks {d} -> {d} misses {d} -> {d}; cadence under the hold: passes {d} -> {d}, idle candidates {d}, release attempts {d} ---\n", .{ grows_hold, grows, shrinks0, shrinks, misses0, misses, passes0, passes_hold, candidates_hold, attempts_hold });
     if (grows == grows_hold) {
         rig.printLogTail(j, 40);
         return error.RingDidNotGrow;

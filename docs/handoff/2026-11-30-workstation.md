@@ -448,6 +448,33 @@ ledger row.
 causes) and the racing-mount row retired; the ledger holds ONE row, the
 shared-hot directory's phase 4, its diagnostic riding the train.
 
+**15:53Z: F12 missed on `e4adf7f2` — a FOURTH cause**
+(`docs/evidence/f12-f14-cadence-fiber-flag.md`): `smo_waits 0`, the attempt
+stuck in step 0 (the time-refinement drain) until the park's poison freed
+it. `park_reclaim.serve_must_not_wait` is a threadlocal and the cadence
+pass is a fiber on the two-thread meta lane: it suspended on the handover
+lock, resumed on the other thread without the flag, and its drain commit
+waited the park out. Fix: `Fiber.no_park_wait` rides the fiber;
+`park_reclaim.mustNotWait()` reads either carrier; tie test red→green. The
+thread dump showed its limit (a parked fiber's frames are on no thread's
+stack); the log's step-0 line named the step. The row is back in the
+ledger until the train's three greens on the fix. F12 and F14 green alone
+and in the full gate on the fix (74/75).
+
+**Two more reds on `e4adf7f2` (16:53Z), the train parked:** (1) **F7a** in a
+NEW shape — `drain refusal, inflight writes 0` → `DrainWindowMissed` —
+twice in two full gates since the Y guests came up (0 of 224 before): the
+rig polled the flood's refusal and then read null_blk's in-flight count, a
+60 ms window observed from outside under load. Now judged from INSIDE the
+flood (`FloodCtl.inflight_at_refusal`; F7b the same; the guest flood
+reports its live threads): 31 at the refusal where the outside view read
+30, 11 and 0. (2) **shim "RING APPENDS ACROSS TWO MEMBERS LOSE NOTHING"**,
+first red in ~226 runs: after B's deliberate eviction and re-join the
+appended image differs 27 bytes in — an acked ring append lost or
+misordered across the eviction (§BS). A ledger row; a product durability
+class to chase next: the row looped under load with the image dumped on a
+miss. The two Y guests stay up (the venue's load now includes them).
+
 **PR-7 item 3's second half landed (2026-12-04):** the cross-host Y rig —
 `docs/evidence/pr7-cross-host-y-rig.md`. The rig and the nvmet target on the
 laptop (identity A), identities B and C in `sqz-y1`/`sqz-y2` (one NVMe host

@@ -3121,6 +3121,19 @@ test "nvmet fidelity: g2-restore-tcp — the PTPL lapse: the subsystem wiped by 
 
 /// `sh -c script` on a daemon's mount: whether it exited 0 (a refused
 /// write is the expected answer of a fenced mount).
+/// The `nth` (0-based) space-separated number after `needle` in `path`.
+fn fileNumberAfter(rig: *Rig, path: []const u8, needle: []const u8, nth: usize) ?u64 {
+    const text = Io.Dir.cwd().readFileAlloc(rig.io, path, rig.gpa, .limited(1 << 20)) catch return null;
+    defer rig.gpa.free(text);
+    const at = std.mem.indexOf(u8, text, needle) orelse return null;
+    const rest = text[at + needle.len ..];
+    const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    var it = std.mem.tokenizeScalar(u8, rest[0..line_end], ' ');
+    var i: usize = 0;
+    while (it.next()) |tok| : (i += 1) if (i == nth) return std.fmt.parseInt(u64, tok, 10) catch null;
+    return null;
+}
+
 /// `path` exists and contains `needle` (a marker file a guest process writes).
 fn fileHas(rig: *Rig, path: []const u8, needle: []const u8) bool {
     const text = Io.Dir.cwd().readFileAlloc(rig.io, path, rig.gpa, .limited(1 << 20)) catch return false;
@@ -4818,7 +4831,8 @@ const f7a_guest_flood =
     \\                first = not state["refused"]
     \\                state["refused"] = True
     \\            if first:
-    \\                note("REFUSED %d" % e.errno)
+    \\                alive = sum(1 for t in ths if t.is_alive()) - 1
+    \\                note("REFUSED %d %d" % (e.errno, alive))
     \\            return
     \\ths = [threading.Thread(target=w, args=(i,)) for i in range(32)]
     \\for t in ths: t.start()
@@ -4835,6 +4849,12 @@ const FloodCtl = struct {
     /// EBADE specifically: the host is unregistered (P9a), not the kill-to-unregister instant.
     ebade: std.atomic.Value(bool) = .init(false),
     submitted: std.atomic.Value(u32) = .init(0),
+    /// The flood's OWN writes still outstanding when its first refusal
+    /// completed (the others in flight beside the refused one): the drain
+    /// window judged from inside — the rig's poll then a sysfs read trailed
+    /// the 60 ms window under load (2 of 2 gates, 2026-12-04, with the Y
+    /// guests running) and read 0.
+    inflight_at_refusal: std.atomic.Value(u32) = .init(0),
 };
 
 fn metaWriteFlood(ctl: *FloodCtl, path: [:0]const u8) void {
@@ -4875,7 +4895,10 @@ fn metaWriteFlood(ctl: *FloodCtl, path: [:0]const u8) void {
             if (cqe.user_data < 32) free_mask |= @as(u32, 1) << @as(u5, @intCast(cqe.user_data));
             inflight -|= 1;
             if (armed and cqe.res == ebade) ctl.ebade.store(true, .release);
-            if (armed and (cqe.res == eio or cqe.res == ebade)) ctl.refused.store(true, .release);
+            if (armed and (cqe.res == eio or cqe.res == ebade) and !ctl.refused.load(.acquire)) {
+                ctl.inflight_at_refusal.store(inflight, .release);
+                ctl.refused.store(true, .release);
+            }
         }
     }
     var spins: u32 = 0;
@@ -5122,8 +5145,14 @@ test "nvmet fidelity: pr5 F7a — a joiner's node read during a preempt-all drai
         if (clock.monotonicNs() >= refuse_deadline) return error.DrainRefusedNeverSeen;
         sleepMs(1);
     }
-    const still = if (nb_slot) |*nb| nb.inflightWrites() orelse 0 else 0;
-    std.debug.print("\n--- F7a: drain refusal, inflight writes {d} ---\n", .{still});
+    // The window from inside the flood (its writes outstanding at its first
+    // refusal); null_blk's count now is the view from outside, informative.
+    const nb_now = if (nb_slot) |*nb| nb.inflightWrites() orelse 0 else 0;
+    const still: u64 = switch (host_j) {
+        .local => flood.inflight_at_refusal.load(.acquire),
+        .guest => fileNumberAfter(rig, flood_out, "REFUSED ", 1) orelse 0,
+    };
+    std.debug.print("\n--- F7a: drain refusal, the flood's writes in flight at it {d} (null_blk now {d}) ---\n", .{ still, nb_now });
     if (still == 0) return error.DrainWindowMissed;
     const reader_deadline = clock.monotonicNs() + 60 * std.time.ns_per_s;
     var reader_finished = false;
@@ -5394,8 +5423,9 @@ test "nvmet fidelity: pr5 F7b — a joiner's write during a preempt-all drain (d
         if (clock.monotonicNs() >= refuse_deadline) return error.DrainEbadeNeverSeen;
         sleepMs(1);
     }
-    const still = if (nb_slot) |*nb| nb.inflightWrites() orelse 0 else 0;
-    std.debug.print("\n--- F7b: EBADE, inflight writes {d} ---\n", .{still});
+    const nb_now = if (nb_slot) |*nb| nb.inflightWrites() orelse 0 else 0;
+    const still = flood.inflight_at_refusal.load(.acquire);
+    std.debug.print("\n--- F7b: EBADE, the flood's writes in flight at it {d} (null_blk now {d}) ---\n", .{ still, nb_now });
     if (still == 0) return error.DrainWindowMissed;
     // The fd is already open. Releasing the fifo is the issue instant.
     if (writer.id) |pid| if (!alive(pid)) {

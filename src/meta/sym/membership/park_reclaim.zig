@@ -30,16 +30,40 @@
 //! 259).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 /// Set for the life of a cluster-wire connection thread or the slot cadence.
 /// See `preAdmission`.
 pub threadlocal var serve_must_not_wait: bool = false;
+
+/// "Must not wait" from either carrier: the thread's flag (a wire serve
+/// thread) or the running fiber's (`Fiber.no_park_wait`: the slot cadence's
+/// pass, which suspends and may resume on another thread of its lane — a
+/// threadlocal set at its start was not there when its drain commit
+/// reached the gate; F12's fourth cause, 2026-12-04).
+pub fn mustNotWait() bool {
+    if (serve_must_not_wait) return true;
+    if (builtin.os.tag != .linux) return false;
+    const f = exec.lane.currentFiber() orelse return false;
+    return f.no_park_wait;
+}
+
+/// The running fiber's "must not wait", set for its pass; false outside a
+/// lane. Answers whether a fiber carried it.
+pub fn setFiberMustNotWait(on: bool) bool {
+    if (builtin.os.tag != .linux) return false;
+    const f = exec.lane.currentFiber() orelse return false;
+    f.no_park_wait = on;
+    return true;
+}
 const counters = @import("../../../core/counters.zig");
 const clock = @import("../../../core/clock.zig");
 const log = @import("../../../core/log.zig");
+const testkit = @import("../../../core/testkit.zig");
 const notify = @import("../../../sync/notify.zig");
 const lease_clock = @import("../../guard/lease_clock.zig");
+const exec = @import("../../../exec/exec.zig");
 
 pub const model = @import("park_core_model.zig");
 
@@ -215,7 +239,7 @@ pub const ParkGate = struct {
                 },
                 .expired => return error.Expired,
                 .retired => return error.Retired,
-                .parked => if (serve_must_not_wait) return error.Retired,
+                .parked => if (mustNotWait()) return error.Retired,
             }
             var n = self.admission_wake.notified();
             if (n.enable(self.io)) {
@@ -601,6 +625,32 @@ test "a cluster-wire serve does not wait out a standing park: preAdmission answe
     try testing.expectError(error.Retired, g.preAdmission());
     try testing.expect(g.isParked());
     try testing.expectEqual(Reason.succession, g.reason);
+}
+
+test "the slot cadence's must-not-wait rides the FIBER: a committer on a lane fiber that set it meets a parked gate and is answered Retired with the thread's flag unset; a fiber that did not set it is not; off a lane the setter answers false (F12's fourth cause: the pass resumed on another thread of its lane)" {
+    if (builtin.os.tag != .linux) return testkit.skip(@src(), .no_linux, "the executor's lanes are Linux");
+    const SqzIo = @import("../../../exec/sqz_io.zig").SqzIo;
+    const sqz = try SqzIo.init(testing.allocator, .{ .budget_bytes = 1 << 30, .meta_lanes = 1, .blocking_cap = 2 });
+    defer sqz.deinit();
+    var g = ParkGate.arm(sqz.io(), 0, 1 << 40);
+    _ = g.parkFor(.succession, 1);
+    // Off a lane: no fiber to carry it.
+    try testing.expect(!setFiberMustNotWait(true));
+    const Root = struct {
+        fn run(gate: *ParkGate) anyerror!void {
+            // A fiber that did not set it: a plain committer, which would
+            // wait — the predicate alone is judged.
+            try testing.expect(!mustNotWait());
+            try testing.expect(setFiberMustNotWait(true));
+            try testing.expect(!serve_must_not_wait);
+            try testing.expect(mustNotWait());
+            try testing.expectError(error.Retired, gate.preAdmission());
+            try testing.expect(setFiberMustNotWait(false));
+            try testing.expect(!mustNotWait());
+        }
+    };
+    try (try sqz.run(Root.run, .{&g}));
+    try testing.expect(g.isParked());
 }
 
 test "THE RETIREMENT (a live member evicted re-joins in place): retire moves RUNNING or PARKED to RETIRED exactly once, exclusive with release and expiry; a parked committer wakes and refuses Retired, a later one at once; the leave writes nothing; a refused re-join expires the retired word into the poison" {

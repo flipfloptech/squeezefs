@@ -322,6 +322,13 @@ pub const Fiber = struct {
     /// message leaves it false — the fiber's deadline logic must not read a
     /// wake that lost the race as a tick (the phantom tick-rescue class).
     timer_won: bool,
+    /// This fiber's commits must not wait out a succession park
+    /// (`park_reclaim.preAdmission` answers `Retired` instead): the slot
+    /// cadence's pass. It travels with the fiber across the lane's threads,
+    /// where a threadlocal did not (F12's fourth cause, 2026-12-04: the
+    /// pass resumed on the other meta thread and its drain commit waited
+    /// the park out).
+    no_park_wait: bool,
     /// The lane's ready FIFO link (lane thread only).
     ready_next: ?*Fiber,
     /// `fdwatch.zig`: the fd this fiber awaits readability on, and whether a
@@ -368,6 +375,7 @@ pub const Fiber = struct {
             .timer_slot = timer_heap.no_slot,
             .timer_deadline_ns = 0,
             .timer_won = false,
+            .no_park_wait = false,
             .ready_next = null,
             .watched_fd = -1,
             .watch_replaced = false,
@@ -403,6 +411,7 @@ pub const Fiber = struct {
         f.op_pending = false;
         f.timer_slot = timer_heap.no_slot;
         f.timer_won = false;
+        f.no_park_wait = false;
         f.ready_next = null;
         f.watched_fd = -1;
         f.watch_replaced = false;

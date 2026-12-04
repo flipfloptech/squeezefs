@@ -1804,10 +1804,21 @@ pub const Plane = struct {
         acquire.stats.slot_cadence_busy.set(1);
         defer acquire.stats.slot_cadence_busy.set(0);
         defer self.cadence_busy.store(false, .release);
-        // A FUSE committer waits out a succession park. This thread is the
-        // only cadence: a wait here would hide every later release.
-        park_reclaim.serve_must_not_wait = true;
-        defer park_reclaim.serve_must_not_wait = false;
+        // A FUSE committer waits out a succession park. This pass is the
+        // only cadence: a wait here would hide every later release. The
+        // flag rides the FIBER: the pass suspends (the handover lock, the
+        // drain) and may resume on another thread of its lane, where a
+        // threadlocal set here was not set — the step-0 times drain's
+        // commit then waited the park out (F12's fourth cause, 2026-12-04).
+        // Off a lane (a unit harness's thread) the threadlocal serves.
+        const on_fiber = park_reclaim.setFiberMustNotWait(true);
+        defer if (on_fiber) {
+            _ = park_reclaim.setFiberMustNotWait(false);
+        };
+        if (!on_fiber) park_reclaim.serve_must_not_wait = true;
+        defer if (!on_fiber) {
+            park_reclaim.serve_must_not_wait = false;
+        };
         self.runCadence();
     }
 

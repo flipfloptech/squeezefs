@@ -50,6 +50,7 @@
 
 const std = @import("std");
 const testkit = @import("../../core/testkit.zig");
+const testkit_threads = @import("../../core/testkit_threads.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const Io = std.Io;
@@ -6467,11 +6468,15 @@ test "nvmet fidelity: pr5 F13 — a registry-blind superseded manager (decision 
 /// attempt (F12, F14): the counters the cadence moves and J's slot-lease
 /// and membership needles (the rig deletes its directory afterwards).
 fn printNoHandoverDiagnostics(rig: *Rig, j: usize, label: []const u8) void {
-    const names = [_][]const u8{ "slot_rotor", "slot_acquires", "slot_forced_shrinks", "slot_lru_releases", "slot_handovers", "slot_handover_deferrals", "slot_offers", "slot_door_parks", "slot_door_resumed", "slot_cadence_passes", "slot_cadence_idle_candidates", "slot_cadence_release_attempts", "slot_cadence_busy", "joined_ring_grows", "joined_ring_grow_deferrals", "meta_kv_journal_full_stalls" };
+    const names = [_][]const u8{ "slot_rotor", "slot_acquires", "slot_forced_shrinks", "slot_lru_releases", "slot_handovers", "slot_handover_deferrals", "slot_offers", "slot_door_parks", "slot_door_resumed", "slot_cadence_passes", "slot_cadence_idle_candidates", "slot_cadence_release_attempts", "slot_cadence_busy", "slot_cadence_smo_waits", "joined_ring_grows", "joined_ring_grow_deferrals", "meta_kv_journal_full_stalls" };
     std.debug.print("\n--- {s}: no handover attempt:", .{label});
     for (names) |name| std.debug.print(" {s} {d}", .{ name, f12Stat(rig, j, name) catch 0 });
     std.debug.print(" ---\n", .{});
     printLogNeedles(rig, rig.daemons.items[j].log_path);
+    // A cadence pass in flight (`slot_cadence_busy` 1) is stuck in its
+    // release attempt: J's threads name the step (2026-12-04, F14).
+    const d = rig.daemons.items[j];
+    if (!d.reaped) testkit_threads.printWedge(rig.io, "j", d.pid, d.log_path, rig.gpa);
 }
 
 fn f12Stat(rig: *Rig, d: usize, key: []const u8) !u64 {

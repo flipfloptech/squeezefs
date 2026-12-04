@@ -42,6 +42,7 @@
 
 const std = @import("std");
 const testkit = @import("../core/testkit.zig");
+const testkit_threads = @import("../core/testkit_threads.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const Io = std.Io;
@@ -660,7 +661,7 @@ const Rig = struct {
         while (alive(self.child_pid) and clock.monotonicNs() < deadline) sleepMs(20);
         if (alive(self.child_pid)) {
             std.debug.print("\n--- the daemon did not exit within {d} s; killing ---\n", .{exit_wait_ns / std.time.ns_per_s});
-            printWedge(self.io, "A", self.child_pid, self.log_path, self.gpa);
+            testkit_threads.printWedge(self.io, "A", self.child_pid, self.log_path, self.gpa);
             _ = linux.kill(self.child_pid, .KILL);
         }
         const term = try c.wait(self.io);
@@ -673,7 +674,7 @@ const Rig = struct {
         defer self.freeRun(r);
         // An orderly unmount is silent; a fallback says why even at rc 0.
         if (!r.term.success() or r.stderr.len != 0) std.debug.print("\numount ({f}): {s}\n", .{ r.term, r.stderr });
-        if (!r.term.success() and self.child != null and alive(self.child_pid)) printWedge(self.io, "A", self.child_pid, self.log_path, self.gpa);
+        if (!r.term.success() and self.child != null and alive(self.child_pid)) testkit_threads.printWedge(self.io, "A", self.child_pid, self.log_path, self.gpa);
         try testing.expect(r.term.success());
     }
 
@@ -783,7 +784,7 @@ fn awaitSupervisedExit(rig: *Rig, log_path: []const u8, name: []const u8, pid: l
     while (alive(pid) and clock.monotonicNs() < deadline) sleepMs(20);
     if (alive(pid)) {
         std.debug.print("\n--- daemon {s} did not exit within {d} s; killing ---\n", .{ name, exit_wait_ns / std.time.ns_per_s });
-        printWedge(rig.io, name, pid, log_path, rig.gpa);
+        testkit_threads.printWedge(rig.io, name, pid, log_path, rig.gpa);
         _ = linux.kill(pid, .KILL);
     }
     var nb: [64]u8 = undefined;
@@ -834,70 +835,6 @@ fn printUncleanExit(name: []const u8, term: std.process.Child.Term, log_text: ?[
     const text = log_text orelse "";
     const tail_bytes: usize = 6 << 10;
     std.debug.print("\n--- daemon {s} ended {f}; its log's last {d} B ---\n{s}\n--- end of daemon {s}'s log ---\n", .{ name, term, @min(text.len, tail_bytes), text[text.len - @min(text.len, tail_bytes) ..], name });
-}
-
-/// A daemon whose teardown outlived the umount verb's wait: every thread's
-/// name, state, wait channel and kernel stack, the log's tail (the last
-/// teardown step it logged), then every thread's USER stack — a SIGQUIT per
-/// thread, one at a time, answered by the daemon's handler into its log
-/// (kernel stacks of a wedge are generic futex waits; the user frames name
-/// the step) — `deinit` kills it and deletes the log next.
-fn printWedge(io: Io, name: []const u8, pid: linux.pid_t, log_path: []const u8, gpa: std.mem.Allocator) void {
-    std.debug.print("\n--- daemon {s} (pid {d}) still alive: its threads ---\n", .{ name, pid });
-    var pb: [64]u8 = undefined;
-    var dir = Io.Dir.cwd().openDir(io, std.fmt.bufPrint(&pb, "/proc/{d}/task", .{pid}) catch return, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-    var tids: std.ArrayList(linux.pid_t) = .empty;
-    defer tids.deinit(gpa);
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        var comm: [64]u8 = undefined;
-        var wchan: [128]u8 = undefined;
-        var status: [2048]u8 = undefined;
-        var stack: [4096]u8 = undefined;
-        const c = dir.readFile(io, std.fmt.bufPrint(&pb, "{s}/comm", .{entry.name}) catch continue, &comm) catch "";
-        const w = dir.readFile(io, std.fmt.bufPrint(&pb, "{s}/wchan", .{entry.name}) catch continue, &wchan) catch "";
-        const st = dir.readFile(io, std.fmt.bufPrint(&pb, "{s}/status", .{entry.name}) catch continue, &status) catch "";
-        const k = dir.readFile(io, std.fmt.bufPrint(&pb, "{s}/stack", .{entry.name}) catch continue, &stack) catch "";
-        const state_at = std.mem.indexOf(u8, st, "State:\t") orelse st.len;
-        const state = std.mem.sliceTo(st[@min(state_at + 7, st.len)..], '\n');
-        std.debug.print("tid {s} {s} [{s}] wchan {s}\n{s}", .{ entry.name, std.mem.trimEnd(u8, c, "\n"), state, w, k });
-        // An io_uring kernel worker (`iou-wrk-<tid>`) has no user context
-        // to unwind: a signal to it runs no handler.
-        if (std.mem.startsWith(u8, c, "iou-wrk-")) continue;
-        if (std.fmt.parseUnsigned(linux.pid_t, entry.name, 10) catch null) |tid| tids.append(gpa, tid) catch {};
-    }
-    const before = Io.Dir.cwd().readFileAlloc(io, log_path, gpa, .limited(16 << 20)) catch null;
-    defer if (before) |t| gpa.free(t);
-    const text = before orelse "";
-    const tail_bytes: usize = 6 << 10;
-    std.debug.print("--- daemon {s}'s log's last {d} B ---\n{s}\n--- end of daemon {s}'s log ---\n", .{ name, @min(text.len, tail_bytes), text[text.len - @min(text.len, tail_bytes) ..], name });
-    // One thread at a time: the handler's unwinder is not signal-safe
-    // against a thread it interrupts mid-print, so each gets its own window
-    // — the next signal goes once the log has grown past the dump's header
-    // line and stayed still (the first dump loads the debug info after its
-    // header and takes longest), 2 s at most.
-    const header_bytes: u64 = 64;
-    for (tids.items) |tid| {
-        const start = logSize(io, log_path);
-        if (linux.errno(linux.tgkill(pid, tid, .QUIT)) != .SUCCESS) continue;
-        var last = start;
-        var waited_ms: u32 = 0;
-        while (waited_ms < 2000) : (waited_ms += 50) {
-            sleepMs(50);
-            const now = logSize(io, log_path);
-            if (now == last and now > start + header_bytes) break;
-            last = now;
-        }
-    }
-    const after = Io.Dir.cwd().readFileAlloc(io, log_path, gpa, .limited(16 << 20)) catch return;
-    defer gpa.free(after);
-    if (after.len > text.len) std.debug.print("--- daemon {s}'s user stacks ({d} thread(s) signalled) ---\n{s}\n--- end of daemon {s}'s user stacks ---\n", .{ name, tids.items.len, after[text.len..], name });
-}
-
-fn logSize(io: Io, log_path: []const u8) u64 {
-    const st = Io.Dir.cwd().statFile(io, log_path, .{}) catch return 0;
-    return st.size;
 }
 
 fn sleepMs(ms: u64) void {
@@ -2061,7 +1998,7 @@ const Peer = struct {
         defer self.rig.freeRun(r);
         // An orderly unmount is silent; a fallback says why even at rc 0.
         if (!r.term.success() or r.stderr.len != 0) std.debug.print("\numount {s} ({f}): {s}\n", .{ self.name, r.term, r.stderr });
-        if (!r.term.success() and self.child != null and alive(self.pid)) printWedge(self.rig.io, self.name, self.pid, self.log_path, self.rig.gpa);
+        if (!r.term.success() and self.child != null and alive(self.pid)) testkit_threads.printWedge(self.rig.io, self.name, self.pid, self.log_path, self.rig.gpa);
         try testing.expect(r.term.success());
     }
 
@@ -2078,7 +2015,7 @@ const Peer = struct {
         while (alive(self.pid) and clock.monotonicNs() < deadline) sleepMs(20);
         if (alive(self.pid)) {
             std.debug.print("\n--- daemon {s} did not exit within {d} s; killing ---\n", .{ self.name, exit_wait_ns / std.time.ns_per_s });
-            printWedge(self.rig.io, self.name, self.pid, self.log_path, self.rig.gpa);
+            testkit_threads.printWedge(self.rig.io, self.name, self.pid, self.log_path, self.rig.gpa);
             _ = linux.kill(self.pid, .KILL);
         }
         const term = try c.wait(self.rig.io);
@@ -4382,7 +4319,7 @@ test "smoke: A DAEMON ENDS ONLY THE CONNECTION IT OWNS (decision 0003 §AN, §S)
         const deadline = clock.monotonicNs() + exit_wait_ns;
         while (alive(a_pid) and clock.monotonicNs() < deadline) sleepMs(10);
         if (alive(a_pid)) {
-            printWedge(io, "A", a_pid, rig.log_path, gpa);
+            testkit_threads.printWedge(io, "A", a_pid, rig.log_path, gpa);
             _ = linux.kill(a_pid, .KILL);
         }
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try a_child.wait(io));
@@ -7470,7 +7407,7 @@ test "smoke: A LIVE MEMBER EVICTED AT T_OWNER UNDER THE DEAD MANAGER'S STRIPED H
         const answered_ms = (clock.monotonicNs() - t_poison) / std.time.ns_per_ms;
         if (r.term == .signal) {
             std.debug.print("\nsmoke: a create arriving on the POISONED B was HELD past {d} s (never answered)\n", .{poison_fail_stop_bound_s});
-            printWedge(io, "b", b.pid, b.log_path, gpa);
+            testkit_threads.printWedge(io, "b", b.pid, b.log_path, gpa);
             abortFuseConnectionOf(io, b.mp);
             return error.PoisonedMountHeldArrivingOp;
         }
@@ -7979,7 +7916,7 @@ test "smoke: A LIVE MEMBER EVICTED WITH UN-LANDED STATE FAIL-STOPS (the re-join'
         const r = try std.process.run(gpa, io, .{ .argv = &.{ "timeout", "-s", "KILL", try std.fmt.bufPrint(&secs, "{d}", .{poison_fail_stop_bound_s}), "sh", "-c", "touch \"$0/own/after-poison\"", b.mp }, .environ_map = &rig.env });
         defer rig.freeRun(r);
         if (r.term == .signal) {
-            printWedge(io, "b", b.pid, b.log_path, gpa);
+            testkit_threads.printWedge(io, "b", b.pid, b.log_path, gpa);
             abortFuseConnectionOf(io, b.mp);
             return error.PoisonedMountHeldArrivingOp;
         }
@@ -17257,12 +17194,16 @@ test "smoke: FALLOCATE — EVERY MODE'S LAW (charter §6.6; decision 0003 §BH) 
     }
     // 6. The full store: a reservation made first, the store filled to
     //    ENOSPC, a hole's write refused, the reservation's write admitted
-    //    and landed in place.
+    //    and landed in place. The partial last fill file STAYS: removing
+    //    it frees its landed blocks and staged bytes asynchronously, and
+    //    under a gate's contention the hole's write ran after that free
+    //    landed and succeeded (2026-12-04, twice: "df … 0" then "hole:
+    //    written") — a correct write, a wrong assumption.
     {
         const out = try rig.onMountTimed(
             \\xfs_io -f -c "falloc 0 8m" r
             \\: > hole; xfs_io -c "truncate 8m" hole
-            \\j=0; while [ $j -lt 60 ] && dd if=/dev/zero of=fill$j bs=1M count=16 conv=fsync status=none 2>/dev/null; do j=$((j+1)); done; rm -f fill$j
+            \\j=0; while [ $j -lt 60 ] && dd if=/dev/zero of=fill$j bs=1M count=16 conv=fsync status=none 2>/dev/null; do j=$((j+1)); done
             \\echo "filled $j; df $(df -k . | tail -1 | tr -s ' ' | cut -d' ' -f3-4)"
             \\h=$(dd if=/dev/zero of=hole bs=1M count=4 conv=notrunc,fsync status=none 2>&1 || true); echo "hole: ${h:-written}"
             \\xfs_io -c "pwrite -S 0x77 0 8m" -c fsync r >/dev/null && echo "reserved write ok"
@@ -17270,10 +17211,8 @@ test "smoke: FALLOCATE — EVERY MODE'S LAW (charter §6.6; decision 0003 §BH) 
         , 600);
         defer gpa.free(out);
         std.debug.print("smoke[fallocate]: the full store:\n{s}", .{out});
-        // The hole's write is refused for space (one sighting, 2026-12-04 on
-        // a branch under load, read "not refused" and nothing else: the
-        // script now says how it ended, and the reservation's write runs
-        // either way).
+        // The hole's write is refused for space; the script says how it
+        // ended, and the reservation's write runs either way.
         try testing.expect(std.mem.indexOf(u8, out, "hole: dd: ") != null and std.mem.indexOf(u8, out, "No space left on device") != null);
         try testing.expect(std.mem.indexOf(u8, out, "\nreserved write ok\n77 524288\n") != null);
     }

@@ -3216,6 +3216,34 @@ pub const KvBackend = struct {
         return be.cp.checkpointNow();
     }
 
+    /// `checkpointNow` for a caller that must never wait the SMO lock out:
+    /// the checkpoint task holds it through its cycle AND its `afterTick`,
+    /// and on a joiner under a succession hold that is a GrowRing wire call
+    /// to a stopped manager — 10 s a tick, every tick. The slot cadence's
+    /// ONE pass waiting there hid every later release (F14, 2026-12-04:
+    /// `slot_cadence_busy 1`, one attempt, no deferral). Polls for the lock
+    /// until `deadline_ns`; `SmoHeld` past it.
+    pub fn checkpointNowWithin(be: *KvBackend, deadline_ns: u64) (checkpoint_cycle.CycleError || error{SmoHeld})!void {
+        std.debug.assert(be.posture != .reader);
+        if (!tryLockWithin(&be.smo_lock, be.io, deadline_ns)) return error.SmoHeld;
+        defer be.smo_lock.unlock(be.io);
+        return be.cp.checkpointNow();
+    }
+
+    /// A pass at `m` every `SMO_LOCK_POLL_MS` until `deadline_ns`: true
+    /// with the lock held, false past the deadline (nothing held).
+    pub fn tryLockWithin(m: *Io.Mutex, io: Io, deadline_ns: u64) bool {
+        while (!m.tryLock()) {
+            if (clock.monotonicNs() >= deadline_ns) return false;
+            io.sleep(.fromMilliseconds(SMO_LOCK_POLL_MS), .awake) catch return false;
+        }
+        return true;
+    }
+
+    /// The bounded lock's poll: well under a handover's drain bound
+    /// (`HANDOVER_DRAIN_MS`, the checkpoint's max age) and the cadence tick.
+    const SMO_LOCK_POLL_MS: u64 = 5;
+
     /// The ring a JOINED appender's journal is drained at: `head ==
     /// reusable_upto`, no reservation open, no admission outstanding — the
     /// fixpoint the growth's cover cycles reach under the growth gate.
@@ -3675,6 +3703,23 @@ pub const KvBackend = struct {
 
 const testing = std.testing;
 const economy = @import("economy.zig");
+
+test "the bounded SMO-lock pass: a free lock is taken at once; a held one is answered false once the deadline passes and nothing is held afterwards; released, the next pass takes it (the slot cadence's release attempt never waits a GrowRing tick out — F14, 2026-12-04)" {
+    const io = testing.io;
+    var m: Io.Mutex = .init;
+    try testing.expect(KvBackend.tryLockWithin(&m, io, clock.monotonicNs() + std.time.ns_per_s));
+    m.unlock(io);
+    // Held by this test: the pass gives up past the deadline.
+    try testing.expect(m.tryLock());
+    const t0 = clock.monotonicNs();
+    try testing.expect(!KvBackend.tryLockWithin(&m, io, t0 + 30 * std.time.ns_per_ms));
+    try testing.expect(clock.monotonicNs() - t0 >= 30 * std.time.ns_per_ms);
+    // Still ours: a second holder would have taken it otherwise.
+    try testing.expect(!m.tryLock());
+    m.unlock(io);
+    try testing.expect(KvBackend.tryLockWithin(&m, io, clock.monotonicNs() + std.time.ns_per_s));
+    m.unlock(io);
+}
 
 const test_dir = "/build/tmp";
 const test_volume_len: u64 = 64 << 20;

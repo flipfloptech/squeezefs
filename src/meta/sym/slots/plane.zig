@@ -1186,13 +1186,24 @@ pub const Plane = struct {
 
     fn cycleOnceFn(ctx: *anyopaque, slot: u16) handover.Error!u64 {
         const self = self_(ctx);
-        self.be.checkpointNow() catch |e| return switch (e) {
+        // Bounded by the handover's drain bound: the checkpoint task holds
+        // the SMO lock through its cycle AND `afterTick`, where a joiner
+        // under a succession hold makes its GrowRing wire call to a stopped
+        // manager (10 s a tick). The cadence is one pass at a time; this
+        // pass waiting the lock out hid every later release (F14,
+        // 2026-12-04). Not this tick: deferred, the door reopens, the next
+        // tick retries.
+        self.be.checkpointNowWithin(clock.monotonicNs() + handover.HANDOVER_DRAIN_MS * std.time.ns_per_ms) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.Corrupt => error.Corrupt,
             // A dirty slot's cover must keep Held. Collapsing it to Io
             // never reaches the page write, so the cadence cannot retry it.
             error.Held => blk: {
                 member_fence.noteHeldReturn(.handover);
+                break :blk error.HandoverDeferred;
+            },
+            error.SmoHeld => blk: {
+                acquire.stats.slot_cadence_smo_waits.inc();
                 break :blk error.HandoverDeferred;
             },
             else => error.Io,

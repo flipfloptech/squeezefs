@@ -72,8 +72,14 @@ is not attributable to the cuts. The stage's script said only `0` — the
 hole's write not refused, or refused with another errno — and `sh -e`
 stopped before the reservation's write; it now prints `df` after the fill,
 dd's own message (`hole: dd: error writing 'hole': No space left on device`)
-and runs the reservation's write either way. Not a ledger row: seen once, on
-a branch, under a load no gate applies; a sighting in the train makes it one.
+and runs the reservation's write either way. Settled 2026-12-04 10:3xZ at
+its second sighting (a full gate on `dev` + the F12 cause-3 fix): `filled
+20; df 376832 0` then `hole: written` — the write SUCCEEDED on a store with
+nothing available, because the `rm -f fill$j` of the partial last fill file
+a line earlier frees its blocks asynchronously and the slower `dd` under
+contention ran after that free landed. A correct write, a wrong assumption:
+the partial file now stays and the hole's write is refused every time. Not
+a product defect.
 
 ## Outcome
 

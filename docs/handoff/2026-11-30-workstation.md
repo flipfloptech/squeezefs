@@ -408,6 +408,42 @@ its done line; the row alone with the fix: "cadence under the hold: passes
 train's three greens on the fix. The queue: that row and the shared-hot
 directory's phase 4.
 
+**Cause 3 (2026-12-04 ~09:00Z):** the first gate on `641fee28` missed F14,
+and the counters said it all — `passes 703, idle_candidates 3,
+release_attempts 1, slot_cadence_busy 1, deferrals 0`: the attempt is
+STUCK. `cycleOnce` → `checkpointNow` takes the SMO lock uncancelably, and
+the checkpoint task holds it through its cycle AND `afterTick`, where the
+joiner's GrowRing wire call to the stopped manager parks 10 s a tick.
+Fix: `checkpointNowWithin` (the lock polled to the handover's drain bound,
+else `HandoverDeferred`; `slot_cadence_smo_waits`; tie test);
+`docs/evidence/f12-f14-cadence-smo-lock-bound.md`. On a miss the rows now
+print J's threads (`core/testkit_threads.printWedge`, the matrix-wedge
+capture shared). Also landed in the same push: the racing-mount fix
+(`proc.stickyExiting`, below), 40/40 on the row.
+
+**"A MOUNT THAT RACES THE PREVIOUS UNMOUNT" (generic/604), the
+single-writer arm**, red once in the full gate on the cause-2 tree (0 of
+224 train runs): the racing mount refused EBUSY 6 ms before the exiting
+holder's supervisor released the lock. The refusal text proves the last
+round judged the holder LIVE (`squeezefs` true, not exiting) — a round in
+the holder's last milliseconds whose `/proc` reads tore (the verb's cmdline
+or the mount table). `proc.stickyExiting`: a pid once judged exiting keeps
+the judgement while it holds the lock, under the 36 s ceiling (tie test
+red→green). Note: the user-level `zig` on this host is now 0.17.1 (mise);
+root's — the venue's — is 0.17.0, which the gates use.
+
+**"FALLOCATE — EVERY MODE'S LAW" stage 6, settled (2026-12-04 10:3xZ):**
+the full gate on the cause-3 tree met it a second time, with the clearer
+script in: `filled 20; df 376832 0` then `hole: written` — the 4 MiB write
+into the sparse hole SUCCEEDED on a store with nothing available. The space
+was the `rm -f fill$j` of the partial last fill file a line earlier: its
+landed blocks and staged bytes free asynchronously, and under contention
+the slower `dd` ran after that free landed. A correct write; the row's
+assumption was wrong. The partial file now stays (nothing in flight, the
+store exactly as full as the fill left it); the row passes with `hole: dd:
+error writing 'hole': No space left on device`. Not a product defect; no
+ledger row.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

@@ -104,6 +104,10 @@ pub const stats = struct {
     pub var slot_cadence_release_attempts: counters.ShardedCounter = .{};
     /// 1 while a cadence pass is in flight.
     pub var slot_cadence_busy: counters.Gauge = .{};
+    /// A release attempt's cover cycle gave the SMO lock up at the drain
+    /// bound (the checkpoint task inside its tick: a joiner's GrowRing wire
+    /// call under a hold) and deferred instead of waiting.
+    pub var slot_cadence_smo_waits: counters.ShardedCounter = .{};
     /// `Live` page entries below tree 0's `g` dropped at the arm.
     pub var slot_lease_stale_entries: counters.ShardedCounter = .{};
     /// A joiner's tree-0 projection rows naming its OWN appender id at the

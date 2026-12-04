@@ -586,8 +586,9 @@ pub fn flockExclusive(io: Io, fd: linux.fd_t, waits: Waits, locker: *?Holder) li
         const seen = lockerOf(&st) catch return .AGAIN;
         if (seen.holder) |found| {
             if (found.pid != 0) {
-                named = found;
-                named.?.exiting = judgeExiting(io, found.pid, found.squeezefs);
+                var judged = found;
+                judged.exiting = stickyExiting(named, judgeExiting(io, found.pid, found.squeezefs), found.pid);
+                named = judged;
                 locker.* = named;
             }
         }
@@ -611,6 +612,20 @@ pub fn flockExclusive(io: Io, fd: linux.fd_t, waits: Waits, locker: *?Holder) li
         if (counted) if (waits.shared) |w| w.inc();
         io.sleep(.fromMilliseconds(SHARED_LOCK_RETRY_MS), .awake) catch return .AGAIN;
     }
+}
+
+/// This round's judgement of the holder `pid`, given the last named holder:
+/// a pid once judged EXITING stays exiting. An orderly exit never reverts
+/// to live, and a round in the holder's last milliseconds can fail to
+/// classify it (its mount still listed while the verb's cmdline or the
+/// `/proc` walk tore) — such a round must wait on, under the ceiling,
+/// never refuse at once. xfstests generic/604's race, 2026-12-04: the
+/// racing mount refused EBUSY 6 ms before the holder's supervisor
+/// released the lock. A newer judgement that names a reason wins.
+pub fn stickyExiting(prev: ?Holder, now: ?Exiting, pid: linux.pid_t) ?Exiting {
+    if (now) |e| return e;
+    const p = prev orelse return null;
+    return if (p.pid == pid) p.exiting else null;
 }
 
 /// Why a holder of this binary reads as EXITING (module doc).
@@ -962,6 +977,22 @@ pub const EtcNvme = struct {
 };
 
 const testing = std.testing;
+
+test "a holder once judged exiting stays exiting for the wait: a later round that cannot classify the same pid keeps the judgement, a newer reason wins, another pid or a first round judges afresh (generic/604's refusal in the holder's last milliseconds)" {
+    const exiting: Holder = .{ .pid = 7, .squeezefs = true, .exiting = .umount_in_flight };
+    const live: Holder = .{ .pid = 7, .squeezefs = true, .exiting = null };
+    // A first round judges afresh.
+    try testing.expectEqual(@as(?Exiting, null), stickyExiting(null, null, 7));
+    try testing.expectEqual(@as(?Exiting, .detached), stickyExiting(null, .detached, 7));
+    // The same pid, judged exiting before, now unclassifiable: still exiting
+    // (red before 2026-12-04: the round refused at once).
+    try testing.expectEqual(@as(?Exiting, .umount_in_flight), stickyExiting(exiting, null, 7));
+    // A newer reason wins; a pid judged live before is judged afresh.
+    try testing.expectEqual(@as(?Exiting, .teardown), stickyExiting(exiting, .teardown, 7));
+    try testing.expectEqual(@as(?Exiting, null), stickyExiting(live, null, 7));
+    // Another pid owes nothing to the last holder's judgement.
+    try testing.expectEqual(@as(?Exiting, null), stickyExiting(exiting, null, 8));
+}
 
 test "the boot id parses as a uuid (dashed or bare); garbage and wrong lengths read as zero" {
     const u = parseUuid("65e6547a-03d6-4ccf-8629-db66b899865d").?;

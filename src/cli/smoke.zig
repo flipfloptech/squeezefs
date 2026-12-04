@@ -17263,14 +17263,19 @@ test "smoke: FALLOCATE — EVERY MODE'S LAW (charter §6.6; decision 0003 §BH) 
             \\xfs_io -f -c "falloc 0 8m" r
             \\: > hole; xfs_io -c "truncate 8m" hole
             \\j=0; while [ $j -lt 60 ] && dd if=/dev/zero of=fill$j bs=1M count=16 conv=fsync status=none 2>/dev/null; do j=$((j+1)); done; rm -f fill$j
-            \\echo "filled $j"
-            \\dd if=/dev/zero of=hole bs=1M count=4 conv=notrunc,fsync status=none 2>&1 | grep -c 'No space left on device'
+            \\echo "filled $j; df $(df -k . | tail -1 | tr -s ' ' | cut -d' ' -f3-4)"
+            \\h=$(dd if=/dev/zero of=hole bs=1M count=4 conv=notrunc,fsync status=none 2>&1 || true); echo "hole: ${h:-written}"
             \\xfs_io -c "pwrite -S 0x77 0 8m" -c fsync r >/dev/null && echo "reserved write ok"
             \\echo "77 $(xfs_io -c "pread -v 0 8m" r | grep -c '77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77')"
         , 600);
         defer gpa.free(out);
         std.debug.print("smoke[fallocate]: the full store:\n{s}", .{out});
-        try testing.expect(std.mem.indexOf(u8, out, "\n1\nreserved write ok\n77 524288\n") != null);
+        // The hole's write is refused for space (one sighting, 2026-12-04 on
+        // a branch under load, read "not refused" and nothing else: the
+        // script now says how it ended, and the reservation's write runs
+        // either way).
+        try testing.expect(std.mem.indexOf(u8, out, "hole: dd: ") != null and std.mem.indexOf(u8, out, "No space left on device") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "\nreserved write ok\n77 524288\n") != null);
     }
     // 7. The kill: fsck clean, the remount re-reads every law, the
     //    reservation's space still charged.

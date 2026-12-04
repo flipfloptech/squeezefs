@@ -361,13 +361,47 @@ contention, which every train run supplies — so the diagnostic rides the
 train. Observation: `zig build smoke -Dtest-filter="smoke: THE SHARED HOT
 …"` ended "failed command" with every test passing and no error text,
 while the same binary run directly exits 0 (41/41): a runner/listen-mode
-quirk with a filtered smoke step, not chased.
+quirk with a filtered smoke step, not chased (seen again on the
+clock-cuts branch's matrix build: both rows' content printed, "failed
+command", no error text).
+
+**The clock budget on today's `dev` (2026-12-04, `fix/clock-read-cuts` =
+`dev` + `57d9090` + `fa3fe60`):** the budget test is RED at **6807 fine
+clock reads over 256 requests — ~27 per 4 KiB O_DIRECT request** (October:
+~6–10 before the cuts, ≤ 1 after them). `dev` has grown fine reads on
+the request path since the revert, so re-landing the two cuts alone is far
+from the budget: a perf item of its own. October attributed reads by call
+site with `scripts/perf/clockreads.sh` (a perf tracepoint on
+`clock_gettime`), which needs a host whose clocksource has no vDSO mode
+(kamrui's HPET); on this TSC host the reads never enter the kernel. Two
+ways forward: switch the clocksource to `hpet` for the measurement window
+(`/sys/devices/system/clocksource/clocksource0/current_clocksource`; host-
+wide, so between gates only), or a test-build call-site histogram in
+`clock.read` (`@returnAddress()` into a small table, the budget test
+printing the top sites on failure, symbolized with `llvm-symbolizer`
+against the test binary) — host-independent, preferable. The matrix-wedge
+loop ran on the branch regardless: **400 runs of both matrix rows, 0
+wedges** (40 alone, 150 beside a full gate, 60 beside two smoke loops, 150
+beside a second gate) — the row is retired as unreproducible on the venue,
+its capture armed (`docs/evidence/flakes-ledger-audit-2026-12-03.md`). The
+branch's two gates: the first red on the budget test, the then-unfixed
+door test and ONCE on "FALLOCATE — EVERY MODE'S LAW" stage 6 (the hole's
+write on the full store not refused); the second (rebased onto
+`bac04e2c`) red on the budget test alone. The FALLOCATE sighting is not
+attributable to the cuts (`dev` 0/124 gates; an A/B of the shard under
+load 8/8 vs 8/8); the stage's script now says how the hole's write ended
+and runs the reservation's write either way. F12/F14 retired after 3/3
+on `bac04e2c`. The queue holds one row: the shared-hot directory's phase 4.
 
 ## Next
 
-1. The shared-hot row's loop (and its fix); the clock-cuts branch (the
-   matrix-wedge loop; the budget test; re-land).
+1. The shared-hot row: its next train sighting carries the lost names
+   (`reportHotCounts`); then the fix, red-first.
 2. PR-7 item 3's second half: cross-host rows on two guests (`y-rig up 2`).
+3. The clock budget (a perf rung): a call-site histogram of fine clock
+   reads in test builds, the ~27 reads per request named and cut, the
+   budget test green, `fix/clock-read-cuts` (`~/tmp/wt-clockcuts`)
+   re-landed on top (full tier).
 3. A v0.3.0 window when the owner wants one: the 7.4 rows above, the three
    fixes since v0.2.0 and the kernel patch's status upstream.
 2. Done 2026-12-01: the kernel patch went out through b4's kernel.org

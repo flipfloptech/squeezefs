@@ -6964,6 +6964,24 @@ test "smoke: THE SHARED HOT DIRECTORY ACROSS DAEMONS — A (the manager) mkdirs 
     {
         const tb = try b.stats();
         defer gpa.free(tb);
+        // A supplier that was unreachable or errored leaves its batch to the
+        // holder (`supplyRemote` → 0, `supply_declined`): the 2026-12-05 miss
+        // (`cfe2165f`) read `supplied 21` of 42 and nothing else. Which
+        // supplier, and why — the counters of all three and their logs'
+        // supply lines — before the judgement.
+        if ((numberAfter(tb, "\"dir_stripe_supplied\":") orelse 0) != 2 * share) {
+            const ta = try rig.stats();
+            defer gpa.free(ta);
+            const tc = try c.stats();
+            defer gpa.free(tc);
+            std.debug.print("\n--- shared hot dir: the flip's supply fell short ---\nB: rpcs {?d} supplied {?d} declined {?d} flip_failures {?d}; A: supplies_served {?d} dying_refusals {?d}; C: supplies_served {?d} dying_refusals {?d}\n", .{ numberAfter(tb, "\"dir_stripe_supply_rpcs\":"), numberAfter(tb, "\"dir_stripe_supplied\":"), numberAfter(tb, "\"dir_stripe_supply_declined\":"), numberAfter(tb, "\"dir_stripe_flip_failures\":"), numberAfter(ta, "\"dir_stripe_supplies_served\":"), numberAfter(ta, "\"dir_stripe_dying_refusals\":"), numberAfter(tc, "\"dir_stripe_supplies_served\":"), numberAfter(tc, "\"dir_stripe_dying_refusals\":") });
+            for ([_]struct { name: []const u8, path: []const u8 }{ .{ .name = "a", .path = rig.log_path }, .{ .name = "b", .path = b.log_path }, .{ .name = "c", .path = c.log_path } }) |lg| {
+                var sb: [600]u8 = undefined;
+                const r = rig.sh(rig.work, std.fmt.bufPrint(&sb, "grep -n -i 'supply\\|stripe\\|connection .* closed\\|got no reply\\|TransportFailed\\|link' '{s}' | tail -n 12", .{lg.path}) catch "true") catch continue;
+                defer rig.freeRun(r);
+                std.debug.print("--- {s}'s supply/stripe/wire lines ---\n{s}", .{ lg.name, r.stdout });
+            }
+        }
         try testing.expectEqual(@as(?u64, 1), numberAfter(tb, "\"dir_stripe_flips\":"));
         try testing.expectEqual(@as(?u64, 1), numberAfter(tb, "\"dir_striped_dirs\":"));
         try testing.expectEqual(@as(?u64, 2), numberAfter(tb, "\"dir_stripe_supply_rpcs\":"));

@@ -21,7 +21,9 @@ Retired 2026-12-05 (the train 3/3 on `41a2f9ae`): nvmet "pr5 F12 / F14", for goo
 hidden by the one above and each fix exposing the next: `1932d3fe` (the idle clock stamped at the door's admission),
 `641fee28` (no cadence kick under a hold without the growth flag), `1e123a3c` (the release's cover cycle waited the SMO
 lock out behind the GrowRing tick), `e370d56f` ("must not wait" was a threadlocal; the cadence pass is a fiber),
-`41a2f9ae` (the drain commit stalled on a full ring that could not grow under the hold — `conveyor.Deps.must_not_wait`).
+`41a2f9ae` + the commit after it (the drain commit stalled on a full ring that could not grow under the hold —
+`conveyor.Deps.must_not_wait`; `41a2f9ae` asked it on the PASS's fiber and never fired — a sixth miss at 06:24Z in the
+author's idle-train gates —, the second asks at `commit` on the COMMITTER's fiber with `JournalCore.wouldAdmit`).
 Evidence: `f12-f14-idle-clock-at-admission.md`, `f12-f14-cadence-kick-under-park.md`, `f12-f14-cadence-smo-lock-bound.md`,
 `f12-f14-cadence-fiber-flag.md`, `f12-f14-full-ring-must-not-wait.md`. The counters landed with cause 2 made each next one
 readable from the row's own line; ~1 in 15 train runs before, 0 of 3 on the last fix.

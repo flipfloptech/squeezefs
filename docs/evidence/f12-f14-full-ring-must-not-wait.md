@@ -28,20 +28,32 @@ GrowRing tick (`1e123a3c`); the threadlocal that did not ride the fiber
 (`e370d56f`); the full ring's stall (this commit). The counters landed with
 cause 2 and 3 made each next one readable from the row's own line.
 
-## The fix (red-first)
+## The fix (red-first), and its first version's blind spot
 
-`conveyor.Deps.must_not_wait: ?*const fn () bool` — asked when the ring is
-too full for the batch, BEFORE the stall; true answers `Deferred` at once
-(nothing written, the op re-issued later), counted in
-`meta_conveyor_must_not_wait_refusals`. The backend installs
-`park_reclaim.mustNotWait` (either carrier: the thread's flag for a wire
-serve, the running fiber's for the cadence) in both of its `Deps`. The
-conveyor test "a committer that must not wait meets a ring too full for its
-batch …" fills the harness's tiny ring, turns the predicate on, and expects
-the first refused commit to answer `Deferred` with no stall and no park
-kick; predicate off, the same commit parks and lands as before. Red against
-a conveyor without the refusal (`expect(deferred)` after 20 000 landed
-commits), green with it.
+`conveyor.Deps.must_not_wait: ?*const fn () bool`, installed by the
+backend from `park_reclaim.mustNotWait` (either carrier: the thread's flag
+for a wire serve, the running fiber's for the cadence), counted in
+`meta_conveyor_must_not_wait_refusals`. The first version (`41a2f9ae`)
+asked it inside `admitUserBudget`, right before the stall — and F12 missed
+a SIXTH time (the fourth of four full gates run while the train idled,
+06:24Z) with the same counters and no refusal counted. The stall runs on
+the conveyor PASS: the lane's leader admits a whole batch and the
+committer only waits for its ack, so the predicate was asked on the
+pass's fiber, which never carries the cadence's intent. The conveyor
+harness runs the pass inline on the committer's thread and could not tell
+the two apart.
+
+The fix proper asks at `Conveyor.commit`, on the COMMITTER's fiber, after
+`build` knows the transaction's length: `JournalCore.wouldAdmit(len,
+.user)` (the admission's arithmetic without the claim, advisory) false
+and the predicate true → `Deferred` before the transaction is handed to
+any pass. The conveyor test "a committer that must not wait meets a ring
+too full for its batch …" fills the harness's tiny ring, turns the
+predicate on, and expects the first refused commit to answer `Deferred`
+with no stall and no park kick; predicate off, the same commit parks and
+lands as before — red against a conveyor without the refusal
+(`expect(deferred)` after 20 000 landed commits), green with it; its doc
+names the blind spot.
 
 For the cadence the refused drain is the already-handled shape: the
 times-drain seam logs "step-0 times drain … failed (Deferred)" and answers

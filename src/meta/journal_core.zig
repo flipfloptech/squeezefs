@@ -394,6 +394,26 @@ pub const JournalCore = struct {
         return self.tryAdmitKeeping(len, class, 0);
     }
 
+    /// `tryAdmit`'s judgement without the claim: would `len` bytes admit
+    /// now? A committer that must not wait asks before it hands its
+    /// transaction to the pass (the pass parks the whole batch on a full
+    /// ring; its fiber is not the committer's). Advisory — a racing
+    /// admission can take the room between the answer and the pass.
+    pub fn wouldAdmit(self: *const JournalCore, len: u64, class: AdmissionClass) bool {
+        const held_back: u64 = switch (class) {
+            .user => self.geo.reserve_bytes,
+            .checkpoint => 0,
+        };
+        const claim = len + self.geo.maxPad();
+        const a = self.admitted_total.load(.acquire);
+        const t = self.transferred_total.load(.acquire);
+        const r = self.released_total.load(.acquire);
+        const h = self.head.load(.acquire);
+        const reusable = self.reusable_upto.load(.acquire);
+        const outstanding = a -| (r + t);
+        return h + outstanding + claim + held_back <= reusable + self.geo.logicalLen();
+    }
+
     /// `tryAdmit` that refuses unless `keep` bytes of the class's space stay
     /// free BEHIND the admission — the checkpoint class's liveness law: every
     /// SMO record but the flush pass's oldest-per-ring node keeps `smoKeep`,

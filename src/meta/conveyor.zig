@@ -1665,13 +1665,15 @@ pub const Deps = struct {
     /// the manager, whose home shard is itself): a parked joiner's
     /// committers wait here holding nothing; an expired park fails them.
     pre_admission: ?PreAdmission = null,
-    /// "This committer must not wait": asked when the ring is too full for
-    /// the batch, before the stall — true answers `Deferred` at once
-    /// (nothing written, the op re-issued later). The slot cadence's pass
-    /// carries it (`park_reclaim.mustNotWait`): a release attempt's step-0
-    /// drain commit that stalled here, on a joiner whose ring could not
-    /// grow under a registration hold, hid every later release (F12's
-    /// fifth cause, 2026-12-04). Null: every committer waits.
+    /// "This committer must not wait": asked on the COMMITTER's fiber at
+    /// `commit`, with the ring's room for its transaction — no room answers
+    /// `Deferred` at once (nothing written, the op re-issued later) instead
+    /// of handing the transaction to a pass that would park the batch. The
+    /// slot cadence's pass carries it (`park_reclaim.mustNotWait`): a
+    /// release attempt's step-0 drain commit that parked on a joiner's full
+    /// ring, which could not grow under a registration hold, hid every
+    /// later release (F12's fifth cause, 2026-12-04). Null: every committer
+    /// waits.
     must_not_wait: ?*const fn () bool = null,
     /// A JOINED appender's ring-growth gate (`sym/ring_growth.zig`): the
     /// pass enters it BEFORE it reads the ring (`holdForFill` reads the
@@ -1991,6 +1993,16 @@ pub const Conveyor = struct {
         var entry = try self.build(t, &done);
         entry.chain = deps.chain;
         const len = entry.q.len;
+        // A committer that must not wait (the slot cadence's pass) and a
+        // ring with no room for it: Deferred here, on the committer's own
+        // fiber — the pass that would park the batch on a full ring runs
+        // on its own fiber and cannot see the committer's intent (F12's
+        // fifth cause's first fix asked there, and never fired).
+        if (self.deps.must_not_wait) |must_not| if (must_not() and !self.deps.core.wouldAdmit(len, .user)) {
+            self.stats.must_not_wait_refusals.inc();
+            entry.deinit();
+            return error.Deferred;
+        };
         self.enqueueOne(&entry, len) catch |e| {
             entry.deinit();
             return e;
@@ -2853,13 +2865,6 @@ pub const Conveyor = struct {
             return null;
         };
         if (core.tryAdmit(len, .user)) |a| return a;
-        // A committer that must not wait (the slot cadence's pass): the ring
-        // is full and may not grow for as long as the hold stands — Deferred.
-        if (self.deps.must_not_wait) |must_not| if (must_not()) {
-            self.stats.must_not_wait_refusals.inc();
-            err.* = error.Deferred;
-            return null;
-        };
         // ONE stall per park entry, however many wakes and ticks it spans.
         self.stats.full_stalls.inc();
         self.atSite(.admission);
@@ -7162,6 +7167,11 @@ test "the admission park: a ring too full for the batch parks the pass holding n
 }
 
 test "a committer that must not wait meets a ring too full for its batch and is answered Deferred at once: no stall counted, no park kick, nothing written; with the predicate false it parks as before (F12's fifth cause: the cadence's drain commit stalled on a joiner's full ring that could not grow under the hold)" {
+    // The harness runs the pass inline on the committer's thread, so this
+    // test cannot tell the committer's fiber from the pass's: the refusal
+    // MUST be judged at `commit`, on the committer's fiber, before the
+    // transaction is handed to a pass (the first fix asked on the pass and
+    // never fired — F12 missed a sixth time). F12 is that proof.
     const h = try Harness.create(.{ .ring_pages = 80 }, null, false);
     defer h.destroy();
     const user_cap = ringUserCapacity(h.vol.journal.geo);

@@ -425,7 +425,53 @@ pub const SqzIo = struct {
         // measured residency, published for the stats at every read.
         self.stack_component = mem_budget.Component.init("exec_fiber_stacks", 0, 0, .{ .func = .{ .ctx = self, .call = &residentStackBytesHook } }, null).withTrim(.{ .ctx = self, .call = &trimIdleStacksHook }).kernelWalk();
         if (options.budget) |b| b.register(self.stack_component);
+        // The newest executor is the one a diagnostic dump walks (a daemon
+        // has one; a test with several dumps the last).
+        dump_instance.store(self, .release);
         return self;
+    }
+
+    /// The executor a signal-time diagnostic dumps (`dumpParkedFibers`).
+    pub var dump_instance: std.atomic.Value(?*SqzIo) = .init(null);
+
+    /// Every lane fiber that holds a stack and is not on a CPU, as a stack
+    /// trace unwound from its saved context (the `rsp`/`rbp`/`rip` the
+    /// fiber switch keeps): the parked fibers' census a thread dump cannot
+    /// give — a fiber waiting on a futex is on no thread's stack. F12
+    /// (2026-12-05): the slot cadence's one pass stuck in a wait seven
+    /// fixes could not name from counters alone. Called from the daemon's
+    /// SIGQUIT handler on the main thread (`printWedge` sends one per
+    /// thread); racy against a fiber being switched at that instant, as a
+    /// diagnostic may be.
+    pub fn dumpParkedFibers(self: *SqzIo) void {
+        var shown: u32 = 0;
+        for (self.lanes) |l| {
+            for (l.fibers, 0..) |*f, i| {
+                if (l.claims[i].load(.acquire) != lane_mod.Lane.CLAIM_ARMED) continue;
+                const st = f.state.load();
+                if (st == .running or st == .complete) continue;
+                var native = fiberCpuContext(f.ctx) orelse return;
+                std.debug.print("--- parked fiber: lane {s} slot {d} ({s}) ---\n", .{ l.name, i, @tagName(st) });
+                std.debug.dumpCurrentStackTrace(.{ .context = &native, .allow_unsafe_unwind = true });
+                shown += 1;
+            }
+        }
+        std.debug.print("--- parked fibers: {d} ---\n", .{shown});
+    }
+
+    /// A fiber's saved context as the unwinder's CPU context: the frame
+    /// pointer and the return address into the switch, the rest zero.
+    fn fiberCpuContext(ctx: Io.fiber.Context) ?std.debug.cpu_context.Native {
+        return switch (builtin.cpu.arch) {
+            .x86_64 => .{ .gprs = .init(.{ .rax = 0, .rdx = 0, .rcx = 0, .rbx = 0, .rsi = 0, .rdi = 0, .rbp = ctx.rbp, .rsp = ctx.rsp, .r8 = 0, .r9 = 0, .r10 = 0, .r11 = 0, .r12 = 0, .r13 = 0, .r14 = 0, .r15 = 0, .rip = ctx.rip }) },
+            .aarch64 => blk: {
+                var n: std.debug.cpu_context.Native = .{ .x = @splat(0), .sp = ctx.sp, .pc = ctx.pc };
+                n.x[29] = ctx.fp;
+                n.x[30] = ctx.pc;
+                break :blk n;
+            },
+            else => null,
+        };
     }
 
     /// Stop and join every lane and thread (quiescent executors only: every

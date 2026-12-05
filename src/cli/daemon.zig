@@ -49,6 +49,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const Io = std.Io;
 const log = @import("../core/log.zig");
+const exec = @import("../exec/exec.zig");
 const log_sink = @import("log_sink.zig");
 const supervisor = @import("supervisor.zig");
 const journal_tail = @import("../meta/journal_tail.zig");
@@ -354,6 +355,11 @@ pub const Signals = struct {
         _ = linux.write(2, line.ptr, line.len);
         const ctx = std.debug.cpu_context.fromPosixSignalContext(ctx_ptr);
         std.debug.dumpCurrentStackTrace(.{ .context = if (ctx) |*c| c else null });
+        // On the main thread, every parked lane fiber too: the fibers a
+        // thread dump cannot see (F12, 2026-12-05).
+        if (linux.gettid() == linux.getpid()) {
+            if (exec.SqzIo.dump_instance.load(.acquire)) |s| s.dumpParkedFibers();
+        }
     }
 
     /// Swap out the pending bits (the main task, after its wake).

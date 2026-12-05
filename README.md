@@ -37,17 +37,19 @@ shared-disk model.
 
 ## Status
 
-Release train `0.1.0` (tag `v0.1.0`), developed on Linux 7.3. The on-disk format and the wire protocol
-are forward-only: an older binary refuses a newer volume, and a mount refuses an unknown format bit
-loudly. Treat it as pre-production software: every release runs xfstests (`-g auto`), LTP, pjdfstest,
-mdtest and the project's own smoke and crash-consistency rows (the few adjudicated exceptions are
-listed with their reasons in `docs/gates/`), but it has not seen a production fleet yet.
+Release train `0.2.0` (tag `v0.2.0`, 2026-11-29), developed on Linux 7.3.1 and 7.4-rc5. The on-disk
+format and the wire protocol are forward-only: an older binary refuses a newer volume, and a mount
+refuses an unknown format bit loudly. Treat it as pre-production software: every release runs
+xfstests (`-g auto`), LTP, pjdfstest, mdtest and the project's own smoke and crash-consistency rows on
+both kernels (the few adjudicated exceptions are listed with their reasons in `docs/gates/`), and the
+NVMe-oF fencing rows once more across two guests under the kernel's default native multipath
+(`scripts/dev/y-rig cross`) — but it has not seen a production fleet yet.
 
 Indicative metadata rates on the development workstation (32 threads, RAM-backed NVMe namespaces,
-2 metadata + 2 data volumes, `mdtest -n 10000 -u`, 32 ranks): ≈ 257 k file creates/s, 328 k
-removes/s, 284 k mkdir/s, 283 k rmdir/s. The measurement notes behind every number live in
-`docs/evidence/`; the comparison against ext4 and xfs on the same substrate is
-`docs/evidence/rung-10-localfs-comparison.md`.
+2 metadata + 2 data volumes, `mdtest -n 10000 -u`, 32 ranks, 2026-10-28 on Linux 7.3): ≈ 257 k file
+creates/s, 328 k removes/s, 284 k mkdir/s, 283 k rmdir/s. The measurement notes behind every number
+live in `docs/evidence/` (`rung-10-perf-matrix-9811f84.md`); the comparison against ext4 and xfs on
+the same substrate is `docs/evidence/rung-10-localfs-comparison.md`.
 
 ## Requirements
 
@@ -59,7 +61,12 @@ removes/s, 284 k mkdir/s, 283 k rmdir/s. The measurement notes behind every numb
   (`fsync` is the durability point before that; each mount probes it and says so), and under
   native NVMe multipath two host identities on one NVMe-oF subsystem would share one path set, so
   a second identity on a subsystem the host already serves is refused (`nvme_core.multipath=N`
-  lifts it). Every kernel feature is probed at runtime and a missing one is reported by name.
+  lifts it). Every kernel feature is probed at runtime and a missing one is reported by name. One
+  kernel defect is known: Linux 7.4-rc5's FUSE-over-io_uring cannot abort a request bound to a
+  stopped server's pending send, so a daemon frozen mid-request holds a `sync` for the request
+  timeout (45 s) instead of the abort (15 s); the fix is submitted upstream
+  (`docs/evidence/k74-fuse-uring-abort-gap.md`) and the development venue runs it as a rebuilt
+  module. Nothing in the product depends on it.
 - **Root.** The daemon mounts with FUSE-over-io_uring and opens devices `O_DIRECT`.
 - **Block devices** for anything you measure. Image files work for trying it out (see QUICKSTART),
   but then you are measuring the host filesystem.
@@ -120,7 +127,7 @@ else reads under tokens the lessee grants and recalls.
 | `src/model/` | the exhaustive model checker every lock-free core is proven with |
 | `src/core/` | knobs registry, counters, logging, clocks, checksums |
 | `tests/` | the test runner, the static rails, cost tables, the fuzz targets |
-| `scripts/` | `venue` (run things on a Linux venue), `perf_mount.sh`, `suites/`, `kernel/`, `release.sh` |
+| `scripts/` | `venue` (run things on a Linux venue), `gate-train`, `dev/` (`provision-local-venue`, `y-rig`), `perf/`, `suites/`, `kernel/`, `release.sh` |
 | `docs/` | see below |
 
 ## Documentation

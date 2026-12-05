@@ -141,11 +141,13 @@ squeezefs mount --daemon --log-file /var/log/squeezefs.log --supervise sqmeta://
 
 The second and later mounts find the set's manager through the set itself and join it; `--join
 host:port` is only needed when a manager moved its listener before that record landed.
-`squeezefs clients` lists every writer. Each host presents an NVMe host identity (`/etc/nvme/hostnqn`
-and `hostid`, or `SQUEEZEFS_HOSTNQN`/`SQUEEZEFS_HOSTID`); the metadata volumes are fenced with NVMe
-persistent reservations keyed on it, so a node that loses its lease loses its access to them too
-(the data volumes carry no reservation yet). `squeezefs nvmeof resv-report <dev>` shows the
-reservations.
+`squeezefs clients` lists every writer. Each host presents one NVMe host identity (`/etc/nvme/hostnqn`
+and `hostid`, or `SQUEEZEFS_HOSTNQN`/`SQUEEZEFS_HOSTID`); the metadata volumes and the data volumes are
+reserved with NVMe persistent reservations (Write Exclusive – All Registrants) and every member host
+registers on them under a key derived from that identity, so a node that loses its lease loses its
+access to all of them. `squeezefs nvmeof resv-report <dev>` shows the reservations. Under the kernel's
+default native multipath (`nvme_core.multipath=Y`) one identity per host is the rule; a second
+identity on a subsystem the host already serves is refused.
 
 The manager's own client fences a dead member (Write Exclusive – All Registrants, a preempt-and-abort
 of that member's key). A mount, `fsck` or `appender clear` on a node whose controller hostnqn starts

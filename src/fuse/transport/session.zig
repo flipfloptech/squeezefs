@@ -3155,6 +3155,7 @@ test "e2e: the transport's clock budget — a 4 KiB O_DIRECT pread and pwrite ea
     const ops = 128;
     const before = Snapshot.take();
     const reads_before = clock.fine_reads.load(.monotonic);
+    const sites_before = clock.fine_sites.snapshot();
     for (0..ops) |_| {
         try testing.expectEqual(@as(usize, 4096), linux.pwrite(fd, buf.ptr, buf.len, 0));
         try testing.expectEqual(@as(usize, 4096), linux.pread(fd, buf.ptr, buf.len, 0));
@@ -3165,6 +3166,8 @@ test "e2e: the transport's clock budget — a 4 KiB O_DIRECT pread and pwrite ea
     try testing.expect(requests >= 2 * ops);
     if (fine > requests) {
         std.debug.print("clock budget: {d} fine reads over {d} requests\n", .{ fine, requests });
+        // Where they came from: the callers, as source lines.
+        clock.fine_sites.dumpSince(&sites_before, 24);
         return error.ClockBudgetExceeded;
     }
 }

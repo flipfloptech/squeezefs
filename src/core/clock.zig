@@ -17,6 +17,81 @@ const posix = std.posix;
 /// budget's probe (`rung-10-clockreads.md`).
 pub var fine_reads: std.atomic.Value(u64) = .init(0);
 
+/// Test builds: the fine reads by CALL SITE — the return address into the
+/// caller of a fine entry (`monotonicNs`, `boottimeNs`, `fineNear`, the
+/// phase clock's fallback), counted in a small open-addressed table. The
+/// clock budget's attribution: on a TSC host `clock_gettime` never enters
+/// the kernel, so a tracepoint sees nothing; a failing budget prints its
+/// top sites as source lines (`dumpFineSitesSince`). Debug builds inline
+/// nothing, so a return address names the caller's line.
+pub const FineSites = struct {
+    pub const slots = 512;
+    addrs: [slots]std.atomic.Value(usize) = @splat(.init(0)),
+    counts: [slots]std.atomic.Value(u64) = @splat(.init(0)),
+    overflow: std.atomic.Value(u64) = .init(0),
+
+    pub fn note(self: *FineSites, addr: usize) void {
+        var i = (addr >> 2) % slots;
+        var probes: usize = 0;
+        while (probes < slots) : (probes += 1) {
+            const cur = self.addrs[i].load(.acquire);
+            if (cur == addr) {
+                _ = self.counts[i].fetchAdd(1, .monotonic);
+                return;
+            }
+            if (cur == 0) {
+                // Publish the address before the count: a reader that sees
+                // the address finds the count arriving.
+                if (self.addrs[i].cmpxchgStrong(0, addr, .acq_rel, .acquire) == null) {
+                    _ = self.counts[i].fetchAdd(1, .monotonic);
+                    return;
+                }
+                continue;
+            }
+            i = (i + 1) % slots;
+        }
+        _ = self.overflow.fetchAdd(1, .monotonic);
+    }
+
+    pub fn snapshot(self: *const FineSites) [slots]u64 {
+        var out: [slots]u64 = undefined;
+        for (&out, 0..) |*o, i| o.* = self.counts[i].load(.monotonic);
+        return out;
+    }
+
+    /// The sites whose counts grew since `before`, the `top` largest first,
+    /// each as "N reads from" and the caller's source line.
+    pub fn dumpSince(self: *const FineSites, before: *const [slots]u64, top: usize) void {
+        var order: [slots]usize = undefined;
+        var n: usize = 0;
+        for (0..slots) |i| {
+            if (self.counts[i].load(.monotonic) > before[i]) {
+                order[n] = i;
+                n += 1;
+            }
+        }
+        const Ctx = struct {
+            self: *const FineSites,
+            before: *const [slots]u64,
+            fn delta(c: @This(), i: usize) u64 {
+                return c.self.counts[i].load(.monotonic) - c.before[i];
+            }
+            fn lessThan(c: @This(), a: usize, b: usize) bool {
+                return c.delta(a) > c.delta(b);
+            }
+        };
+        const ctx: Ctx = .{ .self = self, .before = before };
+        std.mem.sort(usize, order[0..n], ctx, Ctx.lessThan);
+        std.debug.print("--- fine clock reads by call site ({d} site(s), {d} unattributed) ---\n", .{ n, self.overflow.load(.monotonic) });
+        for (order[0..@min(n, top)]) |i| {
+            var addrs = [_]usize{self.addrs[i].load(.acquire)};
+            std.debug.print("{d} reads from\n", .{ctx.delta(i)});
+            std.debug.dumpStackTrace(&.{ .return_addresses = &addrs, .skipped = .none });
+        }
+    }
+};
+pub var fine_sites: FineSites = .{};
+
 fn read(clock: posix.clockid_t) posix.timespec {
     if (builtin.is_test and !(builtin.os.tag == .linux and (clock == .REALTIME_COARSE or clock == .MONOTONIC_COARSE))) _ = fine_reads.fetchAdd(1, .monotonic);
     var ts: posix.timespec = undefined;
@@ -30,6 +105,11 @@ fn read(clock: posix.clockid_t) posix.timespec {
 }
 
 pub fn monotonicNs() u64 {
+    if (builtin.is_test) fine_sites.note(@returnAddress());
+    return monotonicNsRaw();
+}
+
+fn monotonicNsRaw() u64 {
     const ts = read(.MONOTONIC);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
@@ -85,7 +165,8 @@ const COARSE_LAG_TICKS = 3;
 /// timer check pays the fine read only near a deadline.
 pub fn fineNear(deadline_ns: u64, horizon_ns: u64) ?u64 {
     if (monotonicCoarseNs() +| coarseLagNs() +| horizon_ns < deadline_ns) return null;
-    return monotonicNs();
+    if (builtin.is_test) fine_sites.note(@returnAddress());
+    return monotonicNsRaw();
 }
 
 /// The phase clock: `monotonicNs`'s timeline read off the CPU's counter

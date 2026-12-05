@@ -1802,7 +1802,10 @@ pub const Group = struct {
         if (!self.shared.owed_spin or self.deadlines.outstanding == 0 or self.ring.isDead()) return false;
         const awake = predictionOf(&self.dev_awake);
         const slept = predictionOf(&self.dev_slept);
-        const now = clock.monotonicNs();
+        // The births, the budget and the deadline all on the phase clock:
+        // µs resolution on this thread, no fine read (the spin's loop read
+        // the fine clock per iteration — 91 % of the budget test's reads).
+        const now = clock.phaseNs();
         const oldest = self.oldestOwedBorn(now, spinHorizon(awake, slept)) orelse {
             owed_spin_skips.inc();
             return false;
@@ -1823,11 +1826,11 @@ pub const Group = struct {
         // `copyCqes` runs the one no-wait GETEVENTS enter that posts it.
         const hit = while (true) {
             if (self.ring.cqReady() > 0 or self.ring.ring.sqFlags() & linux.IORING_SQ_TASKRUN != 0) break true;
-            t = clock.monotonicNs();
+            t = clock.phaseNs();
             if (t >= deadline) break false;
             std.atomic.spinLoopHint();
         };
-        owed_spin_ns.add(clock.monotonicNs() -| now);
+        owed_spin_ns.add(clock.phaseNs() -| now);
         if (hit) owed_spin_hits.inc() else owed_spin_falls.inc();
         return hit;
     }
@@ -1856,7 +1859,8 @@ pub const Group = struct {
     /// no wait, a bigger bridge is not the spin's (`spinSized`).
     fn sampleBridgeRoundTrip(self: *Group, born_ns: u64, len: u32) void {
         if (born_ns == 0 or !self.spinSized(len)) return;
-        const age = clock.monotonicNs() -| born_ns;
+        // A phase birth, read on the same thread: the device's round trip in µs.
+        const age = clock.phaseNs() -| born_ns;
         switch (self.reap_origin) {
             .busy => {},
             .spin_hit => self.dev_awake.sample(age),
@@ -2223,7 +2227,7 @@ pub const Group = struct {
             zc_bridge_splits.inc();
             zc_bridge_pieces.add(pieces);
         }
-        if (self.deadlines.stamp(gent, clock.monotonicCoarseNs())) zc_bridge_pends.add(1);
+        if (self.deadlines.stamp(gent, clock.phaseNs(), clock.monotonicCoarseNs())) zc_bridge_pends.add(1);
         zc_bridges.inc();
         return true;
     }
@@ -2270,12 +2274,14 @@ pub const Group = struct {
             };
             if (!any) return;
         }
-        const now = clock.monotonicCoarseNs();
-        if (now -| self.last_scan_ns < zc.BRIDGE_SCAN_PERIOD_NS) return;
-        self.last_scan_ns = now;
+        const now_coarse = clock.monotonicCoarseNs();
+        if (now_coarse -| self.last_scan_ns < zc.BRIDGE_SCAN_PERIOD_NS) return;
+        self.last_scan_ns = now_coarse;
+        // The births are phase stamps (this thread's): their ages read on it.
+        const now = clock.phaseNs();
         for (self.pends, 0..) |p, g| if (p != null and !self.deadlines.live(g)) {
             bridge_orphans.fire("a live bridge pend had no deadline stamp");
-            if (self.deadlines.stamp(g, now)) zc_bridge_pends.add(1);
+            if (self.deadlines.stamp(g, now, now_coarse)) zc_bridge_pends.add(1);
         };
         scan_max_age_ms.set(self.deadlines.maxAgeNs(now) / std.time.ns_per_ms);
         while (self.deadlines.nextOverdue(now, self.shared.bridge_deadline_ns)) |g| {
@@ -2419,7 +2425,7 @@ pub const Group = struct {
             .restamp => {
                 bridge_restamps.inc();
                 log.err("transport: queue {d} ent {d}: cancel answered {d} — the bridge still runs kernel-side; re-stamped (a synthesis would let a late DMA alias a recycled slot)", .{ self.memberOf(gent).qid, self.entIdxOf(gent), res });
-                _ = self.deadlines.stamp(gent, clock.monotonicCoarseNs());
+                _ = self.deadlines.stamp(gent, clock.phaseNs(), clock.monotonicCoarseNs());
             },
         }
     }
@@ -2489,7 +2495,7 @@ pub const Group = struct {
                 cell.event.set(self.shared.io);
                 continue;
             }
-            held_write_to_store_ns.record(self.deadlines.born_ns[gent] -| ent.owed_since_ns.load(.monotonic));
+            held_write_to_store_ns.record(self.deadlines.born_coarse_ns[gent] -| ent.owed_since_ns.load(.monotonic));
         }
     }
 
@@ -2931,7 +2937,7 @@ pub const Group = struct {
         // The census's phase: parked in the ring is no holder; the loop top
         // re-stamps the pass, the drain phases pass through here too.
         pass_stamps.parked(self.index);
-        defer pass_stamps.stamp(self.index, clock.monotonicNs());
+        defer pass_stamps.stamp(self.index, clock.monotonicCoarseNs());
         if (bound) |b| {
             if (!self.ring.isDead() and self.ring.ring.sqReady() == 0 and self.ring.ring.features & linux.IORING_FEAT_EXT_ARG != 0) {
                 enters.inc();

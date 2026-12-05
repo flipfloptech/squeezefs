@@ -169,7 +169,15 @@ pub fn fuseCandidate(len: u32, ceiling: u32, on: bool) bool {
 /// `clear`/a fresh `stamp`). `overdue` yields each overdue ent EXACTLY ONCE
 /// per pend lifetime.
 pub const Deadlines = struct {
+    /// The pend's birth on the PHASE clock (`clock.phaseNs`): every reader
+    /// is the ring's own worker thread — the owed spin's ages and budget,
+    /// the round-trip samples, the deadline scan — and they want µs
+    /// resolution without a fine clock read (the clock budget,
+    /// `rung-10-clockreads.md`).
     born_ns: []u64,
+    /// The same birth on the coarse clock: for a span against a stamp another
+    /// thread wrote on the coarse clock (`owed_since_ns`, the watchdog's).
+    born_coarse_ns: []u64,
     submitted: []bool,
     cancelled: []bool,
     outstanding: u32 = 0,
@@ -177,26 +185,31 @@ pub const Deadlines = struct {
     pub fn init(gpa: std.mem.Allocator, ents: usize) std.mem.Allocator.Error!Deadlines {
         const born = try gpa.alloc(u64, ents);
         errdefer gpa.free(born);
+        const born_coarse = try gpa.alloc(u64, ents);
+        errdefer gpa.free(born_coarse);
         const submitted = try gpa.alloc(bool, ents);
         errdefer gpa.free(submitted);
         const cancelled = try gpa.alloc(bool, ents);
         @memset(born, 0);
+        @memset(born_coarse, 0);
         @memset(submitted, false);
         @memset(cancelled, false);
-        return .{ .born_ns = born, .submitted = submitted, .cancelled = cancelled };
+        return .{ .born_ns = born, .born_coarse_ns = born_coarse, .submitted = submitted, .cancelled = cancelled };
     }
 
     pub fn deinit(self: *Deadlines, gpa: std.mem.Allocator) void {
         gpa.free(self.born_ns);
+        gpa.free(self.born_coarse_ns);
         gpa.free(self.submitted);
         gpa.free(self.cancelled);
         self.* = undefined;
     }
 
     /// True iff this stamp opened a NEW pend (the pool gauge moves by one).
-    pub fn stamp(self: *Deadlines, ent: usize, now_ns: u64) bool {
+    pub fn stamp(self: *Deadlines, ent: usize, now_ns: u64, now_coarse_ns: u64) bool {
         const fresh = self.born_ns[ent] == 0;
         self.born_ns[ent] = @max(now_ns, 1);
+        self.born_coarse_ns[ent] = @max(now_coarse_ns, 1);
         self.submitted[ent] = false;
         self.cancelled[ent] = false;
         if (fresh) self.outstanding += 1;
@@ -210,6 +223,7 @@ pub const Deadlines = struct {
     pub fn clear(self: *Deadlines, ent: usize) void {
         if (self.born_ns[ent] == 0) return;
         self.born_ns[ent] = 0;
+        self.born_coarse_ns[ent] = 0;
         self.submitted[ent] = false;
         self.cancelled[ent] = false;
         self.outstanding -= 1;
@@ -386,8 +400,8 @@ test "fuse_candidate: on ∧ 0 < len ≤ ceiling (inclusive)" {
 test "the deadline ledger: stamp is fresh once, re-stamp is not, clear returns the share, overdue yields each ent exactly once per pend lifetime, a fresh stamp re-arms the cancel latch" {
     var d = try Deadlines.init(testing.allocator, 4);
     defer d.deinit(testing.allocator);
-    try testing.expect(d.stamp(1, 1000));
-    try testing.expect(!d.stamp(1, 2000));
+    try testing.expect(d.stamp(1, 1000, 1000));
+    try testing.expect(!d.stamp(1, 2000, 2000));
     try testing.expectEqual(@as(u32, 1), d.outstanding);
     try testing.expect(d.live(1) and !d.live(0));
     d.noteSubmitted(1);
@@ -397,14 +411,14 @@ test "the deadline ledger: stamp is fresh once, re-stamp is not, clear returns t
     try testing.expectEqual(@as(?usize, null), d.nextOverdue(2000 + 2 * BRIDGE_DEADLINE_NS, BRIDGE_DEADLINE_NS));
     try testing.expectEqual(2 * BRIDGE_DEADLINE_NS, d.maxAgeNs(2000 + 2 * BRIDGE_DEADLINE_NS));
     // A restamp re-arms the latch: the ent is yielded once more.
-    _ = d.stamp(1, 5000);
+    _ = d.stamp(1, 5000, 5000);
     try testing.expectEqual(@as(?usize, 1), d.nextOverdue(5000 + BRIDGE_DEADLINE_NS, BRIDGE_DEADLINE_NS));
     d.clear(1);
     try testing.expectEqual(@as(u32, 0), d.outstanding);
     d.clear(1);
     try testing.expectEqual(@as(u32, 0), d.outstanding);
     try testing.expectEqual(@as(?usize, null), d.nextOverdue(std.math.maxInt(u64), BRIDGE_DEADLINE_NS));
-    try testing.expect(d.stamp(2, 7));
+    try testing.expect(d.stamp(2, 7, 7));
     try testing.expectEqual(@as(u32, 1), d.outstanding);
     try testing.expectEqual(BRIDGE_DEADLINE_NS, 30 * std.time.ns_per_s);
     try testing.expectEqual(BRIDGE_DEADLINE_NS / 1024, BRIDGE_SCAN_PERIOD_NS);

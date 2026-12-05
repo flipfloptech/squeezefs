@@ -75,3 +75,48 @@ numbers.
   timing, the futex-wait deadline, uring_fs's cross-thread device stamps, and the accumulator's
   born/touch stamps. Those stamps order fsyncs and need their own review before they can move to
   the coarse clock.
+
+## Re-landed 2026-12-05: the owed spin on the phase clock, the budget's attribution
+
+The cuts were reverted for the move on 2026-10-16 (`286152b9`). Re-applied onto `dev` on
+2026-12-04 the budget test was red at **6807 fine reads over 256 requests (~27 per 4 KiB O_DIRECT
+request; ~50 in later runs)**: `dev` had grown the owed spin (`worker.spinForOwed`) since, whose
+loop read the fine clock per iteration for its deadline. October's attribution needs a host whose
+clock reads are syscalls (kamrui's HPET); on this TSC host `clock_gettime` never enters the
+kernel. `clock.FineSites` attributes by CALL SITE in test builds instead (the return address into
+the caller of `monotonicNs`/`boottimeNs`/`fineNear`, an open-addressed table; the failing budget
+prints its top sites as source lines through `std.debug.dumpStackTrace`), and named the spin for
+91 % of the reads, the pass stamp, the spin's accounting and `sampleBridgeRoundTrip` for the rest.
+
+The October cuts had also put the bridge's births (`Deadlines.born_ns`) on the coarse clock — a
+semantic conflict with the owed spin's µs round-trip predictions, which landed after them and which
+a 4 ms stamp cannot feed. The re-landing (`9e2626ea`) puts the births, the spin's now and deadline,
+the round-trip samples and the deadline scan's ages on the PHASE clock (every reader is the ring's
+own worker thread), keeps the scan's period coarse, and adds a coarse twin
+(`Deadlines.born_coarse_ns`) for the one span against another thread's coarse stamp
+(`held_write_to_store_ns` against `owed_since_ns`). The worker's last fine pass stamp joins the
+others on the coarse clock.
+
+**The budget test is green (≤ 1 fine read per request).** Perf, `ram-sqz` with `MX_ENGINE=psync`,
+the branch (`-rcc1`) back to back against today's `dev` (`-rdev5`) under the same thermal state (the
+governor capped the host at 4.0 GHz through both; the Dec-2 baseline `-rk74` ran uncapped and sits
+1.25–1.33× above both, so it is not the comparison):
+
+| row | dev5 IOPS | cc1 IOPS | cc1/dev5 | cpu dev5 → cc1 |
+|---|---|---|---|---|
+| rr4k-q1j1 | 81,399 | 83,201 | 1.02 | 2.31 → 2.14 |
+| rr4k-q32j1 | 620,255 | 591,880 | 0.95 | 19.3 → 19.7 |
+| rr4k-q32j4 | 532,766 | 505,919 | 0.95 | 19.3 → 20.1 |
+| rr64k-q16j4 | 561,808 | 492,069 | 0.88 | 18.8 → 18.8 |
+| rw4k-q1j1 | 39,654 | 53,820 | 1.36 | 2.58 → 2.13 |
+| rw4k-q32j1 | 497,914 | 470,361 | 0.94 | 20.4 → 20.3 |
+| rw4k-q32j4 | 447,972 | 420,935 | 0.94 | 20.8 → 20.7 |
+| rw64k-q16j4 | 353,459 | 351,999 | 1.00 | 19.9 → 19.8 |
+| sr1m-q16j1 | 69,334 | 72,689 | 1.05 | 18.0 → 17.9 |
+| sw1m-q16j4 | 37,562 | 37,296 | 0.99 | 25.5 → 25.6 |
+| sw4m-q4j4 | 7,905 | 8,127 | 1.03 | 24.1 → 24.3 |
+
+Parity within the single-sample noise (one 20 s run per row, the governor stepping between
+levels 0 and 1 during both sessions), and 7–17 % less CPU per IO at QD1. The full gate on the
+branch: 75/75. Risks as above; one more: the phase clock's first 100 ms (its calibration window)
+read the fine clock, so a daemon's first spins after start pay the old cost.

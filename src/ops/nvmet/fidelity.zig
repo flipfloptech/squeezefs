@@ -7129,6 +7129,10 @@ test "nvmet fidelity: pr5 F12 — a member held unregistered through a slot hand
     if (!filled.term.success()) {
         std.debug.print("\n--- F12 fill failed ({f}) ---\n{s}\n{s}\n", .{ filled.term, filled.stdout, filled.stderr });
         rig.printLogTail(j, 40);
+        // A fill's create that met a slot move that never resolved (EIO after
+        // 90 s, 2026-12-05 22:59Z): the cadence's counters and J's threads
+        // and parked fibers, as for the no-handover miss.
+        printNoHandoverDiagnostics(rig, j, "F12");
         return error.FillFailed;
     }
     var overflows = try f12Stat(rig, j, "affinity_ceiling_overflows");
@@ -7152,6 +7156,7 @@ test "nvmet fidelity: pr5 F12 — a member held unregistered through a slot hand
         defer rig.freeRun(again);
         if (!again.term.success()) {
             std.debug.print("\n--- F12 second fill failed ({f}) ---\n{s}\n{s}\n", .{ again.term, again.stdout, again.stderr });
+            printNoHandoverDiagnostics(rig, j, "F12");
             return error.FillFailed;
         }
         overflows = try f12Stat(rig, j, "affinity_ceiling_overflows");
@@ -7474,6 +7479,10 @@ test "nvmet fidelity: pr5 F14 — a held handover beside the member's carriage a
     if (!filled.term.success()) {
         std.debug.print("\n--- F14 fill failed ({f}) ---\n{s}\n{s}\n", .{ filled.term, filled.stdout, filled.stderr });
         rig.printLogTail(j, 40);
+        // A fill's create that met a slot move that never resolved (EIO after
+        // 90 s, 2026-12-05 22:59Z): the cadence's counters and J's threads
+        // and parked fibers, as for the no-handover miss.
+        printNoHandoverDiagnostics(rig, j, "F14");
         return error.FillFailed;
     }
     var overflows = try f12Stat(rig, j, "affinity_ceiling_overflows");

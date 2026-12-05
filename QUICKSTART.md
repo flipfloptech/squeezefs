@@ -1,6 +1,6 @@
 # SqueezeFS quickstart
 
-Everything below runs as root on Linux ≥ 7.3 with FUSE-over-io_uring buffer pools in the
+Everything below runs as root on Linux ≥ 7.4 with FUSE-over-io_uring buffer pools in the
 kernel (`CONFIG_FUSE_IO_URING`). Build the binary once:
 
 ```sh
@@ -47,10 +47,9 @@ size (derived from the volume size), the block size (4 MiB) and `dir spread dept
 `--supervise` matters. A supervised mount keeps a **write cache** in RAM (a kernel-held memory file
 the supervisor hands to the next daemon after a crash) and a journal tail the supervisor replays, so
 a `kill -9` of the daemon loses nothing that was acknowledged. A mount without a supervisor runs
-without the write cache: small writes go straight to the data volumes. On Linux 7.3 `sync` and
-`syncfs(2)` never reach the daemon (the kernel forwards them to a FUSE server from 7.4), so they do
-not make cached writes durable — `fsync` does; the mount's log says which kernel you have
-("this kernel does not send FUSE_SYNCFS …") and `.stats` reports `fuse_syncfs_reaches`.
+without the write cache: small writes go straight to the data volumes. `sync` and `syncfs(2)` reach
+the daemon on Linux ≥ 7.4 and make cached writes durable like `fsync` does (each mount probes it and
+its log says so; `.stats` reports `fuse_syncfs_reaches`).
 
 ## 2. On real devices
 

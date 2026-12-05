@@ -20,17 +20,20 @@ take the better design and add a row to the ledger in decision 0002 before diver
 
 ## Venue
 
-Stock Linux ≥ 7.3 only (charter §1.2, §3; owner rulings 2026-10-29 and 2026-11-02 "no kernel
-patches", decision 0003 §DB): the product's floor is a stock kernel.org ≥ 7.3 kernel and the repo
-carries no kernel patch. Every Linux venue is reached through `scripts/venue`, runs **Linux ≥ 7.3
-with FUSE-over-io_uring buffer pools** (`CONFIG_FUSE_IO_URING=y`, `fuse.enable_uring`; the local
+Stock Linux ≥ 7.4 only (charter §1.2, §3; owner rulings 2026-10-29 and 2026-11-02 "no kernel
+patches", 2026-12-05 "7.4 and forward"; decision 0003 §DB, §DB.7): the product's floor is a stock
+kernel.org ≥ 7.4 kernel and the repo carries no kernel patch. The one named caveat: 7.4-rc5's
+FUSE-over-io_uring cannot abort a request bound to a stopped server's pending send
+(`docs/evidence/k74-fuse-uring-abort-gap.md`; fix submitted upstream); the local venue runs that fix
+as a rebuilt `fuse.ko` (`fuse.ko.zst.stock` kept beside it), and every verdict names it. Every Linux
+venue is reached through `scripts/venue`, runs **Linux ≥ 7.4 with FUSE-over-io_uring buffer pools** (`CONFIG_FUSE_IO_URING=y`, `fuse.enable_uring`; the local
 venue boots the default Omarchy-flavoured 7.3.1, with pure stock kernel.org 7.3.1 +
 `scripts/kernel/config-fragment` — `uname -r` `7.3.1-1-mainline-sqz` — as the second boot entry)
 with Zig 0.17.0 and the repo at the same absolute path, and runs commands as root:
 - `local` (`SQZ_VENUE=local`; the default when the controller is Linux): THIS host —
   commands run through `sudo` in this tree, no sync, no VM. Set it up once with
   `scripts/dev/provision-local-venue` (checks the distro — Debian/Ubuntu with apt, or Arch
-  and its derivatives such as Omarchy with pacman —, zig on root's PATH, a ≥ 7.3 kernel
+  and its derivatives such as Omarchy with pacman —, zig on root's PATH, a ≥ 7.4 kernel
   and `fuse.enable_uring`, `nvme_core.multipath=N` live and persisted (the venue's
   single-host rows stand two hosts up under two identities; decision 0003 §DF), the
   nvmet/brd/null_blk modules, the packages, the build root, passwordless sudo; prints each
@@ -43,7 +46,7 @@ with Zig 0.17.0 and the repo at the same absolute path, and runs commands as roo
   config as the seed, its PKGBUILD's build/package functions, built with makepkg, installed
   with pacman (`7.3.1-1-mainline-sqz`; `docs/evidence/rung-10-stock-kernel.md`); `--no-install`
   stops at the packages, `--prepare-only` checks the tarball's signature and the config
-  checklist in minutes. A Debian/Ubuntu host runs a distro or kernel.org ≥ 7.3 kernel. Reboot
+  checklist in minutes. A Debian/Ubuntu host runs a distro or kernel.org ≥ 7.4 kernel. Reboot
   into it yourself. The 7.2 series (deleted 2026-10-29, `docs/evidence/rung-10-drop-7.2.md`)
   and the 7.3 sqz series (`patches-mainline/` 0001–0007, deleted 2026-11-02) live in git
   history only. Build slots: one per 4 threads and per 8 GiB
@@ -67,10 +70,10 @@ with Zig 0.17.0 and the repo at the same absolute path, and runs commands as roo
   venue's timing-window rows feel — keep the guests STOPPED between runs.
 - `vm` (the default on the Mac): the macOS `container` `sqz-zig` — aarch64, Ubuntu 24.04,
   this repo mounted rw at the same path. Its kernel was the 7.2-sqz container build; it needs
-  a ≥ 7.3 arm64 kernel (no recipe exists yet) before it is a venue again.
+  a ≥ 7.4 arm64 kernel (no recipe exists yet) before it is a venue again.
 - `kamrui` (`SQZ_VENUE=kamrui`): the x86_64 box `kamrui-dev` over ssh — 12 threads,
   61 GiB, local NVMe; the repo rsynced to the same path before every command. It ran the
-  7.2-sqz .debs; it needs a ≥ 7.3 kernel before it is a venue again.
+  7.2-sqz .debs; it needs a ≥ 7.4 kernel before it is a venue again.
 
 One venue covers one architecture: a local x86_64 workstation needs a second venue for
 aarch64 (the Mac's `vm`, or an arm64 box over ssh), and the gate train runs on every venue

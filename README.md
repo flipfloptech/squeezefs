@@ -23,8 +23,8 @@ shared-disk model.
   metadata volume. The depth is one set-level setting.
 - **Durable the way you expect.** A metadata operation is acknowledged once applied and durable at the
   next commit (50 ms); `fsync` and `fdatasync` are durable on return, including small writes that
-  live in the write cache — and `syncfs`/`sync` too on a kernel that forwards them to the daemon
-  (Linux ≥ 7.4; on 7.3 they never reach it, and every mount says which it is). On a supervised mount a `kill -9` of the daemon loses nothing synced
+  live in the write cache — and `syncfs`/`sync` too, which Linux ≥ 7.4 forwards to the daemon
+  (every mount probes it and says so). On a supervised mount a `kill -9` of the daemon loses nothing synced
   or acknowledged: the supervisor keeps the journal tail and the write cache across the crash and the
   next daemon replays them. A power cut can lose only the unsynced work of the last commit interval.
 - **Operable.** Online `fsck`, `scrub` and `defrag`; `status`, `df`, `clients`, `config show`; volume
@@ -37,7 +37,8 @@ shared-disk model.
 
 ## Status
 
-Release train `0.2.0` (tag `v0.2.0`, 2026-11-29), developed on Linux 7.3.1 and 7.4-rc5. The on-disk
+Release train `0.2.0` (tag `v0.2.0`, 2026-11-29, verdict on Linux 7.3.1), developed on Linux 7.4-rc5
+since (the floor moved to 7.4 on 2026-12-05). The on-disk
 format and the wire protocol are forward-only: an older binary refuses a newer volume, and a mount
 refuses an unknown format bit loudly. Treat it as pre-production software: every release runs
 xfstests (`-g auto`), LTP, pjdfstest, mdtest and the project's own smoke and crash-consistency rows on
@@ -53,12 +54,12 @@ the same substrate is `docs/evidence/rung-10-localfs-comparison.md`.
 
 ## Requirements
 
-- **Linux ≥ 7.3, stock** with FUSE-over-io_uring buffer pools (`CONFIG_FUSE_IO_URING`; the daemon
+- **Linux ≥ 7.4, stock** with FUSE-over-io_uring buffer pools (`CONFIG_FUSE_IO_URING`; the daemon
   switches `fuse.enable_uring` on itself). A kernel without them refuses the mount, naming what is
   missing. No kernel patch is needed or carried; `scripts/kernel/build-host-kernel` builds
-  kernel.org's release unpatched with the config the development venue uses. What 7.3 lacks is
-  stated, never worked around silently: `syncfs(2)`/`sync` reach the daemon only from Linux 7.4
-  (`fsync` is the durability point before that; each mount probes it and says so), and under
+  kernel.org's release unpatched with the config the development venue uses. What a kernel lacks
+  is stated, never worked around silently (each mount probes `syncfs(2)` reaching the daemon and says
+  so; 7.4 is the first release that forwards it), and under
   native NVMe multipath two host identities on one NVMe-oF subsystem would share one path set, so
   a second identity on a subsystem the host already serves is refused (`nvme_core.multipath=N`
   lifts it). Every kernel feature is probed at runtime and a missing one is reported by name. One

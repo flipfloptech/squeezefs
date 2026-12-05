@@ -500,6 +500,17 @@ cannot land under the hold (`admitUserBudget`'s full-ring stall). Cause 5:
 ("the park gate's wait") was one layer short: the poison freed the drain in
 both runs, and the park gate was only the first of two waits on that path.
 
+**Dec 5, 04:12–07:15Z (the train idle at 3/3 on `34a8861a`):** 12 rounds of
+the smoke+shim phase alone (green) and 4 full gates — gates 1–3 green,
+gate 4 **F12 a sixth time**, same counters, no refusal counted:
+`41a2f9ae` had asked the predicate on the conveyor PASS's fiber (the pass
+parks the batch; the committer waits for its ack). `991bc3ce` asks at
+`Conveyor.commit` on the committer's fiber (`JournalCore.wouldAdmit`);
+F12/F14 green alone and in a full gate (75/75). The conveyor harness runs
+the pass inline and cannot tell the fibers apart — the row is the proof;
+the train's three greens on `991bc3ce` retire it. None of the other five
+open rows missed in those 4 gates + 12 rounds.
+
 **PR-7 item 3's second half landed (2026-12-04):** the cross-host Y rig —
 `docs/evidence/pr7-cross-host-y-rig.md`. The rig and the nvmet target on the
 laptop (identity A), identities B and C in `sqz-y1`/`sqz-y2` (one NVMe host

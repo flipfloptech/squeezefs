@@ -511,6 +511,20 @@ the pass inline and cannot tell the fibers apart — the row is the proof;
 the train's three greens on `991bc3ce` retire it. None of the other five
 open rows missed in those 4 gates + 12 rounds.
 
+**The clock-read cuts re-landed (`198a38a9`, `54f71c22`, `1df5d03f`;
+`docs/evidence/rung-10-clockreads.md` §Re-landed).** The budget test was
+red at ~27–50 fine reads per request; `clock.FineSites` (call-site
+attribution in test builds) named `spinForOwed`'s loop for 91 %. The
+October cuts had put the bridge births on the coarse clock, which the
+owed spin's µs predictions cannot feed; now the births, the spin, the
+round trips and the scan's ages are on the phase clock, with a coarse twin
+for the one cross-thread span. Budget green (≤ 1 per request); perf A/B
+back to back against today's `dev` under the same thermal cap: parity,
+7–17 % less CPU per IO at QD1; the full gate 75/75. Note: today's `dev`
+measured 0.75–0.80× the Dec-2 baseline because the thermal governor held
+the host at 4.0 GHz (level 1) through the sessions — perf baselines need
+a governor at level 0 (`journalctl -u sqz-thermal-governor` in LOCAL time).
+
 **PR-7 item 3's second half landed (2026-12-04):** the cross-host Y rig —
 `docs/evidence/pr7-cross-host-y-rig.md`. The rig and the nvmet target on the
 laptop (identity A), identities B and C in `sqz-y1`/`sqz-y2` (one NVMe host
@@ -526,10 +540,7 @@ the shipped kernel. The guests stay up (`y-rig down` removes them).
 
 1. The shared-hot row: its next train sighting carries the lost names
    (`reportHotCounts`); then the fix, red-first.
-2. The clock budget (a perf rung): a call-site histogram of fine clock
-   reads in test builds, the ~27 reads per request named and cut, the
-   budget test green, `fix/clock-read-cuts` (`~/tmp/wt-clockcuts`)
-   re-landed on top (full tier).
+2. (done 2026-12-05) The clock budget — re-landed, see above.
 3. A v0.3.0 window when the owner wants one: the 7.4 rows above, the three
    fixes since v0.2.0 and the kernel patch's status upstream.
 2. Done 2026-12-01: the kernel patch went out through b4's kernel.org

@@ -685,6 +685,10 @@ pub const Stats = struct {
     /// `passEntry`). ≈ 0 healthy: every room-making barrier and every
     /// election wakes its waiter itself.
     park_tick_rescues: counters.ShardedCounter = .{},
+    /// `meta_conveyor_must_not_wait_refusals`: a committer that must not
+    /// wait (the slot cadence's pass) met a full ring and was answered
+    /// Deferred instead of stalling (`Deps.must_not_wait`).
+    must_not_wait_refusals: counters.ShardedCounter = .{},
     /// `manager_dependency_stalls` (charter §5.5): a grant-fed conveyor's
     /// heap refusal answered `GrantExhausted` — the appender out of grant
     /// with its manager unable to refill. Must stay 0 at the sized grant
@@ -897,7 +901,7 @@ pub const Stats = struct {
         for (GroupSizeHistogram.labels, 0..) |l, i| {
             try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", l, self.group_size.load(i) });
         }
-        try w.print("}},\"meta_commit_group_bytes\":{d},\"meta_conveyor_leader_passes\":{d},\"meta_conveyor_group_commits\":{d},\"meta_conveyor_group_txs\":{d},\"meta_conveyor_lane_handoffs\":{d},\"meta_conveyor_windows_inflight\":{d},\"meta_conveyor_windows_inflight_hwm\":{d},\"meta_conveyor_queued\":{d},\"meta_commit_parked\":{d},\"meta_conveyor_drained_txs\":{d},\"meta_conveyor_acks\":{d},\"meta_conveyor_refusals\":{d},\"meta_kv_journal_full_stalls\":{d},\"meta_conveyor_park_tick_rescues\":{d},\"manager_dependency_stalls\":{d},\"meta_conveyor_rollbacks\":{d},\"meta_conveyor_compensations\":{d},\"meta_conveyor_divergences_failed_volume\":{d},\"meta_conveyor_compensation_write_failures\":{d},\"meta_conveyor_pass_panics\":{d},\"meta_conveyor_windows_abandoned_failed_volume\":{d},\"meta_conveyor_holds\":{d},\"meta_conveyor_hold_landings\":{d},\"meta_conveyor_hold_deadlines\":{d},\"meta_conveyor_holds_not_worth\":{d},\"meta_conveyor_hold_probes\":{d},\"meta_conveyor_hold_gain_milli\":{d},\"meta_conveyor_windows_held\":{d},\"meta_conveyor_windows_unshadowed\":{d},\"meta_conveyor_windows_pipelined\":{d},\"meta_conveyor_hold_bound_ns\":{d},\"meta_conveyor_holds_pacing\":{d}", .{
+        try w.print("}},\"meta_commit_group_bytes\":{d},\"meta_conveyor_leader_passes\":{d},\"meta_conveyor_group_commits\":{d},\"meta_conveyor_group_txs\":{d},\"meta_conveyor_lane_handoffs\":{d},\"meta_conveyor_windows_inflight\":{d},\"meta_conveyor_windows_inflight_hwm\":{d},\"meta_conveyor_queued\":{d},\"meta_commit_parked\":{d},\"meta_conveyor_drained_txs\":{d},\"meta_conveyor_acks\":{d},\"meta_conveyor_refusals\":{d},\"meta_kv_journal_full_stalls\":{d},", .{
             self.group_bytes.load(),
             self.leader_passes.load(),
             self.group_commits.load(),
@@ -911,6 +915,9 @@ pub const Stats = struct {
             self.acks.load(),
             self.refusals.load(),
             self.full_stalls.load(),
+        });
+        try w.print("\"meta_conveyor_must_not_wait_refusals\":{d},", .{self.must_not_wait_refusals.load()});
+        try w.print("\"meta_conveyor_park_tick_rescues\":{d},\"manager_dependency_stalls\":{d},\"meta_conveyor_rollbacks\":{d},\"meta_conveyor_compensations\":{d},\"meta_conveyor_divergences_failed_volume\":{d},\"meta_conveyor_compensation_write_failures\":{d},\"meta_conveyor_pass_panics\":{d},\"meta_conveyor_windows_abandoned_failed_volume\":{d},\"meta_conveyor_holds\":{d},\"meta_conveyor_hold_landings\":{d},\"meta_conveyor_hold_deadlines\":{d},\"meta_conveyor_holds_not_worth\":{d},\"meta_conveyor_hold_probes\":{d},\"meta_conveyor_hold_gain_milli\":{d},\"meta_conveyor_windows_held\":{d},\"meta_conveyor_windows_unshadowed\":{d},\"meta_conveyor_windows_pipelined\":{d},\"meta_conveyor_hold_bound_ns\":{d},\"meta_conveyor_holds_pacing\":{d}", .{
             self.park_tick_rescues.load(),
             self.manager_dependency_stalls.load(),
             self.rollbacks.load(),
@@ -1658,6 +1665,14 @@ pub const Deps = struct {
     /// the manager, whose home shard is itself): a parked joiner's
     /// committers wait here holding nothing; an expired park fails them.
     pre_admission: ?PreAdmission = null,
+    /// "This committer must not wait": asked when the ring is too full for
+    /// the batch, before the stall — true answers `Deferred` at once
+    /// (nothing written, the op re-issued later). The slot cadence's pass
+    /// carries it (`park_reclaim.mustNotWait`): a release attempt's step-0
+    /// drain commit that stalled here, on a joiner whose ring could not
+    /// grow under a registration hold, hid every later release (F12's
+    /// fifth cause, 2026-12-04). Null: every committer waits.
+    must_not_wait: ?*const fn () bool = null,
     /// A JOINED appender's ring-growth gate (`sym/ring_growth.zig`): the
     /// pass enters it BEFORE it reads the ring (`holdForFill` reads the
     /// geometry and the head) and leaves it after `runBatch`; a window's
@@ -2838,6 +2853,13 @@ pub const Conveyor = struct {
             return null;
         };
         if (core.tryAdmit(len, .user)) |a| return a;
+        // A committer that must not wait (the slot cadence's pass): the ring
+        // is full and may not grow for as long as the hold stands — Deferred.
+        if (self.deps.must_not_wait) |must_not| if (must_not()) {
+            self.stats.must_not_wait_refusals.inc();
+            err.* = error.Deferred;
+            return null;
+        };
         // ONE stall per park entry, however many wakes and ticks it spans.
         self.stats.full_stalls.inc();
         self.atSite(.admission);
@@ -7139,6 +7161,53 @@ test "the admission park: a ring too full for the batch parks the pass holding n
     try testing.expectEqual(@as(u64, 0), h.cv.windowsInflight());
 }
 
+test "a committer that must not wait meets a ring too full for its batch and is answered Deferred at once: no stall counted, no park kick, nothing written; with the predicate false it parks as before (F12's fifth cause: the cadence's drain commit stalled on a joiner's full ring that could not grow under the hold)" {
+    const h = try Harness.create(.{ .ring_pages = 80 }, null, false);
+    defer h.destroy();
+    const user_cap = ringUserCapacity(h.vol.journal.geo);
+    var filled: u64 = 0;
+    var i: u64 = 0;
+    while (filled + 4096 < user_cap / 2) : (i += 1) {
+        var nb: [12]u8 = undefined;
+        _ = try h.commitCreate(try std.fmt.bufPrint(&nb, "fill{d}", .{i}));
+        filled = h.vol.core.headPos();
+    }
+    const Must = struct {
+        var on: bool = false;
+        fn ask() bool {
+            return on;
+        }
+    };
+    h.cv.deps.must_not_wait = &Must.ask;
+    Must.on = true;
+    const kicks0 = h.park_kicks;
+    const stalls0 = h.cv.stats.full_stalls.load();
+    // Commits until the ring refuses: the refusal is Deferred, at once.
+    var deferred = false;
+    var tries: u32 = 0;
+    while (!deferred and tries < 20_000) : ({
+        i += 1;
+        tries += 1;
+    }) {
+        var nb: [12]u8 = undefined;
+        _ = h.commitCreate(try std.fmt.bufPrint(&nb, "mnw{d}", .{i})) catch |e| {
+            try testing.expectEqual(error.Deferred, e);
+            deferred = true;
+        };
+    }
+    try testing.expect(deferred);
+    try testing.expectEqual(kicks0, h.park_kicks);
+    try testing.expectEqual(stalls0, h.cv.stats.full_stalls.load());
+    try testing.expectEqual(@as(u64, 1), h.cv.stats.must_not_wait_refusals.load());
+    // The predicate false: the same commit parks (the kick runs the cycle
+    // inline) and lands.
+    Must.on = false;
+    var nb: [12]u8 = undefined;
+    _ = try h.commitCreate(try std.fmt.bufPrint(&nb, "after{d}", .{i}));
+    try testing.expect(h.park_kicks > kicks0);
+    try testing.expectEqual(stalls0 + 1, h.cv.stats.full_stalls.load());
+}
+
 /// A committer thread that commits until the conveyor's stall count moves
 /// past `stalls_before` (its own pass parked and resumed).
 const ParkingCommitter = struct {
@@ -7307,7 +7376,7 @@ test "the stats JSON names every conveyor face" {
     var w: std.Io.Writer = .fixed(&buf);
     try s.writeJson(&w);
     const out = w.buffered();
-    for ([_][]const u8{ "meta_commit_group_size", "meta_conveyor_leader_passes", "meta_conveyor_windows_inflight_hwm", "meta_conveyor_acks", "meta_kv_journal_full_stalls", "meta_conveyor_park_tick_rescues", "meta_conveyor_pass_panics", "meta_conveyor_holds", "meta_conveyor_hold_landings", "meta_conveyor_hold_deadlines", "meta_conveyor_holds_not_worth", "meta_conveyor_hold_probes", "meta_conveyor_hold_gain_milli", "meta_conveyor_windows_held", "meta_conveyor_windows_unshadowed", "meta_conveyor_windows_pipelined", "meta_conveyor_hold_bound_ns", "meta_conveyor_leafwise_applies", "meta_conveyor_leafwise_leaves", "meta_conveyor_pass_yields", "meta_conveyor_tail_gate_parks", "meta_conveyor_resident_waits", "meta_conveyor_resident_landings", "meta_conveyor_pad_landings", "meta_conveyor_resident_helps", "meta_conveyor_resident_smo_waits", "meta_conveyor_pass_claims_on", "meta_conveyor_pass_claims_switches", "meta_conveyor_turn_late_permille", "meta_conveyor_pass_claimed_members" }) |name| {
+    for ([_][]const u8{ "meta_commit_group_size", "meta_conveyor_leader_passes", "meta_conveyor_windows_inflight_hwm", "meta_conveyor_acks", "meta_kv_journal_full_stalls", "meta_conveyor_must_not_wait_refusals", "meta_conveyor_park_tick_rescues", "meta_conveyor_pass_panics", "meta_conveyor_holds", "meta_conveyor_hold_landings", "meta_conveyor_hold_deadlines", "meta_conveyor_holds_not_worth", "meta_conveyor_hold_probes", "meta_conveyor_hold_gain_milli", "meta_conveyor_windows_held", "meta_conveyor_windows_unshadowed", "meta_conveyor_windows_pipelined", "meta_conveyor_hold_bound_ns", "meta_conveyor_leafwise_applies", "meta_conveyor_leafwise_leaves", "meta_conveyor_pass_yields", "meta_conveyor_tail_gate_parks", "meta_conveyor_resident_waits", "meta_conveyor_resident_landings", "meta_conveyor_pad_landings", "meta_conveyor_resident_helps", "meta_conveyor_resident_smo_waits", "meta_conveyor_pass_claims_on", "meta_conveyor_pass_claims_switches", "meta_conveyor_turn_late_permille", "meta_conveyor_pass_claimed_members" }) |name| {
         try testing.expect(std.mem.indexOf(u8, out, name) != null);
     }
     var pb: [16384]u8 = undefined;

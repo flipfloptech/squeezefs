@@ -488,6 +488,18 @@ M0's log silent after bring-up): one sighting under the author's extra
 load, not a ledger row unless the train sees it unloaded. Lesson re-learnt:
 do not loop beside a train that is counting a head's three greens.
 
+**22:45Z: F12 a fifth time (`c84b5fc3`, causes 1–4 in)** — the same
+counters plus `meta_kv_journal_full_stalls 2`: the park gate was RUNNING
+(the reclaim admitted; only the PR re-registration held), so the drain's
+commit passed pre-admission and stalled on J's FULL ring, whose growth
+cannot land under the hold (`admitUserBudget`'s full-ring stall). Cause 5:
+`conveyor.Deps.must_not_wait` asked before the stall → `Deferred`
+(`meta_conveyor_must_not_wait_refusals`); installed by the backend from
+`park_reclaim.mustNotWait`; conveyor tie test red→green;
+`docs/evidence/f12-f14-full-ring-must-not-wait.md`. Cause 4's reading
+("the park gate's wait") was one layer short: the poison freed the drain in
+both runs, and the park gate was only the first of two waits on that path.
+
 **PR-7 item 3's second half landed (2026-12-04):** the cross-host Y rig —
 `docs/evidence/pr7-cross-host-y-rig.md`. The rig and the nvmet target on the
 laptop (identity A), identities B and C in `sqz-y1`/`sqz-y2` (one NVMe host

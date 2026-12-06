@@ -50,7 +50,11 @@ Indicative metadata rates on the development workstation (32 threads, RAM-backed
 2 metadata + 2 data volumes, `mdtest -n 10000 -u`, 32 ranks, 2026-10-28 on Linux 7.3): ≈ 257 k file
 creates/s, 328 k removes/s, 284 k mkdir/s, 283 k rmdir/s. The measurement notes behind every number
 live in `docs/evidence/` (`rung-10-perf-matrix-9811f84.md`); the comparison against ext4 and xfs on
-the same substrate is `docs/evidence/rung-10-localfs-comparison.md`.
+the same substrate is `docs/evidence/rung-10-localfs-comparison.md`. Those are RAM figures: a
+mount on image files over one consumer SSD runs at the device's own latency — 4 KiB random reads
+at queue depth 1 measured 16.1 k IOPS through SqueezeFS against 16.3 k for a plain file on the same
+SSD (2026-12-06) — so judge the filesystem at depth, or through the bypass, and put image files on
+a `chattr +C` (nodatacow) directory on btrfs.
 
 ## Requirements
 

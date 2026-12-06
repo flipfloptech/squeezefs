@@ -406,6 +406,77 @@ pub const Lane = struct {
         self.ring.deinit();
     }
 
+    // ---- the live lanes, for a diagnostic dump ----
+
+    /// Every started lane of the process — the executor's and the journal
+    /// lanes' alike, which own `Lane`s of their own — so a diagnostic dump
+    /// can walk them all (`dumpParkedFibersAll`). A fixed table of slots
+    /// claimed by CAS; more lanes than slots are simply not listed.
+    const live_cap = 256;
+    var live_lanes: [live_cap]std.atomic.Value(?*Lane) = @splat(.init(null));
+
+    fn registerLive(self: *Lane) void {
+        // Idempotent: a lane attaches, then its loop registers again.
+        for (&live_lanes) |*slot| if (slot.load(.acquire) == self) return;
+        for (&live_lanes) |*slot| {
+            if (slot.cmpxchgStrong(null, self, .acq_rel, .acquire) == null) return;
+        }
+    }
+
+    fn unregisterLive(self: *Lane) void {
+        for (&live_lanes) |*slot| {
+            if (slot.load(.acquire) == self) {
+                slot.store(null, .release);
+                return;
+            }
+        }
+    }
+
+    /// Every live lane's parked fibers, as stack traces unwound from their
+    /// saved contexts (a fiber waiting on a futex is on no thread's stack),
+    /// with the lane's queues and wake words: the inbox's depth, the ready
+    /// FIFO's length, the coalescer's `armed`, the eventfd writes made and
+    /// wakes consumed. F3's bring-up hang (2026-12-06): the mount's fiber
+    /// parked on a journal-lane write the lane never submitted, its thread
+    /// asleep — the journal lane's own fiber was in no dump until this one.
+    /// Signal-time: racy against a fiber being switched, as a diagnostic
+    /// may be.
+    pub fn dumpParkedFibersAll() void {
+        var lanes_seen: u32 = 0;
+        var shown: u32 = 0;
+        for (&live_lanes) |*slot| {
+            const l = slot.load(.acquire) orelse continue;
+            if (!l.alive.load(.acquire)) continue;
+            lanes_seen += 1;
+            std.debug.print("--- lane '{s}': inbox {d} ready {d} in_flight {d} live {d}; wake armed {} written {d} consumed {d} ---\n", .{ l.name, l.inbox.len(), l.ready_len, l.in_flight, l.live.load(.monotonic), l.ring.coalescer.armed.load(.monotonic), l.ring.written.load(.monotonic), l.ring.consumed });
+            for (l.fibers, 0..) |*f, i| {
+                if (l.claims[i].load(.acquire) != Lane.CLAIM_ARMED) continue;
+                const st = f.state.load();
+                if (st == .running or st == .complete) continue;
+                var native = fiberCpuContext(f.ctx) orelse return;
+                std.debug.print("--- parked fiber: lane '{s}' slot {d} ({s}) ---\n", .{ l.name, i, @tagName(st) });
+                std.debug.dumpCurrentStackTrace(.{ .context = &native, .allow_unsafe_unwind = true });
+                shown += 1;
+            }
+        }
+        std.debug.print("--- parked fibers: {d} across {d} lane(s) ---\n", .{ shown, lanes_seen });
+    }
+
+    /// A fiber's saved context as the unwinder's CPU context: the frame
+    /// pointer and the return address into the switch, the rest zero.
+    fn fiberCpuContext(ctx: Io.fiber.Context) ?std.debug.cpu_context.Native {
+        return switch (builtin.cpu.arch) {
+            .x86_64 => .{ .gprs = .init(.{ .rax = 0, .rdx = 0, .rcx = 0, .rbx = 0, .rsi = 0, .rdi = 0, .rbp = ctx.rbp, .rsp = ctx.rsp, .r8 = 0, .r9 = 0, .r10 = 0, .r11 = 0, .r12 = 0, .r13 = 0, .r14 = 0, .r15 = 0, .rip = ctx.rip }) },
+            .aarch64 => blk: {
+                var n: std.debug.cpu_context.Native = .{ .x = @splat(0), .sp = ctx.sp, .pc = ctx.pc };
+                n.x[29] = ctx.fp;
+                n.x[30] = ctx.pc;
+                break :blk n;
+            },
+            else => null,
+        };
+    }
+
     fn threadMain(self: *Lane) void {
         current_lane = self;
         defer current_lane = null;
@@ -460,6 +531,7 @@ pub const Lane = struct {
         };
         self.started.store(1, .release);
         current_lane = self;
+        registerLive(self);
     }
 
     /// The eventfd the owner's standing READ watches.
@@ -512,6 +584,7 @@ pub const Lane = struct {
     /// goes here (a single-issuer ring refuses another thread's enter).
     pub fn detachDriven(self: *Lane) void {
         assert(self.driven and current_lane == self);
+        unregisterLive(self);
         self.ring.deinit();
         self.alive.store(false, .release);
         self.started.store(0, .release);
@@ -526,6 +599,7 @@ pub const Lane = struct {
         try self.initRingHere();
         self.started.store(1, .release);
         current_lane = self;
+        registerLive(self);
     }
 
     /// Run the pass loop on the calling (attached) thread until `root`'s
@@ -544,6 +618,7 @@ pub const Lane = struct {
 
     pub fn detachCurrentThread(self: *Lane) void {
         assert(current_lane == self);
+        unregisterLive(self);
         self.ring.quiesce();
         self.ring.deinit();
         self.alive.store(false, .release);
@@ -760,6 +835,10 @@ pub const Lane = struct {
     // ---- the pass ----
 
     fn runLoop(self: *Lane) void {
+        // Listed for the diagnostic dump while the loop runs: a threaded lane
+        // and the driven main lane alike.
+        registerLive(self);
+        defer unregisterLive(self);
         while (true) {
             // acquire pairs with `stopAndJoin`'s release store.
             const stopping = self.stop.load(.acquire);

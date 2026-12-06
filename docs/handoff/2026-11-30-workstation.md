@@ -571,6 +571,21 @@ journal-lane write the lane never submitted — the first thing to fix after
 the release. The play mount (`/mnt/sqz`, `squeezefs-play.service`) runs
 the v0.3.0 dist binary.
 
+**The play mount's empty remount (2026-12-06 13:4xZ) — investigated, not a
+loss finding so far.** After `systemctl stop` (the orderly umount REFUSED:
+"busy, 1 holder: pid … (fish) cwd") systemd killed daemon AND supervisor;
+the next mount came up with 1 inode, 0 dentries (fsck on the preserved
+images, `/var/lib/squeezefs/play-evidence-20261206T1343Z/`). The same shape
+on a scratch set — create, 20 s of checkpoints, `kill -9` daemon +
+supervisor, remount — keeps every file. The root directory's mtime is
+2 h after my creates and the set grew to 66 trees: the owner's own
+session in that mount is the likely author of the empty root (asked). The
+unit now stops with `squeezefs umount --lazy` (drains and exits; a cgroup
+kill after a refused umount throws the write cache's RAM residents away —
+the ext4 posture's unsynced tail) and `TimeoutStopSec=180`. Note the
+`next_ino 2` in a mount line is the slot's own counter, not the set's
+population.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

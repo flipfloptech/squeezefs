@@ -601,6 +601,21 @@ The handover's step-0 drain now takes its guards try-only (`tryLockPlan` →
 train's 19:31Z run, same head, no fix) dumped the SAME two fibers. F12 and
 F14 passed on the fix, and its full gate ran before landing.
 
+**The ENOSPC full-store row (the same red gate, 2026-12-06T19:31Z): a new
+product row.** The fill refused ENOSPC at 3,670 files with 17 MiB available
+afterwards: the drain pass opened its packs (a whole block minted each)
+while the residents heading into them still claimed, and the admission
+(`free ≥ claim + growth` over the free bytes alone) counted both. The bound
+is fleet-shared (70 % of RAM over the live daemons), so a loaded venue put
+it at the fill's edge. Fix in flight on `fix/enospc-open-room`
+(`.wt-enospc`): the admission counts the open packs' room for the claim's
+packed-slot share (`enospc.roomCoversClaim`, `Packer.openRoomBytes`,
+`Pool.claimedSlotBytes`); `df` and the §CZ reservation keep the whole-block
+form; charter §8 amended; a deterministic smoke row under
+`SQUEEZEFS_MEM_BUDGET_MB=840` puts the drain inside the fill on every venue
+(`docs/evidence/enospc-open-pack-room.md`). Full tier: one full gate before
+landing.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

@@ -7925,6 +7925,13 @@ test "smoke: A LIVE MEMBER EVICTED WITH UN-LANDED STATE FAIL-STOPS (the re-join'
     {
         const tb = try b.readLog();
         defer gpa.free(tb);
+        if (std.mem.indexOf(u8, tb[b_mark..], "cannot re-join in place — write-side custody on 1 ino(s)") == null) {
+            // The verdict was poisoned and the reason line differs (2026-12-06,
+            // `21500b72`, under load): B's own words.
+            std.debug.print("\n--- evicted-unlanded: B's re-join / custody lines since the hold ---\n", .{});
+            var it = std.mem.splitScalar(u8, tb[b_mark..], '\n');
+            while (it.next()) |line| if (std.mem.indexOf(u8, line, "re-join") != null or std.mem.indexOf(u8, line, "custody") != null or std.mem.indexOf(u8, line, "poison") != null) std.debug.print("{s}\n", .{line});
+        }
         try testing.expect(std.mem.indexOf(u8, tb[b_mark..], "cannot re-join in place — write-side custody on 1 ino(s)") != null);
         try testing.expect(std.mem.indexOf(u8, tb[b_mark..], "RE-JOINED IN PLACE") == null);
     }

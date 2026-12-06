@@ -16982,6 +16982,15 @@ test "smoke: A FULL DATA STORE ANSWERS ENOSPC — NEVER EIO — AT write(2) AND 
             const t = try rig.stats();
             defer gpa.free(t);
             std.debug.print("smoke[full store]: the refusal's words: staged_store_full {?d}, claim_enospc {?d}, over_cap {?d}, budget_sheds {?d}, evict_promotions {?d}, bound {?d} B, resident {?d} B, mem level {?d}, hard backstops {?d}\n", .{ numberAfter(t, "\"fuse_write_staged_store_full_refusals\":"), numberAfter(t, "\"write_cache_claim_enospc_refusals\":"), numberAfter(t, "\"staging_over_cap_refusals\":"), numberAfter(t, "\"write_cache_budget_sheds\":"), numberAfter(t, "\"write_cache_evict_promotions\":"), numberAfter(t, "\"write_cache_bound_bytes\":"), numberAfter(t, "\"current_staged_write_bytes\":"), numberAfter(t, "\"mem_budget_level\":"), numberAfter(t, "\"mem_budget_hard_backstops\":") });
+            // Which side of `free ≥ claim + growth` moved: the packs the
+            // drain opened, the ring's shape (appends, re-stages, in flight)
+            // and the daemon's own arithmetic at the first refusal (the
+            // "write cache claim:" lines in its log).
+            std.debug.print("smoke[full store]: the store's words: pack blocks opened {?d} / open {?d} / sealed full {?d}, own-block promotions {?d}, fresh-block refusals {?d}, full-store episodes {?d}; the ring: in flight {?d}, appends {?d}, re-stages {?d}, inline evictions declined {?d}\n", .{ numberAfter(t, "\"pack_blocks_opened\":"), numberAfter(t, "\"pack_open_blocks\":"), numberAfter(t, "\"pack_blocks_sealed_full\":"), numberAfter(t, "\"pack_own_block_promotions\":"), numberAfter(t, "\"write_fresh_block_enospc_refusals\":"), numberAfter(t, "\"full_store_episodes\":"), numberAfter(t, "\"staged_writes_in_flight\":"), numberAfter(t, "\"staging_appends\":"), numberAfter(t, "\"staging_restages\":"), numberAfter(t, "\"write_cache_inline_evictions_declined\":") });
+            const log_text = try rig.readLog();
+            defer gpa.free(log_text);
+            var log_lines = std.mem.splitScalar(u8, log_text, '\n');
+            while (log_lines.next()) |line| if (std.mem.indexOf(u8, line, "write cache claim:") != null) std.debug.print("{s}\n", .{line});
         }
         try testing.expect(n >= 3800 and n <= 3911);
         try testing.expectEqual(@as(u64, 1), enospc);

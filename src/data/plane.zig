@@ -555,6 +555,10 @@ pub const DataPlane = struct {
     file_id_seq: Atomic(u64),
     refs_store: block_refs.RefStore,
     scope: u64,
+    /// `writeCacheAdmits`'s refusal episode: set by a refusal (the first one
+    /// logs the arithmetic), cleared by the next admission — one line per
+    /// episode, never a line per refused write under a storm.
+    claim_refusal_open: Atomic(bool) = .init(false),
     /// The block-map tree: record ops per crossing / sweep tx (the one
     /// lever), the read side's window store, the sweep jobs in flight (the
     /// submission dedup) and their group, the stop latch `close` sets.
@@ -2297,9 +2301,29 @@ pub const DataPlane = struct {
     pub fn writeCacheAdmits(self: *DataPlane, key_: staging.StagingKey, image_len: u64) bool {
         const st = &(self.stage orelse return true);
         const extra = st.pool.claim_rule.of(image_len) -| (st.pool.claimOf(key_.file_id) orelse 0);
-        if (extra == 0 or !self.wp.ringUncovered(extra)) return true;
+        if (extra == 0 or !self.wp.ringUncovered(extra)) {
+            self.claim_refusal_open.store(false, .monotonic);
+            return true;
+        }
         enospc.stats.write_cache_claim_enospc_refusals.inc();
+        if (!self.claim_refusal_open.swap(true, .monotonic)) self.logClaimRefusal(st, image_len, extra);
         return false;
+    }
+
+    /// The first refusal of an episode, with its arithmetic: the claim and
+    /// the ring footprint, the set's reachable free bytes and each volume's
+    /// supply words, the packs open and opened, the promotions the drain
+    /// made. WHY: the full-store smoke row refused at 3,670 of ≥ 3,800 files
+    /// with 17 MiB of `df` available once the drain's pass settled
+    /// (2026-12-06, the train under load) and the counters read afterwards
+    /// could not say which side of `free ≥ claim + growth` had moved.
+    fn logClaimRefusal(self: *DataPlane, st: *const Staging, image_len: u64, extra: u64) void {
+        log.info("write cache claim: a staged write of {d} B (growth {d} B) refused ENOSPC — claim {d} B over {d} B resident, reachable free {d} B; packs open {d} / opened {d}; drain promotions {d}, sheds {d}", .{ image_len, extra, st.pool.claimedBytes(), st.pool.currentBytes(), self.vols.reachableFreeBytes(self.block_size), pack.stats.pack_open_blocks.load(), pack.stats.pack_blocks_opened.load(), staging.stats.write_cache_evict_promotions.load(), staging.stats.write_cache_budget_sheds.load() });
+        for (self.vols.rows[0..self.vols.n()]) |r| {
+            const a = r.?.alloc;
+            const view: block_alloc.HolderView = if (a.lease) |l| (l.vtable.holderView(l.ctx) orelse .{ .bitmap_blocks = 0, .population = 0, .window_remaining = 0, .frontier = 0 }) else .{ .bitmap_blocks = 0, .population = 0, .window_remaining = 0, .frontier = 0 };
+            log.info("write cache claim:   volume {x}: reachable {d} of {d} blocks = supply {d} (virgin {d}, free-listed {d}; grant window {d}, holder bitmap {d} population {d} frontier {d}) + trim-windowed {d} + held {d}; used {d}", .{ r.?.vol_tag, a.reachableFreeBlocks(), a.capacityBlocks(), a.freeSupplyBlocks(), a.virginBlocks(), a.freeBlocksCount(), if (a.grant_source) |g| g.vtable.remaining(g.ctx) else 0, view.bitmap_blocks, view.population, view.frontier, a.trim_windowed.load(.acquire), a.durable_held.load(.acquire), a.usedBlocks() });
+        }
     }
 
     /// Stage the WHOLE payload under `key` (admission, placement, ledger);

@@ -602,19 +602,24 @@ train's 19:31Z run, same head, no fix) dumped the SAME two fibers. F12 and
 F14 passed on the fix, and its full gate ran before landing.
 
 **The ENOSPC full-store row (the same red gate, 2026-12-06T19:31Z): a new
-product row.** The fill refused ENOSPC at 3,670 files with 17 MiB available
-afterwards: the drain pass opened its packs (a whole block minted each)
-while the residents heading into them still claimed, and the admission
-(`free ≥ claim + growth` over the free bytes alone) counted both. The bound
-is fleet-shared (70 % of RAM over the live daemons), so a loaded venue put
-it at the fill's edge. Fix in flight on `fix/enospc-open-room`
-(`.wt-enospc`): the admission counts the open packs' room for the claim's
-packed-slot share (`enospc.roomCoversClaim`, `Packer.openRoomBytes`,
-`Pool.claimedSlotBytes`); `df` and the §CZ reservation keep the whole-block
-form; charter §8 amended; a deterministic smoke row under
-`SQUEEZEFS_MEM_BUDGET_MB=840` puts the drain inside the fill on every venue
-(`docs/evidence/enospc-open-pack-room.md`). Full tier: one full gate before
-landing.
+product row, cause OPEN.** The fill refused ENOSPC at 3,670 files with
+17 MiB available afterwards — the write right after the drain armed (3,670
+× 132 KiB is exactly 7/8 of the 540 MiB bound; the bound is fleet-shared, so
+the loaded venue put it at the fill's edge). My first cause — the open
+packs' room double-counted at a pass's start — is RULED OUT: the plane
+promotes under one pack scope (one open pack per data volume, under 2 MiB)
+and the 32 evictors promote inline (≤ 4 blocks in flight) against a
+≈ 22 MiB deficit; two repros with the drain inside the fill (pinned budgets
+840 and 1520 MiB) passed on the idle venue. Landed instead: one "write cache
+claim:" line per refusal episode in the daemon's log with the arithmetic
+(claim, resident, reachable free, each volume's supply words, packs,
+promotions) and the row prints them on a miss. The open-room branch
+(`fix/enospc-open-room`, worktree `.wt-enospc`: `roomCoversClaim`, a
+`SQUEEZEFS_MEM_BUDGET_MB=840` drain-in-fill smoke row, the fill factored
+into `fullStoreFill`) is shelved, not landed — a ≤ one-block honesty gain
+that does not explain the miss; the red worktree `.wt-enospc-red` carries
+the same row on `6c8e8bc7`. The ledger row says what is known and ruled
+out.
 
 ## Next
 

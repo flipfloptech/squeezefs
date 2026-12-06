@@ -1107,6 +1107,11 @@ const Rig = struct {
             }
             if (clock.monotonicNs() >= deadline) {
                 std.debug.print("\n--- timed out waiting for '{s}' ---\n{s}\n", .{ needle, text });
+                // A live daemon that never printed the line is stuck somewhere:
+                // its threads and parked fibers (a bring-up hang after a claim
+                // reclaim, "the early claim probes" 2026-12-06, printed nothing).
+                const dm = self.daemons.items[d];
+                if (dm.host == .local and !dm.reaped) testkit_threads.printWedge(self.io, "", dm.pid, dm.log_path, self.gpa);
                 return error.Timeout;
             }
             sleepMs(50);

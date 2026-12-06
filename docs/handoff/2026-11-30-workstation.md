@@ -579,7 +579,9 @@ images, `/var/lib/squeezefs/play-evidence-20261206T1343Z/`). The same shape
 on a scratch set — create, 20 s of checkpoints, `kill -9` daemon +
 supervisor, remount — keeps every file. The root directory's mtime is
 2 h after my creates and the set grew to 66 trees: the owner's own
-session in that mount is the likely author of the empty root (asked). The
+session in that mount is the author of the empty root — the owner
+confirmed ("I was playing on the mount … had removed the majority of the
+data"); no loss, the evidence copies removed. The
 unit now stops with `squeezefs umount --lazy` (drains and exits; a cgroup
 kill after a refused umount throws the write cache's RAM residents away —
 the ext4 posture's unsynced tail) and `TimeoutStopSec=180`. Note the

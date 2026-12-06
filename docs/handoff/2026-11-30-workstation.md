@@ -536,6 +536,30 @@ across the hosts and in the gate's shape; no product defect surfaced. The
 release criterion (§8.4 item 4): `y-rig cross` green once per release on
 the shipped kernel. The guests stay up (`y-rig down` removes them).
 
+## The v0.3.0 window (2026-12-05/06, on 7.4-rc5 + the ring-abort fix as a rebuilt module)
+
+The owner's rulings: "we don't care about 7.3.1 anymore. we are 7.4 and
+forward now" (the floor moved: `b44b64a3`, decision 0003 §DB.7) and "run
+the v0.3.0 window". The suites on `b44b64a3`'s gate-profile binary
+(`~/tmp/suites/v030/`): **pjdfstest, mdtest, tarx, LTP fs, LTP syscalls
+(2 adjudicated ids), xfstests `-g auto` (6 adjudicated ids) — three
+consecutive clean runs each.** `y-rig cross`: **all seven rows green**
+(F1 F2, then F3 F4 F5 F7a F13 alone). What is NOT yet there: the train's
+three greens — F12/F14 missed four more times (seven and eight; the
+eighth a NEW shape: a `create` at the move gate 90 s then EIO), the
+"early claim probes" bring-up bound twice, the evicted-unlanded reason
+text once, all under load. The load: the libvirt VMs **`oss1`/`oss2`**
+(the owner's), up since Dec 3 10:29 local at ~60 % of a core combined and
+~13 GB — the venue's steady load factor since the timing reds began; asked
+the owner to stop them for the window. The Y guests are now up ONLY inside
+`y-rig cross`'s venue slot (it held the venue between rows before, and a
+gate ran beside the guests). Tools landed for the next miss: the
+parked-fiber dump on SIGQUIT (`595d13b4`, every lane fiber's frames from
+its saved context — a thread dump cannot see a parked fiber), run by the
+F12/F14 diagnostics, the fill failures and every `awaitLog` timeout. The
+release act waits for the train's 3/3; v0.3.0's evidence binary for the
+suites is `b44b64a3`, with diagnostic-only commits after it.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

@@ -725,6 +725,19 @@ pub const JournalLane = struct {
     /// whole (acquire swap) — push-only producers and a take-all consumer,
     /// so no ABA. Unbounded by construction: the nodes are the callers'.
     fsync_inbox: std.atomic.Value(?*BarrierWaiter) = .init(null),
+    /// The publish/scan ledger for the diagnostic census (`dumpAll`).
+    diag: struct {
+        publishes: std.atomic.Value(u64) = .init(0),
+        scheduled: std.atomic.Value(u64) = .init(0),
+        elided_running: std.atomic.Value(u64) = .init(0),
+        elided_scheduled: std.atomic.Value(u64) = .init(0),
+        elided_notified: std.atomic.Value(u64) = .init(0),
+        elided_other: std.atomic.Value(u64) = .init(0),
+        route_written: std.atomic.Value(u64) = .init(0),
+        route_other: std.atomic.Value(u64) = .init(0),
+        scans: std.atomic.Value(u64) = .init(0),
+        scanned_at_publish: std.atomic.Value(u64) = .init(0),
+    } = .{},
     /// Refuses new submitters (SeqCst — Dekker with `inflight_submitters`).
     closing: std.atomic.Value(bool) = .init(false),
     /// Producers inside `publish`. The closer waits for 0 before sealing.
@@ -904,6 +917,8 @@ pub const JournalLane = struct {
             const claimed = l.cells.len - free;
             const claimed_pending = pending_all -| free;
             std.debug.print("--- journal lane {d}: inbound {d}; cells claimed {d} of {d}, pending {d} (lane-thread waiters {d}); worker runs_in_flight {d} pending {d} group {d} barrier {}; fiber state {s}; sealed {} closing {} ---\n", .{ l.index, l.inbound.len(), claimed, l.cells.len, claimed_pending, lane_waiters, l.w.runs_in_flight, l.w.pending.items.len, l.w.group.items.len, l.w.barrier_in_flight != null, if (l.fiber) |f| @tagName(f.state.load()) else "none", l.sealed.load(.acquire), l.closing.load(.acquire) });
+            const d = &l.diag;
+            std.debug.print("    publishes {d} (scheduled {d}; elided: running {d} scheduled {d} notified {d} other {d}); routes: written {d} other {d}; fiber scans {d}, last scan at publish {d}\n", .{ d.publishes.load(.monotonic), d.scheduled.load(.monotonic), d.elided_running.load(.monotonic), d.elided_scheduled.load(.monotonic), d.elided_notified.load(.monotonic), d.elided_other.load(.monotonic), d.route_written.load(.monotonic), d.route_other.load(.monotonic), d.scans.load(.monotonic), d.scanned_at_publish.load(.monotonic) });
         }
     }
 
@@ -1197,17 +1212,31 @@ pub const JournalLane = struct {
     /// most ONE eventfd write: `journal_lane_wake_{writes,elided}`.
     fn wakeFiber(self: *JournalLane) void {
         const f = self.fiber orelse return;
+        // The publish-side ledger a census reads (the lost wake of 2026-12-06:
+        // a cell in `inbound`, the fiber idle, no step named): the sequence
+        // of this publish, the fiber's word as seen, and the wake's route.
+        _ = self.diag.publishes.fetchAdd(1, .monotonic);
+        const seen = f.state.load();
         if (!f.state.wake()) {
             stats.wake_elided.inc();
             LaneStats.bump(&self.stats.wake_elided);
+            _ = switch (seen) {
+                .running => self.diag.elided_running.fetchAdd(1, .monotonic),
+                .scheduled => self.diag.elided_scheduled.fetchAdd(1, .monotonic),
+                .notified => self.diag.elided_notified.fetchAdd(1, .monotonic),
+                else => self.diag.elided_other.fetchAdd(1, .monotonic),
+            };
             return;
         }
+        _ = self.diag.scheduled.fetchAdd(1, .monotonic);
         switch (self.lane.enqueueReporting(f)) {
             .written => {
                 stats.wake_writes.inc();
                 LaneStats.bump(&self.stats.wake_writes);
+                _ = self.diag.route_written.fetchAdd(1, .monotonic);
             },
             .elided, .same_lane => {
+                _ = self.diag.route_other.fetchAdd(1, .monotonic);
                 stats.wake_elided.inc();
                 LaneStats.bump(&self.stats.wake_elided);
             },
@@ -1510,6 +1539,10 @@ pub const JournalLane = struct {
             // it: a window its submitter pushed before its fsync is
             // admitted first, so the fsync's cover names it (§BB.4).
             const fsyncs = self.fsync_inbox.swap(null, .acquire);
+            // The census compares: a publish after this scan's sequence with
+            // the fiber idle is a wake that never came back.
+            self.diag.scanned_at_publish.store(self.diag.publishes.load(.monotonic), .monotonic);
+            _ = self.diag.scans.fetchAdd(1, .monotonic);
             while (self.inbound.tryPop()) |idx| self.admit(idx);
             self.admitBarriers(fsyncs);
             if (sealed) w.disconnected = true;

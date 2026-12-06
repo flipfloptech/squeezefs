@@ -118,12 +118,14 @@ cmd_cross() {
   # Stopped guests are started for the run and stopped after it: an idle guest
   # still costs the host a third of a core, which the venue's timing-window
   # rows feel (2026-12-04's rash of reds while two idle guests ran).
-  local g started=""
+  local g
+  CROSS_STARTED=""
   for g in 1 2; do
     incus info "$(guest $g)" >/dev/null 2>&1 || die "$(guest $g) does not exist: scripts/dev/y-rig up 2"
-    if ! incus exec "$(guest $g)" -- true 2>/dev/null; then incus start "$(guest $g)"; await_agent "$(guest $g)"; started="$started $g"; fi
+    if ! incus exec "$(guest $g)" -- true 2>/dev/null; then incus start "$(guest $g)"; await_agent "$(guest $g)"; CROSS_STARTED="$CROSS_STARTED $g"; fi
   done
-  trap 'for g in $started; do incus stop "$(guest $g)" 2>/dev/null || true; done' EXIT
+  # The trap runs outside this function's scope: a global, defaulted.
+  trap 'for g in ${CROSS_STARTED:-}; do incus stop "$(guest $g)" 2>/dev/null || incus stop --force "$(guest $g)" 2>/dev/null || true; done' EXIT
   local knob="guests=$(guest 1),$(guest 2) ip=$ip share=$REPO/.zig-cache"
   local r rc=0 t0 log
   for r in "${rows[@]}"; do

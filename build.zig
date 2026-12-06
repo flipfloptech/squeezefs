@@ -880,7 +880,7 @@ const Shards = struct {
 /// constant, `build.zig.zon`'s `.version` (checked equal below), the SDK's
 /// ABI words where the act says the ABI moved. The git commit is the
 /// fine-grained identity; the daemon and shim refuse to pair across builds.
-const train_version = "0.2.0";
+const train_version = "0.3.0";
 
 comptime {
     const zon_version = @import("build.zig.zon").version;

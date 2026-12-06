@@ -852,7 +852,59 @@ pub const JournalLane = struct {
             return error.ThreadSpawnFailed;
         };
         stats.lanes_spawned.inc();
+        registerLive(self);
         return self;
+    }
+
+    // ---- the live journal lanes, for a diagnostic dump ----
+
+    /// Every started journal lane of the process, so the daemon's SIGQUIT
+    /// dump can print each lane's own census beside its exec lane's
+    /// (`dumpAll`). A fixed table claimed by CAS; `shutdown` unregisters.
+    const live_cap = 64;
+    var live_lanes: [live_cap]std.atomic.Value(?*JournalLane) = @splat(.init(null));
+
+    fn registerLive(self: *JournalLane) void {
+        for (&live_lanes) |*slot| if (slot.load(.acquire) == self) return;
+        for (&live_lanes) |*slot| {
+            if (slot.cmpxchgStrong(null, self, .acq_rel, .acquire) == null) return;
+        }
+    }
+
+    fn unregisterLive(self: *JournalLane) void {
+        for (&live_lanes) |*slot| {
+            if (slot.load(.acquire) == self) {
+                slot.store(null, .release);
+                return;
+            }
+        }
+    }
+
+    /// Each live journal lane's census, signal-time (racy, a diagnostic):
+    /// the inbound queue's depth, the cells still PENDING (claimed, not
+    /// completed — a submitter is waiting on each), the worker's runs in
+    /// flight / pending / group / barrier (its `owesCompletion`), the
+    /// stage-B fiber's delivery word, sealed/closing. The bring-up hangs
+    /// of 2026-12-06 (F3, "the early claim probes"): the mount's fiber
+    /// waited on a slot-state write with the lane's exec inbox empty and
+    /// its fiber idle — whether the cell was never admitted or completed
+    /// without its waiter waking is what this line answers.
+    pub fn dumpAll() void {
+        for (&live_lanes) |*slot| {
+            const l = slot.load(.acquire) orelse continue;
+            // A free cell rests in `pending` (reset): the claimed ones still
+            // pending are the pending minus the free pools.
+            var pending_all: usize = 0;
+            var lane_waiters: u32 = 0;
+            for (l.cells) |*c| if (c.done.poll() == null) {
+                pending_all += 1;
+                if (c.waiter != null) lane_waiters += 1;
+            };
+            const free = l.free_windows.len() + l.free_cells.len();
+            const claimed = l.cells.len - free;
+            const claimed_pending = pending_all -| free;
+            std.debug.print("--- journal lane {d}: inbound {d}; cells claimed {d} of {d}, pending {d} (lane-thread waiters {d}); worker runs_in_flight {d} pending {d} group {d} barrier {}; fiber state {s}; sealed {} closing {} ---\n", .{ l.index, l.inbound.len(), claimed, l.cells.len, claimed_pending, lane_waiters, l.w.runs_in_flight, l.w.pending.items.len, l.w.group.items.len, l.w.barrier_in_flight != null, if (l.fiber) |f| @tagName(f.state.load()) else "none", l.sealed.load(.acquire), l.closing.load(.acquire) });
+        }
     }
 
     /// Stop + join (idempotent): refuse new submitters → wait for in-flight
@@ -861,6 +913,7 @@ pub const JournalLane = struct {
     /// stop the lane thread. SYNCHRONOUS: exit cleanup has run on return.
     /// Never aborted from outside: the stop latches and the lane drains.
     pub fn shutdown(self: *JournalLane) void {
+        unregisterLive(self);
         // KD20: `terminal` before the fiber is joined, so a waiter in
         // `awaitPast` wakes and takes its failure path instead of hanging.
         // Clear the pointer: `closeJudged` destroys the JoinedSet (and

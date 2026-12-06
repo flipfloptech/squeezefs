@@ -50,6 +50,7 @@ const linux = std.os.linux;
 const Io = std.Io;
 const log = @import("../core/log.zig");
 const exec = @import("../exec/exec.zig");
+const journal_lane = @import("../meta/journal_lane.zig");
 const log_sink = @import("log_sink.zig");
 const supervisor = @import("supervisor.zig");
 const journal_tail = @import("../meta/journal_tail.zig");
@@ -359,6 +360,7 @@ pub const Signals = struct {
         // thread dump cannot see (F12, 2026-12-05).
         if (linux.gettid() == linux.getpid()) {
             if (exec.SqzIo.dump_instance.load(.acquire)) |s| s.dumpParkedFibers();
+            journal_lane.JournalLane.dumpAll();
         }
     }
 

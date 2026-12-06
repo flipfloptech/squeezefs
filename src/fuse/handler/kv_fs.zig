@@ -278,6 +278,11 @@ pub var fuse_write_staged_fast: counters.ShardedCounter = .{};
 /// for the rest of the mount — the first tick says so once, the rest count
 /// here (`cli/mount.TimesDrainCadence`).
 pub var fuse_write_times_drain_failed_ticks: counters.ShardedCounter = .{};
+/// `fuse_times_drain_lock_busy`: the slot handover's step-0 drain met a
+/// batch whose guard plan was contended and left it parked for the next
+/// drain (`drainPendingTimesOfSlot` takes its guards try-only: the cadence's
+/// one pass never waits — F14, 2026-12-06).
+pub var fuse_times_drain_lock_busy: counters.ShardedCounter = .{};
 /// `fuse_atime_touches`: read-class ops (READ, READDIR/READDIRPLUS,
 /// READLINK, the interception host's reads) whose access stamp the mount's
 /// atime posture said to move (charter §4 "Access time": the relatime rule
@@ -1999,6 +2004,20 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             errdefer self.gpa.destroy(held);
             held.* = .{ .gpa = self.gpa, .io = self.io, .set = undefined };
             held.set = self.locks.lockManyUncancelable(self.io, plan.inodes(), plan.dentries()) catch return error.InvalidArgument;
+            return held;
+        }
+
+        /// `lockPlan`'s NON-PARKING form: null — nothing held — at the first
+        /// contended guard. A caller that must not wait (the slot handover's
+        /// step-0 drain, on the cadence's one pass) takes it: a committer
+        /// parked on the ring's admission holds its plan's guards for as
+        /// long as it parks, and under a registration hold that is for as
+        /// long as the hold stands (F14, 2026-12-06: the cadence pass
+        /// parked in `acquireGuardUncancelable` behind the tick's drain).
+        fn tryLockPlan(self: *Self, plan: *const economy.GuardPlan) Error!?*HeldGuards {
+            const set = (self.locks.tryLockMany(self.io, plan.inodes(), plan.dentries()) catch return error.InvalidArgument) orelse return null;
+            const held = try self.gpa.create(HeldGuards);
+            held.* = .{ .gpa = self.gpa, .io = self.io, .set = set };
             return held;
         }
 
@@ -5331,7 +5350,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// `landed`: a size every byte below which a durability point's own
         /// data leg landed (the claim it found at its entry; 0 for the
         /// cadence) — a floor a concurrent write lowered never clips it.
-        fn drainTimesBatch(self: *Self, c: *Ctx, batch: []const u64, landed: u64) Error!u64 {
+        /// How the plan's guards are taken: parked for (every committer's
+        /// right) or try-only (the slot handover's step-0 drain, which must
+        /// never wait: `tryLockPlan`).
+        const DrainLocking = enum { park, try_only };
+
+        fn drainTimesBatch(self: *Self, c: *Ctx, batch: []const u64, landed: u64, locking: DrainLocking) Error!u64 {
             assert(batch.len <= dlm.max_requests);
             // The ordered law (§AL.5), BEFORE the guards ((3) is below 4a):
             // each claim as it stands, then its custody floor (every byte
@@ -5359,7 +5383,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 plan.inode_reqs[plan.inode_len] = .{ .ino = ino, .mode = .exclusive };
                 plan.inode_len += 1;
             }
-            const held = try self.lockPlan(&plan);
+            const held = switch (locking) {
+                .park => try self.lockPlan(&plan),
+                // The handover's drain: a contended plan stays parked for the
+                // cadence's next drain; nothing was taken from `pending`.
+                .try_only => (try self.tryLockPlan(&plan)) orelse {
+                    fuse_times_drain_lock_busy.inc();
+                    return 0;
+                },
+            };
             const t = try self.beginWith(held, @src());
             var t_owned = true;
             errdefer if (t_owned) self.store.abandon(t);
@@ -5458,7 +5490,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     }
                     var i: usize = 0;
                     while (i < n) : (i += dlm.max_requests) {
-                        total += try self.drainTimesBatch(c, rest[i..@min(i + dlm.max_requests, n)], 0);
+                        total += try self.drainTimesBatch(c, rest[i..@min(i + dlm.max_requests, n)], 0, .park);
                     }
                     rest = rest[n..];
                 }
@@ -5470,7 +5502,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// every stamp parked on an inode of routing slot `slot` committed
         /// as a Δ while this holder's door still admits the slot's commits,
         /// `dlm.max_requests` inos per entry; the other slots' stamps stay
-        /// for the cadence. Returns the refinements made durable.
+        /// for the cadence. Returns the refinements made durable. The guards
+        /// are taken try-only: this runs on the slot cadence's one pass,
+        /// which must never wait — a batch whose plan is contended (a
+        /// committer parked on the ring's admission holds its guards) stays
+        /// parked for the next drain (`times_drain_lock_busy`).
         pub fn drainPendingTimesOfSlot(self: *Self, c: *Ctx, slot: u16) Error!u64 {
             var inos_of_slot: std.ArrayList(u64) = .empty;
             defer inos_of_slot.deinit(self.gpa);
@@ -5483,7 +5519,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var total: u64 = 0;
             var i: usize = 0;
             while (i < inos_of_slot.items.len) : (i += dlm.max_requests) {
-                total += try self.drainTimesBatch(c, inos_of_slot.items[i..@min(i + dlm.max_requests, inos_of_slot.items.len)], 0);
+                total += try self.drainTimesBatch(c, inos_of_slot.items[i..@min(i + dlm.max_requests, inos_of_slot.items.len)], 0, .try_only);
             }
             return total;
         }
@@ -5604,7 +5640,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 self.shipAtimeTouch(local);
                 return 0;
             }
-            return self.drainTimesBatch(c, &.{local}, landed);
+            return self.drainTimesBatch(c, &.{local}, landed, .park);
         }
 
         /// The drain's foreign arm (charter §4 "Access time", §5.5): a READ
@@ -5749,7 +5785,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         fn closeDrain(self: *Self, c: *Ctx, local: u64) Error!void {
             const found = self.pending.claimOf(local);
             if (self.data.hasVolumes()) self.data.releaseIno(self.io, local);
-            if (self.pending.claimOf(local) != 0) _ = try self.drainTimesBatch(c, &.{local}, found);
+            if (self.pending.claimOf(local) != 0) _ = try self.drainTimesBatch(c, &.{local}, found, .park);
         }
 
         /// The no-open FLUSH's try-only twin (decision 0003 §AF), on the
@@ -9168,7 +9204,7 @@ test "§AV the parent-stamp park (mdtest -np 32 creates at 41 k/s: the parent's 
 const PostludeOp = struct {
     fs: *HarnessOf(SettlingData).Fs,
     ino: u64,
-    kind: enum { write, truncate, drain },
+    kind: enum { write, truncate, drain, handover_drain },
     offset: u64 = 0,
     size: u64 = 0,
     done: std.atomic.Value(bool) = .init(false),
@@ -9187,6 +9223,9 @@ const PostludeOp = struct {
                 op.err = e;
             },
             .drain => _ = op.fs.drainPendingTimes(&ctx) catch |e| {
+                op.err = e;
+            },
+            .handover_drain => _ = op.fs.drainPendingTimesOfSlot(&ctx, 0) catch |e| {
                 op.err = e;
             },
         }
@@ -9286,6 +9325,44 @@ test "rangelock: what stays ordered behind a write held inside its postlude — 
         try testing.expectEqual(@as(?anyerror, null), op.err);
     }
     try testing.expectEqual(@as(u64, 1024), (try h.getattr(f)).size);
+    h.release(f);
+}
+
+test "the slot handover's step-0 drain never waits for a guard: with the file's `I{ino}` guard held in a write's postlude, `drainPendingTimesOfSlot` returns at once with the batch left parked and `fuse_times_drain_lock_busy` counted; the cadence drain of the same file parks behind the guard as before (F14, 2026-12-06: the cadence pass parked in acquireGuardUncancelable behind the tick's drain, itself parked on the ring)" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    const image: []u8 = try testing.allocator.alloc(u8, 8192);
+    defer testing.allocator.free(image);
+    @memset(image, 'I');
+    const f = try h.create(1, "f", 0o644);
+    try testing.expectEqual(@as(?linux.E, null), h.write(f, 0, image, 0).errno());
+    try testing.expectEqual(@as(u16, 0), route_table.slotOf(f));
+    const busy0 = fuse_times_drain_lock_busy.load();
+    // The guard held: a write parked inside its postlude.
+    var a: PostludeOp = .{ .fs = &h.fs, .ino = f, .kind = .write, .offset = 0 };
+    const ta = try holdWriteInPostlude(&h.fs, &a);
+    // The handover's drain: done, not parked (red before the fix: parked
+    // behind the guard until the test released the write).
+    var hd: PostludeOp = .{ .fs = &h.fs, .ino = f, .kind = .handover_drain };
+    const th = try hd.spawn();
+    const early = try awaitDoneOrParked(&h.fs, f, &hd);
+    try testing.expect(early);
+    th.join();
+    try testing.expectEqual(@as(?anyerror, null), hd.err);
+    try testing.expectEqual(busy0 + 1, fuse_times_drain_lock_busy.load());
+    // The cadence drain of the same file: parked behind the guard, as before.
+    var cd: PostludeOp = .{ .fs = &h.fs, .ino = f, .kind = .drain };
+    const tc = try cd.spawn();
+    const early_c = try awaitDoneOrParked(&h.fs, f, &cd);
+    try testing.expect(!early_c);
+    h.fs.write_hold_release.notifyWaiters(testing.io);
+    ta.join();
+    tc.join();
+    try testing.expectEqual(@as(?anyerror, null), cd.err);
     h.release(f);
 }
 

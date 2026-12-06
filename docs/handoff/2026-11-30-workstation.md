@@ -588,6 +588,19 @@ the ext4 posture's unsynced tail) and `TimeoutStopSec=180`. Note the
 `next_ino 2` in a mount line is the slot's own counter, not the set's
 population.
 
+**F12/F14, cause 6 (2026-12-06 ~20:00Z).** The first parked-fiber dump
+(the tenth miss, F14 on `6c8e8bc7`) named the wait the counters could not:
+the cadence pass parked in `releaseForCadence → transfer →
+drainPendingTimesOfSlot → drainTimesBatch → lockPlan →
+acquireGuardUncancelable`, behind the mount's TICK drain holding the same
+inode guards while parked on the ring's admission (full under the hold).
+The handover's step-0 drain now takes its guards try-only (`tryLockPlan` →
+`dlm.tryLockMany`; a contended batch stays parked for the next drain,
+`fuse_times_drain_lock_busy`); kv_fs test red→green;
+`docs/evidence/f12-f14-handover-drain-guard.md`. The eleventh miss (the
+train's 19:31Z run, same head, no fix) dumped the SAME two fibers. F12 and
+F14 passed on the fix, and its full gate ran before landing.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

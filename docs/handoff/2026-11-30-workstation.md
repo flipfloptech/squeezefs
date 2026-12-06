@@ -560,6 +560,17 @@ F12/F14 diagnostics, the fill failures and every `awaitLog` timeout. The
 release act waits for the train's 3/3; v0.3.0's evidence binary for the
 suites is `b44b64a3`, with diagnostic-only commits after it.
 
+**Released 2026-12-06 13:30Z: `v0.3.0` = `162e1e43`** (the train 3/3 on its
+parent `ab1bd81b`; `scripts/release.sh 0.3.0` dry-run then real; the tag's
+message carries the verdict, the kernel's one named deviation, the
+evidence binary, "over v0.2.0" and the open rows). Between the floor commit
+and the 3/3, 15 gates ran with 9 reds across five rows under the oss VMs'
+load; the dumps built on the way (parked fibers across every lane, the
+journal-lane census) named the bring-up hang's wait: a mount parked on a
+journal-lane write the lane never submitted — the first thing to fix after
+the release. The play mount (`/mnt/sqz`, `squeezefs-play.service`) runs
+the v0.3.0 dist binary.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

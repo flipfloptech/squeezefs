@@ -1170,7 +1170,15 @@ pub const Plane = struct {
     // ---- the transfer's steps ----
 
     pub fn steps(self: *Plane) handover.Steps {
-        return .{ .ctx = self, .drainPendingTimes = drainPendingTimesFn, .cycleOnce = cycleOnceFn, .reusableUpto = reusableUptoFn, .rootPublished = rootPublishedFn, .treeClean = treeCleanFn, .recallTokens = recallTokensFn, .words = wordsFn, .tails = tailsFn, .pageReleasing = pageReleasingFn, .releaseDurably = releaseDurablyFn, .pageDrop = pageDropFn, .seam = &self.seam };
+        return .{ .ctx = self, .drainPendingTimes = drainPendingTimesFn, .cycleOnce = cycleOnceFn, .reusableUpto = reusableUptoFn, .rootPublished = rootPublishedFn, .treeClean = treeCleanFn, .recallTokens = recallTokensFn, .words = wordsFn, .tails = tailsFn, .pageReleasing = pageReleasingFn, .releaseDurably = releaseDurablyFn, .pageDrop = pageDropFn, .parkHoldsCommits = parkHoldsCommitsFn, .seam = &self.seam };
+    }
+
+    /// The member's park gate PARKED: what it saw in flight are the acks
+    /// the hold keeps (`ParkGate.park`), so a commit the door still counts
+    /// is the park's own. A manager has no gate.
+    fn parkHoldsCommitsFn(ctx: *anyopaque) bool {
+        const js = self_(ctx).be.joined orelse return false;
+        return js.park_gate.isParked();
     }
 
     /// Step 0 of the handover: the slot's parked stamps (`economy.

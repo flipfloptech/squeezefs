@@ -6996,8 +6996,8 @@ test "nvmet fidelity: pr5 F13 — a registry-blind superseded manager (decision 
 /// attempt (F12, F14): the counters the cadence moves and J's slot-lease
 /// and membership needles (the rig deletes its directory afterwards).
 fn printNoHandoverDiagnostics(rig: *Rig, j: usize, label: []const u8) void {
-    const names = [_][]const u8{ "slot_rotor", "slot_acquires", "slot_forced_shrinks", "slot_lru_releases", "slot_handovers", "slot_handover_deferrals", "slot_offers", "slot_door_parks", "slot_door_resumed", "slot_cadence_passes", "slot_cadence_idle_candidates", "slot_cadence_release_attempts", "slot_cadence_busy", "slot_cadence_smo_waits", "joined_ring_grows", "joined_ring_grow_deferrals", "meta_kv_journal_full_stalls", "meta_conveyor_must_not_wait_refusals" };
-    std.debug.print("\n--- {s}: no handover attempt:", .{label});
+    const names = [_][]const u8{ "slot_rotor", "slot_acquires", "slot_forced_shrinks", "slot_lru_releases", "slot_handovers", "slot_handover_deferrals", "slot_offers", "slot_door_parks", "slot_door_resumed", "slot_cadence_passes", "slot_cadence_idle_candidates", "slot_cadence_release_attempts", "slot_cadence_busy", "slot_cadence_smo_waits", "slot_handover_drains_under_park", "fuse_times_drain_lock_busy", "joined_ring_grows", "joined_ring_grow_deferrals", "meta_kv_journal_full_stalls", "meta_conveyor_must_not_wait_refusals" };
+    std.debug.print("\n--- {s}: the cadence's words:", .{label});
     for (names) |name| std.debug.print(" {s} {d}", .{ name, f12Stat(rig, j, name) catch 0 });
     std.debug.print(" ---\n", .{});
     printLogNeedles(rig, rig.daemons.items[j].log_path);
@@ -7683,6 +7683,10 @@ test "nvmet fidelity: pr5 F14 — a held handover beside the member's carriage a
     }
     std.debug.print("\n--- F14 held: handover {d} checkpoint {d} grow_ring {d} total {d} offers {d} -> {d} ---\n", .{ handover_n, checkpoint_n, grow_n, total, offers0, offers });
     if (handover_n < 1 or (checkpoint_n < 1 and grow_n < 1) or total < 2) {
+        // The release attempted (HandoverDeferred logged) but never met the
+        // device: the cadence's counters say which step deferred it (the
+        // twelfth miss: step 1b's door drain, a park's own commit in flight).
+        printNoHandoverDiagnostics(rig, j, "F14");
         rig.printLogTail(j, 40);
         return error.HeldReturnsShort;
     }

@@ -601,6 +601,25 @@ The handover's step-0 drain now takes its guards try-only (`tryLockPlan` →
 train's 19:31Z run, same head, no fix) dumped the SAME two fibers. F12 and
 F14 passed on the fix, and its full gate ran before landing.
 
+**F12/F14, cause 7 (2026-12-06 ~22:40Z).** The train's third gate on
+`58a6b26d` (cause 6 in) missed F14 in a new shape: `handover 0` Held
+returns over 985 GrowRing ones — the release attempted every tick
+(`HandoverDeferred`) but never met the device. `transfer` step 1b waits,
+bounded, for every commit admitted at the slot's door; the one in flight
+is the succession park's own (the tick drain's commit, its pass parked at
+the ring's admission behind the growth the fenced device refuses: "N
+commit(s) in flight (acks held)"), so step 1b deferred for the hold's
+duration. Cause 6 let the cadence reach step 1b; step 1b met the same
+parked committer through the door. Fix: under a park the release goes on
+to the device (`Steps.parkHoldsCommits` = `be.joined.?.park_gate.isParked()`,
+counter `slot_handover_drains_under_park`), meets Held and releases its
+locks as decision 0004 §8.2 says; a new step 2c re-checks the door before
+the page so a release still completes only with nothing in flight; handover
+test red→green (`docs/evidence/f12-f14-handover-drain-under-park.md`); the
+F14 row prints the cadence's counters in the `HeldReturnsShort` shape too.
+Seven causes now, each exposed by the previous fix; the pattern is one
+hold-time wait at a time surfacing in the cadence's single pass.
+
 **The ENOSPC full-store row (the same red gate, 2026-12-06T19:31Z): a new
 product row, cause OPEN.** The fill refused ENOSPC at 3,670 files with
 17 MiB available afterwards — the write right after the drain armed (3,670

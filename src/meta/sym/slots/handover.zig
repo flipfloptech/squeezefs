@@ -46,6 +46,10 @@ pub const stats = struct {
     pub var slot_handovers: counters.ShardedCounter = .{};
     /// A moving tail at the cover bound: the release aborted, retried.
     pub var slot_handover_deferrals: counters.ShardedCounter = .{};
+    /// Step 1b's bound passed under a park: the admitted commit still in is
+    /// the park's own (its ack held until the re-registration), so the
+    /// release went on to the device instead of deferring (F14, cause 7).
+    pub var slot_handover_drains_under_park: counters.ShardedCounter = .{};
     /// Cover cycles a release ran because its tree still held a dirty node
     /// once the tail had passed the record frontier — an SMO's pointer
     /// records (the cover cycle's own included) journal past the frontier
@@ -485,6 +489,11 @@ pub const Steps = struct {
     /// Step 5: RAM first (the region's lease, the rotor, the window, the
     /// cursor cell), then the page without the slot.
     pageDrop: *const fn (ctx: *anyopaque, slot: u16) Error!void,
+    /// Is the member's park gate PARKED — so that a commit admitted at the
+    /// door and still without an outcome is the park's own, its ack held
+    /// until this host re-registers (decision 0004 §8.2)? False on a
+    /// manager or an unparked member.
+    parkHoldsCommits: *const fn (ctx: *anyopaque) bool,
     seam: *Seam,
 };
 
@@ -493,9 +502,14 @@ pub const Steps = struct {
 /// the tick that grows the ring, which the checkpoint's max age bounds. One
 /// still admitted past this is parked behind a growth the device refuses
 /// (a member held unregistered through a succession, F12/F14): the release
-/// defers like step 2's bound does, the door reopens, and the one cadence
-/// thread is free for the next tick instead of held for the hold's whole
-/// duration (`kickCadence`: "a wait here would hide every later release").
+/// does not wait for it — the one cadence thread is free for the next tick
+/// instead of held for the hold's whole duration (`kickCadence`: "a wait
+/// here would hide every later release"). Unparked, the release defers like
+/// step 2's bound does and the door reopens; under a PARK the commit is the
+/// park's own (its ack held until the re-registration) and would defer
+/// every release for the hold's duration, so the release goes on to the
+/// device, which answers Held (`Steps.parkHoldsCommits`; the twelfth
+/// F14 miss, 2026-12-06: `handover 0` Held returns over 985 GrowRing ones).
 pub const HANDOVER_DRAIN_MS: u64 = checkpoint.CHECKPOINT_MAX_AGE_MS;
 
 /// Run the holder's flush-then-transfer of `slot` (held by `holder`) to
@@ -515,9 +529,17 @@ pub fn transfer(gpa: Allocator, door: *Door, table: *LeaseTable, steps: Steps, i
     // (`HANDOVER_DRAIN_MS`): one still admitted past the bound is parked
     // behind a growth the device refuses — the release defers, the door
     // reopens (the `defer` above), the cadence tries again next tick.
+    // Under a park it is the park's own commit (decision 0004 §8.2: its
+    // ack held until the re-registration): the release goes on — step 2's
+    // cycle meets the fenced device, answers Held and releases its locks;
+    // the retry after the re-registration finds the commit landed — and
+    // step 2c re-checks the door before any page names the slot Releasing.
     if (door.drain(slot, clock.monotonicNs() + HANDOVER_DRAIN_MS * std.time.ns_per_ms) == .deadline) {
-        stats.slot_handover_deferrals.inc();
-        return error.HandoverDeferred;
+        if (!steps.parkHoldsCommits(steps.ctx)) {
+            stats.slot_handover_deferrals.inc();
+            return error.HandoverDeferred;
+        }
+        stats.slot_handover_drains_under_park.inc();
     }
     // Step 2: cycle until the tail passes the slot's frontier, the root
     // is published and no node of the tree is dirty (an SMO's pointer
@@ -543,6 +565,13 @@ pub fn transfer(gpa: Allocator, door: *Door, table: *LeaseTable, steps: Steps, i
         }
         tail = try steps.cycleOnce(steps.ctx, slot);
         cycles += 1;
+    }
+    // Step 2c: the door quiescent before the page — a park lifted during
+    // the cycles let its commits land, and one still without an outcome
+    // defers the release as step 1b does unparked.
+    if (door.drain(slot, clock.monotonicNs() + HANDOVER_DRAIN_MS * std.time.ns_per_ms) == .deadline) {
+        stats.slot_handover_deferrals.inc();
+        return error.HandoverDeferred;
     }
     // Step 2b: the token half.
     steps.recallTokens(steps.ctx, slot);
@@ -744,6 +773,11 @@ const TransferFixture = struct {
     recalled: u32 = 0,
     last_g: u32 = 0,
     last_words: SlotWords = .{},
+    /// The member's park gate PARKED (`Steps.parkHoldsCommits`).
+    park_holds: bool = false,
+    /// `cycleOnce` answers this instead of moving the tail (the device
+    /// fenced under the park: Held).
+    cycle_error: ?Error = null,
 
     fn init(gpa: Allocator) !*TransferFixture {
         const self = try gpa.create(TransferFixture);
@@ -766,6 +800,7 @@ const TransferFixture = struct {
     fn cycleOnce(ctx: *anyopaque, _: u16) Error!u64 {
         const s = self_(ctx);
         s.cycles += 1;
+        if (s.cycle_error) |e| return e;
         if (s.tail_moves) s.tail += 10;
         if (s.cycles_until_published > 0) s.cycles_until_published -= 1;
         if (s.cycles_until_clean > 0 and s.cycles_until_clean != std.math.maxInt(u32)) s.cycles_until_clean -= 1;
@@ -804,8 +839,11 @@ const TransferFixture = struct {
     fn pageDrop(ctx: *anyopaque, _: u16) Error!void {
         self_(ctx).dropped += 1;
     }
+    fn parkHoldsCommits(ctx: *anyopaque) bool {
+        return self_(ctx).park_holds;
+    }
     fn steps(self: *TransferFixture) Steps {
-        return .{ .ctx = self, .drainPendingTimes = drainPendingTimes, .cycleOnce = cycleOnce, .reusableUpto = reusableUpto, .rootPublished = rootPublished, .treeClean = treeClean, .recallTokens = recallTokens, .words = words, .tails = tails, .pageReleasing = pageReleasing, .releaseDurably = releaseDurably, .pageDrop = pageDrop, .seam = &self.seam };
+        return .{ .ctx = self, .drainPendingTimes = drainPendingTimes, .cycleOnce = cycleOnce, .reusableUpto = reusableUpto, .rootPublished = rootPublished, .treeClean = treeClean, .recallTokens = recallTokens, .words = words, .tails = tails, .pageReleasing = pageReleasing, .releaseDurably = releaseDurably, .pageDrop = pageDrop, .parkHoldsCommits = parkHoldsCommits, .seam = &self.seam };
     }
 };
 
@@ -879,6 +917,50 @@ test "a release's drain of the admitted commits is bounded (fstests F12/F14 unde
     _ = try transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 3);
     try testing.expectEqual(@as(u32, 1), f.released);
     try testing.expectEqual(lt.State.unleased, f.table.view(3).state);
+}
+
+test "a release under a PARK does not wait for the park's own commit (decision 0004 §8.2; the twelfth F14 miss): with the member parked, a commit admitted at the door and without an outcome past HANDOVER_DRAIN_MS lets the release go on to the device — the cycle runs (and meets Held: the release defers with its locks released, counted slot_handover_drains_under_park, not a deferral) — where unparked the same door defers before any cycle; a park lifted during the cycles with the commit still in defers at step 2c and never pages the slot Releasing" {
+    const gpa = testing.allocator;
+    const f = try TransferFixture.init(gpa);
+    defer f.deinit();
+    _ = try f.table.acquire(3, 1, false);
+    f.table.noteFrontier(3, 5);
+    // The tail below the frontier: step 2 needs a cycle.
+    f.tail = 0;
+    var tok: door_mod.Tokens = .{};
+    try f.door.enter(&.{3}, 1, &tok);
+    // Parked, the device fenced: the release reaches the cycle, which
+    // answers Held (the plane's cycleOnce maps it to HandoverDeferred after
+    // counting the Held return).
+    f.park_holds = true;
+    f.cycle_error = error.HandoverDeferred;
+    const d0 = stats.slot_handover_deferrals.load();
+    const p0 = stats.slot_handover_drains_under_park.load();
+    try testing.expectError(error.HandoverDeferred, transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 3));
+    try testing.expectEqual(@as(u32, 1), f.cycles);
+    try testing.expectEqual(p0 + 1, stats.slot_handover_drains_under_park.load());
+    try testing.expectEqual(d0, stats.slot_handover_deferrals.load());
+    try testing.expectEqual(@as(u32, 0), f.paged);
+    // The door reopened, the commit still in.
+    try testing.expect(f.table.view(3).leasedBy(1) and f.table.view(3).state == .leased);
+    try testing.expectEqual(@as(u32, 1), f.table.inflightOf(3));
+    // The park lifted during the cycles (the device writes land) with the
+    // commit still without an outcome: step 2c defers before the page.
+    f.cycle_error = null;
+    try testing.expectError(error.HandoverDeferred, transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 3));
+    try testing.expect(f.cycles > 1);
+    try testing.expectEqual(d0 + 1, stats.slot_handover_deferrals.load());
+    try testing.expectEqual(@as(u32, 0), f.paged);
+    // Unparked, the same door defers at step 1b before any cycle.
+    f.park_holds = false;
+    const cycles_before = f.cycles;
+    try testing.expectError(error.HandoverDeferred, transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 3));
+    try testing.expectEqual(cycles_before, f.cycles);
+    try testing.expectEqual(d0 + 2, stats.slot_handover_deferrals.load());
+    // The commit out: the release lands.
+    f.door.exit(&tok);
+    _ = try transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 3);
+    try testing.expectEqual(@as(u32, 1), f.released);
 }
 
 test "flush-then-transfer: the steps run in order (times drained, gate, drain, cycles until the tail passes the frontier and the root is published, page Releasing, tree 0, page drop); the phases are exact-sum; a slot not the holder's is Busy; a moving tail at the bound defers (door reopened), a stuck one is Corrupt; the kill seams stop after the page / after tree 0" {

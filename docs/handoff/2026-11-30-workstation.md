@@ -618,7 +618,9 @@ the page so a release still completes only with nothing in flight; handover
 test red→green (`docs/evidence/f12-f14-handover-drain-under-park.md`); the
 F14 row prints the cadence's counters in the `HeldReturnsShort` shape too.
 Seven causes now, each exposed by the previous fix; the pattern is one
-hold-time wait at a time surfacing in the cadence's single pass.
+hold-time wait at a time surfacing in the cadence's single pass. The train
+went 3/3 on `a3d3d24b` (00:00Z–00:48Z Dec 7): the row is RETIRED (the
+dated paragraph in `docs/gates/flakes.md`).
 
 **The ENOSPC full-store row (the same red gate, 2026-12-06T19:31Z): a new
 product row, cause OPEN.** The fill refused ENOSPC at 3,670 files with

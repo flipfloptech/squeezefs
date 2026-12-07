@@ -702,6 +702,14 @@ before `quiet.sh`. Open: the daemon's service thread occasionally runs a
 "parky" leg (2–5× sleeps/op; eager A3 373k, lazy B6 291k) — a daemon-side
 mode for the perf queue.
 
+**v0.3.1 (2026-12-07).** The owner: "tag this one 0.3.1 and push it once it
+passes its gate." Landed `2983fb97` (gate 75/75), release commit `78f0008b`,
+tag `v0.3.1` pushed with the verdict message — the full gate and the perf
+proof; xfstests/LTP/pjdfstest and the cross-host rig NOT rerun for a
+client-side point release, as the tag says. The train then went 3/3 on
+`78f0008b` (20:23Z–21:53Z). The playground runs the 0.3.1 dist binary
+(`/usr/local/bin/squeezefs`, `78f0008b300b`) since 21:01Z.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

@@ -652,6 +652,19 @@ that does not explain the miss; the red worktree `.wt-enospc-red` carries
 the same row on `6c8e8bc7`. The ledger row says what is known and ruled
 out.
 
+**v0.3.0 perf rows (2026-12-07, `docs/evidence/perf-v030-rows.md`).** The
+FUSE path (two sessions), the ring and the direct arm on dev `127953e2`,
+psync 20 s rows, against the recorded `rk74` (Dec 2, uncapped) and `rv020`
+sessions: no major regression. Direct at v0.2.0 parity on every row; ring
+at parity on 4k reads, above on 64k; FUSE 1.05–1.29× the Dec 5 capped
+sessions and 0.84–1.05 of the uncapped ones — the thermal governor (level
+1 at 76 °C, level 2 at 82 °C, full clocks only below ~60 °C) capped every
+×32 row and parts of the QD1 rows. The one row below both references is 4k
+randwrite QD1 (FUSE 0.76 hot → 0.95 cold; ring 0.83 → 0.92), tracking the
+start temperature; a same-day A-B-B-A against v0.2.0 (its dist binary is in
+`.wt-v020`) would settle it. mdtest not measured. The playground runs the
+same binary (`/usr/local/bin/squeezefs` = dist `127953e2`).
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

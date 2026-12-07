@@ -1,0 +1,56 @@
+# v0.3.0 perf rows (dev `127953e2`, 2026-12-07)
+
+**Question:** any major performance regression in 0.3.0 and the post-release fixes (the jobs lane,
+the clock-read cuts, the times-drain guard, the handover changes)? **Answer: none visible.** Every
+arm is within the thermal cap's cost of the recorded v0.2.0 and Dec 2 sessions, and above the last
+sessions run under the same cap.
+
+## Setup
+
+`scripts/perf/quiet.sh` on the local venue (strixhalo, kernel 7.4-rc5 + the rebuilt fuse module,
+RAM-backed NVMe namespaces, psync, 20 s rows, the venue held alone): `ram-sqz` (the FUSE path,
+two sessions `030-r1/-r2`), `ram-sqz-il` (the ring, `-o interception`, the shim built with the
+daemon), `ram-sqz-il-direct` (the direct arm); plus QD1-only sessions from a cold start (`030-q1`).
+Results: `/build/perf/mx/results.tsv`. Compared against `*-rk74` (Dec 2, this kernel, before the
+thermal governor: uncapped) and `*-rv020` (Nov 29, stock 7.3.1, uncapped), and for the FUSE path
+`ram-sqz-rcc1` (Dec 5, under the governor's level 1).
+
+**The thermal governor shaped every session** (`journalctl -u sqz-thermal-governor`): level 1
+(4.0 GHz) at Tctl ≥ 76 °C, level 2 (3.2 GHz) at ≥ 82 °C, full clocks again only below ~60–65 °C;
+the ×32 rows reached level 2 repeatedly and even the QD1 rows touched level 1. The matrix resumes
+at 70 °C, so a row after a hot one starts capped. The rule stands: account for the level before
+calling a delta a regression (`docs/evidence/perf-v020-rebaseline.md`'s successor note of Dec 5).
+
+## FUSE path (`ram-sqz`, mean of two sessions; r1/r2 spread 1–8 % except the 64k write row's 22 %)
+
+| row | 0.3.0 | vs `cc1` (capped) | vs `k74` (uncapped) | vs v0.2.0 |
+|---|---|---|---|---|
+| 4k randread QD1 / ×32 / ×32×4 | 87.5k / 714k / 600k IOPS | 1.05 / 1.21 / 1.19 | 0.84 / 0.95 / 0.84 | 0.91 / 0.90 / 0.88 |
+| 4k randwrite QD1 / ×32 / ×32×4 | 57.2k (71.9k cold) / 564k / 545k | 1.06 / 1.20 / 1.29 | 0.98 / 0.88 / 0.93 | 0.76 (0.95 cold) / 0.89 / 0.92 |
+| 64k randread / randwrite ×16×4 | 38.6 / 25.4 GB/s | 1.26 / 1.15 | 0.93 / 0.91 | 0.94 / 0.81 (noisy row) |
+| 1 MiB seq read ×1 / ×4 | 80.4 / 86.1 GB/s | 1.11 / 1.10 | 1.05 / 1.03 | 1.01 / 0.97 |
+| 1 MiB seq write ×1 / ×4 | 47.7 / 43.1 GB/s | 1.07 / 1.16 | 1.04 / 1.02 | 0.90 / 0.90 |
+
+The QD1 write row shows the cap plainly: 57k after the hot ×32 rows, 72k from a cold start.
+
+## The shim (100 % engagement on every row)
+
+| row | ring 0.3.0 | ring vs k74 / v0.2.0 | direct 0.3.0 | direct vs k74 / v0.2.0 |
+|---|---|---|---|---|
+| 4k randread QD1 / ×32 / ×32×4 | 472k (470k cold) / 2.61M / 2.98M | 0.93 / 0.95 / 0.97 — 0.99 / 1.01 / 1.03 | 184k / 2.30M / 2.23M | 0.97 / 0.90 / 0.96 — 1.07 / 1.01 / 1.00 |
+| 4k randwrite QD1 / ×32 / ×32×4 | 89k (99k cold) / 915k / 832k | 0.81 (0.90) / 0.87 / 0.90 — 0.83 (0.92) / 1.01 / 0.94 | 149k / 2.20M / 2.17M | 0.83 / 0.94 / 0.96 — 1.03 / 1.01 / 1.01 |
+| 64k randread / randwrite | 38.7 / 30.4 GB/s | 0.93 / 1.00 — 1.21 / 1.10 | 71.9 / 68.5 GB/s | 0.97 / 0.97 — 1.00 / 1.02 |
+| 1 MiB seq read ×1 / ×4 | 79.7 / 86.3 GB/s | 0.96 / 0.97 — 1.02 / 0.97 | 79.5 / 88.5 GB/s | 0.87 / 0.93 — 0.90 / 0.95 |
+| 1 MiB seq write ×1 / ×4 | 51.4 / 45.3 GB/s | 0.97 / 0.78 — 0.96 / 1.00 | 79.1 / 77.6 GB/s | 0.94 / 0.96 — 1.05 / 0.95 |
+
+## Reading
+
+- The direct arm is at v0.2.0 parity on every row (0.90–1.07). The ring is at parity on 4k reads,
+  above on 64k, at parity on sequential.
+- The one row below both references on both the FUSE path and the ring is 4k randwrite QD1. It
+  runs right after the hottest ×32 read rows; its number rises with a colder start (FUSE 57k → 72k,
+  ring 89k → 99k) and the governor still capped part of each cold row, so what remains (ring 0.90–
+  0.92 of the references) is within the cap's cost. A same-day A-B-B-A against v0.2.0 (the dist
+  binary is built in `.wt-v020`) is the only way to separate code from clocks on that row; not run —
+  the owner asked for 0.3.0 rows, the references are on record.
+- Not measured: mdtest (metadata) under either arm.

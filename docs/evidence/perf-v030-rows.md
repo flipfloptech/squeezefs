@@ -43,6 +43,27 @@ The QD1 write row shows the cap plainly: 57k after the hot ×32 rows, 72k from a
 | 1 MiB seq read ×1 / ×4 | 79.7 / 86.3 GB/s | 0.96 / 0.97 — 1.02 / 0.97 | 79.5 / 88.5 GB/s | 0.87 / 0.93 — 0.90 / 0.95 |
 | 1 MiB seq write ×1 / ×4 | 51.4 / 45.3 GB/s | 0.97 / 0.78 — 0.96 / 1.00 | 79.1 / 77.6 GB/s | 0.94 / 0.96 — 1.05 / 0.95 |
 
+## The FUSE mount under fio's io_uring engine (`ram-sqz-r030-uring`)
+
+Every other column is psync because the shim interposes libc (io_uring never enters it); this session
+asks what an application submitting through io_uring gets on the plain kernel mount.
+
+| row | psync | io_uring engine | ratio |
+|---|---|---|---|
+| 4k randread QD1 / QD32 / QD32 ×4 | 88k / 714k / 600k | 41k (11.5 µs) / 453k / 1.05M | 0.47 / 0.63 / 1.74 |
+| 4k randwrite QD1 / QD32 / QD32 ×4 | 57k / 564k / 545k | 50k / 412k / 792k | 0.87 / 0.73 / 1.45 |
+| 64k randread / randwrite ×4 | 37.7 / 24.8 GB/s | 38.0 / 30.0 GB/s | 1.01 / 1.21 |
+| 1 MiB seq read ×1 / ×4 | 78.5 / 84.0 GB/s | 38.8 / 56.6 GB/s | 0.49 / 0.67 |
+| 1 MiB seq write ×1 / ×4 | 46.6 / 42.1 GB/s | 20.8 / 38.5 GB/s | 0.45 / 0.91 |
+
+FUSE files do not advertise `FMODE_NOWAIT`, so io_uring punts every request to an io-wq worker before
+it reaches FUSE: one thread hop per I/O (QD1 0.47), a worker pool that caps what one submitter gets
+(QD32 single job 0.63–0.73) and wins only with four submitters keeping ~128 requests in flight
+(1.45–1.74). The daemon already echoes `FUSE_ASYNC_DIO` (`codec.echo_if_offered`), the one INIT flag
+that bears on this. OPEN: single-stream 1 MiB sequential I/O at half of psync (0.45–0.49) is more
+than the hop explains — where the time goes on the kernel side (the async DIO completion, request
+splitting, the worker pool) is unmeasured. An io_uring application wanting the ring uses the SDK.
+
 ## Reading
 
 - The direct arm is at v0.2.0 parity on every row (0.90–1.07). The ring is at parity on 4k reads,

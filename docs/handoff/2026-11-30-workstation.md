@@ -665,6 +665,22 @@ start temperature; a same-day A-B-B-A against v0.2.0 (its dist binary is in
 `.wt-v020`) would settle it. mdtest not measured. The playground runs the
 same binary (`/usr/local/bin/squeezefs` = dist `127953e2`).
 
+**mdtest with and without the shim (2026-12-07, `perf-v030-rows.md` §mdtest).**
+Plain FUSE 0.77–0.96× October under the thermal cap; the shim's October
+collapse on directory ops is gone; the finding: open+close under the shim
+at 0.23–0.26× of the kernel mount and file creation at ~0.5×, because every
+`open` of a regular file pays a synchronous BIND round trip (the fd over
+`SCM_RIGHTS`) and every close an UNBIND. Owner: "if we have regressions or
+serious issues they need to be fixed" → the next rung is LAZY BINDING in
+the shim: `open` records a candidate cell (no syscalls), the first data op
+runs `classifyAndBind`, a negative verdict is cached per fd; dup siblings
+of a candidate share the cell so one binding serves the description; the
+fork-epoch snapshot taken at open travels in the cell (a fork before the
+bind leaves the mirror unarmed, as the model test says it must). Extend
+`fd_table_model.zig` first, then the table, the e2e rows, then re-run the
+mdtest legs for the proof. The gate train was stopped at 16:29Z for the
+perf work (owner: perf first) and is not running; restart it after.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

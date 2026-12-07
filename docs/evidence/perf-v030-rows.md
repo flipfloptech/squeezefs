@@ -82,6 +82,40 @@ op pays a thread sleep and wake). The matrix's psync rows cap at `nproc` = 32 th
 is also a concurrency comparison. The ring's 2.6–3.0M is ~2.5× the FUSE ceiling. (The psync rows
 ran at 78–79 °C, inside the governor's level-1 band.)
 
+## mdtest with and without the shim (`/build/perf/mx/mdtest-030/`)
+
+`mdtest -n 10000 -u -i 1`, 32 ranks (`--oversubscribe`: Open MPI 5 counts the 16 cores), 320k files,
+one iteration (±10 % is noise), each leg from ≤ 70 °C on a fresh set; "+4 KiB" = `-w 4096 -e 4096`.
+k ops/s; October = `rung-10-perf-matrix-9811f84.md` (7.3.0-sqz, uncapped).
+
+| op | FUSE | ring | direct | FUSE +4 KiB | ring +4 KiB | direct +4 KiB | Oct: FUSE / FUSE +4 KiB / shim +4 KiB |
+|---|---|---|---|---|---|---|---|
+| Directory creation | 217 | 209 | 226 | 183 | 202 | 240 | 281 / 283 / 295 |
+| Directory stat | 4,141 | 6,464 | 11,493 | 8,268 | 8,695 | 14,857 | 9,537 / 8,693 / 78 |
+| Directory rename | 208 | 187 | 200 | 183 | 171 | 219 | 265 / 271 / 34 |
+| Directory removal | 216 | 213 | 203 | 208 | 186 | 225 | 274 / 279 / 37 |
+| File creation | 204 | 110 | 88 | 71 | 44 | 41 | 241 / 25 / 23 |
+| File stat | 9,105 | 5,145 | 9,123 | 1,466 | 1,391 | 1,081 | 9,643 / 1,977 / 1,849 |
+| File read (open+close) | 841 | 197 | 215 | 709 | 183 | 158 | 875 / 889 / 245 |
+| File removal | 249 | 214 | 280 | 237 | 203 | 194 | 304 / 333 / 281 |
+
+- Plain FUSE against October: mutations 0.77–0.85×, stat and open/close 0.94–0.96× — the legs ran at
+  76–83 °C (the governor's levels 1–2) where October was uncapped; the same ~0.8× the cap costs on
+  every CPU-bound row today. File creation WITH data is 2.8× October (71k vs 25k).
+- The shim's October collapse on directory stat/rename/removal (78k/34k/37k) is gone: parity now.
+- THE FINDING: under the shim, open+close runs at 0.23–0.26× of the kernel mount (unchanged since
+  October's 0.28×) and file creation at 0.43–0.54×. Per rank ≈ 160 µs per open+close against ≈ 38 µs
+  plain: every `open` of a regular file on the mount pays `classify.classifyAndBind` — `fstat`,
+  `F_GETFL`, then a synchronous BIND to the daemon carrying the fd over `SCM_RIGHTS` (the daemon
+  installs it, screens it, closes it, replies; serialized on the session's ctl lock), `lseek` for
+  the offset mirror — and an UNBIND at close, whether or not the file is ever read or written.
+  mdtest's open/close and create phases never are. Not a regression; a limitation October named
+  ("the shim's open path needs to get cheap before mdtest-style workloads can use it") and this
+  measures. The fix: bind at the FIRST DATA OPERATION (the charter §7 screen unchanged, just later),
+  with the open recording only a candidate cell and a negative verdict cached per fd — a rung on the
+  shim's fd table (a model-checked core: dup siblings, the fork epoch and the offset mirror all key
+  off bind time).
+
 ## Reading
 
 - The direct arm is at v0.2.0 parity on every row (0.90–1.07). The ring is at parity on 4k reads,

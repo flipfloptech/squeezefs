@@ -628,7 +628,9 @@ device: the slot's tree was quiescent (the fill's commits stuck), step 2
 needed no cycle. CAUSE 7b: under a park one cycle now runs regardless —
 the fenced device answers Held there (the row's expectation) and 2c keeps
 a release from ever completing with the park's commit in flight. Test
-(quiescent-tree case) red→green; F14/F12 + a full gate before landing.
+(quiescent-tree case) red→green; F14 (488 handover Held returns) and
+F12 green, the full gate 75/75; landed `f1640327`. The train 3/3 on
+`8b3512a4` (02:55Z–04:17Z Dec 7): the row is RETIRED again.
 
 **The ENOSPC full-store row (the same red gate, 2026-12-06T19:31Z): a new
 product row, cause OPEN.** The fill refused ENOSPC at 3,670 files with

@@ -168,8 +168,25 @@ LD_PRELOAD=$PWD/zig-out/lib/libsqueezefs_il.so your-application /mnt/sqz/…
 The shim finds the mount by itself and pairs only with a daemon of the same build. FIEMAP (`filefrag`,
 `xfs_io fiemap`) is answered for preloaded programs. `-o
 interception=direct` additionally lets a trusted client (one that may open the data devices) read
-striped files from the devices directly. The C SDK (`zig build sdk`, `include/squeezefs_sdk.h`) offers
-the same path to programs you can link.
+and write striped files on the devices directly, under leases the daemon grants. The C SDK
+(`zig build sdk`, `include/squeezefs_sdk.h`) offers the same path to programs you can link.
+
+What each arm buys, measured on `0.3.0` (the development workstation, RAM-backed NVMe namespaces,
+fio psync; the full table is `docs/evidence/perf-v030-rows.md`):
+
+| | kernel mount | `-o interception` (ring) | `-o interception=direct` |
+|---|---|---|---|
+| 4 KiB random read, queue depth 1 | 88 k IOPS, 8.9 µs | 472 k IOPS, 1.8 µs | 184 k IOPS, 4.7 µs |
+| 4 KiB random write, depth 32 | 564 k IOPS | 915 k IOPS | 2.20 M IOPS |
+| 64 KiB random write, depth 16 × 4 jobs | 24.8 GB/s | 29.7 GB/s | 66.9 GB/s |
+| 1 MiB sequential write, depth 16 × 4 jobs | 42.1 GB/s | 44.2 GB/s | 75.8 GB/s |
+
+The ring is the small-read fast path: a resident 4 KiB read costs two wakes and no kernel round
+trip. Writes and large I/O reach device speed only on the direct arm. Operations larger than the
+kernel-lane gate (`SQUEEZEFS_IL_KERNEL_LANE_MIN`, derived from memory bandwidth; ~60 KiB here) go
+through the kernel mount even under the ring, where FUSE's zero-copy path wins over a ring copy, so
+64 KiB reads under the ring equal the plain mount's. Metadata operations (open, stat, mkdir, rename)
+take the kernel path in every arm, so a metadata-heavy workload gains nothing from the shim.
 
 ## 7. Looking after a set
 

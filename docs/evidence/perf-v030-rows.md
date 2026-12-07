@@ -64,6 +64,24 @@ that bears on this. OPEN: single-stream 1 MiB sequential I/O at half of psync (0
 than the hop explains — where the time goes on the kernel side (the async DIO completion, request
 splitting, the worker pool) is unmeasured. An io_uring application wanting the ring uses the SDK.
 
+### Depth sweep: where the kernel FUSE path saturates (`/build/perf/mx/depth-030/`)
+
+4 KiB random reads on the plain mount, equal in-flight counts across the engines (one-off through
+`perf_mount.sh --ram --fresh` under the gate lock, 20 s rows, cooled to 70 °C before each):
+
+| in flight | io_uring, 4 jobs | psync, N threads |
+|---|---|---|
+| 32 / 64 | — | 788k (p50 28 µs) / 829k (44 µs) |
+| 128 | 1.16M (p50 101 µs) | 897k (77 µs) |
+| 256 / 512 / 1024 | 1.16M (200 µs) / 1.18M (428 µs) / 1.17M (872 µs) | — |
+
+The FUSE path's ceiling on this machine is ≈ 1.17M 4 KiB reads/s; io_uring reaches it from 128 in
+flight and more depth only adds queueing latency, while psync climbs more slowly with threads (each
+op pays a thread sleep and wake). The matrix's psync rows cap at `nproc` = 32 threads, so its
+"QD32 × 4" psync cell is 32 in flight against io_uring's 128 — the engine comparison in the matrix
+is also a concurrency comparison. The ring's 2.6–3.0M is ~2.5× the FUSE ceiling. (The psync rows
+ran at 78–79 °C, inside the governor's level-1 band.)
+
 ## Reading
 
 - The direct arm is at v0.2.0 parity on every row (0.90–1.07). The ring is at parity on 4k reads,

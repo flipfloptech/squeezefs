@@ -19,6 +19,11 @@
 # gates a detached worktree .wt-train so nothing it does touches an agent's tree;
 # `-Dfresh=true` makes every test step run for real on the cached binary (a repeat
 # of an unchanged head would otherwise answer from the build cache).
+#
+# Documentation is never gated (owner ruling 2026-12-07): a commit that touches only
+# docs/ and *.md changes nothing the gate builds or runs, so the train gates the CODE
+# HEAD — the newest commit in dev's first-parent history that changes anything else —
+# and the ledger's streak on that head carries across its docs-only descendants.
 set -uo pipefail
 # The logs carry UTF-8; macOS awk refuses multibyte input outside the C locale.
 export LC_ALL=C
@@ -52,8 +57,27 @@ failures() {  # failed tests by name, else the steps that failed on their own (n
   } | sort -u | head -8 | paste -sd ';' -
 }
 
-# Consecutive rows on $1 at the end of the ledger with verdict $2 (green|red).
-run_of() { awk -F'\t' -v s="$1" -v want="$2" 'NR>1 { if ($2==s && $3==want) n++; else n=0 } END { print n+0 }' "$LEDGER"; }
+# A commit that changes only documentation (docs/, *.md) — or nothing.
+is_docs_only() { ! git -C "$REPO" diff --name-only "$1^" "$1" 2>/dev/null | grep -qvE '^docs/|\.md$'; }
+# The code head at or below $1: the newest commit in its first-parent history that is
+# not docs-only (100 docs-only commits deep, $1 itself).
+code_of() {
+  local c
+  for c in $(git -C "$REPO" rev-list --first-parent -n 100 "$1"); do
+    is_docs_only "$c" || { git -C "$REPO" rev-parse --short=12 "$c"; return; }
+  done
+  git -C "$REPO" rev-parse --short=12 "$1"
+}
+# Consecutive rows at the end of the ledger gated on code head $1 with verdict $2
+# (green|red): a row's sha counts when its code head is $1.
+run_of() {
+  local n=0 sha verdict
+  while IFS=$'\t' read -r _ sha verdict _; do
+    { [ "$(code_of "$sha")" = "$1" ] && [ "$verdict" = "$2" ]; } || break
+    n=$((n + 1))
+  done < <(tail -n +2 "$LEDGER" | tac)
+  echo "$n"
+}
 
 run_once() {
   # (One word per `local`: bash expands every word of a `local` before assigning any.)
@@ -76,8 +100,13 @@ run_once() {
   echo "gate-train $(git -C "$REPO" log -1 --format='%h %s' "$sha" | cut -c1-60)$line | streak $(run_of "$sha" green)/${WANT_STREAK}${fails:+ | FAIL: $fails}"
 }
 
+noted=""
 while true; do
-  head=$(git -C "$REPO" rev-parse --short=12 dev)
+  dev_head=$(git -C "$REPO" rev-parse --short=12 dev)
+  head=$(code_of dev)
+  if [ "$head" != "$dev_head" ] && [ "$noted" != "$dev_head" ]; then
+    echo "gate-train $dev_head is documentation over $head: the train gates $head"; noted=$dev_head
+  fi
   streak=$(run_of "$head" green)
   if [ "$(run_of "$head" red)" -ge 2 ]; then
     # Red twice in a row on this head: not a flake to retry — wait for a fix.

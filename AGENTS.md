@@ -130,7 +130,10 @@ its row in `tests/costs/` updated, not a bigger limit.
 
 `scripts/gate-train` gates `dev`'s head on the Linux venues in `GATE_TRAIN_VENUES`,
 re-gates a green head until it has three consecutive greens on all of them (charter §11's
-release criterion), and reports one line per run (`.gate-train/ledger-v2.tsv`). So a change
+release criterion), and reports one line per run (`.gate-train/ledger-v2.tsv`). **Documentation
+is never gated** (owner ruling 2026-12-07): a commit touching only `docs/` and `*.md` changes
+nothing the gate builds or runs, so the train gates the newest commit that changes anything else
+(the code head) and that head's streak carries across its docs-only descendants. So a change
 lands like this:
 
 - **Light tier** (tests, accounting, small defects, docs): the red test, the fix, the

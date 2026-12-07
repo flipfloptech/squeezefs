@@ -534,21 +534,32 @@ pub fn transfer(gpa: Allocator, door: *Door, table: *LeaseTable, steps: Steps, i
     // cycle meets the fenced device, answers Held and releases its locks;
     // the retry after the re-registration finds the commit landed — and
     // step 2c re-checks the door before any page names the slot Releasing.
+    var under_park = false;
     if (door.drain(slot, clock.monotonicNs() + HANDOVER_DRAIN_MS * std.time.ns_per_ms) == .deadline) {
         if (!steps.parkHoldsCommits(steps.ctx)) {
             stats.slot_handover_deferrals.inc();
             return error.HandoverDeferred;
         }
         stats.slot_handover_drains_under_park.inc();
+        under_park = true;
     }
     // Step 2: cycle until the tail passes the slot's frontier, the root
     // is published and no node of the tree is dirty (an SMO's pointer
     // records lie past the frontier: the cycle that moved a leaf leaves
     // its parent dirty); bounded; the moving/unmoved split at the bound.
+    // Under a park one cycle runs regardless: the slot's tree is quiescent
+    // with its commits stuck (the thirteenth F14 miss: 19 releases past
+    // step 1b, none at the device), and the cycle is where the fenced
+    // device answers Held (`cycleOnceFn` counts the handover's Held return)
+    // — the release's answer under the hold, decision 0004 §8.2.
     const tail_start = steps.reusableUpto(steps.ctx, slot);
     var tail = tail_start;
     var cycles: u32 = 0;
     var tree_dirty = false;
+    if (under_park) {
+        tail = try steps.cycleOnce(steps.ctx, slot);
+        cycles += 1;
+    }
     while (true) {
         if (tail >= table.frontierOf(slot) and steps.rootPublished(steps.ctx, slot)) {
             if (steps.treeClean(steps.ctx, slot)) break;
@@ -919,7 +930,7 @@ test "a release's drain of the admitted commits is bounded (fstests F12/F14 unde
     try testing.expectEqual(lt.State.unleased, f.table.view(3).state);
 }
 
-test "a release under a PARK does not wait for the park's own commit (decision 0004 §8.2; the twelfth F14 miss): with the member parked, a commit admitted at the door and without an outcome past HANDOVER_DRAIN_MS lets the release go on to the device — the cycle runs (and meets Held: the release defers with its locks released, counted slot_handover_drains_under_park, not a deferral) — where unparked the same door defers before any cycle; a park lifted during the cycles with the commit still in defers at step 2c and never pages the slot Releasing" {
+test "a release under a PARK does not wait for the park's own commit (decision 0004 §8.2; the twelfth and thirteenth F14 misses): with the member parked, a commit admitted at the door and without an outcome past HANDOVER_DRAIN_MS lets the release go on to the device — one cycle runs even on a quiescent tree (and meets Held: the release defers with its locks released, counted slot_handover_drains_under_park, not a deferral) — where unparked the same door defers before any cycle; a park lifted during the cycles with the commit still in defers at step 2c and never pages the slot Releasing" {
     const gpa = testing.allocator;
     const f = try TransferFixture.init(gpa);
     defer f.deinit();
@@ -951,6 +962,17 @@ test "a release under a PARK does not wait for the park's own commit (decision 0
     try testing.expect(f.cycles > 1);
     try testing.expectEqual(d0 + 1, stats.slot_handover_deferrals.load());
     try testing.expectEqual(@as(u32, 0), f.paged);
+    // The tree quiescent (the tail past the frontier, nothing dirty — the
+    // thirteenth miss's shape): a parked release still runs ONE cycle, and
+    // the fenced device answers there.
+    try testing.expect(f.tail >= 5);
+    f.cycle_error = error.HandoverDeferred;
+    const cycles_quiescent = f.cycles;
+    try testing.expectError(error.HandoverDeferred, transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 3));
+    try testing.expectEqual(cycles_quiescent + 1, f.cycles);
+    try testing.expectEqual(d0 + 1, stats.slot_handover_deferrals.load());
+    try testing.expectEqual(@as(u32, 0), f.paged);
+    f.cycle_error = null;
     // Unparked, the same door defers at step 1b before any cycle.
     f.park_holds = false;
     const cycles_before = f.cycles;

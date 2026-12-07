@@ -46,6 +46,21 @@ hold.
   only when no attempt was logged), with `slot_handover_drains_under_park` and
   `fuse_times_drain_lock_busy` added.
 
+## The thirteenth miss and the forced cycle
+
+Cause 7 landed (`29772fa7`), the train went 3/3 and the row retired — and the fourth gate on the
+retirement commit missed F14 again, now with the counters printed in this shape:
+`slot_cadence_release_attempts 20, slot_handover_drains_under_park 19, slot_handover_deferrals 19,
+slot_cadence_smo_waits 0`, `handover 0` Held returns. The release passed step 1b under the park 19
+times and deferred 19 times at the new step 2c without touching the device: with the fill's commits
+stuck, the slot's tree was quiescent (the tail past the frontier, the root published, nothing dirty),
+step 2 needed no cycle, and 2c met the same parked commit. The device is "met" only by a cycle or a
+page write, and a release under a park must never complete (its words would predate the park's
+commit), so under a park ONE cycle now runs regardless of the tree's state: the fenced device answers
+Held there (`cycleOnceFn` counts it), the locks are released, and 2c keeps the completion safe for a
+park lifted mid-release. The handover test's quiescent-tree case: red without the forced cycle
+(`expected 3, found 2` cycles), green with it.
+
 ## Red → green
 
 `handover` "a release under a PARK does not wait for the park's own commit …": one admitted commit

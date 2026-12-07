@@ -681,6 +681,27 @@ bind leaves the mirror unarmed, as the model test says it must). Extend
 mdtest legs for the proof. The gate train was stopped at 16:29Z for the
 perf work (owner: perf first) and is not running; restart it after.
 
+**Lazy binding, DONE (2026-12-07, `docs/evidence/il-lazy-binding.md`).**
+`open` installs a candidate cell; the first data op binds under the
+description lock (`classify.resolve` → `bindCandidate`); a negative verdict
+sticks per fd; dup siblings share the cell; `State.probes` carries the
+ladder's probes; the model `LazySeed` (its weakening fails). mdtest under
+the shim: open+close 197k → 657k (ring) / 215k → 723k (direct), file
+creation 110k → 150k / 88k → 179k. THE PROOF FOUND A SECOND DEFECT: the
+client's spin regime (`client.zig` `last_op_parked`) was a one-way latch —
+one park and the session spun the 256 floor for life, every op on the futex;
+lazy binding exposed it (the first op races the service thread's spawn),
+production stalls would have too. Fixed: an op that completes inside its
+window clears the flag (test against the stub host, red→green). fio ring
+4k reads, nine legs back to back against the eager shim: parity (QD1
+448–465k vs 442–464k; depth 1.52–1.82M vs 1.53–1.85M), the client parking
+10× less. Pitfalls met: a `-dirty` tree (ANY uncommitted file, docs too)
+makes the shim refuse to pair → engagement 0 % → commit WIP on a branch
+before any shim perf; a wrapper holding the gate lock must release it
+before `quiet.sh`. Open: the daemon's service thread occasionally runs a
+"parky" leg (2–5× sleeps/op; eager A3 373k, lazy B6 291k) — a daemon-side
+mode for the perf queue.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

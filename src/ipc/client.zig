@@ -50,10 +50,16 @@ pub const Durability = wire.Durability;
 pub const Rights = wire.Rights;
 pub const RefuseClass = wire.RefuseClass;
 
-/// Adaptive spin before the park: the full window, or the parky floor once
+/// Adaptive spin before the park: the full window, or the parky floor while
 /// the session's LAST op parked (a parked op means daemon-side async work —
 /// the full window is CPU theft: 336 k → 605 k IOPS at 64 threads, 256 the
-/// measured best floor; shorter over-parks just-completing ops).
+/// measured best floor; shorter over-parks just-completing ops). LAST op,
+/// literally: an op that completes inside its spin window puts the full
+/// window back. The port had let the flag stick for the session's life
+/// (2026-12-07, `il-lazy-binding.md`): one park — the first op of a session
+/// racing its service thread's spawn, any later stall past the window —
+/// and every op after it parked on the futex at 2–3× the latency, the
+/// service thread parking with it.
 pub const WAIT_SPINS_DEFAULT: u32 = 4096;
 pub const WAIT_SPINS_PARKY: u32 = 256;
 /// Flights staged under ONE doorbell per batch of a large op: 64 × the
@@ -539,7 +545,11 @@ pub const Session = struct {
         var spin: u32 = 0;
         const budget = self.spins();
         while (spin < budget) : (spin += 1) {
-            if (slot_core.isDoneFor(slot, generation)) return .done;
+            if (slot_core.isDoneFor(slot, generation)) {
+                // Done inside the window: the next op gets the full one.
+                self.last_op_parked.store(false, .monotonic);
+                return .done;
+            }
             std.atomic.spinLoopHint();
         }
         const deadline = clock.monotonicNs() + self.op_timeout_ns;
@@ -1031,6 +1041,11 @@ pub const StubHost = struct {
     stop: Atomic(bool) = .init(false),
     /// Randomised serve delay (ns) for the timing stress.
     jitter_ns: u64 = 0,
+    /// A fixed service delay per op (the spin regime's test).
+    delay_ns: u64 = 0,
+    /// Busy-poll the ring instead of parking on an empty pass (the spin
+    /// regime's test: a µs-class round trip with no wake in it).
+    busy_poll: bool = false,
     /// A flat file image: WRITE stores into it, READ serves from it (a
     /// read past its end is short; a write past it is `-EFBIG`). Null =
     /// the pattern/ack arms.
@@ -1121,8 +1136,13 @@ pub const StubHost = struct {
                     const d = prng.random().uintLessThan(u64, self.jitter_ns);
                     if (d > 2000) sleepNs(d);
                 }
+                if (self.delay_ns != 0) sleepNs(self.delay_ns);
                 self.serveOne(m, idx);
                 served += 1;
+            }
+            if (served == 0 and self.busy_poll) {
+                std.atomic.spinLoopHint();
+                continue;
             }
             if (served == 0) {
                 park.arm(&owned);
@@ -1675,6 +1695,39 @@ test "e2e: no-wait tickets + the completion-doorbell park over 100 k ops with ra
     try testing.expectEqual(@as(u64, 0), s.il_abandoned_slots.load(.monotonic));
     for (s.m.slots()) |*sl| try testing.expectEqual(slot_core.FREE, sl.core.state.load(.monotonic));
     try testing.expect(!s.poisoned());
+}
+
+test "the spin regime follows the LAST op: a slow op (the stub holds it 5 ms) parks and leaves the parky floor for the next; an op that completes inside the window puts the full window back — a park never sticks for the session's life" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var s = try fx.establish(fx.file_fd, fx.opts());
+    defer s.teardown();
+    const b = try s.bind(fx.file_fd, .mount);
+    var out: [512]u8 = undefined;
+    try testing.expectEqual(WAIT_SPINS_DEFAULT, s.spins());
+    // A held op: the full window runs out, the op parks, the floor follows.
+    fx.host.delay_ns = 5 * std.time.ns_per_ms;
+    try testing.expect(s.pread(b.id, &out, 0) == .served);
+    try testing.expect(s.last_op_parked.load(.monotonic));
+    try testing.expectEqual(WAIT_SPINS_PARKY, s.spins());
+    // A second held op under the floor: still parked, still the floor.
+    try testing.expect(s.pread(b.id, &out, 512) == .served);
+    try testing.expectEqual(WAIT_SPINS_PARKY, s.spins());
+    // The stub answers at once again, busy-polling (no wake in the round
+    // trip): the op completes inside the floor's window — the full window
+    // is back for the next op, and stays while ops keep completing inside.
+    fx.host.delay_ns = 0;
+    fx.host.busy_poll = true;
+    const deadline = clock.monotonicNs() + 2 * std.time.ns_per_s;
+    while (s.last_op_parked.load(.monotonic) and clock.monotonicNs() < deadline) {
+        try testing.expect(s.pread(b.id, &out, 1024) == .served);
+    }
+    try testing.expect(!s.last_op_parked.load(.monotonic));
+    try testing.expectEqual(WAIT_SPINS_DEFAULT, s.spins());
+    var i: u32 = 0;
+    while (i < 256) : (i += 1) try testing.expect(s.pread(b.id, &out, 2048) == .served);
+    try testing.expectEqual(WAIT_SPINS_DEFAULT, s.spins());
 }
 
 test "e2e: heartbeat death detection — a daemon that stops stamping and severs its socket is detected within the 1 s ladder, far inside the 30 s deadline; the session is poisoned and every later op falls through" {

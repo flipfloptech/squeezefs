@@ -106,12 +106,16 @@ pub const Reason = enum(u8) {
     /// An `io_getevents`/`io_cancel` call on an unregistered context (per
     /// call; no fd, so process-global only).
     aio_unknown_ctx_call = layout.PRELOAD_REASON_AIO_UNKNOWN_CTX_OP + 1,
+    /// A positional op on a candidate whose lazy bind another thread holds
+    /// the description lock for: this one op takes the real call.
+    bind_in_progress = 23,
 
     pub const count = layout.PRELOAD_REASONS;
 };
 
 comptime {
     std.debug.assert(@backingInt(Reason.aio_unknown_ctx_call) < Reason.count);
+    std.debug.assert(@backingInt(Reason.bind_in_progress) < Reason.count);
     std.debug.assert(@backingInt(Reason.aio_unknown_ctx_op) == 21);
 }
 
@@ -259,6 +263,9 @@ pub const State = struct {
     env: std.process.Environ.Map,
     sessions_per_mount: u32,
     table: Table,
+    /// The ladder's probes the LAZY bind runs with (a data op has no
+    /// caller to hand them in): the real syscalls; a rig injects its mount.
+    probes: Probes = Probes.real,
     dev_cache: fd_table.DevCache = .{},
     mapped: fd_table.MappedInoSet = .{},
     registry: [REGISTRY_SLOTS]RegistrySlot = @splat(.{}),
@@ -330,7 +337,9 @@ pub const State = struct {
     /// Send the Unbind ctl for a last-ref drop without ever blocking: a
     /// busy ctl lock defers it to the next holder.
     pub fn release(self: *State, drop: fd_table.Drop) void {
-        if (!drop.last) return;
+        // A candidate's or a foreign entry's last reference has no binding
+        // to unbind.
+        if (!drop.last or !drop.bound) return;
         const s = self.sessionAt(drop.binding.session);
         self.drainPendingUnbinds();
         if (s.tryUnbind(drop.binding.id)) return;
@@ -541,59 +550,124 @@ fn printRefusal(dev: u64, e: client.EstablishError, code: ReasonCode, refusal: ?
     }
 }
 
-/// `classify_and_bind(fd, epoch)`: the whole ladder. `epoch` is the fork-
-/// epoch snapshot taken BEFORE the fd's `open` syscall (`maxInt` = never
-/// arm).
-pub fn classifyAndBind(st: *State, p: Probes, fd: sys.fd_t, epoch: u64) Verdict {
-    if (fd < 0) return .passthrough;
-    // 1. A stale entry on the number (a raw close + reuse).
-    if (st.table.onClose(fd)) |d| st.release(d);
-    // 2. fstat; the negative cache. A refused mount in its backoff window
+/// The `open`: install the CANDIDATE cell (the fork-epoch snapshot
+/// `epoch` taken BEFORE the open syscall; `maxInt` = never arm). No
+/// syscall; a stale entry the number carried is released as `close` would.
+pub fn noteOpen(st: *State, fd: sys.fd_t, epoch: u64) void {
+    if (fd < 0) return;
+    const b = st.table.candidate(fd, epoch) orelse {
+        note(.no_cell, null);
+        return;
+    };
+    if (b.displaced) |d| st.release(d);
+}
+
+/// What a data op needs of its fd: an offsetful op (read/write/readv/
+/// writev, the `f_pos` consumers) binds under the description lock and
+/// WAITS for a bind in flight — its own serve takes that lock anyway and
+/// `fd_table_model.LazySeed` says a pass-through meanwhile loses its
+/// advance; a positional op (pread/pwrite/aio) needs no `f_pos`, so a bind
+/// another thread holds the lock for sends it to the real call once
+/// (`bind_in_progress`: AS-safe, a handler's pread never parks).
+pub const Need = enum { offsetful, positional };
+
+/// The data path's lookup: the pin of a BOUND cell, binding a candidate
+/// first (the lazy bind). Null = the real call: no entry, a foreign fd, a
+/// candidate another thread is binding (positional), or a bind that
+/// refused (the cell turns foreign).
+pub fn resolve(st: *State, fd: sys.fd_t, need: Need) ?fd_table.Pin {
+    const p = st.probes;
+    const pin = st.table.lookup(fd) orelse return null;
+    switch (pin.cell.stateOf()) {
+        .bound => return pin,
+        .foreign => {
+            if (pin.unpin()) |d| st.release(d);
+            return null;
+        },
+        .candidate => {},
+    }
+    const cell = pin.cell;
+    switch (need) {
+        .offsetful => cell.lock.lock(),
+        .positional => if (!cell.lock.tryLock()) {
+            note(.bind_in_progress, null);
+            if (pin.unpin()) |d| st.release(d);
+            return null;
+        },
+    }
+    // Under the lock: another thread may have bound or refused it meanwhile.
+    if (cell.stateOf() == .candidate) _ = bindCandidate(st, p, fd, cell);
+    cell.lock.unlock();
+    if (cell.isBound()) return pin;
+    if (pin.unpin()) |d| st.release(d);
+    return null;
+}
+
+/// `classify_and_bind`: the whole ladder on a CANDIDATE cell, under its
+/// description lock. The cell leaves BOUND, FOREIGN (a verdict the fd
+/// keeps for its life: not ours, the screen, a refusal) or — for the one
+/// transient answer, an establish in flight on another thread — a
+/// candidate still (the next op retries).
+pub fn bindCandidate(st: *State, p: Probes, fd: sys.fd_t, cell: *fd_table.Cell) Verdict {
+    // 1. fstat; the negative cache. A refused mount in its backoff window
     //    is OURS: the open it kernel-serves is the refusal's fallback (the
     //    client side of F4's count), not a foreign device.
-    const stat = p.fstat(fd) orelse return .passthrough;
+    const stat = p.fstat(fd) orelse {
+        cell.commitForeign();
+        return .passthrough;
+    };
     const now = clock.monotonicNs();
     if (st.dev_cache.verdict(stat.dev, now)) |why| {
         note(switch (why) {
             .permanent => .not_ours,
             .backoff => .establish_refused,
         }, null);
+        cell.commitForeign();
         return .passthrough;
     }
-    // 3. POSIX-7.
+    // 2. POSIX-7.
     if (st.mapped.contains(stat.dev, stat.ino)) {
         note(.mapped_inode, null);
+        cell.commitForeign();
         return .passthrough;
     }
-    // 4. The shard.
+    // 3. The shard.
     const shard: u32 = @as(u32, @intCast(fd)) % @max(st.sessions_per_mount, 1);
-    // 5–6. The registry.
+    // 4–5. The registry.
     const index: u32 = blk: {
         if (st.find(stat.dev, shard)) |f| switch (f) {
             .ready => |i| break :blk i,
             .claiming => {
                 // Another thread is establishing this (mount, shard): this
-                // open stays kernel-served; the next one binds.
+                // op stays kernel-served; the next one binds.
                 note(.establish_in_progress, null);
                 return .passthrough;
             },
         };
-        break :blk establishFor(st, p, fd, stat, shard, now) orelse return .passthrough;
+        break :blk establishFor(st, p, fd, stat, shard, now) orelse {
+            // A refusal the device cache now carries (the next candidate on
+            // the device turns foreign at step 1) or a transient establish
+            // failure: this fd is done trying.
+            cell.commitForeign();
+            return .passthrough;
+        };
     };
     const session = st.sessionAt(index);
-    // 7. The screen (bind-time passthrough).
+    // 6. The screen (bind-time passthrough).
     const fl = p.getfl(fd) orelse {
         note(.classify_flags, session);
+        cell.commitForeign();
         return .passthrough;
     };
     switch (classifyFd(fl, stat)) {
         .ok => {},
         .refuse => {
             note(.classify_flags, session);
+            cell.commitForeign();
             return .passthrough;
         },
     }
-    // 8. BIND; the mirror seed.
+    // 7. BIND; the mirror seed.
     const b = session.bind(fd, .mount) catch |e| {
         switch (e) {
             error.Refused => {
@@ -607,19 +681,32 @@ pub fn classifyAndBind(st: *State, p: Probes, fd: sys.fd_t, epoch: u64) Verdict 
             // owns the loudness.
             error.Poisoned, error.Socket, error.Protocol => note(.poisoned, session),
         }
+        cell.commitForeign();
         return .passthrough;
     };
     const binding: fd_table.Binding = .{ .session = index, .id = b.id, .dev = stat.dev, .ino = b.ino, .rights = b.rights };
-    const mirror: ?Table.Mirror = if (epoch != std.math.maxInt(u64)) (if (p.tell(fd)) |seed| .{ .seed = seed, .epoch = epoch } else null) else null;
-    const bound = st.table.bind(fd, binding, mirror) orelse {
-        // No cell: the binding is released at once (the daemon's view
-        // must not outlive ours).
-        session.unbind(b.id);
-        note(.no_cell, session);
-        return .passthrough;
-    };
-    if (bound.displaced) |d| st.release(d);
+    // The seed: the kernel `f_pos` now, under the lock no offsetful op
+    // crosses (`LazySeed`); `maxInt` snapshots never arm.
+    const seed: ?u64 = if (cell.epoch != std.math.maxInt(u64)) p.tell(fd) else null;
+    cell.commitBound(binding, seed, st.table.currentEpoch());
     return .bound;
+}
+
+/// The EAGER form — the candidate installed and bound at once, under the
+/// lock as the lazy path would: the linked-mode `squeezefs_il_bind` (an fd
+/// the app already holds; `epoch` = `maxInt`, no snapshot preceded its
+/// open), the e2e rig and the ladder's unit tests. `.bound`, or
+/// `.passthrough` with the entry left as the ladder left it (foreign, or a
+/// candidate for the transient answer).
+pub fn classifyAndBind(st: *State, p: Probes, fd: sys.fd_t, epoch: u64) Verdict {
+    if (fd < 0) return .passthrough;
+    noteOpen(st, fd, epoch);
+    const pin = st.table.lookup(fd) orelse return .passthrough;
+    defer if (pin.unpin()) |d| st.release(d);
+    pin.cell.lock.lock();
+    defer pin.cell.lock.unlock();
+    if (pin.cell.stateOf() != .candidate) return if (pin.cell.isBound()) .bound else .passthrough;
+    return bindCandidate(st, p, fd, pin.cell);
 }
 
 /// The session the FIEMAP verb rides for an fd on `stat.dev` (the verb

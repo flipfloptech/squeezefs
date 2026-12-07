@@ -21,7 +21,20 @@
 //!     walk flushed it or the stale snapshot refused the arm. WEAKENING:
 //!     the snapshot taken at BIND time instead of before the `open` — an
 //!     fd opened before the bump and bound after it arms authoritative
-//!     while the child shares its `f_pos`: FinalViolated.
+//!     while the child shares its `f_pos`: FinalViolated. (Lazy binding —
+//!     the bind at the FIRST DATA OP, an arbitrary time after the `open` —
+//!     is this model's binder: the candidate cell carries the open-time
+//!     snapshot to the bind.)
+//!  4. `LazySeed`: the lazy bind's mirror seed against a concurrent
+//!     offsetful op on the same description. The binder takes the
+//!     description's offset lock, reads the kernel `f_pos` as the seed, arms
+//!     and serves; the other op takes the lock too and serves from the
+//!     mirror if it finds the arm, else passes through to the kernel.
+//!     Holds: the authoritative position (the mirror when armed) counts
+//!     both ops. WEAKENING: an offsetful op on a still-unbound candidate
+//!     passing through WITHOUT the lock — its kernel advance can land after
+//!     the seed was read and before the arm, and the mirror never sees it:
+//!     FinalViolated.
 
 const std = @import("std");
 const explorer = @import("../model/explorer.zig");
@@ -297,6 +310,115 @@ pub fn ForkEpochBind(comptime snapshot_before_open: bool) type {
 }
 
 // ---------------------------------------------------------------------------
+// 4. The lazy bind's seed vs a concurrent offsetful op.
+// ---------------------------------------------------------------------------
+
+pub fn LazySeed(comptime op_locks: bool) type {
+    return struct {
+        const Self = @This();
+        pub const thread_count: usize = 2;
+        const BINDER = 0;
+        const OP = 1;
+
+        /// The kernel `f_pos` of the shared description.
+        fpos: u8 = 0,
+        /// The cell: the description's offset lock, the arm, the mirror.
+        locked: bool = false,
+        armed: bool = false,
+        mirror: u8 = 0,
+        /// The op's unlocked read of the arm (the weakened shape).
+        op_saw_armed: bool = false,
+        pc: [2]u8 = @splat(0),
+
+        pub fn init() Self {
+            return .{};
+        }
+        pub fn done(self: *const Self, t: usize) bool {
+            return if (t == BINDER) self.pc[t] == 4 else self.pc[t] == 3;
+        }
+        pub fn step(self: *Self, t: usize) void {
+            if (t == BINDER) {
+                switch (self.pc[BINDER]) {
+                    0 => {
+                        // lock (a blocked step while held)
+                        if (self.locked) return;
+                        self.locked = true;
+                        self.pc[BINDER] = 1;
+                    },
+                    1 => {
+                        // the seed: the kernel f_pos, under the lock; the arm
+                        self.mirror = self.fpos;
+                        self.armed = true;
+                        self.pc[BINDER] = 2;
+                    },
+                    2 => {
+                        // serve one byte from the mirror
+                        self.mirror += 1;
+                        self.pc[BINDER] = 3;
+                    },
+                    3 => {
+                        self.locked = false;
+                        self.pc[BINDER] = 4;
+                    },
+                    else => {},
+                }
+            } else if (op_locks) {
+                switch (self.pc[OP]) {
+                    0 => {
+                        if (self.locked) return;
+                        self.locked = true;
+                        self.pc[OP] = 1;
+                    },
+                    1 => {
+                        // under the lock: the mirror if armed, else the kernel
+                        if (self.armed) self.mirror += 1 else self.fpos += 1;
+                        self.pc[OP] = 2;
+                    },
+                    2 => {
+                        self.locked = false;
+                        self.pc[OP] = 3;
+                    },
+                    else => {},
+                }
+            } else {
+                switch (self.pc[OP]) {
+                    0 => {
+                        // the weakened shape: read the arm without the lock
+                        self.op_saw_armed = self.armed;
+                        self.pc[OP] = 1;
+                    },
+                    1 => {
+                        if (self.op_saw_armed) {
+                            // armed: the mirror path takes the lock
+                            if (self.locked) return;
+                            self.locked = true;
+                            self.mirror += 1;
+                            self.locked = false;
+                        } else {
+                            // a candidate: pass through to the kernel, no lock
+                            self.fpos += 1;
+                        }
+                        self.pc[OP] = 3;
+                    },
+                    else => {},
+                }
+            }
+        }
+        pub fn invariant(_: *const Self) !void {}
+        pub fn stuck(_: *const Self) !void {
+            return error.Deadlock;
+        }
+        pub fn final(self: *const Self) !void {
+            // Two one-byte ops happened; the authoritative position (the
+            // armed mirror) must say so — a kernel advance the seed missed
+            // is a lost update.
+            if (!self.armed) return error.NeverArmed;
+            if (self.mirror != 2) return error.AdvanceLost;
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
 
@@ -315,4 +437,9 @@ test "the refcount law: two closers + a pinning reader report last exactly once;
 test "a bind racing the fork's epoch bump never arms a description the child shares; the snapshot moved to bind time arms one" {
     try explorer.expectHolds(ForkEpochBind(true), .{});
     try explorer.expectFails(ForkEpochBind(false), .{}, error.FinalViolated);
+}
+
+test "the lazy bind's seed under the description lock counts a concurrent offsetful op; an offsetful op on a candidate passing through without the lock loses its advance" {
+    try explorer.expectHolds(LazySeed(true), .{});
+    try explorer.expectFails(LazySeed(false), .{}, error.FinalViolated);
 }

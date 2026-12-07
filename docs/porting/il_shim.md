@@ -248,6 +248,20 @@ without the shim (`R:docs/design-preload-interception.md:332`).
 
 ## 2. Classification on `open` (`classify_and_bind`, `R:interpose.rs:460-606`)
 
+**LAZY BINDING (the port's divergence, 2026-12-07; `docs/evidence/il-lazy-binding.md`; decision
+0002 ledger).** The reference runs this ladder AT `open`. The port runs step 1 at `open` — a
+CANDIDATE cell is installed under the fd (`Table.candidate`, the fork-epoch snapshot of §1.9 taken
+before the open travels in it; no syscall, no ctl traffic; a stale entry on the number is released)
+— and steps 2–8 at the fd's FIRST DATA OP (`classify.resolve` → `bindCandidate`, under the
+description's offset lock: an offsetful op waits for a bind in flight, a positional op takes the real
+call once, `bind_in_progress`). A negative verdict (not ours, the screen, a refusal) marks the cell
+FOREIGN for the fd's life: one `fstat`, never another. A dup of a candidate shares the cell, so ONE
+binding serves the description. `lseek`, `fcntl`, `fsync`, `mmap` on a candidate are the kernel's
+(nothing to flush or unbind). WHY: the BIND is a synchronous round trip carrying the fd over
+`SCM_RIGHTS` (≈ 120 µs) — paid at every open, data or no data, it put open+close under the shim at a
+quarter of the kernel mount's rate (mdtest, `docs/evidence/perf-v030-rows.md`); the security boundary
+(the daemon's screen, §1.1) is unchanged, only later. The seed race is `fd_table_model.LazySeed`.
+
 1. `fd < 0` ⇒ return. `sweep_stale(fd)` releases any stale entry on the number.
 2. `fstat(fd)`; failure ⇒ return. `dev_cache.contains(st_dev)` ⇒ return (the negative cache:
    1024 × 8 B slots, 4-way splitmix64 probe, `dev+1` tagged so `st_dev == 0` is legal, plain

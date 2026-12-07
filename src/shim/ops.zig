@@ -25,6 +25,21 @@ pub const State = classify.State;
 pub const Session = client.Session;
 const Reason = classify.Reason;
 
+/// The data op's fd: a BOUND pin, the lazy bind done first if the fd is a
+/// candidate (`classify.resolve`); null = the real call.
+fn resolve(st: *State, fd: sys.fd_t, need: classify.Need) ?fd_table.Pin {
+    return classify.resolve(st, fd, need);
+}
+
+/// A lifecycle path's fd: the pin iff BOUND (a candidate or a foreign entry
+/// has no binding to act on); never binds.
+fn lookupBound(st: *State, fd: sys.fd_t) ?fd_table.Pin {
+    const pin = st.table.lookup(fd) orelse return null;
+    if (pin.bound()) return pin;
+    if (pin.unpin()) |d| st.release(d);
+    return null;
+}
+
 pub fn Verdict(comptime T: type) type {
     return union(enum) {
         done: T,
@@ -127,7 +142,7 @@ fn demoteCell(st: *State, fd: sys.fd_t, cell: *fd_table.Cell) void {
 /// that must not park on a lock a mid-serve thread holds; the Dekker pair
 /// keeps the unlocked demote exact).
 pub fn demoteAndFlush(st: *State, fd: sys.fd_t) void {
-    const pin = st.table.lookup(fd) orelse return;
+    const pin = lookupBound(st, fd) orelse return;
     defer if (pin.unpin()) |d| st.release(d);
     var spins: u32 = 0;
     var locked = false;
@@ -155,7 +170,7 @@ fn dropEntry(st: *State, fd: sys.fd_t) void {
 pub fn positional(st: *State, op: Op, fd: sys.fd_t, buf: ?[*]u8, count: usize, offset: i64) Verdict(isize) {
     // The shape rows: the real call's errno/0 is the answer.
     if (offset < 0 or count == 0 or buf == null) return .real;
-    const pin = st.table.lookup(fd) orelse return .real;
+    const pin = resolve(st, fd, .positional) orelse return .real;
     defer if (pin.unpin()) |d| st.release(d);
     switch (ringPositional(st, pin.cell, op, buf.?[0..count], @intCast(offset), true)) {
         .served => |n| return .{ .done = @intCast(n) },
@@ -216,7 +231,7 @@ fn latchedOrGated(st: *State, fd: sys.fd_t, cell: *fd_table.Cell, op: Op, len: u
 
 pub fn offsetful(st: *State, op: Op, fd: sys.fd_t, buf: ?[*]u8, count: usize) Verdict(isize) {
     if (count == 0 or buf == null) return .real;
-    const pin = st.table.lookup(fd) orelse return .real;
+    const pin = resolve(st, fd, .offsetful) orelse return .real;
     defer if (pin.unpin()) |d| st.release(d);
     const cell = pin.cell;
     if (cell.kernel_latch.load(.acquire)) {
@@ -278,11 +293,11 @@ pub fn vector(st: *State, op: Op, fd: sys.fd_t, iov_opt: ?[*]const Iovec, iovcnt
     const n: usize = @intCast(iovcnt);
     const total = vectorTotal(iov, n) orelse return .real;
     if (total == 0) return .real;
-    const pin = st.table.lookup(fd) orelse return .real;
+    const offsetful_shape = offset == null;
+    const pin = resolve(st, fd, if (offsetful_shape) .offsetful else .positional) orelse return .real;
     defer if (pin.unpin()) |d| st.release(d);
     const cell = pin.cell;
     const s = sessionOf(st, cell);
-    const offsetful_shape = offset == null;
     if (rwfPassthrough(rwf)) {
         if (offsetful_shape) demoteCell(st, fd, cell);
         classify.note(.rwf_flags, s);
@@ -370,7 +385,8 @@ pub fn vector(st: *State, op: Op, fd: sys.fd_t, iov_opt: ?[*]const Iovec, iovcnt
 // ---------------------------------------------------------------------------
 
 pub fn lseek(st: *State, fd: sys.fd_t, off: i64, whence: c_int) Verdict(i64) {
-    const pin = st.table.lookup(fd) orelse return .real;
+    // A candidate's seek is the kernel's: the lazy bind seeds from `f_pos`.
+    const pin = lookupBound(st, fd) orelse return .real;
     defer if (pin.unpin()) |d| st.release(d);
     const cell = pin.cell;
     const epoch = st.table.currentEpoch();
@@ -425,7 +441,7 @@ pub fn copyRangePre(st: *State, fd_in: sys.fd_t, in_null: bool, fd_out: sys.fd_t
 }
 
 fn noteDemote(st: *State, fd: sys.fd_t) void {
-    if (st.table.lookup(fd)) |pin| {
+    if (lookupBound(st, fd)) |pin| {
         classify.note(.fpos_consumer, sessionOf(st, pin.cell));
         if (pin.unpin()) |d| st.release(d);
     }
@@ -446,7 +462,7 @@ pub fn closePre(st: *State, fd: sys.fd_t) void {
 /// devices it wrote (decision 0003 §AY), so the kernel's FSYNC that follows
 /// finds the stamp owed and the bytes flushed. Every other fd: nothing.
 pub fn fsyncPre(st: *State, fd: sys.fd_t) void {
-    const pin = st.table.lookup(fd) orelse return;
+    const pin = lookupBound(st, fd) orelse return;
     defer if (pin.unpin()) |d| st.release(d);
     const s = sessionOf(st, pin.cell);
     _ = s.directFsync(pin.cell.binding.id);
@@ -470,11 +486,11 @@ pub fn closeRangePre(st: *State, first: c_uint, last: c_uint, flags: c_uint) voi
 }
 
 /// The fd-creator hygiene sweep: a returned number carrying a stale entry
-/// (a bound fd closed by a raw syscall / `IORING_OP_CLOSE`) is released
-/// EXACTLY as `close` would. The common empty case is a segment load + a
-/// slot load.
+/// (an fd closed by a raw syscall / `IORING_OP_CLOSE` — bound, a
+/// candidate or foreign) is released EXACTLY as `close` would. The common
+/// empty case is a segment load + a slot load.
 pub fn sweep(st: *State, fd: sys.fd_t) void {
-    if (fd < 0 or !st.table.isBound(fd)) return;
+    if (fd < 0 or !st.table.hasEntry(fd)) return;
     if (st.table.onClose(fd)) |d| st.release(d);
 }
 
@@ -497,7 +513,7 @@ pub fn fcntlPre(st: *State, fd: sys.fd_t, cmd: c_int, arg: usize) void {
         else => false,
     };
     if (!unbind) return;
-    if (st.table.lookup(fd)) |pin| {
+    if (lookupBound(st, fd)) |pin| {
         classify.note(.fcntl_unbind, sessionOf(st, pin.cell));
         if (pin.unpin()) |d| st.release(d);
     }
@@ -526,7 +542,7 @@ fn flushOneSt(_: *State, f: fd_table.Flush) void {
 /// naming its inode, flushing each armed mirror first.
 pub fn mmapPre(st: *State, fd: sys.fd_t, flags: c_int) void {
     if (fd < 0) return;
-    const pin = st.table.lookup(fd);
+    const pin = lookupBound(st, fd);
     const bound: ?fd_table.Binding = if (pin) |p| p.cell.binding else null;
     if (pin) |p| if (p.unpin()) |d| st.release(d);
     if (mapShared(flags)) {

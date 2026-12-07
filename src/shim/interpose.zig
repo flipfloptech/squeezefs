@@ -387,11 +387,13 @@ pub const wrappers = struct {
 
     /// After the real call: classify under the guard. The fd is returned
     /// regardless of any bookkeeping outcome.
+    /// After a successful open: the CANDIDATE cell (no syscall; the bind
+    /// waits for the first data op — `classify.resolve`).
     fn afterOpen(fd: c_int, epoch: u64) c_int {
         if (fd < 0) return fd;
         if (!lifecycle.enter()) return fd;
         defer lifecycle.leave();
-        if (lifecycle.stateIfReady()) |st| _ = classify.classifyAndBind(st, classify.Probes.real, fd, epoch);
+        if (lifecycle.stateIfReady()) |st| classify.noteOpen(st, fd, epoch);
         return fd;
     }
 

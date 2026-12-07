@@ -3,6 +3,18 @@
 //! offset mirror (PERF-7), the fork epoch, the lane gate's sticky latch,
 //! the negative device cache and the never-forgetting MAP_SHARED inode set.
 //!
+//! LAZY BINDING (2026-12-07; `docs/evidence/il-lazy-binding.md`): an `open`
+//! installs a CANDIDATE cell — no syscall, no ctl traffic — carrying the
+//! fork-epoch snapshot taken before the open; the FIRST DATA OP binds it in
+//! place (`classify.resolve`: the screen, the establish, the BIND, the
+//! mirror seed, all under the description's offset lock) or marks it
+//! FOREIGN (a negative verdict the fd keeps: one `fstat`, never again).
+//! WHY: the bind is a synchronous round trip carrying the fd over
+//! `SCM_RIGHTS`, ≈ 120 µs — mdtest's open+close under the shim ran at a
+//! quarter of the kernel mount's rate with it paid at every open, data or
+//! no data (`docs/evidence/perf-v030-rows.md` §mdtest). Dup siblings of a
+//! candidate share the cell, so one binding serves the description.
+//!
 //! Shape: two-level slots (`SEGMENTS × SEGMENT_FDS` words, segments mapped
 //! lazily) naming cells by index + 1 (0 = unbound); cells live in lazily
 //! mapped chunks and RECYCLE through a tagged-index Treiber free list once
@@ -68,10 +80,13 @@ pub const Binding = struct {
     rights: Rights,
 };
 
-/// The release of a reference: `last` ⇒ the caller sends the Unbind ctl
-/// (silent on a poisoned session).
+/// The release of a reference: `last` and `bound` ⇒ the caller sends the
+/// Unbind ctl (silent on a poisoned session); a candidate's or a foreign
+/// cell's last reference has nothing to send.
 pub const Drop = struct {
     last: bool,
+    /// The cell carried a binding (`binding` is meaningful).
+    bound: bool,
     binding: Binding,
 };
 
@@ -125,10 +140,17 @@ pub const Lock = struct {
 // ---------------------------------------------------------------------------
 
 pub const Cell = struct {
+    /// The cell's life under an fd: a CANDIDATE from the `open` until its
+    /// first data op binds it (`bound`: `binding` holds) or refuses it
+    /// (`foreign`: the fd's negative verdict). Published with Release by
+    /// the binder under the description lock; read with Acquire.
+    pub const State = enum(u8) { candidate = 0, bound = 1, foreign = 2 };
+
     refs: Atomic(u32) = .init(0),
     /// This cell's pool index (the free list links by index).
     index: u32 = 0,
     next_free: u32 = 0,
+    state: Atomic(u8) = .init(0),
     binding: Binding = undefined,
     /// The mirror: armed (monotone off), the fork-epoch snapshot the arm
     /// was taken under, the offset.
@@ -158,6 +180,38 @@ pub const Cell = struct {
             if (cur == 0) return false;
             cur = self.refs.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire) orelse return cur == 1;
         }
+    }
+
+    pub fn stateOf(self: *const Cell) State {
+        return @fromBackingInt(@intCast(self.state.load(.acquire)));
+    }
+
+    pub fn isBound(self: *const Cell) bool {
+        return self.stateOf() == .bound;
+    }
+
+    /// The lazy bind's commit (under the description lock, the cell a
+    /// CANDIDATE): the binding, the mirror seeded now and armed iff the
+    /// open-time snapshot (`epoch`, set by `Table.candidate`) is still the
+    /// table's epoch — a fork between the open and this bind left the
+    /// description shared, and `fd_table_model.ForkEpochBind` says such a
+    /// mirror never arms. Null seed = an unseekable description.
+    pub fn commitBound(self: *Cell, binding: Binding, seed: ?u64, table_epoch: u64) void {
+        self.binding = binding;
+        self.kernel_latch.store(false, .monotonic);
+        if (seed) |o| {
+            self.offset.store(o, .monotonic);
+            self.armed.store(self.epoch == table_epoch, .monotonic);
+        } else {
+            self.armed.store(false, .monotonic);
+        }
+        self.state.store(@backingInt(State.bound), .release);
+    }
+
+    /// The negative verdict: this fd is not ours (or refused for its life).
+    pub fn commitForeign(self: *Cell) void {
+        self.armed.store(false, .monotonic);
+        self.state.store(@backingInt(State.foreign), .release);
     }
 
     /// The authority predicate (module doc).
@@ -213,8 +267,13 @@ pub const Pin = struct {
     cell: *Cell,
 
     pub fn unpin(self: Pin) ?Drop {
-        if (self.cell.release()) return .{ .last = true, .binding = self.cell.binding };
+        const was_bound = self.cell.isBound();
+        if (self.cell.release()) return .{ .last = true, .bound = was_bound, .binding = if (was_bound) self.cell.binding else undefined };
         return null;
+    }
+
+    pub fn bound(self: Pin) bool {
+        return self.cell.isBound();
     }
 };
 
@@ -328,8 +387,9 @@ pub const Table = struct {
     }
 
     fn dropOf(self: *Table, cell: *Cell) ?Drop {
+        const was_bound = cell.isBound();
         const last = cell.release();
-        const d: Drop = .{ .last = last, .binding = cell.binding };
+        const d: Drop = .{ .last = last, .bound = was_bound, .binding = if (was_bound) cell.binding else undefined };
         if (last) self.recycle(cell);
         return d;
     }
@@ -350,9 +410,34 @@ pub const Table = struct {
         displaced: ?Drop,
     };
 
-    /// Bind `fd` to `binding`; `mirror` arms the offset mirror (null =
-    /// unarmed: an unseekable description or a snapshot the fork epoch
-    /// already passed). Null = no cell could be allocated.
+    /// Publish a filled cell under `fd`: refs 1 with Release (what every
+    /// acquirer pairs with), the slot swapped, the displaced entry dropped.
+    fn install(self: *Table, slot: *Atomic(u32), cell: *Cell) Bound {
+        cell.refs.store(1, .release);
+        const prev = slot.swap(cell.index + 1, .acq_rel);
+        const displaced: ?Drop = if (prev != 0) self.dropOf(self.cellAt(prev - 1)) else null;
+        return .{ .cell = cell, .displaced = displaced };
+    }
+
+    /// The `open`: a CANDIDATE cell under `fd` carrying the fork-epoch
+    /// snapshot taken BEFORE the open (the lazy bind's `commitBound` arms
+    /// the mirror against it). No syscall. Null = no cell could be
+    /// allocated (the fd stays kernel-served).
+    pub fn candidate(self: *Table, fd: i32, epoch: u64) ?Bound {
+        const slot = self.slotPtr(fd, true) orelse return null;
+        const cell = self.allocCell() orelse return null;
+        cell.epoch = epoch;
+        cell.armed.store(false, .monotonic);
+        cell.kernel_latch.store(false, .monotonic);
+        cell.state.store(@backingInt(Cell.State.candidate), .monotonic);
+        return self.install(slot, cell);
+    }
+
+    /// Bind `fd` to `binding` in one step (a bound cell installed directly:
+    /// the table's own tests and the SDK's eager path); `mirror` arms the
+    /// offset mirror (null = unarmed: an unseekable description or a
+    /// snapshot the fork epoch already passed). Null = no cell could be
+    /// allocated.
     pub fn bind(self: *Table, fd: i32, binding: Binding, mirror: ?Mirror) ?Bound {
         const slot = self.slotPtr(fd, true) orelse return null;
         const cell = self.allocCell() orelse return null;
@@ -368,11 +453,8 @@ pub const Table = struct {
             cell.armed.store(false, .monotonic);
             cell.epoch = 0;
         }
-        // The Release publish every acquirer pairs with.
-        cell.refs.store(1, .release);
-        const prev = slot.swap(cell.index + 1, .acq_rel);
-        const displaced: ?Drop = if (prev != 0) self.dropOf(self.cellAt(prev - 1)) else null;
-        return .{ .cell = cell, .displaced = displaced };
+        cell.state.store(@backingInt(Cell.State.bound), .monotonic);
+        return self.install(slot, cell);
     }
 
     /// The data-path lookup: segment load, slot load, acquire, re-validate.
@@ -391,10 +473,18 @@ pub const Table = struct {
         return .{ .cell = cell };
     }
 
-    /// Is `fd` bound? (no pin; the hygiene sweep's empty fast path).
-    pub fn isBound(self: *Table, fd: i32) bool {
+    /// Does `fd` carry an entry (a candidate, a binding or a negative
+    /// verdict)? (no pin; the hygiene sweep's empty fast path).
+    pub fn hasEntry(self: *Table, fd: i32) bool {
         const slot = self.slotPtr(fd, false) orelse return false;
         return slot.load(.acquire) != 0;
+    }
+
+    /// Is `fd` BOUND? (no pin: a census read; a racing close may clear it).
+    pub fn isBound(self: *Table, fd: i32) bool {
+        const slot = self.slotPtr(fd, false) orelse return false;
+        const idx1 = slot.load(.acquire);
+        return idx1 != 0 and self.cellAt(idx1 - 1).isBound();
     }
 
     /// `close(fd)` / the creator sweep: clear the slot, release the ref.
@@ -457,7 +547,8 @@ pub const Table = struct {
                 const cell = self.cellAt(idx1 - 1);
                 if (!cell.acquire()) continue;
                 const fd: i32 = @intCast(si * SEGMENT_FDS + i);
-                if (cell.binding.dev == dev and cell.binding.ino == ino) {
+                // A candidate or a foreign cell names no inode.
+                if (cell.isBound() and cell.binding.dev == dev and cell.binding.ino == ino) {
                     if (cell.disarmIfCurrent(epoch)) |off| flush(ctx, .{ .fd = fd, .offset = off });
                     if (seg[i].cmpxchgStrong(idx1, 0, .acq_rel, .acquire) == null) {
                         if (self.dropOf(cell)) |d| drop(ctx, d);
@@ -517,8 +608,23 @@ pub const Table = struct {
         }
     }
 
-    /// Bound fds (a census for tests and the stats line).
+    /// Bound fds (a census for tests and the stats line); candidates and
+    /// foreign entries are not bound.
     pub fn boundCount(self: *Table) u32 {
+        var n: u32 = 0;
+        var si: u32 = 0;
+        while (si < SEGMENTS) : (si += 1) {
+            const seg = self.segments[si].load(.acquire) orelse continue;
+            for (seg[0..SEGMENT_FDS]) |*w| {
+                const idx1 = w.load(.monotonic);
+                if (idx1 != 0 and self.cellAt(idx1 - 1).isBound()) n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// Entries of any state (candidates included).
+    pub fn entryCount(self: *Table) u32 {
         var n: u32 = 0;
         var si: u32 = 0;
         while (si < SEGMENTS) : (si += 1) {
@@ -738,6 +844,96 @@ test "bind → lookup → close round trip; a negative fd and an unbound fd answ
     try testing.expectEqual(@as(u32, 1), t.boundCount());
     try testing.expect(t.onClose(2_000_000).?.last);
     try testing.expect(t.bind(@intCast(MAX_FD), testBinding(1, 1), null) == null);
+}
+
+test "LAZY BINDING: a candidate is an entry, not a binding (no unbind on its close); a dup of a candidate shares the cell and ONE commit binds both; the commit arms the mirror iff the open-time snapshot is still the epoch; a foreign verdict sticks to the entry and its close sends nothing; unbind_ino and the census skip candidates and foreign entries" {
+    const t = try testing.allocator.create(Table);
+    defer testing.allocator.destroy(t);
+    t.* = .init(testMap);
+    // The open: an entry with nothing to unbind.
+    const c = t.candidate(5, t.currentEpoch()).?;
+    try testing.expect(c.displaced == null);
+    try testing.expectEqual(Cell.State.candidate, c.cell.stateOf());
+    try testing.expect(t.hasEntry(5) and !t.isBound(5));
+    try testing.expectEqual(@as(u32, 0), t.boundCount());
+    try testing.expectEqual(@as(u32, 1), t.entryCount());
+    const p = t.lookup(5).?;
+    try testing.expect(!p.bound());
+    try testing.expect(p.unpin() == null);
+    const dc = t.onClose(5).?;
+    try testing.expect(dc.last and !dc.bound);
+    // A dup before the bind shares the candidate; one commit binds both.
+    const epoch = t.currentEpoch();
+    _ = t.candidate(6, epoch).?;
+    try testing.expect(t.onDup(6, 7) == null);
+    const p6 = t.lookup(6).?;
+    try testing.expectEqual(@as(u32, 3), p6.cell.refs.load(.monotonic));
+    p6.cell.commitBound(testBinding(21, 300), 128, t.currentEpoch());
+    try testing.expect(p6.unpin() == null);
+    try testing.expect(t.isBound(6) and t.isBound(7));
+    try testing.expectEqual(@as(u32, 2), t.boundCount());
+    const p7 = t.lookup(7).?;
+    try testing.expectEqual(@as(u64, 21), p7.cell.binding.id);
+    try testing.expect(p7.cell.authoritative(t.currentEpoch()));
+    try testing.expectEqual(@as(u64, 128), p7.cell.offset.load(.monotonic));
+    try testing.expect(p7.unpin() == null);
+    // The LAST close of the pair unbinds once, and the drop is bound.
+    const d6 = t.onClose(6).?;
+    try testing.expect(!d6.last and d6.bound);
+    const d7 = t.onClose(7).?;
+    try testing.expect(d7.last and d7.bound);
+    try testing.expectEqual(@as(u64, 21), d7.binding.id);
+    // A fork between the open and the bind: the commit never arms.
+    const old_epoch = t.currentEpoch();
+    _ = t.candidate(8, old_epoch).?;
+    _ = t.bumpEpoch();
+    const p8 = t.lookup(8).?;
+    p8.cell.commitBound(testBinding(22, 301), 0, t.currentEpoch());
+    try testing.expect(!p8.cell.authoritative(t.currentEpoch()));
+    try testing.expect(p8.cell.isBound());
+    try testing.expect(p8.unpin() == null);
+    try testing.expect(t.onClose(8).?.bound);
+    // An unseekable description: bound, never armed.
+    _ = t.candidate(9, t.currentEpoch()).?;
+    const p9 = t.lookup(9).?;
+    p9.cell.commitBound(testBinding(23, 302), null, t.currentEpoch());
+    try testing.expect(p9.cell.isBound() and !p9.cell.authoritative(t.currentEpoch()));
+    try testing.expect(p9.unpin() == null);
+    _ = t.onClose(9);
+    // The foreign verdict: an entry the lookup still finds (the caller
+    // answers the real call without a probe), no binding, nothing to send.
+    _ = t.candidate(10, t.currentEpoch()).?;
+    const p10 = t.lookup(10).?;
+    p10.cell.commitForeign();
+    try testing.expectEqual(Cell.State.foreign, p10.cell.stateOf());
+    try testing.expect(p10.unpin() == null);
+    try testing.expect(t.hasEntry(10) and !t.isBound(10));
+    const d10 = t.onClose(10).?;
+    try testing.expect(d10.last and !d10.bound);
+    // unbind_ino: a candidate and a foreign entry name no inode — a bound
+    // sibling of the inode is released, they stay.
+    _ = t.bind(11, testBinding(24, 400), null).?;
+    _ = t.candidate(12, t.currentEpoch()).?;
+    _ = t.candidate(13, t.currentEpoch()).?;
+    const p13 = t.lookup(13).?;
+    p13.cell.commitForeign();
+    try testing.expect(p13.unpin() == null);
+    const Ctx = struct {
+        drops: u32 = 0,
+        fn flush(_: *@This(), _: Flush) void {}
+        fn drop(self: *@This(), d: Drop) void {
+            if (d.last and d.bound) self.drops += 1;
+        }
+    };
+    var ctx: Ctx = .{};
+    t.unbindIno(testBinding(24, 400).dev, 400, &ctx, Ctx.flush, Ctx.drop);
+    try testing.expectEqual(@as(u32, 1), ctx.drops);
+    try testing.expect(!t.hasEntry(11));
+    try testing.expect(t.hasEntry(12) and t.hasEntry(13));
+    try testing.expectEqual(@as(u32, 0), t.boundCount());
+    try testing.expectEqual(@as(u32, 2), t.entryCount());
+    _ = t.onClose(12);
+    _ = t.onClose(13);
 }
 
 test "dup propagates the binding; closing the original keeps the dup bound and the unbind is reported exactly once, on the LAST close" {

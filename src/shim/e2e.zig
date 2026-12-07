@@ -71,6 +71,8 @@ const Rig = struct {
         errdefer self.st.env.deinit();
         // ONE shard: the stub host accepts a single session.
         self.st.sessions_per_mount = 1;
+        // The lazy bind runs the ladder with the rig's mount.
+        self.st.probes = Mount.probes;
         const p = try std.fmt.bufPrintSentinel(&self.path_buf, "/tmp/sqz-il-e2e-{d}", .{linux.getpid()}, 0);
         self.path_len = p.len;
         const fd = try self.open(sys.O.RDWR | sys.O.CREAT);
@@ -184,6 +186,110 @@ test "e2e: the ladder establishes one session per (mount, shard) and binds; posi
     const wd = classify.passthroughCount(.wrong_direction);
     try testing.expect(ops.positional(rig.st, .write, fd2, &out, 16, 0) == .real);
     try testing.expectEqual(wd + 1, classify.passthroughCount(.wrong_direction));
+}
+
+/// The foreign fd's probes: `Mount`'s with a counted `fstat` and a magic
+/// that is not FUSE (the ladder's permanent not-ours verdict).
+const Foreign = struct {
+    var fstats: u32 = 0;
+    fn fstat(fd: sys.fd_t) ?sys.Stat {
+        fstats += 1;
+        return sys.fstat(fd);
+    }
+    fn fsType(_: sys.fd_t) ?i64 {
+        return 0x01021994; // TMPFS_MAGIC: not ours
+    }
+    const probes: classify.Probes = .{ .fstat = fstat, .fsType = fsType, .getfl = sys.getfl, .readBlob = Mount.readBlob, .tell = sys.tell };
+};
+
+test "e2e: LAZY BINDING — an open installs a candidate and sends no BIND; eight open+close pairs send nothing; the first pread establishes and binds (one BIND); a dup made before that first op shares the one binding; the mirror arms off the open-time snapshot; a fork between the open and the first op leaves the mirror unarmed and the offsetful op kernel-seeded; a foreign fd pays ONE fstat and never another; the last close sends the one UNBIND" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const binds0 = rig.host.binds.load(.monotonic);
+    // 1. Opens and closes that never touch data: no ctl traffic at all.
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        const f = try rig.open(sys.O.RDWR);
+        classify.noteOpen(rig.st, f, rig.st.table.currentEpoch());
+        try testing.expect(rig.st.table.hasEntry(f));
+        try testing.expect(!rig.st.table.isBound(f));
+        ops.closePre(rig.st, f);
+        sys.close(f);
+        try testing.expect(!rig.st.table.hasEntry(f));
+    }
+    try testing.expectEqual(binds0, rig.host.binds.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), rig.host.unbinds.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), rig.st.readySessions());
+    // 2. A dup before the first op; the first pread binds the shared cell.
+    const fd = try rig.open(sys.O.RDWR);
+    classify.noteOpen(rig.st, fd, rig.st.table.currentEpoch());
+    const d: sys.fd_t = @intCast(linux.dup(fd));
+    ops.dupPost(rig.st, fd, d);
+    try testing.expect(rig.st.table.hasEntry(d) and !rig.st.table.isBound(d));
+    var out: [4096]u8 = undefined;
+    try expectDone(ops.positional(rig.st, .read, fd, &out, out.len, 0), out.len);
+    rig.joinAcceptor();
+    try expectPattern(&out, 0);
+    try testing.expectEqual(@as(u32, 1), rig.st.readySessions());
+    try testing.expectEqual(binds0 + 1, rig.host.binds.load(.monotonic));
+    try testing.expect(rig.st.table.isBound(fd) and rig.st.table.isBound(d));
+    try testing.expectEqual(@as(u32, 2), rig.st.table.boundCount()); // two fds, one cell
+    // The dup rides the same binding: served, no second BIND.
+    try expectDone(ops.positional(rig.st, .read, d, &out, out.len, 4096), out.len);
+    try expectPattern(&out, 4096);
+    try testing.expectEqual(binds0 + 1, rig.host.binds.load(.monotonic));
+    // The mirror: armed (the open-time snapshot is the epoch), seeded 0.
+    const pin = rig.st.table.lookup(fd) orelse return error.NotBound;
+    try testing.expect(pin.cell.authoritative(rig.st.table.currentEpoch()));
+    try testing.expectEqual(@as(u64, 0), pin.cell.offset.load(.monotonic));
+    _ = pin.unpin();
+    try expectDone(ops.offsetful(rig.st, .read, fd, &out, 100), 100);
+    try testing.expectEqual(@as(?u64, 0), sys.tell(fd)); // the mirror carried it
+    // 3. The last close of the pair sends the one UNBIND.
+    ops.closePre(rig.st, fd);
+    sys.close(fd);
+    try testing.expectEqual(@as(u64, 0), rig.host.unbinds.load(.monotonic));
+    ops.closePre(rig.st, d);
+    sys.close(d);
+    const deadline = clock.monotonicNs() + 2 * std.time.ns_per_s;
+    while (rig.host.unbinds.load(.monotonic) < 1 and clock.monotonicNs() < deadline) sys.nanosleep(std.time.ns_per_ms);
+    try testing.expectEqual(@as(u64, 1), rig.host.unbinds.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), rig.st.table.entryCount());
+    // 4. A fork between the open and the first op (the PREPARE's epoch
+    //    bump): the lazy bind binds, the mirror stays unarmed, and the
+    //    offsetful op serves from the kernel f_pos and writes it through.
+    const g = try rig.open(sys.O.RDWR);
+    classify.noteOpen(rig.st, g, rig.st.table.currentEpoch());
+    _ = rig.st.table.bumpEpoch();
+    try expectDone(ops.offsetful(rig.st, .read, g, &out, 300), 300);
+    try testing.expectEqual(binds0 + 2, rig.host.binds.load(.monotonic));
+    const pg = rig.st.table.lookup(g) orelse return error.NotBound;
+    try testing.expect(pg.cell.isBound() and !pg.cell.authoritative(rig.st.table.currentEpoch()));
+    _ = pg.unpin();
+    try testing.expectEqual(@as(?u64, 300), sys.tell(g));
+    ops.closePre(rig.st, g);
+    sys.close(g);
+    // 5. A foreign fd (another device: procfs): one fstat at the first op,
+    //    none at the second.
+    const frc = linux.openat(linux.AT.FDCWD, "/proc/self/status", @bitCast(sys.O.RDONLY | sys.O.CLOEXEC), 0);
+    if (linux.errno(frc) != .SUCCESS) return error.OpenFailed;
+    const ffd: sys.fd_t = @intCast(frc);
+    classify.noteOpen(rig.st, ffd, rig.st.table.currentEpoch());
+    Foreign.fstats = 0;
+    rig.st.probes = Foreign.probes;
+    defer rig.st.probes = Mount.probes;
+    const nn = classify.passthroughCount(.not_ours);
+    try testing.expect(ops.positional(rig.st, .read, ffd, &out, 16, 0) == .real);
+    try testing.expectEqual(@as(u32, 1), Foreign.fstats);
+    try testing.expectEqual(nn + 1, classify.passthroughCount(.not_ours));
+    try testing.expect(ops.positional(rig.st, .read, ffd, &out, 16, 0) == .real);
+    try testing.expect(ops.offsetful(rig.st, .read, ffd, &out, 16) == .real);
+    try testing.expectEqual(@as(u32, 1), Foreign.fstats);
+    try testing.expect(rig.st.table.hasEntry(ffd) and !rig.st.table.isBound(ffd));
+    ops.closePre(rig.st, ffd);
+    sys.close(ffd);
+    try testing.expectEqual(binds0 + 2, rig.host.binds.load(.monotonic));
 }
 
 test "e2e: offsetful read/write ride the mirror (zero lseek syscalls between ops), lseek SEEK_CUR/SEEK_SET are arithmetic, SEEK_END re-seeds and keeps the arm, a dup shares the mirror and the LAST close sends the one unbind" {

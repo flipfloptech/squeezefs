@@ -186,12 +186,11 @@ trip. Writes and large I/O reach device speed only on the direct arm. Operations
 kernel-lane gate (`SQUEEZEFS_IL_KERNEL_LANE_MIN`, derived from memory bandwidth; ~60 KiB here) go
 through the kernel mount even under the ring, where FUSE's zero-copy path wins over a ring copy, so
 64 KiB reads under the ring equal the plain mount's. Metadata operations (open, stat, mkdir, rename)
-take the kernel path in every arm, so a metadata-heavy workload gains nothing from the shim — and an
-open-heavy one pays for it today: the shim binds every regular file to the daemon at `open` (a
-round trip carrying the descriptor), so open+close under the preload costs ~4× the kernel mount's
-and file creation ~2× (mdtest, `docs/evidence/perf-v030-rows.md`); binding at the first read or
-write instead is the planned fix. Preload the shim for programs that move data, not for ones that
-mostly open, stat and close.
+take the kernel path in every arm, so a metadata-heavy workload gains nothing from the shim. An
+`open` under the preload costs no round trip: the shim binds a file to the daemon at its first read
+or write (lazy binding, `docs/evidence/il-lazy-binding.md`), so a program that opens, stats and
+closes without moving data runs within ~15 % of the plain mount (mdtest open+close 657–723 k/s
+against 841 k/s; before, a bind at every `open` put it at a quarter).
 
 ## 7. Looking after a set
 

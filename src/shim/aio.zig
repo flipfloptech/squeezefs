@@ -486,7 +486,7 @@ pub const RealLanes = struct {
             IOCB_CMD_PWRITE => false,
             else => return null,
         };
-        const pin = self.st.table.lookup(iocb.aio_fildes) orelse return null;
+        const pin = classify_mod.resolve(self.st, iocb.aio_fildes, .positional) orelse return null;
         defer if (pin.unpin()) |d| self.st.release(d);
         const b = pin.cell.binding;
         if ((is_read and !b.rights.read) or (!is_read and !b.rights.write)) return null;
@@ -621,6 +621,7 @@ fn noteUnknownCtxSubmit(st: *State, ios: [*]const ?*Iocb, nr: usize) void {
         const iocb = ios[i] orelse continue;
         const pin = st.table.lookup(iocb.aio_fildes) orelse continue;
         defer if (pin.unpin()) |d| st.release(d);
+        if (!pin.bound()) continue;
         classify_mod.note(.aio_unknown_ctx_op, st.sessionAt(pin.cell.binding.session));
     }
 }

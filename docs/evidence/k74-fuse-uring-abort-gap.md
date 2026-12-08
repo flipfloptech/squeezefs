@@ -126,3 +126,26 @@ SIGKILL afterwards released the entry in 1.5 ms; no kernel warning. The row
 (`-Dfresh=true`): "the host-wide sync returned 15101 ms after it began
 waiting on the frozen mount (bound 45 s)", 41/41. The train runs on the
 patched module from `26878356` on.
+
+## Upstream (2026-12-08)
+
+Bernd Schubert reworked the patch for his "fuse fixes for 7.5" series (base `d14d00a5` on
+torvalds master, change-id `20261208-fuse-fixes-for-7-5-79288c4b8f8c`; the series also carries a
+selftest "test an abort while a request send is queued"), keeping the authorship and asking whether
+the reworked form is fine. His two changes: pending-send entries live on their own list
+(`ent_pending_send`) and the abort marks them `FRRS_TEARDOWN` inside the existing
+`fuse_uring_abort_end_queue_requests` (one walk, no second function, no state `WARN_ON_ONCE`), and
+the task work decides from the entry state alone — our `!queue->stopped` check is not needed
+because `fuse_uring_abort()` runs `abort_end_requests` before `stop_queues`: a task work that
+claims between `stopped = true` and the marking sends to the stopped server and the teardown of
+`ent_in_userspace` ends that request (the 50 ms async teardown retry covers a send still in
+`prepare_send`). The aborted entry's cmd completes with `-ECANCELED` (ours: `-ENOTCONN`).
+
+**Tested** (his diff applied to v7.4-rc5 with offsets, `make M=fs/fuse W=1` clean, srcversion
+`383DA65A0742BA1E104F369`, installed in the stock `sqz-y1` guest, `enable_uring=Y`, libfuse 3.18
+`passthrough_ll -o io_uring`, request timeout 10 s; `~/tmp/k74/fuse-bernd/`, script `repro3.sh`):
+`stat` on the stopped server returned `ECONNABORTED` after 15.27 s with the server still stopped;
+a second `stat` on the aborted connection `ENOTCONN`; after `SIGCONT` the server exited by itself
+0.10 s later (libfuse takes the `-ECANCELED` completion cleanly); no `WARNING`, no "entry
+teardown" line, no `ent-req-queue` line in dmesg. The guest's stock module was restored afterwards;
+strixhalo keeps running our build of the fix until a kernel.org release carries the series.

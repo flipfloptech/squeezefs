@@ -126,5 +126,6 @@ the lazy legs run from a committed tree):
 With the fix the lazy shim is at parity with eager on both rows (QD1 448–465k against 442–464k;
 depth 1.52–1.82M against 1.53–1.85M) and the client has stopped parking (0.1–0.2 % of ops against
 eager's 1.3–1.9 %). The one low leg on each side (B6; eager's A3 at 373k) coincides with the
-daemon's service thread parking 2–5× more per op — a daemon-side mode both shims show, not the
-shim's; it is noted for the perf queue.
+daemon's service thread parking 2–5× more per op — resolved 2026-12-08 as the first timed row's
+cold read cache after the O_DIRECT lay-down (`perf-v030-rows.md` §"The parky leg resolved"); the
+matrix warms the files now.

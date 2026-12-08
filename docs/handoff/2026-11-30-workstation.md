@@ -742,6 +742,18 @@ hang shape did not appear in 38 loaded F3 runs. Pitfall: the loop's `~`
 under `sudo` resolved to /root (no such dir) and the first campaign's
 failure outputs were lost — absolute paths now.
 
+**The two perf items (2026-12-08, `perf-v030-rows.md`).** (1) The service
+thread's "parky leg" is the daemon's cold read cache after the O_DIRECT
+lay-down: the first QD1 leg on a fresh mount read every block of the file
+off the device once (262,144 `ipc_dd_read_serves`), ~10 % of its ops at
+~20 µs; not placement, not the governor, not promotions. `matrix.sh` now
+warms the files with a 4 KiB pass (`MX_WARM`, `fe41fbfe`); six fresh legs
+450–478k with zero client parks. (2) The io_uring-on-FUSE single-stream
+1 MiB gap is the one-ring submitter's task-work funnel (78 % sys at QD16 on
+one ring vs 8 % on sixteen rings at QD1, pins/MiB 256 everywhere, the
+daemon identical per request) — kernel-side; a FUSE `IOCB_NOWAIT` patch
+would be the remedy. Both closed; the perf queue is empty.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

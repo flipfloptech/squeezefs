@@ -128,6 +128,30 @@ k ops/s; October = `rung-10-perf-matrix-9811f84.md` (7.3.0-sqz, uncapped).
   shim's fd table (a model-checked core: dup siblings, the fork epoch and the offset mirror all key
   off bind time).
 
+## The "parky leg" resolved: the first timed row paid a cold read cache (2026-12-08)
+
+In the lazy-binding A-B-B-A one ring QD1 leg per side ran 20–35 % low (eager A3 373k, lazy B6 291k)
+with the service thread parking 2–5× more per op. Three experiments on fresh mounts
+(`~/tmp/suites/perf030/placement*.sh`, `/build/perf/mx/placement/`): ten fio sessions on one daemon
+— the FIRST slow (329k, the client parking on 6 % of ops), the next nine 470–509k with none; CPU
+sampling of the fio thread and `sqz-ipc-svc` — shared-core samples 0–11 %, so not placement;
+quiescing the daemon after the lay-down (`sync -f`, staged bytes 0 at once — the O_DIRECT lay-down
+never entered the write cache) — no change. The per-leg counter deltas named it: the first leg made
+`ipc_fast_path_miss_demotions` = `ipc_dd_read_serves` = **262,144** device reads, exactly the 1 GiB
+file's block count, with 6,468 ring parks; legs two and three made none. The lay-down's O_DIRECT
+writes land on the device, the daemon's read cache is cold, and the first pass over the file misses
+every grain: ~10 % of a QD1 leg's ops at a ~20 µs device round trip each, on which the client parks
+(past its spin window) and the service thread parks on CQEs. The matrix's `rr4k-q1j1` is always the
+first row after the lay-down, so every such cell carried the drag, by an amount set by the file size,
+the row length and how the misses interleaved.
+
+Fix (`fe41fbfe`): `matrix.sh` runs a warm pass after the lay-down (`MX_WARM`, default on) —
+sequential **4 KiB** reads at depth through the row's path, because the read cache deposits ranged
+windows ≤ 64 KiB and leaves whole-block fills to the hot tier (`read_cache.zig`), so a 1 MiB pass
+would warm a different tier than the 4k rows read. Six fresh-mount ring QD1 legs with it:
+478k / 467k / 466k / 466k / 462k / 450k — a 6 % spread, the client parking on 0.000 of ops in every
+leg, the service thread sleeping on 0.5 %. Not a daemon mode; a measurement artefact, closed.
+
 ## Reading
 
 - The direct arm is at v0.2.0 parity on every row (0.90–1.07). The ring is at parity on 4k reads,

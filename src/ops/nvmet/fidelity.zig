@@ -1382,6 +1382,36 @@ const Rig = struct {
             if (json_scan.number(text, key)) |v| if (v == want) return text;
             if (clock.monotonicNs() >= deadline) {
                 std.debug.print("\n--- {s} never reached {d}: {?d} ---\n", .{ key, want, json_scan.number(text, key) });
+                // The guard's words beside the counter (a continued manager
+                // that never fenced: did it heartbeat at all? F3 under load,
+                // 2026-12-08), then the daemon's threads and parked fibers.
+                std.debug.print("--- the guard's words: heartbeats {?d} failures {?d} fenced {?d} volume_fenced {?d} pr_reacquires {?d} preempts {?d} claims_committed {?d}; lease: self_beats {?d} owner_beats {?d} parks {?d}; meta_checkpoints {?d} journal_fenced {?d}; uptime_s {?d}\n", .{ json_scan.number(text, "writer_guard_heartbeats"), json_scan.number(text, "writer_guard_heartbeat_failures"), json_scan.number(text, "writer_guard_fenced"), json_scan.number(text, "volume_fenced"), json_scan.number(text, "writer_guard_pr_reacquires"), json_scan.number(text, "writer_guard_preempts"), json_scan.number(text, "writer_guard_claims_committed"), json_scan.number(text, "lease_clock_self_beats"), json_scan.number(text, "lease_clock_owner_beats"), json_scan.number(text, "lease_clock_parks"), json_scan.number(text, "meta_checkpoint_cycles"), json_scan.number(text, "meta_journal_fenced"), json_scan.number(text, "uptime_s") });
+                const dm = &self.daemons.items[d];
+                if (dm.host == .local and !dm.reaped) testkit_threads.printWedge(self.io, "", dm.pid, dm.log_path, self.gpa);
+                self.printLogTail(d, 60);
+                return text;
+            }
+            self.gpa.free(text);
+            sleepMs(500);
+        }
+    }
+
+    /// `awaitStat` for the first of several keys to reach `want`: the
+    /// stats text when one does, the last text (with the words printed)
+    /// at the deadline.
+    fn awaitStatAny(self: *Rig, d: usize, keys: []const []const u8, want: u64, deadline_ns: u64) ![]u8 {
+        const deadline = clock.monotonicNs() + deadline_ns;
+        while (true) {
+            const text = self.stats(d) catch |e| {
+                if (clock.monotonicNs() >= deadline) return e;
+                sleepMs(200);
+                continue;
+            };
+            for (keys) |key| if (json_scan.number(text, key)) |v| if (v >= want) return text;
+            if (clock.monotonicNs() >= deadline) {
+                std.debug.print("\n--- none of {d} keys reached {d} ({s} {?d}) ---\n", .{ keys.len, want, keys[0], json_scan.number(text, keys[0]) });
+                const dm = &self.daemons.items[d];
+                if (dm.host == .local and !dm.reaped) testkit_threads.printWedge(self.io, "", dm.pid, dm.log_path, self.gpa);
                 self.printLogTail(d, 60);
                 return text;
             }
@@ -3495,9 +3525,19 @@ test "nvmet fidelity: pr5 F3 — a superseded manager never wins the hold back (
     try rig.umount(s2);
     try expectHoldStands(rig, cm.dev());
     try rig.signal(m0, .CONT);
-    const st = try rig.awaitStat(m0, "writer_guard_fenced", 1, 30 * std.time.ns_per_s);
+    // The continued manager fail-stops by whichever of the guard's two
+    // detections comes first: a reservation conflict at its first write
+    // (`writer_guard_fenced`), or appender 0's page naming another term at
+    // its first checkpoint (`writer_guard_identity_failures`, decision 0004
+    // §4.4.2) — under load the page read runs before any write (25 loaded
+    // runs, 13 of them the page path, 2026-12-08). Either way it writes
+    // nothing: the law is `!m0_wrote` below.
+    const st = try rig.awaitStatAny(m0, &.{ "writer_guard_fenced", "writer_guard_identity_failures" }, 1, 30 * std.time.ns_per_s);
     defer gpa.free(st);
-    try testing.expectEqual(@as(?u64, 1), json_scan.number(st, "writer_guard_fenced"));
+    const fenced = json_scan.number(st, "writer_guard_fenced") orelse 0;
+    const usurped = json_scan.number(st, "writer_guard_identity_failures") orelse 0;
+    std.debug.print("\n--- F3: M0 continued: fenced {d} (a write's reservation conflict), identity failures {d} (the page's term) ---\n", .{ fenced, usurped });
+    try testing.expect(fenced + usurped >= 1);
     try testing.expectEqual(@as(?u64, 0), json_scan.number(st, "writer_guard_pr_reacquires"));
     const m0_wrote = scriptSucceeds(rig, m0, "echo x > z && sync -d z") catch false;
     try testing.expect(!m0_wrote);

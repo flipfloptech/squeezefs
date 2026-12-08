@@ -727,6 +727,21 @@ source's ctx to `*WriterArm` crashed the daemon (production's ctx is
 with this landing (owner: kept until the cause lands).
 The train went 3/3 on `a47e9951` (08:03Z–09:26Z): the row is RETIRED.
 
+**The eight open rows under load (2026-12-08, 13:00Z–14:40Z).** The ENOSPC
+reproduction showed synthetic load provokes what the train sees once in
+hundreds of runs, so every open row ran 25 rounds under `load.sh` (20 CPU
+burners + 4 zram writers; `~/tmp/suites/rows/loop.sh`). Results: F3 failed
+13/25 — NOT the ledger's bring-up hang but the row's own over-specified
+assertion (the continued manager fenced by the page's term check instead of
+a write's reservation conflict; both are the guard's designed paths; fixed
+`84509d9f`, 10/10 loaded after). The shared hot directory failed 1/25 early
+(8 s) and 0/15 on a loaded recapture — stays instrumented. The other six
+(probes, evicted-unlanded, kill rows (a), the .stats herd, the
+cross-member-delete ESTALE, the shim ring appends) 25/25 clean. The bring-up
+hang shape did not appear in 38 loaded F3 runs. Pitfall: the loop's `~`
+under `sudo` resolved to /root (no such dir) and the first campaign's
+failure outputs were lost — absolute paths now.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

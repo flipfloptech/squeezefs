@@ -725,6 +725,7 @@ five hours (build once, unloaded); a scratch trace that cast the grant
 source's ctx to `*WriterArm` crashed the daemon (production's ctx is
 `plane_arm.ArmSource`, first field the arm). `fix/enospc-open-room` deleted
 with this landing (owner: kept until the cause lands).
+The train went 3/3 on `a47e9951` (08:03Z–09:26Z): the row is RETIRED.
 
 ## Next
 

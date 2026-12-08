@@ -76,6 +76,13 @@ pub const stats = struct {
     /// A creator that declined or could not be reached: its batch was
     /// minted by the holder instead.
     pub var dir_stripe_supply_declined: counters.ShardedCounter = .{};
+    /// The served side's short answers, by cause: the minter dried before
+    /// the batch was whole (the supplier's own slot mid-handover, its ino
+    /// range at its edge), or the batch's records could not be written (the
+    /// supply answers 0). A decline the holder sees is one of these or an
+    /// unreachable creator (the shared-hot row, 2026-12-08).
+    pub var dir_stripe_supply_short_mint: counters.ShardedCounter = .{};
+    pub var dir_stripe_supply_short_write: counters.ShardedCounter = .{};
     /// A census-triggered flip that did not land (named loud; the
     /// directory re-enters the census at its next served insert).
     pub var dir_stripe_flip_failures: counters.ShardedCounter = .{};

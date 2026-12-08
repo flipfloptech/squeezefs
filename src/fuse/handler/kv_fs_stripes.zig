@@ -179,8 +179,12 @@ pub fn Stripes(comptime Fs: type) type {
             const self: *Self = @ptrCast(@alignCast(ctx));
             var n: usize = 0;
             while (n < indices.len) : (n += 1) out[n] = mintFn(ctx, dir) orelse break;
+            if (n < indices.len) stripe.stats.dir_stripe_supply_short_mint.inc();
             if (n == 0) return 0;
-            stripe.writeStripeRecords(Store, self.fs.store, out[0..n], attrs) catch return 0;
+            stripe.writeStripeRecords(Store, self.fs.store, out[0..n], attrs) catch {
+                stripe.stats.dir_stripe_supply_short_write.inc();
+                return 0;
+            };
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
             for (out[0..n]) |s| self.stripe_of.put(self.gpa, s, dir) catch stats.dir_stripe_cache_drops.inc();

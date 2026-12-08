@@ -380,7 +380,21 @@ pub const GrantSource = struct {
 /// elision watermark on a holder reads it, `sym_data_planes.md` §4.3 item 2).
 /// A JOINER's view is the holder's last word (`population`, `blocks`) with
 /// its own window.
-pub const HolderView = struct { bitmap_blocks: u64, population: u64, window_remaining: u64, frontier: u64 };
+pub const HolderView = struct {
+    bitmap_blocks: u64,
+    population: u64,
+    window_remaining: u64,
+    frontier: u64,
+    /// Blocks the holder CARVED for this process's own window and has not
+    /// handed to it yet (the carve's record in flight on the journal lane):
+    /// in `population` already, in `window_remaining` not yet — supply all
+    /// the same. WHY: the supply read `remaining + clear` and the first
+    /// top-up of a volume (the drain's first pack at the write cache's high
+    /// water) made it 64 blocks short per volume for the record's duration;
+    /// under load a write in that gap met `free < claim` and ENOSPC with
+    /// the store a quarter empty (the full-store row, 2026-12-06/08).
+    own_carve_pending: u64 = 0,
+};
 
 /// §11 items 4, 6: the allocation lease.
 pub const AllocationLease = struct {
@@ -1554,7 +1568,8 @@ pub const BlockAllocator = struct {
         if (self.grant_source) |g| {
             var n = g.vtable.remaining(g.ctx);
             if (self.lease) |l| if (l.vtable.holderView(l.ctx)) |v| {
-                n += v.bitmap_blocks -| v.population;
+                // A carve not yet in the window is supply (`own_carve_pending`).
+                n += (v.bitmap_blocks -| v.population) + v.own_carve_pending;
             };
             return n;
         }
@@ -1583,7 +1598,7 @@ pub const BlockAllocator = struct {
     /// `highest − free` on a local allocator; on an armed one the bitmap
     /// population minus the holder's own unconsumed window.
     pub fn usedBlocks(self: *const BlockAllocator) u64 {
-        if (self.lease) |l| if (l.vtable.holderView(l.ctx)) |v| return v.population -| v.window_remaining;
+        if (self.lease) |l| if (l.vtable.holderView(l.ctx)) |v| return v.population -| v.window_remaining -| v.own_carve_pending;
         return self.highest.load(.acquire) -| self.freeBlocksCount();
     }
 
@@ -2279,6 +2294,62 @@ test "elided debt rides the cell and the debt bitmap; a claim cancels it; the ba
     try testing.expectEqualSlices(u64, &.{ 3, 5 }, buf[0..2]);
     a.recordElidedDebt(3); // idempotent
     try testing.expectEqual(@as(u64, 2 * 4096), a.elidedDebtBytes());
+}
+
+test "the supply on an armed allocator counts a carve the holder has not handed to the window yet (HolderView.own_carve_pending): remaining + clear + pending, and the used count leaves it out — the first top-up of a volume made the supply a window short for the record's duration (the full-store row, 2026-12-08)" {
+    const a = try testAlloc(256);
+    defer a.deinit();
+    const Window = struct {
+        remaining_: u64 = 0,
+        fn mint(_: *anyopaque) MintAnswer {
+            return .retry;
+        }
+        fn giveBack(_: *anyopaque, _: u64) bool {
+            return true;
+        }
+        fn remaining(ctx: *anyopaque) u64 {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            return w.remaining_;
+        }
+        fn wantsTopup(_: *anyopaque) bool {
+            return false;
+        }
+        fn noteExhausted(_: *anyopaque) void {}
+        const vtable: GrantSource.VTable = .{ .mint = &mint, .giveBack = &giveBack, .remaining = &remaining, .wantsTopup = &wantsTopup, .noteExhausted = &noteExhausted };
+    };
+    const Lease = struct {
+        view: HolderView,
+        fn holderView(ctx: *anyopaque) ?HolderView {
+            const l: *@This() = @ptrCast(@alignCast(ctx));
+            return l.view;
+        }
+        fn noteMountSeed(_: *anyopaque, _: u64, _: u64, _: []const u64) void {}
+        const vtable: AllocationLease.VTable = .{ .holderView = &holderView, .noteMountSeed = &noteMountSeed };
+    };
+    var w: Window = .{};
+    // Before the carve: 1 block used (the superblock), nothing in the window.
+    var l: Lease = .{ .view = .{ .bitmap_blocks = 191, .population = 1, .window_remaining = 0, .frontier = 1 } };
+    a.grant_source = .{ .ctx = &w, .vtable = &Window.vtable };
+    a.lease = .{ .ctx = &l, .vtable = &Lease.vtable };
+    try testing.expectEqual(@as(u64, 190), a.freeSupplyBlocks());
+    try testing.expectEqual(@as(u64, 1), a.usedBlocks());
+    // The carve of 64 lands in the population first; the window has not
+    // installed it: the supply must not move.
+    l.view.population = 65;
+    l.view.own_carve_pending = 64;
+    try testing.expectEqual(@as(u64, 190), a.freeSupplyBlocks());
+    try testing.expectEqual(@as(u64, 1), a.usedBlocks());
+    // Handed and installed: the window carries it, the pending is gone.
+    l.view.own_carve_pending = 0;
+    w.remaining_ = 64;
+    l.view.window_remaining = 64;
+    try testing.expectEqual(@as(u64, 190), a.freeSupplyBlocks());
+    try testing.expectEqual(@as(u64, 1), a.usedBlocks());
+    // Ten mints out of the window: ten used, 180 of supply.
+    w.remaining_ = 54;
+    l.view.window_remaining = 54;
+    try testing.expectEqual(@as(u64, 180), a.freeSupplyBlocks());
+    try testing.expectEqual(@as(u64, 11), a.usedBlocks());
 }
 
 test "trim claim window: the claimed block leaves the free list, stays reachable, and returns before the window closes" {

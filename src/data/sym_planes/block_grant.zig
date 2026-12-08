@@ -680,9 +680,28 @@ pub const GrantReply = union(enum) {
 pub const HolderGrants = struct {
     ledger: Ledger,
     bitmap: *DataBitmap,
+    /// The writer id of this process's OWN window (`plane_arm.HOLDER_WRITER`
+    /// in production; null in a holder that is no writer).
+    own_writer: ?u32 = null,
+    /// Blocks carved for `own_writer` and not yet handed to its window:
+    /// set in the bitmap (the population counts them) while the carve's
+    /// record drains, before `LocalSink.ask` returns them. `HolderView.
+    /// own_carve_pending`: the supply counts them meanwhile.
+    own_carve_pending: Atomic(u64) = .init(0),
+
     /// The ledger's writers + 1 (the holder itself).
     pub fn writers(self: *HolderGrants) u64 {
         return self.ledger.writerCount() + 1;
+    }
+
+    pub fn ownCarvePending(self: *const HolderGrants) u64 {
+        return self.own_carve_pending.load(.acquire);
+    }
+
+    /// The grant is in the writer's hands (`LocalSink.ask` returning it;
+    /// the install follows on the same thread).
+    pub fn ownCarveHanded(self: *HolderGrants, blocks: u64) void {
+        _ = self.own_carve_pending.fetchSub(blocks, .acq_rel);
     }
 
     pub fn word(self: *HolderGrants) HolderWord {
@@ -712,12 +731,17 @@ pub const HolderGrants = struct {
                 return .deferred;
             },
             .granted => |g| {
+                // The own window's carve is supply from this instant: the
+                // bits are set, the window learns of them after the drain.
+                const own = self.own_writer != null and self.own_writer.? == writer;
+                if (own) _ = self.own_carve_pending.fetchAdd(g.len, .acq_rel);
                 switch (self.bitmap.drain()) {
                     .drained, .nothing, .busy => {},
                     .no_journal => {},
                     .deferred => {
                         // The SET is not durable: no reply may name the run.
                         self.ledger.ungrant(self.bitmap, writer, g);
+                        if (own) _ = self.own_carve_pending.fetchSub(g.len, .acq_rel);
                         _ = self.bitmap.drain();
                         stats.block_grant_deferred.inc();
                         return .deferred;
@@ -971,7 +995,15 @@ pub const LocalSink = struct {
             _ = s.holder.ledger.syncWriter(s.writer, holds.slice());
         }
         return switch (s.holder.blockGrant(s.writer, want, held)) {
-            .granted => |g| .{ .granted = .{ .grants = g.grants, .already = g.already, .word = g.word } },
+            .granted => |g| blk: {
+                // Into the writer's hands: `topup` installs it next.
+                if (!g.already and s.holder.own_writer != null and s.holder.own_writer.? == s.writer) {
+                    var n: u64 = 0;
+                    for (g.grants.slice()) |x| n += x.len;
+                    s.holder.ownCarveHanded(n);
+                }
+                break :blk .{ .granted = .{ .grants = g.grants, .already = g.already, .word = g.word } };
+            },
             .full => |w| .{ .full = w },
             .deferred => .deferred,
             .busy => .holder_unreachable,
@@ -1211,7 +1243,7 @@ test "two_writers_grants_are_disjoint_and_the_zombie_floor_is_the_grants_end; th
     var j: data_bitmap.RamJournal = .{ .gpa = testing.allocator };
     defer j.deinit();
     bm.journal = j.sink();
-    var h: HolderGrants = .{ .ledger = try Ledger.init(testing.allocator, 16), .bitmap = bm };
+    var h: HolderGrants = .{ .ledger = try Ledger.init(testing.allocator, 16), .bitmap = bm, .own_writer = 1 };
     defer h.ledger.deinit();
     try testing.expectEqual(@as(u64, 0), h.ledger.grantFrontier());
     const g1 = h.blockGrant(1, 0, 0).granted;
@@ -1221,7 +1253,22 @@ test "two_writers_grants_are_disjoint_and_the_zombie_floor_is_the_grants_end; th
     try testing.expectEqual(@as(u64, 74), h.ledger.grantFrontier());
     try testing.expectEqual(@as(u64, 74), g1.word.population);
     try testing.expectEqual(@as(usize, 1), j.entries.items.len); // the SET journaled before the reply
+    // The own writer's carve is in the population and PENDING until handed
+    // (the supply counts it meanwhile); a LocalSink hands it as it returns.
+    try testing.expectEqual(@as(u64, 64), h.ownCarvePending());
+    h.ownCarveHanded(64);
+    try testing.expectEqual(@as(u64, 0), h.ownCarvePending());
+    var own_sink: LocalSink = .{ .holder = &h, .writer = 1 };
+    var own_win: GrantWindow = .{};
+    for (g1.grants.slice()) |x| _ = own_win.install(x);
+    own_sink.window = &own_win;
+    switch (own_sink.sink().ask(&own_sink, 64, 64)) {
+        .granted => |g| try testing.expect(g.already), // the replay names what it holds
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u64, 0), h.ownCarvePending());
     const g2 = h.blockGrant(2, 0, 0).granted;
+    try testing.expectEqual(@as(u64, 0), h.ownCarvePending()); // another writer's carve is not the holder's supply
     try testing.expectEqual(@as(u64, 74), g2.grants.buf[0].start);
     try testing.expectEqual(@as(u64, 138), h.ledger.grantFrontier());
     try testing.expectEqual(@as(u64, 3), h.writers());

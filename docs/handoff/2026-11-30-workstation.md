@@ -710,6 +710,22 @@ client-side point release, as the tag says. The train then went 3/3 on
 `78f0008b` (20:23Z–21:53Z). The playground runs the 0.3.1 dist binary
 (`/usr/local/bin/squeezefs`, `78f0008b300b`) since 21:01Z.
 
+**The ENOSPC full-store row: CAUSE FOUND AND FIXED (2026-12-08,
+`docs/evidence/enospc-own-carve-pending.md`).** Reproduced under synthetic
+load (`~/tmp/suites/perf030/load.sh` + the pinned-budget row in
+`.wt-enospc-red`, 1 miss in ~5 runs) and traced at the striped arm's
+refusal: each volume's writer window empty with its first top-up in flight
+— the holder had carved 64 blocks (population 65) that the writer had not
+installed — so the supply read 64 blocks short per volume for the length
+of the carve's journal record; the drain's first pack at the high water is
+that first top-up. Fix: `HolderGrants.own_carve_pending` → `HolderView` →
+`freeSupplyBlocks`/`usedBlocks`. Tests red→green; the loaded loop 40/40.
+Pitfalls: a per-iteration `zig build` under load exceeded its timeout for
+five hours (build once, unloaded); a scratch trace that cast the grant
+source's ctx to `*WriterArm` crashed the daemon (production's ctx is
+`plane_arm.ArmSource`, first field the arm). `fix/enospc-open-room` deleted
+with this landing (owner: kept until the cause lands).
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

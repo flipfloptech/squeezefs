@@ -350,6 +350,7 @@ pub const HolderPlane = struct {
         v.handlers = .{ .vol_tag = r.vol_tag, .grants = &v.grants, .frees = &v.frees, .writer_ctx = self, .writerId = &writerIdFn };
         // The own window is bound to its sink: every top-up retires the
         // grants it consumed (the ledger holds OPEN grants only).
+        v.grants.own_writer = HOLDER_WRITER;
         v.own_sink = .{ .holder = &v.grants, .writer = HOLDER_WRITER, .window = &v.own.window };
         v.own.sink = v.own_sink.sink();
         // The inline carve parks its fiber (its delta journal rides the
@@ -534,7 +535,7 @@ pub const HolderPlane = struct {
     fn holderViewFn(ctx: *anyopaque) ?block_alloc.HolderView {
         const v: *Vol = @ptrCast(@alignCast(ctx));
         const word = v.grants.word();
-        return .{ .bitmap_blocks = word.blocks, .population = word.population, .frontier = word.frontier, .window_remaining = v.own.window.remaining() };
+        return .{ .bitmap_blocks = word.blocks, .population = word.population, .frontier = word.frontier, .window_remaining = v.own.window.remaining(), .own_carve_pending = v.grants.ownCarvePending() };
     }
 
     /// The mount seed landed before the arm (the plane opened first); the

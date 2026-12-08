@@ -60,9 +60,21 @@ FUSE files do not advertise `FMODE_NOWAIT`, so io_uring punts every request to a
 it reaches FUSE: one thread hop per I/O (QD1 0.47), a worker pool that caps what one submitter gets
 (QD32 single job 0.63–0.73) and wins only with four submitters keeping ~128 requests in flight
 (1.45–1.74). The daemon already echoes `FUSE_ASYNC_DIO` (`codec.echo_if_offered`), the one INIT flag
-that bears on this. OPEN: single-stream 1 MiB sequential I/O at half of psync (0.45–0.49) is more
-than the hop explains — where the time goes on the kernel side (the async DIO completion, request
-splitting, the worker pool) is unmeasured. An io_uring application wanting the ring uses the SDK.
+that bears on this. An io_uring application wanting the ring uses the SDK.
+
+RESOLVED (2026-12-08, `/build/perf/mx/pins/`): single-stream 1 MiB sequential at half of psync is
+the ONE-RING shape, and the cost is the submitter's kernel CPU, not the data path. Pinned pages per
+MiB (`nr_foll_pin_acquired`) are exactly 256 in every configuration — no double pin from a failed
+NOWAIT attempt (FUSE never sees one: it has no `FMODE_NOWAIT`, so io_uring punts at once). The
+daemon's counters are identical per request (every read a zero-copy reply, one bridge, one direct
+leg). What differs is the ring count: one ring at QD16 reads 46.4 GiB/s at 78 % sys (85 % with
+`nowait=0`), one ring at QD4 32.5 GiB/s at 40 % sys, while SIXTEEN rings at QD1 read 71.7 GiB/s at
+8 % sys — psync's 16 threads sit between. Each punted request runs on an io-wq worker and its
+completion funnels back as task work to the one submitting task, which serializes on it; sixteen
+submitters spread the funnel. The remedy is kernel-side — FUSE honouring `IOCB_NOWAIT` on its
+async direct-I/O path so io_uring submits inline — and belongs with the fuse maintainers; on our
+side the matrix's single-ring io_uring rows (`q16j1`, `q32j1`) are read as that shape, and an
+io_uring application wanting bandwidth through the kernel mount uses a ring per thread.
 
 ### Depth sweep: where the kernel FUSE path saturates (`/build/perf/mx/depth-030/`)
 

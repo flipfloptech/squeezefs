@@ -16,6 +16,8 @@
 #   MX_DEVS     block devices whose diskstats count (default: the device, the mount's source, or
 #                   a perf_mount.sh set's targets)
 #   MX_LAYDOWN=0  skip the lay-down (the files/regions are already written)
+#   MX_WARM=0     skip the warm pass (one sequential read of every file after the lay-down: the daemon's
+#                 read cache is cold after O_DIRECT writes, and the first timed row paid it)
 #   MX_PROFILE=1  per row: perf record -a -g for 10 s mid-row → <row>.comm.txt (samples by thread)
 #                     and <row>.incl-<who>.txt (scripts/perf/incl.py)
 #   MX_ENGINE   the rows' fio ioengine (io_uring, the default). The client bypass (charter §7,
@@ -257,6 +259,18 @@ if [ "${MX_LAYDOWN:-1}" = 1 ]; then
   fio --name=mx --rw=write --bs=1m --iodepth=16 --numjobs="$LAY_JOBS" --ioengine=io_uring "${common[@]}" "${where[@]}" --output="$O/laydown.json"
   settle
   echo "matrix: $L lay-down $LAY_JOBS × $S done ($(python3 -c 'import json,sys; j=json.load(open(sys.argv[1]))["jobs"][0]; print("%.0f MiB/s" % (j["write"]["bw_bytes"] / 2**20))' "$O/laydown.json"))"
+fi
+# The warm pass (MX_WARM=0 skips it): one sequential 4 KiB read of every file through the row's path,
+# so the first timed row does not pay the daemon's cold read cache — the lay-down's O_DIRECT writes
+# land on the device and the first pass over a file misses every grain (MEASURED 2026-12-08: the
+# first QD1 4k leg on a fresh mount read 262,144 blocks off the device, 10 % of its ops, and ran at
+# 320–349k IOPS against 457–509k for every later leg; `docs/evidence/perf-v030-rows.md`). 4 KiB,
+# because the read cache deposits ranged windows (≤ 64 KiB) and leaves whole-block fills to the hot
+# tier (`read_cache.zig`): a 1 MiB pass would warm a different tier than the 4k rows read.
+if [ "${MX_WARM:-1}" = 1 ]; then
+  env ${PRELOAD:+LD_PRELOAD="$PRELOAD"} fio --name=mx --rw=read --bs=4k --iodepth=32 --numjobs="$LAY_JOBS" --ioengine="$ENGINE" "${common[@]}" "${where[@]}" --output="$O/warm.json" >/dev/null 2>&1
+  settle
+  echo "matrix: $L warm pass $LAY_JOBS × $S (4 KiB) done"
 fi
 [ "$ENGINE" = io_uring ] || echo "matrix: $L rows run on fio's $ENGINE engine${PRELOAD:+ under LD_PRELOAD=$PRELOAD}$([ "$ENGINE" = psync ] && echo " (depth 1; jobs = min(qd × nj, $PSYNC_CAP))")"
 echo -e "label\trow\tIOPS\tMiB/s\tp50us\tp99us\tfio%\thost_cores\tdaemon_cores\tdev/user\tthreads\ttctl_c"

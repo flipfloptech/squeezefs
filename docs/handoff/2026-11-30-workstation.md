@@ -754,6 +754,18 @@ one ring vs 8 % on sixteen rings at QD1, pins/MiB 256 everywhere, the
 daemon identical per request) — kernel-side; a FUSE `IOCB_NOWAIT` patch
 would be the remedy. Both closed; the perf queue is empty.
 
+**The shared hot directory's second shape (2026-12-08).** An orphaned gate
+(the train monitor's ceiling killed the script mid-gate on `fe41fbfe`)
+went red on it WITH the diagnostic: both suppliers served, one short —
+`supplied 21 of 42, declined 1`. The protocol's law lets a decliner's batch
+fall to the holder; the row demanded the exact split. `6541eabf`: the
+supplier counts why a batch came short (`dir_stripe_supply_short_mint` /
+`_short_write`), the miss prints both suppliers' counters, the row asserts
+the law. 12/12 under load. The first shape (phase 4's count after C's
+kill) stays open and instrumented. NOTE the monitor-ceiling hazard: a
+train killed mid-gate leaves an orphan whose result reaches no ledger —
+restart the train before its monitor's 10 h are up.
+
 ## Next
 
 1. The shared-hot row: its next train sighting carries the lost names

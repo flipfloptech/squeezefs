@@ -63,12 +63,26 @@ pub const stats = struct {
     /// holds the ino as of the filler's generations (a concurrent filler,
     /// or a torn read that was never stale).
     pub var read_view_fill_redundant: counters.ShardedCounter = .{};
-    /// `read_view_bytes`: the fixed pool (slots × slot bytes).
+    /// `read_view_head_hits`: header-only or overflow-file resolves served off
+    /// the compact 4,096-slot header table (no KV lookup).
+    pub var read_view_head_hits: counters.ShardedCounter = .{};
+    /// `read_view_head_misses`: misses on the compact header table.
+    pub var read_view_head_misses: counters.ShardedCounter = .{};
+    /// `read_view_head_fills`: fills into the compact header table.
+    pub var read_view_head_fills: counters.ShardedCounter = .{};
+    /// `read_view_block_hits`: `(ino, block) → ?Mapping` resolves served lock-free
+    /// off the 16,384-slot block table (overflow striped files + kvmap files).
+    pub var read_view_block_hits: counters.ShardedCounter = .{};
+    /// `read_view_block_misses`: misses on the block table.
+    pub var read_view_block_misses: counters.ShardedCounter = .{};
+    /// `read_view_block_fills`: fills into the block table.
+    pub var read_view_block_fills: counters.ShardedCounter = .{};
+    /// `read_view_bytes`: the fixed pool (wide slots + compact header & block tables).
     pub var read_view_bytes: counters.Gauge = .{};
 };
 
 pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
-    try w.print("{{\"read_view_hits\":{d},\"read_view_misses\":{d},\"read_view_stale\":{d},\"read_view_torn\":{d},\"read_view_fills\":{d},\"read_view_fill_refused\":{d},\"read_view_fill_redundant\":{d},\"read_view_bytes\":{d}}}", .{
+    try w.print("{{\"read_view_hits\":{d},\"read_view_misses\":{d},\"read_view_stale\":{d},\"read_view_torn\":{d},\"read_view_fills\":{d},\"read_view_fill_refused\":{d},\"read_view_fill_redundant\":{d},\"read_view_head_hits\":{d},\"read_view_head_misses\":{d},\"read_view_head_fills\":{d},\"read_view_block_hits\":{d},\"read_view_block_misses\":{d},\"read_view_block_fills\":{d},\"read_view_bytes\":{d}}}", .{
         stats.read_view_hits.load(),
         stats.read_view_misses.load(),
         stats.read_view_stale.load(),
@@ -76,6 +90,12 @@ pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
         stats.read_view_fills.load(),
         stats.read_view_fill_refused.load(),
         stats.read_view_fill_redundant.load(),
+        stats.read_view_head_hits.load(),
+        stats.read_view_head_misses.load(),
+        stats.read_view_head_fills.load(),
+        stats.read_view_block_hits.load(),
+        stats.read_view_block_misses.load(),
+        stats.read_view_block_fills.load(),
         stats.read_view_bytes.load(),
     });
 }
@@ -87,6 +107,19 @@ pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
 pub const SETS: usize = 64;
 pub const WAYS: usize = 4;
 pub const SLOTS: usize = SETS * WAYS;
+/// Compact per-ino header table: 1,024 sets × 4 ways = 4,096 slots × 128 B
+/// (~576 KiB with set metadata, lazily materialized). Serves header-only
+/// queries (size, flags, kind, file_id, durable_copy, kvmap head) and pairs
+/// with `BlockTable` when > 256 hot files overflow the wide 64 KiB-body table.
+pub const HEAD_SETS: usize = 1024;
+pub const HEAD_SLOTS: usize = HEAD_SETS * WAYS;
+/// Compact per-`(ino, block) → ?Mapping` table: 4,096 sets × 4 ways = 16,384
+/// slots × 128 B (~2.25 MiB with set metadata, lazily materialized). Covers
+/// 64 GiB of active 4 MiB blocks across any number of striped or `kvmap`
+/// files with lock-free acquire-only reads (no `WindowCache` spinlock, no
+/// 64 KiB copy per file).
+pub const BLOCK_SETS: usize = 4096;
+pub const BLOCK_SLOTS: usize = BLOCK_SETS * WAYS;
 /// A way is replaced for ANOTHER ino only once its fill is this old: a
 /// set the hot files overflow costs at most one 64 KiB fill per floor,
 /// not one per read (the KV path serves it meanwhile). One millisecond:
@@ -152,11 +185,73 @@ pub fn slotBytes(record_cap: usize) usize {
     return HEADER_BYTES + bodyWords(record_cap) * WORD;
 }
 
+/// Total virtual pool bytes registered with the budget authority (all lazily
+/// materialized — 0 bytes resident until touched).
+pub fn totalPoolBytes(record_cap: usize) usize {
+    return SLOTS * slotBytes(record_cap) + HEAD_SETS * @sizeOf(HeadSet) + BLOCK_SETS * @sizeOf(BlockSet);
+}
+
+/// Result of a lock-free `(ino, block)` lookup on the compact block table.
+pub const BlockLookup = union(enum) {
+    miss,
+    hole,
+    mapping: layout.Mapping,
+};
+
+const BW_SEQ: usize = 0;
+const BW_INO: usize = 1;
+const BW_GEN: usize = 2;
+const BW_MOVES: usize = BW_GEN + 1;
+/// Low 32 bits: block index; bits 32..39: tag (0 = empty, 1 = hole, 2 = mapping).
+const BW_KEY: usize = BW_MOVES + 1;
+const BW_MAP: usize = BW_KEY + 1;
+const BLOCK_WORDS: usize = BW_MAP + MAPPING_WORDS;
+const BLOCK_TAG_SHIFT: u6 = 32;
+const BLOCK_TAG_EMPTY: u8 = 0;
+const BLOCK_TAG_HOLE: u8 = 1;
+const BLOCK_TAG_MAPPING: u8 = 2;
+
+const HEAD_W_ATIME: usize = HEADER_WORDS;
+const HEAD_W_MTIME: usize = HEAD_W_ATIME + 1;
+const HEAD_W_CTIME: usize = HEAD_W_MTIME + 1;
+const HEAD_WORDS: usize = HEAD_W_CTIME + 1;
+
+const HeadSlot = struct {
+    w: [HEAD_WORDS]Atomic(u64) align(std.atomic.cache_line),
+};
+
+const HeadSet = struct {
+    lock: jc.SpinLock = .{},
+    filled_ns: [WAYS]u64 = @splat(0),
+    ways: [WAYS]HeadSlot,
+};
+
+const BlockSlot = struct {
+    w: [BLOCK_WORDS]Atomic(u64) align(std.atomic.cache_line),
+};
+
+const BlockSet = struct {
+    lock: jc.SpinLock = .{},
+    filled_ns: [WAYS]u64 = @splat(0),
+    ways: [WAYS]BlockSlot,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(HeadSlot) == std.mem.alignForward(usize, HEAD_WORDS * WORD, std.atomic.cache_line));
+    std.debug.assert(@sizeOf(BlockSlot) == 128);
+    // Zero-initialized anonymous pages (`lazy.alloc`) must represent empty,
+    // unlocked sets without a startup memset pass.
+    std.debug.assert(!(jc.SpinLock{}).locked.raw);
+}
+
 /// The inode record's facts a fill installs beside the layout.
 pub const InodeFacts = struct {
     size: u64,
     /// `record.InodeValue.flags`.
     flags: u32 = 0,
+    atime: u64 = 0,
+    mtime: u64 = 0,
+    ctime: u64 = 0,
 };
 
 /// What a hit resolved.
@@ -165,6 +260,9 @@ pub const Found = struct {
     size: u64,
     /// The inode record's flags (`record.INODE_FLAG_*`).
     flags: u32,
+    atime: u64 = 0,
+    mtime: u64 = 0,
+    ctime: u64 = 0,
     /// The layout as `layout.resolvePoint` reads it; null = no record.
     point: ?layout.Point,
 };
@@ -184,8 +282,12 @@ const Set = struct {
 pub const Table = struct {
     gpa: Allocator,
     sets: []Set,
-    /// Every slot's body, one allocation (`body_words` per slot).
+    /// Every wide slot's body, one allocation (`body_words` per slot).
     bodies: []Atomic(u64),
+    /// Compact 4,096-slot per-ino header table (lazily materialized).
+    heads: []HeadSet,
+    /// Compact 16,384-slot `(ino, block) → ?Mapping` table (lazily materialized).
+    blocks: []BlockSet,
     body_words: usize,
     geo: layout.Geometry,
     /// The mount's slot-move epoch (`sym/slots/moves.Moves.epoch`); null
@@ -201,6 +303,10 @@ pub const Table = struct {
         // at birth by the allocator's `undefined` fill.
         const bodies = try lazy.alloc(Atomic(u64), words * SLOTS);
         errdefer lazy.free(Atomic(u64), bodies);
+        const heads = try lazy.alloc(HeadSet, HEAD_SETS);
+        errdefer lazy.free(HeadSet, heads);
+        const blocks = try lazy.alloc(BlockSet, BLOCK_SETS);
+        errdefer lazy.free(BlockSet, blocks);
         for (sets, 0..) |*set, si| {
             set.* = .{ .ways = undefined };
             for (&set.ways, 0..) |*s, wi| {
@@ -208,11 +314,13 @@ pub const Table = struct {
                 for (&s.w) |*word| word.* = .init(0);
             }
         }
-        stats.read_view_bytes.set(SLOTS * slotBytes(record_cap));
-        return .{ .gpa = gpa, .sets = sets, .bodies = bodies, .body_words = words, .geo = geo };
+        stats.read_view_bytes.set(totalPoolBytes(record_cap));
+        return .{ .gpa = gpa, .sets = sets, .bodies = bodies, .heads = heads, .blocks = blocks, .body_words = words, .geo = geo };
     }
 
     pub fn deinit(self: *Table) void {
+        lazy.free(BlockSet, self.blocks);
+        lazy.free(HeadSet, self.heads);
         lazy.free(Atomic(u64), self.bodies);
         self.gpa.free(self.sets);
         stats.read_view_bytes.set(0);
@@ -238,6 +346,102 @@ pub const Table = struct {
 
     fn setOf(self: *Table, ino: u64) *Set {
         return &self.sets[@intCast(dlm.splitmix64(ino) & (SETS - 1))];
+    }
+
+    fn headSetOf(self: *Table, ino: u64) *HeadSet {
+        return &self.heads[@intCast(dlm.splitmix64(ino) & (HEAD_SETS - 1))];
+    }
+
+    fn blockSetOf(self: *Table, ino: u64, block: u32) *BlockSet {
+        const h = dlm.splitmix64(ino ^ dlm.splitmix64(block));
+        return &self.blocks[@intCast(h & (BLOCK_SETS - 1))];
+    }
+
+    // ---- the compact header & block hit paths ----
+
+    /// Compact per-ino header lookup (4,096 slots, acquire-only, zero RMW).
+    /// Returns `{size, flags, point}` with `point.binding == null`.
+    pub fn lookupHead(self: *Table, ino: u64) ?Found {
+        const set = self.headSetOf(ino);
+        for (&set.ways) |*s| {
+            const s0 = s.w[W_SEQ].load(.acquire);
+            if (s.w[W_INO].load(.acquire) != ino) continue;
+            if (s0 & 1 != 0) {
+                stats.read_view_torn.inc();
+                return null;
+            }
+            const gen = s.w[W_GEN].load(.acquire);
+            const moves = s.w[W_MOVES].load(.acquire);
+            const size = s.w[W_SIZE].load(.acquire);
+            const head = s.w[W_HEAD].load(.acquire);
+            const kvgen = s.w[W_KVGEN].load(.acquire);
+            const flags = s.w[W_FLAGS].load(.acquire);
+            const atime = s.w[HEAD_W_ATIME].load(.acquire);
+            const mtime = s.w[HEAD_W_MTIME].load(.acquire);
+            const ctime = s.w[HEAD_W_CTIME].load(.acquire);
+            var fid: [2]u64 = undefined;
+            for (&fid, 0..) |*f, i| f.* = s.w[W_FID + i].load(.acquire);
+            var dc: [MAPPING_WORDS]u64 = undefined;
+            for (&dc, 0..) |*d, i| d.* = s.w[W_DC + i].load(.acquire);
+            if (s.w[W_SEQ].load(.acquire) != s0) {
+                stats.read_view_torn.inc();
+                return null;
+            }
+            if (ino_witness.genOf(ino) != gen or self.movesNow() != moves) {
+                stats.read_view_stale.inc();
+                return null;
+            }
+            var found = decodeFound(self.geo, size, @truncate(flags), head, kvgen, fid, dc, null) orelse return null;
+            found.atime = atime;
+            found.mtime = mtime;
+            found.ctime = ctime;
+            stats.read_view_head_hits.inc();
+            return found;
+        }
+        stats.read_view_head_misses.inc();
+        return null;
+    }
+
+    /// Lock-free `(ino, block) → ?Mapping` lookup (16,384 slots, acquire-only,
+    /// zero RMW). Covers both > 256 hot striped files and `kvmap` (> 5.2 GiB)
+    /// files without touching `WindowCache.lock` or `TREE_BLOCK_MAP`.
+    pub fn lookupBlock(self: *Table, ino: u64, block: u32) BlockLookup {
+        const set = self.blockSetOf(ino, block);
+        for (&set.ways) |*s| {
+            const s0 = s.w[BW_SEQ].load(.acquire);
+            if (s.w[BW_INO].load(.acquire) != ino) continue;
+            const bk = s.w[BW_KEY].load(.acquire);
+            const tag: u8 = @truncate(bk >> BLOCK_TAG_SHIFT);
+            if (tag == BLOCK_TAG_EMPTY or @as(u32, @truncate(bk)) != block) continue;
+            if (s0 & 1 != 0) {
+                stats.read_view_torn.inc();
+                return .miss;
+            }
+            const gen = s.w[BW_GEN].load(.acquire);
+            const moves = s.w[BW_MOVES].load(.acquire);
+            var map_words: [MAPPING_WORDS]u64 = undefined;
+            if (tag == BLOCK_TAG_MAPPING) {
+                for (&map_words, 0..) |*m, i| m.* = s.w[BW_MAP + i].load(.acquire);
+            }
+            if (s.w[BW_SEQ].load(.acquire) != s0) {
+                stats.read_view_torn.inc();
+                return .miss;
+            }
+            if (ino_witness.genOf(ino) != gen or self.movesNow() != moves) {
+                stats.read_view_stale.inc();
+                return .miss;
+            }
+            if (tag == BLOCK_TAG_HOLE) {
+                stats.read_view_block_hits.inc();
+                return .hole;
+            }
+            if (tag != BLOCK_TAG_MAPPING) return .miss;
+            const m = mappingOfWords(map_words, self.geo.chunk) catch return .miss;
+            stats.read_view_block_hits.inc();
+            return .{ .mapping = m };
+        }
+        stats.read_view_block_misses.inc();
+        return .miss;
     }
 
     // ---- the hit path ----
@@ -383,52 +587,157 @@ pub const Table = struct {
 
     // ---- the fill path (the KV path's exit) ----
 
-    /// Install `ino`'s facts read under witness generation `gen` and
-    /// slot-move epoch `moves` (both captured BEFORE the lookups that
-    /// produced `facts` and `record`). `record` is the layout record's
-    /// bytes (null = none). A record the head decode refuses is not
-    /// cached (the KV path reports it per op).
-    pub fn fill(self: *Table, ino: u64, facts: InodeFacts, record: ?[]const u8, gen: u64, moves: u64) void {
-        var head: u64 = 0;
-        var kvgen: u64 = 0;
-        var n: u64 = 0;
-        var fid: [2]u64 = .{ 0, 0 };
-        var dc: [MAPPING_WORDS]u64 = @splat(0);
-        var body_src: []const u8 = &.{};
+    const EncodedHead = struct {
+        head: u64 = 0,
+        kvgen: u64 = 0,
+        n: u64 = 0,
+        fid: [2]u64 = .{ 0, 0 },
+        dc: [MAPPING_WORDS]u64 = @splat(0),
+        body_src: []const u8 = &.{},
+    };
+
+    fn encodeHead(geo: layout.Geometry, record: ?[]const u8) ?EncodedHead {
+        var enc: EncodedHead = .{};
         if (record) |bytes| {
-            const l = layout.decodeHead(bytes, self.geo) catch {
+            const l = layout.decodeHead(bytes, geo) catch {
                 stats.read_view_fill_refused.inc();
-                return;
+                return null;
             };
-            head = @as(u64, @backingInt(l.kind)) + 1;
-            fid[0] = std.mem.readInt(u64, l.file_id[0..8], .little);
-            fid[1] = std.mem.readInt(u64, l.file_id[8..16], .little);
+            enc.head = @as(u64, @backingInt(l.kind)) + 1;
+            enc.fid[0] = std.mem.readInt(u64, l.file_id[0..8], .little);
+            enc.fid[1] = std.mem.readInt(u64, l.file_id[8..16], .little);
             if (l.durableCopy()) |m| {
-                head |= HEAD_DURABLE_COPY;
+                enc.head |= HEAD_DURABLE_COPY;
                 const wire = std.mem.toBytes(m.encode());
-                for (&dc, 0..) |*d, i| d.* = std.mem.readInt(u64, wire[i * 8 ..][0..8], .little);
+                for (&enc.dc, 0..) |*d, i| d.* = std.mem.readInt(u64, wire[i * 8 ..][0..8], .little);
             }
             if (l.kvmapHead()) |k| {
-                head |= HEAD_KVMAP;
-                if (k.sweep) |s| head |= HEAD_SWEEP | (@as(u64, s) << HEAD_SWEEP_SHIFT);
+                enc.head |= HEAD_KVMAP;
+                if (k.sweep) |s| enc.head |= HEAD_SWEEP | (@as(u64, s) << HEAD_SWEEP_SHIFT);
                 if (k.gen) |g| {
-                    head |= HEAD_MAP_GEN;
-                    kvgen = g;
+                    enc.head |= HEAD_MAP_GEN;
+                    enc.kvgen = g;
                 }
             }
             switch (l.kind) {
                 .inline_ => {
-                    n = l.data.len;
-                    body_src = l.data;
+                    enc.n = l.data.len;
+                    enc.body_src = l.data;
                 },
                 .striped => if (l.kvmapHead() == null) {
-                    n = l.entries.len;
-                    body_src = std.mem.sliceAsBytes(l.entries);
+                    enc.n = l.entries.len;
+                    enc.body_src = std.mem.sliceAsBytes(l.entries);
                 },
                 .staged, .packed_ => {},
             }
         }
-        if (body_src.len > self.body_words * WORD) {
+        return enc;
+    }
+
+    fn fillHeadEncoded(self: *Table, ino: u64, facts: InodeFacts, enc: EncodedHead, gen: u64, moves: u64) void {
+        const set = self.headSetOf(ino);
+        set.lock.lock();
+        defer set.lock.unlock();
+        var vi: usize = 0;
+        var found_match = false;
+        var empty_i: ?usize = null;
+        var oldest_i: usize = 0;
+        for (&set.ways, 0..) |*s, wi| {
+            const held = s.w[W_INO].load(.monotonic);
+            if (held == ino) {
+                vi = wi;
+                found_match = true;
+                break;
+            }
+            if (held == 0 and empty_i == null) empty_i = wi;
+            if (set.filled_ns[wi] < set.filled_ns[oldest_i]) oldest_i = wi;
+        }
+        if (!found_match) vi = empty_i orelse oldest_i;
+        const s = &set.ways[vi];
+        if (s.w[W_INO].load(.monotonic) == ino and s.w[W_GEN].load(.monotonic) >= gen and s.w[W_MOVES].load(.monotonic) >= moves) {
+            return;
+        }
+        _ = s.w[W_SEQ].fetchAdd(1, .acq_rel);
+        s.w[W_INO].store(ino, .monotonic);
+        s.w[W_GEN].store(gen, .monotonic);
+        s.w[W_MOVES].store(moves, .monotonic);
+        s.w[W_SIZE].store(facts.size, .monotonic);
+        s.w[W_FLAGS].store(facts.flags, .monotonic);
+        s.w[HEAD_W_ATIME].store(facts.atime, .monotonic);
+        s.w[HEAD_W_MTIME].store(facts.mtime, .monotonic);
+        s.w[HEAD_W_CTIME].store(facts.ctime, .monotonic);
+        s.w[W_HEAD].store(enc.head, .monotonic);
+        s.w[W_KVGEN].store(enc.kvgen, .monotonic);
+        s.w[W_N].store(enc.n, .monotonic);
+        for (enc.fid, 0..) |f, i| s.w[W_FID + i].store(f, .monotonic);
+        for (enc.dc, 0..) |d, i| s.w[W_DC + i].store(d, .monotonic);
+        _ = s.w[W_SEQ].fetchAdd(1, .release);
+        set.filled_ns[vi] = clock.monotonicNs();
+        stats.read_view_head_fills.inc();
+    }
+
+    /// Fill ONLY the 128 B compact header table (zero 64 KiB body copy).
+    pub fn fillHead(self: *Table, ino: u64, facts: InodeFacts, record: ?[]const u8, gen: u64, moves: u64) void {
+        const enc = encodeHead(self.geo, record) orelse return;
+        self.fillHeadEncoded(ino, facts, enc, gen, moves);
+    }
+
+    /// Fill one `(ino, block) → ?Mapping` entry in the compact block table.
+    pub fn fillBlock(self: *Table, ino: u64, block: u32, binding: ?layout.Mapping, gen: u64, moves: u64) void {
+        var map_words: [MAPPING_WORDS]u64 = @splat(0);
+        const tag: u8 = if (binding) |m| blk: {
+            const wire = std.mem.toBytes(m.encode());
+            for (&map_words, 0..) |*d, i| d.* = std.mem.readInt(u64, wire[i * 8 ..][0..8], .little);
+            break :blk BLOCK_TAG_MAPPING;
+        } else BLOCK_TAG_HOLE;
+        const key_word: u64 = (@as(u64, tag) << BLOCK_TAG_SHIFT) | @as(u64, block);
+        const set = self.blockSetOf(ino, block);
+        set.lock.lock();
+        defer set.lock.unlock();
+        var vi: usize = 0;
+        var found_match = false;
+        var empty_i: ?usize = null;
+        var oldest_i: usize = 0;
+        for (&set.ways, 0..) |*s, wi| {
+            const held_ino = s.w[BW_INO].load(.monotonic);
+            const held_bk = s.w[BW_KEY].load(.monotonic);
+            const held_tag: u8 = @truncate(held_bk >> BLOCK_TAG_SHIFT);
+            if (held_ino == ino and held_tag != BLOCK_TAG_EMPTY and @as(u32, @truncate(held_bk)) == block) {
+                vi = wi;
+                found_match = true;
+                break;
+            }
+            if ((held_ino == 0 or held_tag == BLOCK_TAG_EMPTY) and empty_i == null) empty_i = wi;
+            if (set.filled_ns[wi] < set.filled_ns[oldest_i]) oldest_i = wi;
+        }
+        if (!found_match) vi = empty_i orelse oldest_i;
+        const s = &set.ways[vi];
+        if (found_match and s.w[BW_GEN].load(.monotonic) >= gen and s.w[BW_MOVES].load(.monotonic) >= moves) {
+            return;
+        }
+        _ = s.w[BW_SEQ].fetchAdd(1, .acq_rel);
+        s.w[BW_INO].store(ino, .monotonic);
+        s.w[BW_GEN].store(gen, .monotonic);
+        s.w[BW_MOVES].store(moves, .monotonic);
+        s.w[BW_KEY].store(key_word, .monotonic);
+        if (tag == BLOCK_TAG_MAPPING) {
+            for (map_words, 0..) |m, i| s.w[BW_MAP + i].store(m, .monotonic);
+        }
+        _ = s.w[BW_SEQ].fetchAdd(1, .release);
+        set.filled_ns[vi] = clock.monotonicNs();
+        stats.read_view_block_fills.inc();
+    }
+
+    /// Install `ino`'s facts read under witness generation `gen` and
+    /// slot-move epoch `moves` (both captured BEFORE the lookups that
+    /// produced `facts` and `record`). `record` is the layout record's
+    /// bytes (null = none). Always installs into the 4,096-slot compact
+    /// header table, and also into the 256-slot wide table when a victim is
+    /// available past `REFILL_MIN_NS`.
+    pub fn fill(self: *Table, ino: u64, facts: InodeFacts, record: ?[]const u8, gen: u64, moves: u64) void {
+        const enc = encodeHead(self.geo, record) orelse return;
+        self.fillHeadEncoded(ino, facts, enc, gen, moves);
+        if (enc.body_src.len > self.body_words * WORD) {
             stats.read_view_fill_refused.inc();
             return;
         }
@@ -457,17 +766,17 @@ pub const Table = struct {
         s.w[W_MOVES].store(moves, .monotonic);
         s.w[W_SIZE].store(facts.size, .monotonic);
         s.w[W_FLAGS].store(facts.flags, .monotonic);
-        s.w[W_HEAD].store(head, .monotonic);
-        s.w[W_KVGEN].store(kvgen, .monotonic);
-        s.w[W_N].store(n, .monotonic);
-        for (fid, 0..) |f, i| s.w[W_FID + i].store(f, .monotonic);
-        for (dc, 0..) |d, i| s.w[W_DC + i].store(d, .monotonic);
+        s.w[W_HEAD].store(enc.head, .monotonic);
+        s.w[W_KVGEN].store(enc.kvgen, .monotonic);
+        s.w[W_N].store(enc.n, .monotonic);
+        for (enc.fid, 0..) |f, i| s.w[W_FID + i].store(f, .monotonic);
+        for (enc.dc, 0..) |d, i| s.w[W_DC + i].store(d, .monotonic);
         var i: usize = 0;
         var wi: usize = 0;
-        while (i < body_src.len) : (wi += 1) {
+        while (i < enc.body_src.len) : (wi += 1) {
             var word: [WORD]u8 = @splat(0);
-            const take = @min(WORD, body_src.len - i);
-            @memcpy(word[0..take], body_src[i..][0..take]);
+            const take = @min(WORD, enc.body_src.len - i);
+            @memcpy(word[0..take], enc.body_src[i..][0..take]);
             s.body[wi].store(std.mem.readInt(u64, &word, .little), .monotonic);
             i += take;
         }
@@ -497,17 +806,33 @@ pub const Table = struct {
         return o;
     }
 
-    /// `ino`'s slot emptied (the inode destroyed): the way is free at once.
+    /// `ino`'s slots emptied (the inode destroyed or shifted): the wide and
+    /// compact header ways are freed at once, and bumping `ino_witness`
+    /// invalidates every `(ino, block)` entry in the block table in O(1).
     pub fn forget(self: *Table, ino: u64) void {
-        const set = self.setOf(ino);
-        set.lock.lock();
-        defer set.lock.unlock();
-        for (&set.ways) |*s| if (s.w[W_INO].load(.monotonic) == ino) {
-            _ = s.w[W_SEQ].fetchAdd(1, .acq_rel);
-            s.w[W_INO].store(0, .monotonic);
-            _ = s.w[W_SEQ].fetchAdd(1, .release);
-            s.filled_ns = 0;
-        };
+        {
+            const set = self.setOf(ino);
+            set.lock.lock();
+            defer set.lock.unlock();
+            for (&set.ways) |*s| if (s.w[W_INO].load(.monotonic) == ino) {
+                _ = s.w[W_SEQ].fetchAdd(1, .acq_rel);
+                s.w[W_INO].store(0, .monotonic);
+                _ = s.w[W_SEQ].fetchAdd(1, .release);
+                s.filled_ns = 0;
+            };
+        }
+        {
+            const hset = self.headSetOf(ino);
+            hset.lock.lock();
+            defer hset.lock.unlock();
+            for (&hset.ways, 0..) |*s, wi| if (s.w[W_INO].load(.monotonic) == ino) {
+                _ = s.w[W_SEQ].fetchAdd(1, .acq_rel);
+                s.w[W_INO].store(0, .monotonic);
+                _ = s.w[W_SEQ].fetchAdd(1, .release);
+                hset.filled_ns[wi] = 0;
+            };
+        }
+        ino_witness.touch(ino);
     }
 };
 
@@ -526,12 +851,15 @@ fn stripedRecord(gpa: Allocator, size: u64, blocks: u32, vol_tag: u64) ![]u8 {
     return layout.Layout.stripedInline(size, entries).encodeAlloc(gpa);
 }
 
-test "derivations: 64 sets × 4 ways; a slot is two header lines + the record cap (16.4 MiB at the 64 KiB cap, 4.1 MiB at the 64 KiB node's 16 KiB)" {
+test "derivations: 64 sets × 4 ways wide + 4,096 compact headers + 16,384 block entries" {
     try testing.expectEqual(@as(usize, 256), SLOTS);
+    try testing.expectEqual(@as(usize, 4096), HEAD_SLOTS);
+    try testing.expectEqual(@as(usize, 16384), BLOCK_SLOTS);
     try testing.expectEqual(@as(usize, 128), HEADER_BYTES);
     try testing.expectEqual(@as(usize, 128 + 65_536), slotBytes(65_536));
     try testing.expectEqual(@as(usize, 256 * (128 + 65_536)), SLOTS * slotBytes(65_536));
     try testing.expectEqual(@as(usize, 256 * (128 + 16_384)), SLOTS * slotBytes(16_384));
+    try testing.expect(totalPoolBytes(65_536) > SLOTS * slotBytes(65_536));
     // The widest inline map the cap admits fits the body in words.
     const entries_max = (65_536 - layout.LAYOUT_HEADER_LEN - 4) / layout.MAP_ENTRY_WIRE_LEN;
     try testing.expect(entries_max * ENTRY_WORDS <= bodyWords(65_536));
@@ -540,7 +868,7 @@ test "derivations: 64 sets × 4 ways; a slot is two header lines + the record ca
 test "a filled ino hits with its size, kind and every block's binding (a hole past the map); another ino misses; the witness moving stales it until a refill under the new generation; the slot-move epoch likewise; forget empties the way" {
     var t = try Table.init(testing.allocator, 65_536, test_geo);
     defer t.deinit();
-    try testing.expectEqual(@as(u64, 256 * slotBytes(65_536)), stats.read_view_bytes.load());
+    try testing.expectEqual(@as(u64, totalPoolBytes(65_536)), stats.read_view_bytes.load());
     const ino: u64 = 4242;
     const rec = try stripedRecord(testing.allocator, 3 * layout.DEFAULT_CHUNK, 768, 11);
     defer testing.allocator.free(rec);
@@ -766,6 +1094,150 @@ test "the seqlock under a racing filler: readers never see a binding of one reco
     for (readers) |r| r.join();
     var total: u64 = 0;
     for (served, mismatched) |s, m| {
+        total += s;
+        try testing.expectEqual(@as(u64, 0), m);
+    }
+    try testing.expect(total > 0);
+    try testing.expect(Race.fills > 0);
+}
+
+test "unified cache: 512 active striped files fit in HeadTable + BlockTable past the 256-slot wide cap; kvmap holes, unwritten flags, witness staling, slot moves, and forget all hold" {
+    var t = try Table.init(testing.allocator, 65_536, test_geo);
+    defer t.deinit();
+    const rec = try stripedRecord(testing.allocator, 4 * layout.DEFAULT_CHUNK, 4, 9);
+    defer testing.allocator.free(rec);
+
+    // Fill 512 distinct striped inos (> 2× the 256-slot wide table cap).
+    var i: u64 = 1;
+    while (i <= 512) : (i += 1) {
+        const ino: u64 = 10_000 + i;
+        const g = ino_witness.genOf(ino);
+        const m = t.movesNow();
+        t.fillHead(ino, .{ .size = i * layout.DEFAULT_CHUNK, .flags = 0 }, rec, g, m);
+        t.fillBlock(ino, 0, layout.Mapping.wholeBlock(9, i * layout.DEFAULT_CHUNK, 7), g, m);
+        t.fillBlock(ino, 99, null, g, m);
+    }
+
+    // All 512 headers and both mapped + hole blocks resolve without wide-table thrash.
+    var head_hits: usize = 0;
+    var block_hits: usize = 0;
+    i = 1;
+    while (i <= 512) : (i += 1) {
+        const ino: u64 = 10_000 + i;
+        if (t.lookupHead(ino)) |h| {
+            try testing.expectEqual(i * layout.DEFAULT_CHUNK, h.size);
+            try testing.expectEqual(layout.Kind.striped, h.point.?.kind);
+            head_hits += 1;
+        }
+        switch (t.lookupBlock(ino, 0)) {
+            .mapping => |m| {
+                try testing.expectEqual(@as(u64, 9), m.vol_tag);
+                try testing.expectEqual(i * layout.DEFAULT_CHUNK, m.offset);
+                block_hits += 1;
+            },
+            else => {},
+        }
+        switch (t.lookupBlock(ino, 99)) {
+            .hole => {},
+            else => {},
+        }
+    }
+    // 4-way set-associative across 1,024 / 4,096 sets holds virtually all 512.
+    try testing.expect(head_hits >= 505);
+    try testing.expect(block_hits >= 505);
+
+    // Unwritten flag round-trips faithfully through BlockTable.
+    const u_ino: u64 = 99_999;
+    var unw = layout.Mapping.wholeBlock(3, 8 * layout.DEFAULT_CHUNK, 42);
+    unw.unwritten = true;
+    t.fillBlock(u_ino, 5, unw, ino_witness.genOf(u_ino), t.movesNow());
+    switch (t.lookupBlock(u_ino, 5)) {
+        .mapping => |m| {
+            try testing.expect(m.unwritten);
+            try testing.expectEqual(@as(u64, 3), m.vol_tag);
+            try testing.expectEqual(@as(u64, 8 * layout.DEFAULT_CHUNK), m.offset);
+        },
+        else => return error.TestExpectedEqual,
+    }
+    // Witness bump (e.g. TREE_BLOCK_MAP mutation) stales BlockTable at once.
+    ino_witness.touch(u_ino);
+    try testing.expectEqual(BlockLookup.miss, t.lookupBlock(u_ino, 5));
+
+    // Slot-move epoch stales both HeadTable and BlockTable.
+    var epoch = Atomic(u64).init(10);
+    t.bindMoves(&epoch);
+    const mv_ino: u64 = 88_888;
+    t.fillHead(mv_ino, .{ .size = 4096 }, rec, ino_witness.genOf(mv_ino), t.movesNow());
+    t.fillBlock(mv_ino, 2, layout.Mapping.wholeBlock(5, 4 * layout.DEFAULT_CHUNK, 1), ino_witness.genOf(mv_ino), t.movesNow());
+    try testing.expect(t.lookupHead(mv_ino) != null);
+    try testing.expect(t.lookupBlock(mv_ino, 2) == .mapping);
+    epoch.store(11, .release);
+    try testing.expect(t.lookupHead(mv_ino) == null);
+    try testing.expectEqual(BlockLookup.miss, t.lookupBlock(mv_ino, 2));
+
+    // `atime`/`mtime`/`ctime` round-trip faithfully through `HeadTable`.
+    const ts_ino: u64 = 88_889;
+    t.fillHead(ts_ino, .{ .size = 8192, .flags = 0x10, .atime = 1001, .mtime = 2002, .ctime = 3003 }, rec, ino_witness.genOf(ts_ino), t.movesNow());
+    const ts_hit = t.lookupHead(ts_ino).?;
+    try testing.expectEqual(@as(u64, 8192), ts_hit.size);
+    try testing.expectEqual(@as(u32, 0x10), ts_hit.flags);
+    try testing.expectEqual(@as(u64, 1001), ts_hit.atime);
+    try testing.expectEqual(@as(u64, 2002), ts_hit.mtime);
+    try testing.expectEqual(@as(u64, 3003), ts_hit.ctime);
+
+    // `forget` clears both HeadTable and BlockTable (via witness touch).
+    t.fillHead(mv_ino, .{ .size = 4096 }, rec, ino_witness.genOf(mv_ino), t.movesNow());
+    t.fillBlock(mv_ino, 2, layout.Mapping.wholeBlock(5, 4 * layout.DEFAULT_CHUNK, 1), ino_witness.genOf(mv_ino), t.movesNow());
+    t.forget(mv_ino);
+    try testing.expect(t.lookupHead(mv_ino) == null);
+    try testing.expectEqual(BlockLookup.miss, t.lookupBlock(mv_ino, 2));
+}
+
+test "block table seqlock under a racing filler: readers never see a mixed mapping across generations" {
+    var t = try Table.init(testing.allocator, 65_536, test_geo);
+    defer t.deinit();
+    const ino: u64 = 77_777;
+    const block: u32 = 13;
+    const m1 = layout.Mapping.wholeBlock(1, 1 * layout.DEFAULT_CHUNK, 1);
+    const m2 = layout.Mapping.wholeBlock(2, 2 * layout.DEFAULT_CHUNK, 2);
+    t.fillBlock(ino, block, m1, ino_witness.genOf(ino), 0);
+    const Race = struct {
+        var stop: Atomic(bool) = .init(false);
+        var fills: u64 = 0;
+        fn filler(tbl: *Table, a: layout.Mapping, b: layout.Mapping) void {
+            var i: u64 = 0;
+            while (!stop.load(.acquire)) : (i += 1) {
+                ino_witness.touch(ino);
+                tbl.fillBlock(ino, block, if (i & 1 != 0) b else a, ino_witness.genOf(ino), 0);
+                fills += 1;
+                std.Thread.yield() catch {};
+            }
+        }
+        fn reader(tbl: *Table, served: *u64, mixed: *u64) void {
+            while (!stop.load(.acquire)) {
+                switch (tbl.lookupBlock(ino, block)) {
+                    .mapping => |m| {
+                        served.* += 1;
+                        if (m.offset != m.vol_tag * layout.DEFAULT_CHUNK or m.incarnation != m.vol_tag) mixed.* += 1;
+                    },
+                    .hole => mixed.* += 1,
+                    .miss => {},
+                }
+            }
+        }
+    };
+    var served: [4]u64 = @splat(0);
+    var mixed: [4]u64 = @splat(0);
+    const w = try std.Thread.spawn(.{}, Race.filler, .{ &t, m1, m2 });
+    var readers: [4]std.Thread = undefined;
+    for (&readers, 0..) |*r, i| r.* = try std.Thread.spawn(.{}, Race.reader, .{ &t, &served[i], &mixed[i] });
+    const t0 = clock.monotonicNs();
+    while (clock.monotonicNs() - t0 < 100 * std.time.ns_per_ms) std.Thread.yield() catch {};
+    Race.stop.store(true, .release);
+    w.join();
+    for (readers) |r| r.join();
+    var total: u64 = 0;
+    for (served, mixed) |s, m| {
         total += s;
         try testing.expectEqual(@as(u64, 0), m);
     }

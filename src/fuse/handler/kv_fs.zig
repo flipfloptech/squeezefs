@@ -530,7 +530,7 @@ pub fn assertStore(comptime T: type) void {
 /// the product; `NoData` is the volume-less set).
 pub fn assertData(comptime T: type) void {
     comptime {
-        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "refsSeam", "noteShape", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
+        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "refsSeam", "noteShape", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
             if (!@hasDecl(T, name)) @compileError(@typeName(T) ++ " is not a kv_fs Data face: lacks `" ++ name ++ "`");
         }
     }
@@ -4687,6 +4687,29 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             }
             const local = try localOf(a.ino);
             c.stage(.meta_backend_start);
+            // Warm local non-inline file: resolve size, times, and layout kind
+            // off the plane's 4,096-slot witness-validated compact header table
+            // (zero TREE_INODES / TREE_XATTRS KV lookups). Foreign, deleted,
+            // stale, `-o ro`, and inline files miss or fall through to `readHeld`.
+            if (self.data.hasVolumes()) if (self.data.cachedReadHead(local)) |h| {
+                if (h.kind != .inline_) {
+                    var v: InodeValue = .{ .size = h.size, .atime = h.atime, .mtime = h.mtime, .ctime = h.ctime };
+                    self.pending.fold(local, &v);
+                    if (self.fileAccessed(local, &v, a.flags)) c.atime_parked = true;
+                    v.size = self.claimedSize(local, v);
+                    if (a.offset >= v.size) {
+                        c.stage(.meta_backend_done);
+                        return .{ .len = 0 };
+                    }
+                    const want: usize = @intCast(@min(@as(u64, a.size), v.size - a.offset));
+                    const n = @min(want, c.window.len);
+                    c.stage(.meta_backend_done);
+                    c.stage(.read_routed);
+                    defer c.stage(.read_return);
+                    const got = self.data.read(self.io, local, a.offset, c.window[0..n], c.window.len > 0, a.flags & O_DIRECT != 0) catch |e| return self.heldErr(local, e, &fuse_estale_data_gone);
+                    return .{ .len = got };
+                }
+            };
             var v = try self.readHeld(local);
             if (self.fileAccessed(local, &v, a.flags)) c.atime_parked = true;
             v.size = self.claimedSize(local, v);
@@ -4699,7 +4722,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // A routed read needs the layout's kind alone (the plane
             // resolves the rest off its view): no copy of the record; the
             // inline arm, whose record IS the payload, copies it.
-            const kind_view = if (self.data.hasVolumes()) try self.layoutKindView(local) else null;
+            const kind_view = if (self.data.hasVolumes()) (self.data.cachedLayoutKind(local) orelse try self.layoutKindView(local)) else null;
             const rec = if (kind_view != null and kind_view.? != .inline_) null else try self.readLayout(local);
             defer self.freeLayout(rec);
             const kind: layout.Kind = kind_view orelse kindOf(rec);
@@ -4810,8 +4833,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 };
             }
             // A striped file's write needs its layout's kind alone (the
-            // plane resolves the blocks): no copy of the record.
-            const striped = self.data.hasVolumes() and ((try self.layoutKindView(local)) orelse .inline_) == .striped;
+            // plane resolves the blocks): check the compact header table
+            // first (zero KV lookup on warm local inos), else the store view.
+            const cached_kind = if (self.data.hasVolumes()) self.data.cachedLayoutKind(local) else null;
+            const striped = self.data.hasVolumes() and ((cached_kind orelse try self.layoutKindView(local)) orelse .inline_) == .striped;
             const rec = if (striped) null else try self.readLayout(local);
             defer self.freeLayout(rec);
             const kind: layout.Kind = if (striped) .striped else kindOf(rec);
@@ -5151,7 +5176,16 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // the claim if a size set landed there since (a truncate crossed
             // this write).
             const claim_epoch = if (self.foreignSlot(globalOf(local))) try self.foreignSizeEpoch(local) else 0;
-            const probe = try self.readHeld(local);
+            // Warm local striped file: `HeadTable` carries current `size` and
+            // `flags` under `ino_witness` (only regular files hold a striped
+            // layout), avoiding a `TREE_INODES` lookup before the data write.
+            const probe: InodeValue = if (kind == .striped and !self.foreignSlot(globalOf(local)))
+                if (self.data.cachedReadHead(local)) |h|
+                    .{ .mode = S.IFREG, .size = h.size, .flags = h.flags }
+                else
+                    try self.readHeld(local)
+            else
+                try self.readHeld(local);
             try self.refuseWriteOn(probe, local, a);
             if (probe.mode & S.IFMT != S.IFREG) return error.InvalidArgument;
             // The base is the ACCEPTED size: a claim parked by an earlier
@@ -5194,7 +5228,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 var g = self.locks.lockManyUncancelable(self.io, &.{.{ .ino = local, .mode = .shared }}, &.{}) catch unreachable; // one request fits every plan
                 defer g.release(self.io);
                 if (self.write_hold) self.holdPostlude();
-                const v = try self.readHeld(local);
+                const v: InodeValue = if (self.data.cachedReadHead(local)) |h|
+                    .{ .size = h.size }
+                else
+                    try self.readHeld(local);
                 const size = @max(self.claimedSize(local, v), self.sizeClaimOf(local, outcome));
                 parked_claim = if (size > v.size) size else 0;
                 try self.parkWriteTimes(local, parked_claim);
@@ -6549,7 +6586,21 @@ pub const NoData = struct {
     pub fn stagedPoint(_: *NoData, _: u64) Error!?StagedPoint {
         return null;
     }
+    pub const CachedReadHead = struct {
+        size: u64,
+        flags: u32 = 0,
+        atime: u64 = 0,
+        mtime: u64 = 0,
+        ctime: u64 = 0,
+        kind: layout.Kind,
+    };
     pub fn stagedPointCached(_: *NoData, _: u64) ?StagedPoint {
+        return null;
+    }
+    pub fn cachedReadHead(_: *NoData, _: u64) ?CachedReadHead {
+        return null;
+    }
+    pub fn cachedLayoutKind(_: *NoData, _: u64) ?layout.Kind {
         return null;
     }
     pub fn appendStaged(_: *NoData, _: staging.StagingKey, _: u64, _: []const u8) Error!?u64 {
@@ -7774,6 +7825,12 @@ const SettlingData = struct {
     /// read (the double has no cache to warm).
     pub fn stagedPointCached(self: *SettlingData, ino: u64) ?NoData.StagedPoint {
         return self.stagedPoint(ino) catch null;
+    }
+    pub fn cachedReadHead(_: *SettlingData, _: u64) ?NoData.CachedReadHead {
+        return null;
+    }
+    pub fn cachedLayoutKind(_: *SettlingData, _: u64) ?layout.Kind {
+        return null;
     }
     pub fn stagedPoint(self: *SettlingData, ino: u64) Error!?NoData.StagedPoint {
         if (!self.staging or self.ring == null) return null;

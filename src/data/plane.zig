@@ -3388,7 +3388,7 @@ pub const DataPlane = struct {
     /// with a `fill` the record (or its absence) also goes into the read
     /// view under the generations the caller captured before its lookups.
     const PointProbe = union(enum) { point: layout.Point, other_name, corrupt };
-    const ViewFill = struct { size: u64, flags: u32, gen: u64, moves: u64 };
+    const ViewFill = struct { facts: read_view.InodeFacts, gen: u64, moves: u64 };
     const PointQuery = struct {
         plane: *DataPlane,
         ino: u64,
@@ -3398,7 +3398,16 @@ pub const DataPlane = struct {
             const xv = record.XattrValue.decode(v) catch return .corrupt;
             if (!std.mem.eql(u8, xv.name, layout.LAYOUT_XATTR_NAME)) return .other_name;
             const p = layout.resolvePoint(xv.value, q.plane.geo, q.block) catch return .corrupt;
-            if (q.fill) |f| q.plane.view.fill(q.ino, .{ .size = f.size, .flags = f.flags }, xv.value, f.gen, f.moves);
+            if (q.fill) |f| {
+                if (q.block) |b| {
+                    q.plane.view.fill(q.ino, f.facts, xv.value, f.gen, f.moves);
+                    if (p.kind == .striped and p.kvmap == null) {
+                        q.plane.view.fillBlock(q.ino, b, p.binding, f.gen, f.moves);
+                    }
+                } else {
+                    q.plane.view.fillHead(q.ino, f.facts, xv.value, f.gen, f.moves);
+                }
+            }
             return .{ .point = p };
         }
     };
@@ -3416,7 +3425,28 @@ pub const DataPlane = struct {
     const Resolved = struct { size: ?u64, flags: u32 = 0, point: ?layout.Point };
 
     fn resolveAt(self: *DataPlane, ino: u64, block: ?u32) Error!?Resolved {
-        if (self.view.lookup(ino, block)) |v| return .{ .size = v.size, .flags = v.flags, .point = v.point };
+        if (block) |b| {
+            // 1. Hot ≤ 256 inline-map files: wide table answers header + block in one seqlock read.
+            if (self.view.lookup(ino, b)) |v| return .{ .size = v.size, .flags = v.flags, .point = v.point };
+            // 2. Overflow > 256 hot files: compact 4,096-slot header + 16,384-slot block table.
+            if (self.view.lookupHead(ino)) |v| {
+                if (v.point == null or v.point.?.kind != .striped or v.point.?.kvmap != null) {
+                    return .{ .size = v.size, .flags = v.flags, .point = v.point };
+                }
+                switch (self.view.lookupBlock(ino, b)) {
+                    .hole => return .{ .size = v.size, .flags = v.flags, .point = v.point },
+                    .mapping => |m| {
+                        var pt = v.point.?;
+                        pt.binding = m;
+                        return .{ .size = v.size, .flags = v.flags, .point = pt };
+                    },
+                    .miss => {},
+                }
+            }
+        } else {
+            // Header-only query: 4,096-slot compact header table (zero 64 KiB body copy).
+            if (self.view.lookupHead(ino)) |v| return .{ .size = v.size, .flags = v.flags, .point = v.point };
+        }
         if (self.foreign_layout) |f| switch (f.lookup(f.ctx, self.gpa, ino) catch |e| return self.noteResolveFault(ino, e)) {
             .local => {},
             .gone => return null,
@@ -3429,9 +3459,39 @@ pub const DataPlane = struct {
         // An inode-less layout is a destroy in flight: resolved, not cached.
         // A `-o ro` reader's projection moves without a leaf apply (the
         // checkpoint it adopts), so it is never cached either.
-        const fill: ?ViewFill = if (facts != null and !self.backend.isReader()) .{ .size = facts.?.size, .flags = facts.?.flags, .gen = gen, .moves = moves } else null;
+        const fill: ?ViewFill = if (facts != null and !self.backend.isReader()) .{ .facts = facts.?, .gen = gen, .moves = moves } else null;
         const point = try self.layoutPointLocal(ino, block, fill);
         return .{ .size = if (facts) |f| f.size else null, .flags = if (facts) |f| f.flags else 0, .point = point };
+    }
+
+    /// Cached header projection for `KvFs.read` / `KvFs.writeArm` /
+    /// `KvFs.writeStriped` off the 4,096-slot compact header table (zero KV
+    /// lookup on warm local inos; null on miss, stale, foreign, or `-o ro`
+    /// reader).
+    pub const CachedReadHead = struct {
+        size: u64,
+        flags: u32 = 0,
+        atime: u64 = 0,
+        mtime: u64 = 0,
+        ctime: u64 = 0,
+        kind: layout.Kind,
+    };
+
+    pub fn cachedReadHead(self: *DataPlane, ino: u64) ?CachedReadHead {
+        const v = self.view.lookupHead(ino) orelse return null;
+        return .{
+            .size = v.size,
+            .flags = v.flags,
+            .atime = v.atime,
+            .mtime = v.mtime,
+            .ctime = v.ctime,
+            .kind = if (v.point) |p| p.kind else .inline_,
+        };
+    }
+
+    pub fn cachedLayoutKind(self: *DataPlane, ino: u64) ?layout.Kind {
+        const v = self.view.lookupHead(ino) orelse return null;
+        return if (v.point) |p| p.kind else .inline_;
     }
 
     /// `layoutPoint` of a record the token page carried (owned; freed here).
@@ -3455,7 +3515,13 @@ pub const DataPlane = struct {
             .other_name => {},
         }
         const owned = ((try self.layoutChain(self.gpa, ino, h)) orelse {
-            if (fill) |f| self.view.fill(ino, .{ .size = f.size, .flags = f.flags }, null, f.gen, f.moves);
+            if (fill) |f| {
+                if (block != null) {
+                    self.view.fill(ino, f.facts, null, f.gen, f.moves);
+                } else {
+                    self.view.fillHead(ino, f.facts, null, f.gen, f.moves);
+                }
+            }
             return null;
         }).value;
         defer self.gpa.free(owned);
@@ -3487,7 +3553,7 @@ pub const DataPlane = struct {
         const Facts = struct {
             fn of(_: void, bytes: []const u8) ?read_view.InodeFacts {
                 const v = record.InodeValue.decode(bytes) catch return null;
-                return .{ .size = v.size, .flags = v.flags };
+                return .{ .size = v.size, .flags = v.flags, .atime = v.atime, .mtime = v.mtime, .ctime = v.ctime };
             }
         };
         const facts = (self.backend.lookupView(self.gpa, key.TREE_INODES, &key.inodeKey(ino), ?read_view.InodeFacts, {}, Facts.of) catch |e| return KvBackend.coreError(e)) orelse return null;
@@ -3556,6 +3622,14 @@ pub const DataPlane = struct {
     /// (`kvmap_resolve_failures`), never a fabricated hole.
     fn kvmapLookup(self: *DataPlane, ino: u64, head: layout.Layout.KvmapHead, block: u32) ?Mapping {
         if (head.sweep) |k| if (block >= k) return null;
+        // Lock-free `(ino, block)` cache (validated by `ino_witness` covering
+        // TREE_INODES/TREE_XATTRS/TREE_BLOCK_MAP and slot-move epoch): avoids
+        // `WindowCache`'s per-ino spinlock and shared tick RMW on hot reads.
+        switch (self.view.lookupBlock(ino, block)) {
+            .hole => return null,
+            .mapping => |m| return m,
+            .miss => {},
+        }
         if (self.foreign_layout) |f| switch ((if (self.test_foreign_map_fail) error.HolderUnreachable else f.mapRecord(f.ctx, self.gpa, ino, block)) catch |e| {
             // `rawBinding` has no error channel: the fault epoch is it (the
             // op that resolved this null answers EIO, never the hole).
@@ -3578,10 +3652,16 @@ pub const DataPlane = struct {
                 return if (rec.covers(block)) rec.bindingAt(block, self.chunk) else null;
             },
         };
-        if (self.windows.probe(ino, block)) |p| return switch (p) {
-            .hole => null,
-            .mapping => |m| m,
-        };
+        const gen = ino_witness.genOf(ino);
+        const moves = self.view.movesNow();
+        if (self.windows.probe(ino, block)) |p| {
+            const found: ?Mapping = switch (p) {
+                .hole => null,
+                .mapping => |m| m,
+            };
+            if (!self.backend.isReader()) self.view.fillBlock(ino, block, found, gen, moves);
+            return found;
+        }
         var recs: std.ArrayList(kvmap.Rec) = .empty;
         defer recs.deinit(self.gpa);
         kvmap.rangeCovering(self.mapStore(), self.gpa, ino, block, kvmap.WINDOW_FILL_RECORDS, self.chunk, &recs) catch |e| {
@@ -3596,6 +3676,7 @@ pub const DataPlane = struct {
             if (r.covers(block)) found = r.bindingAt(block, self.chunk);
         }
         self.windows.fill(ino, block, recs.items, keyed_from < kvmap.WINDOW_FILL_RECORDS) catch {};
+        if (!self.backend.isReader()) self.view.fillBlock(ino, block, found, gen, moves);
         return found;
     }
 
@@ -4986,9 +5067,9 @@ pub const DataPlane = struct {
         const snap = self.shape.peek(ino) orelse return null;
         if (!snap.striped_passthrough and self.passthrough) return null;
         // The Shared arm reads no record: an IMMUTABLE/APPEND inode never
-        // takes it (the view's row, current under the witness; a miss
-        // declines — the exclusive arm reads the record and answers).
-        if (self.view.lookup(ino, null)) |v| {
+        // takes it (the compact header table's row, current under the witness;
+        // a miss declines — the exclusive arm reads the record and answers).
+        if (self.view.lookupHead(ino)) |v| {
             if (v.flags & record.INODE_FLAGS_ATTR != 0) return null;
         } else return null;
         return .{ .size_floor = snap.size, .meta_size = snap.size, .block_size = self.block_size, .range_fully_mapped = null, .narrow = end <= snap.size, .striped_passthrough = snap.striped_passthrough };

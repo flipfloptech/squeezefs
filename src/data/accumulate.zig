@@ -425,6 +425,11 @@ pub const Entry = struct {
     write_epoch: u64 = 0,
     /// The map's binding this block displaces (overwrite), null = fresh/hole.
     old_binding: ?Binding,
+    /// Foreign holder's write epoch observed when this entry was checked out (0 on local).
+    foreign_write_epoch: u64 = 0,
+    /// True iff the application's own writes covered every byte of `[0..block_size)`
+    /// without relying on seeded bytes from `old_binding` or gap zeros.
+    whole_block_overwrite: bool = false,
     /// The highest app-written end within the block (`min_size` floor).
     app_end: u32 = 0,
     born_ns: u64,
@@ -750,6 +755,7 @@ pub const Table = struct {
             if (e.seed == .deferred) stats.overwrite_seed_skipped.inc();
             e.seed = .seeded;
             e.content_valid = true;
+            e.whole_block_overwrite = true;
         }
         return e;
     }
@@ -898,11 +904,13 @@ pub const Table = struct {
         assert(e.repr == .full);
         const end: u32 = rel + @as(u32, @intCast(data.len));
         assert(end <= self.block_size);
+        var run_table_completed = false;
         const v = e.coverage.record(rel, end, self.block_size) catch |err| switch (err) {
             error.RunTableFull => blk: {
                 if (e.seed == .deferred) return error.NeedsSeed;
                 self.zeroCompleteLocked(e);
                 stats.active_block_run_table_completions.inc();
+                run_table_completed = true;
                 break :blk cov.RecordVerdict{ .completed = true };
             },
         };
@@ -927,6 +935,7 @@ pub const Table = struct {
         if (v.completed) {
             if (e.coverage.n_extras != 0) stats.complete_union_with_extra_runs.fire("a complete union still holds extra runs");
             if (e.seed == .deferred) stats.overwrite_seed_skipped.inc();
+            if (!run_table_completed) e.whole_block_overwrite = true;
             e.seed = .seeded;
             e.content_valid = true;
         }
@@ -1469,6 +1478,9 @@ pub fn uploadParkedBlock(table: *Table, deps: UploadDeps, io: Io, ino: u64, bloc
         var snap: Snapshot = undefined;
         var app_end: u32 = 0;
         var snap_ns: u64 = 0;
+        var snap_old: ?Binding = null;
+        var snap_full: bool = false;
+        var snap_we: u64 = 0;
         {
             var settle = table.upload_settled.notified();
             _ = settle.enable(io);
@@ -1510,6 +1522,9 @@ pub fn uploadParkedBlock(table: *Table, deps: UploadDeps, io: Io, ino: u64, bloc
                     joined_seq = null;
                     snap = table.snapshot(e);
                     app_end = e.app_end;
+                    snap_old = e.old_binding;
+                    snap_full = e.whole_block_overwrite;
+                    snap_we = e.foreign_write_epoch;
                     e.dirty_since_snap = .empty;
                     snap_ns = clock.monotonicNs();
                 }
@@ -1657,7 +1672,11 @@ pub fn uploadParkedBlock(table: *Table, deps: UploadDeps, io: Io, ino: u64, bloc
             // once — the same reference, no shadow — so a second landing of
             // the block finds it written.
             if (striped and dest.reserved == null) {
-                const v = deps.epochs.record(ino, block, deps.epochs.baseFor(deps.map, ino, block), new_key, proof, min_size, fsck_guard, true) catch {
+                const v = deps.epochs.recordWithCas(ino, block, deps.epochs.baseFor(deps.map, ino, block), new_key, proof, min_size, fsck_guard, true, .{
+                    .expected = snap_old,
+                    .full_block = snap_full,
+                    .expected_write_epoch = snap_we,
+                }) catch {
                     dest.abandon();
                     return .stay_parked;
                 };
@@ -1684,7 +1703,13 @@ pub fn uploadParkedBlock(table: *Table, deps: UploadDeps, io: Io, ino: u64, bloc
                 const sg = deps.stripes.acquire(io, ino);
                 defer sg.release(io);
                 while (true) {
-                    displaced = deps.map.merge(.{ .ino = ino, .inserts = &.{.{ .block = block, .binding = new_key }}, .min_size = min_size, .proofs = &.{proof}, .fencing = deps.map.currentFencing(ino) }) catch |err| switch (err) {
+                    displaced = deps.map.merge(.{ .ino = ino, .inserts = &.{.{
+                        .block = block,
+                        .binding = new_key,
+                        .expected = snap_old,
+                        .full_block = snap_full,
+                        .expected_write_epoch = snap_we,
+                    }}, .min_size = min_size, .proofs = &.{proof}, .fencing = deps.map.currentFencing(ino) }) catch |err| switch (err) {
                         error.FencingTokenExpired => continue,
                         error.WriterGuardFenced => {
                             fsck_guard.deinit();
@@ -1692,7 +1717,7 @@ pub fn uploadParkedBlock(table: *Table, deps: UploadDeps, io: Io, ino: u64, bloc
                             fenced = true;
                             return .fence_drop;
                         },
-                        error.NotFound => {
+                        error.NotFound, error.BlockConflict => {
                             fsck_guard.deinit();
                             dest.abandon();
                             table.retire(e);
@@ -1730,6 +1755,7 @@ pub fn uploadParkedBlock(table: *Table, deps: UploadDeps, io: Io, ino: u64, bloc
                 e.dirty = e.dirty_since_snap;
                 e.clean_base = new_key;
                 e.old_binding = new_key;
+                e.whole_block_overwrite = false;
                 e.born_ns = snap_ns;
             } else {
                 table.retire(e);

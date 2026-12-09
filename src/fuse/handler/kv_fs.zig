@@ -141,6 +141,7 @@ const fsync_mod = @import("../../data/fsync.zig");
 const reclaim_mod = @import("../../data/reclaim.zig");
 const ipc_wire = @import("../../ipc/wire.zig");
 const ring_inodes = @import("../../ipc/ring_inodes.zig");
+const wire_verbs = @import("../../wire/verbs.zig");
 
 const Ctx = filesystem.Ctx;
 const Error = filesystem.Error;
@@ -530,7 +531,7 @@ pub fn assertStore(comptime T: type) void {
 /// the product; `NoData` is the volume-less set).
 pub fn assertData(comptime T: type) void {
     comptime {
-        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "refsSeam", "noteShape", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
+        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "refsSeam", "noteShape", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "conflictEpoch", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
             if (!@hasDecl(T, name)) @compileError(@typeName(T) ++ " is not a kv_fs Data face: lacks `" ++ name ++ "`");
         }
     }
@@ -1090,6 +1091,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// The token holder's registration filter (`ForeignWatch`); null =
         /// no wire (a flat mount: no member can hold a grant).
         foreign_watch: ?ForeignWatch = null,
+        /// Cross-node `ship_write` / `ship_fsync` client face (`ForeignWrite`).
+        foreign_write: ?ForeignWrite = null,
+        /// Per-ino contention cache for foreign sub-block writes: once a
+        /// foreign conditional `merge_blocks` conflicts on `ino`, sub-block
+        /// writes route directly to `ship_write` for `CONTENDED_TTL_NS` (2 s).
+        contended_foreign: [CONTENDED_SLOTS]ContendedEntry = @splat(.{}),
+        /// Serializes concurrent remote `O_APPEND` `ship_write` calls at the
+        /// holder strictly above level (1) so EOF reads never race.
+        append_ship_lock: sync.Mutex = .init,
         /// The cross-owner plane (charter §5.5): an op whose objects span
         /// two members or two holders is ONE intent through it; null = a
         /// one-member mount (every op is the single entry). Bound by the
@@ -1179,17 +1189,54 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// Dekker pair of `DeleteRegistry`) — and `drop_kernel_view`, this mount's
         /// kernel view of `local` invalidated as a recall invalidates it
         /// (its pages and attributes, queued on the sideband).
+        const CONTENDED_SLOTS: usize = 256;
+        const CONTENDED_TTL_NS: u64 = 2 * std.time.ns_per_s;
+        const ContendedEntry = struct {
+            ino: std.atomic.Value(u64) = .init(0),
+            until_ns: std.atomic.Value(u64) = .init(0),
+        };
+
         pub const ForeignWatch = struct {
             ctx: *anyopaque,
             held: *const fn (ctx: *anyopaque, local: u64) bool,
             may_hold: *const fn (ctx: *anyopaque, local: u64) bool,
             drop_kernel_view: *const fn (ctx: *anyopaque, local: u64) void,
+            /// Recall remote tokens on a size-neutral local write (e.g. W1
+            /// in-place patch) so remote readers purge stale cached blocks
+            /// immediately (`shared_write_model.W1Watch`).
+            recall: ?*const fn (ctx: *anyopaque, local: u64) void = null,
+        };
+
+        pub const ForeignWrite = struct {
+            ctx: *anyopaque,
+            write: *const fn (ctx: *anyopaque, global: u64, offset: u64, data: []const u8, flags: u16) errors.Error!?sym_xv.record_ship.WriteFace.WriteResult,
+            fsync: *const fn (ctx: *anyopaque, global: u64, datasync: bool) errors.Error!?void,
         };
 
         /// Bind the token holder's filter (after `mount`, before the session
         /// arms; null unbinds it before the wire stops).
         pub fn bindForeignWatch(self: *Self, w: ?ForeignWatch) void {
             self.foreign_watch = w;
+        }
+
+        pub fn bindForeignWrite(self: *Self, w: ?ForeignWrite) void {
+            self.foreign_write = w;
+        }
+
+        fn contendedSlot(self: *Self, local: u64) *ContendedEntry {
+            return &self.contended_foreign[@intCast(dlm.splitmix64(local) & (CONTENDED_SLOTS - 1))];
+        }
+
+        fn markContendedForeign(self: *Self, local: u64) void {
+            const e = self.contendedSlot(local);
+            e.until_ns.store(clock.monotonicNs() + CONTENDED_TTL_NS, .monotonic);
+            e.ino.store(local, .release);
+        }
+
+        fn isContendedForeign(self: *Self, local: u64) bool {
+            const e = self.contendedSlot(local);
+            if (e.ino.load(.acquire) != local) return false;
+            return clock.monotonicNs() < e.until_ns.load(.monotonic);
         }
 
         /// Arm the `il0` rendezvous blob (an interception mount's session
@@ -5157,6 +5204,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 if (self.write_hold) self.holdPostlude();
                 try self.parkWriteTimes(local, 0);
             }
+            self.recallIfWatched(local);
             fuse_write_striped.inc();
             fuse_write_shared_snapshot.inc();
             return .{ .size = @intCast(outcome.written) };
@@ -5171,15 +5219,31 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 fuse_write_u32_index_refused.inc();
                 return error.FileTooBig;
             }
+            const is_foreign = self.foreignSlot(globalOf(local));
+            // Contended foreign sub-block write: route straight to the holder
+            // (`ship_write`) so concurrent nodes serialize under the holder's
+            // single level-3 block lock with W1 1× write amp instead of
+            // racing 4 MiB RMWs.
+            if (is_foreign and self.foreign_write != null and self.foreign_claim_hold == null and self.isContendedForeign(local)) {
+                const len: u64 = if (a.held) |h| h.src.len else a.data.len;
+                if (len < self.block_size or a.offset % self.block_size != 0) {
+                    self.dropLayoutLock(layout_lock);
+                    const bytes = try self.payloadBytes(a);
+                    if (try self.shipForeignWrite(local, a, bytes)) |res| {
+                        fuse_write_striped.inc();
+                        return .{ .size = res.written };
+                    }
+                }
+            }
             // A foreign-slot file's holder size epoch, off the token BEFORE
             // the size below: the claim carries it, and the holder refuses
             // the claim if a size set landed there since (a truncate crossed
             // this write).
-            const claim_epoch = if (self.foreignSlot(globalOf(local))) try self.foreignSizeEpoch(local) else 0;
+            const claim_epoch = if (is_foreign) try self.foreignSizeEpoch(local) else 0;
             // Warm local striped file: `HeadTable` carries current `size` and
             // `flags` under `ino_witness` (only regular files hold a striped
             // layout), avoiding a `TREE_INODES` lookup before the data write.
-            const probe: InodeValue = if (kind == .striped and !self.foreignSlot(globalOf(local)))
+            const probe: InodeValue = if (kind == .striped and !is_foreign)
                 if (self.data.cachedReadHead(local)) |h|
                     .{ .mode = S.IFREG, .size = h.size, .flags = h.flags }
                 else
@@ -5196,6 +5260,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // write took; the data plane's own I/O below runs without it.
             if (kind != .striped) old_size = try self.promoteToStriped(c, local, rec, probe.size);
             self.dropLayoutLock(layout_lock);
+            const conflict0 = if (is_foreign) self.data.conflictEpoch(local) else 0;
             const payload = try self.stripedPayload(a);
             c.stage(.write_admitted);
             const outcome = self.data.write(self.io, local, a.offset, payload, a.class, .{ .kind = .striped, .size = old_size, .map_resident = true }, .{ .ctx = c, .parked = &stampParkedPool }) catch |e| return writeError(e);
@@ -5207,8 +5272,21 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // foreign-slot file's claim is ONE shipped record verb, so its
             // custody lands and its data barrier runs first (its stamp
             // never parks here: the holder's record is the fold's authority).
-            if (self.foreignSlot(globalOf(local))) {
+            if (is_foreign) {
                 self.data.flushCustody(self.io, local);
+                if (self.data.conflictEpoch(local) != conflict0) {
+                    // Conditional block-delta merge conflicted with another
+                    // concurrent writer on the same block: mark contended and
+                    // apply directly at the holder under its block lock.
+                    self.markContendedForeign(local);
+                    if (self.foreign_write != null) {
+                        const bytes = try self.payloadBytes(a);
+                        if (try self.shipForeignWrite(local, a, bytes)) |res| {
+                            fuse_write_striped.inc();
+                            return .{ .size = res.written };
+                        }
+                    }
+                }
                 try self.data.barrierData(self.io, &.{local});
                 if (self.foreign_claim_hold) |path| if (!self.foreign_claim_held.swap(true, .acq_rel)) holdClaimOnFifo(self.io, local, path);
                 return self.shipSizeClaim(c, local, .{ .size_claim = outcome.size_claim, .written = outcome.written, .size_epoch = claim_epoch });
@@ -5258,10 +5336,46 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 }
                 break :commit size;
             };
-            if (parked_claim != 0) try self.landIfWatched(c, local, parked_claim);
+            if (parked_claim != 0) try self.landIfWatched(c, local, parked_claim) else self.recallIfWatched(local);
             self.data.noteShape(local, size, .striped);
             fuse_write_striped.inc();
             return .{ .size = @intCast(outcome.written) };
+        }
+
+        const O_APPEND_BIT: u32 = @bitCast(linux.O{ .APPEND = true });
+
+        /// Ship `bytes` in ≤ `SHIP_WRITE_MAX` chunks to the file's slot holder.
+        /// Returns `null` if a redirect moved the slot to this mount.
+        fn shipForeignWrite(self: *Self, local: u64, a: filesystem.WriteArgs, bytes: []const u8) Error!?sym_xv.record_ship.WriteFace.WriteResult {
+            const fw = self.foreign_write orelse return null;
+            var wflags: u16 = 0;
+            if (a.flags & O_APPEND_BIT != 0) wflags |= wire_verbs.SHIP_WRITE_APPEND;
+            if (a.flags & SYNC_FLAGS != 0) wflags |= wire_verbs.SHIP_WRITE_SYNC;
+            if (a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID != 0) wflags |= wire_verbs.SHIP_WRITE_KILL_SUIDGID;
+            var total_written: u32 = 0;
+            var last_size: u64 = 0;
+            var last_inode: ?InodeValue = null;
+            var pos: usize = 0;
+            while (pos < bytes.len or (bytes.len == 0 and pos == 0)) {
+                const take = @min(bytes.len - pos, @as(usize, wire_verbs.SHIP_WRITE_MAX));
+                const chunk = bytes[pos .. pos + take];
+                const res = (fw.write(fw.ctx, globalOf(local), a.offset + pos, chunk, wflags) catch |e| return self.heldErr(local, e, &fuse_estale_ship_gone)) orelse return null;
+                total_written += res.written;
+                last_size = res.new_size;
+                last_inode = res.inode;
+                pos += take;
+                if (bytes.len == 0) break;
+            }
+            return .{ .written = total_written, .new_size = last_size, .inode = last_inode };
+        }
+
+        /// Recall remote tokens on a size-neutral local write (W1 in-place
+        /// patch or parked RAM overwrite) when any peer may hold a grant
+        /// (`shared_write_model.W1Watch`). Zero-cost (1 atomic load) when unshared.
+        fn recallIfWatched(self: *Self, local: u64) void {
+            const w = self.foreign_watch orelse return;
+            if (!w.may_hold(w.ctx, local)) return;
+            if (w.recall) |r| r(w.ctx, local);
         }
 
         /// THE WATCHED EXTENSION (the writer half of register-then-check,
@@ -5567,6 +5681,72 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// own op context.
         pub fn servedTruncateFace(self: *Self) sym_xv.record_ship.TruncateFace {
             return .{ .ctx = self, .truncate = &servedTruncate, .stale_claim = &servedStaleClaim, .deleted = &servedDeleted };
+        }
+
+        /// Holder-side `ship_write` / `ship_fsync` face (`record_ship.WriteFace`).
+        pub fn servedWriteFace(self: *Self) sym_xv.record_ship.WriteFace {
+            return .{ .ctx = self, .write = &servedWrite, .fsync = &servedFsync };
+        }
+
+        fn servedWrite(ctx: *anyopaque, global: u64, offset: u64, data: []const u8, flags: u16) sym_xv.record_ship.WriteFace.WriteResultError!sym_xv.record_ship.WriteFace.WriteResult {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const local = localOf(global) catch return error.InvalidArgument;
+            if (self.foreignSlot(global)) return error.SlotMoved;
+            if (self.deletedHere(local)) return error.Gone;
+            const is_append = flags & wire_verbs.SHIP_WRITE_APPEND != 0;
+            if (is_append) self.append_ship_lock.lockUncancelable(self.io);
+            defer if (is_append) self.append_ship_lock.unlock(self.io);
+            var eff_offset = offset;
+            if (is_append) {
+                const cur = (self.readInodeOpt(local) catch return error.Io) orelse return error.Gone;
+                eff_offset = self.claimedSize(local, cur);
+            }
+            var open_flags: u32 = 0;
+            if (is_append) open_flags |= O_APPEND_BIT;
+            if (flags & wire_verbs.SHIP_WRITE_SYNC != 0) open_flags |= SYNC_FLAGS;
+            var write_flags: u32 = 0;
+            if (flags & wire_verbs.SHIP_WRITE_KILL_SUIDGID != 0) write_flags |= abi.FUSE_WRITE_KILL_SUIDGID;
+            var trace = op_trace.OpTrace.begin(0, .other);
+            defer trace.finish();
+            var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            const w = self.write(&c, .{
+                .ino = global,
+                .fh = 0,
+                .offset = eff_offset,
+                .data = data,
+                .write_flags = write_flags,
+                .flags = open_flags,
+            }) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.SlotMoved => error.SlotMoved,
+                error.StaleHandle, error.FileNotFound => error.Gone,
+                error.Deferred => error.Deferred,
+                error.PermissionDenied, error.AccessDenied => error.PermissionDenied,
+                error.FileTooBig => error.FileTooBig,
+                error.NoSpaceLeft => error.NoSpaceLeft,
+                error.InvalidArgument => error.InvalidArgument,
+                else => error.Io,
+            };
+            const after = self.readInodeOpt(local) catch null;
+            const sz: u64 = if (after) |v| self.claimedSize(local, v) else eff_offset + w.size;
+            return .{ .written = w.size, .new_size = sz, .inode = after };
+        }
+
+        fn servedFsync(ctx: *anyopaque, global: u64, datasync: bool) sym_xv.record_ship.WriteFace.WriteResultError!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const local = localOf(global) catch return error.InvalidArgument;
+            if (self.foreignSlot(global)) return error.SlotMoved;
+            if (self.deletedHere(local)) return error.Gone;
+            var trace = op_trace.OpTrace.begin(0, .other);
+            defer trace.finish();
+            var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            self.fsync(&c, .{ .ino = global, .fh = 0, .datasync = datasync }) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.SlotMoved => error.SlotMoved,
+                error.StaleHandle, error.FileNotFound => error.Gone,
+                error.Deferred => error.Deferred,
+                else => error.Io,
+            };
         }
 
         /// THE CLAIM'S EPOCH (the holder's half): a non-holder's write
@@ -5901,6 +6081,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 // claim found at entry, whatever custody a concurrent write
                 // opened since — then the meta barrier that covers it.
                 if (try self.drainTimesOf(c, local, found) != 0) self.store.fsyncIno(local) catch |e| return storeErr(e);
+                // Any sub-block `ship_write` landed at the holder: barrier the
+                // holder's custody and journal too before returning from fsync.
+                if (self.foreignSlot(a.ino)) if (self.foreign_write) |fw| {
+                    _ = fw.fsync(fw.ctx, a.ino, a.datasync) catch |e| return self.heldErr(local, e, &fuse_estale_ship_gone);
+                };
                 return;
             }
             _ = try self.drainTimesOf(c, local, 0);
@@ -6602,6 +6787,9 @@ pub const NoData = struct {
     }
     pub fn cachedLayoutKind(_: *NoData, _: u64) ?layout.Kind {
         return null;
+    }
+    pub fn conflictEpoch(_: *NoData, _: u64) u64 {
+        return 0;
     }
     pub fn appendStaged(_: *NoData, _: staging.StagingKey, _: u64, _: []const u8) Error!?u64 {
         return null;
@@ -7831,6 +8019,9 @@ const SettlingData = struct {
     }
     pub fn cachedLayoutKind(_: *SettlingData, _: u64) ?layout.Kind {
         return null;
+    }
+    pub fn conflictEpoch(_: *SettlingData, _: u64) u64 {
+        return 0;
     }
     pub fn stagedPoint(self: *SettlingData, ino: u64) Error!?NoData.StagedPoint {
         if (!self.staging or self.ring == null) return null;

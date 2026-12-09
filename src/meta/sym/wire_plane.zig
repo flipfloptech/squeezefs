@@ -692,6 +692,8 @@ pub const WirePlane = struct {
     /// (`bindServedPublish`; its address is what `record_svc` arms).
     served_publish: xv.record_ship.PublishFace = undefined,
     served_truncate: xv.record_ship.TruncateFace = undefined,
+    served_write: xv.record_ship.WriteFace = undefined,
+    served_merge: xv.record_ship.MergeFace = undefined,
     t_owner_ms: u64,
     /// This mount's read divert (charter §5.5 "Every writer is also a
     /// token client of the holders it writes to"): a slot another
@@ -1908,11 +1910,28 @@ pub const WirePlane = struct {
         s.noteRecalled(s.ctx, object);
     }
 
+    /// Recall every remote peer holding a token on `object` (used after a
+    /// holder W1 in-place patch on a watched inode so remote readers purge
+    /// stale cached blocks + kernel pages immediately; `shared_write_model`).
+    pub fn recallObject(self: *WirePlane, object: u64) void {
+        const objs = [_]u64{object};
+        _ = self.holder.recallAndWait(self.io, &objs, .{}, self.pusher.pusher()) catch return;
+        self.holder.settle(self.io, &objs);
+    }
+
     /// The data plane's foreign-layout face: a foreign slot's `layout`
     /// xattr off the holder's token page (the divert's serve; a `local`
     /// verdict reads the store).
     pub fn foreignLayout(self: *WirePlane) @import("../../data/plane.zig").DataPlane.ForeignLayout {
-        return .{ .ctx = self, .lookup = &foreignLayoutFn, .mapRecord = &foreignMapRecordFn };
+        return .{ .ctx = self, .lookup = &foreignLayoutFn, .mapRecord = &foreignMapRecordFn, .writeEpoch = &foreignWriteEpochFn };
+    }
+
+    fn foreignWriteEpochFn(ctx: *anyopaque, ino: u64) u64 {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        const served = (self.divert.serve(self.io, ino, .{ .records = true }) catch return 0) orelse return 0;
+        defer served.release(self.io);
+        const e = served.entry orelse return 0;
+        return e.write_epoch;
     }
 
     fn foreignMapRecordFn(ctx: *anyopaque, gpa: Allocator, ino: u64, block: u32) errors.Error!@import("../../data/plane.zig").DataPlane.ForeignLayout.MapVerdict {
@@ -1949,6 +1968,42 @@ pub const WirePlane = struct {
     pub fn bindServedTruncate(self: *WirePlane, face: xv.record_ship.TruncateFace) void {
         self.served_truncate = face;
         self.record_svc.armTruncate(&self.served_truncate);
+    }
+
+    pub fn bindServedWrite(self: *WirePlane, face: xv.record_ship.WriteFace) void {
+        self.served_write = face;
+        self.record_svc.armWrite(&self.served_write);
+    }
+
+    pub fn bindServedMerge(self: *WirePlane, face: xv.record_ship.MergeFace) void {
+        self.served_merge = face;
+        self.record_svc.armMerge(&self.served_merge);
+    }
+
+    /// The data plane's conditional block-delta merge ship (`merge_blocks`).
+    pub fn foreignMerge(self: *WirePlane) @import("../../data/plane.zig").DataPlane.ForeignMerge {
+        return .{ .ctx = self, .ship = &foreignMergeFn };
+    }
+
+    fn foreignMergeFn(ctx: *anyopaque, ino: u64, req: verbs.MergeBlocksReq) errors.Error!xv.record_ship.MergeBlocksOut {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        const p = self.steps.plane;
+        const rep = xv.record_ship.shipMergeBlocks(p.resolver, p.volume, ino, req) catch |e| return xv.record_ship.coreError(e);
+        return rep orelse error.SlotMoved;
+    }
+
+    /// Ship a sub-block write to the holder (`ship_write`). Returns `null` if
+    /// the slot moved locally on redirect.
+    pub fn shipForeignWrite(self: *WirePlane, global: u64, offset: u64, data: []const u8, flags: u16) errors.Error!?xv.record_ship.WriteFace.WriteResult {
+        const p = self.steps.plane;
+        return xv.record_ship.shipWrite(p.resolver, p.volume, global, offset, data, flags) catch |e| return xv.record_ship.writeCoreError(e);
+    }
+
+    /// Ship an `fsync`/`fdatasync` to the holder (`ship_fsync`). Returns `null`
+    /// if the slot moved locally on redirect.
+    pub fn shipForeignFsync(self: *WirePlane, global: u64, datasync: bool) errors.Error!?void {
+        const p = self.steps.plane;
+        return xv.record_ship.shipFsync(p.resolver, p.volume, global, datasync) catch |e| return xv.record_ship.coreError(e);
     }
 
     fn foreignLayoutFn(ctx: *anyopaque, gpa: Allocator, ino: u64) errors.Error!@import("../../data/plane.zig").DataPlane.ForeignLayout.Verdict {
@@ -2842,7 +2897,7 @@ pub fn foreignLayoutOf(divert: *tokens.Divert, io: Io, gpa: Allocator, ino: u64)
         };
         break;
     };
-    return .{ .foreign = .{ .size = e.attrs.size, .flags = e.attrs.flags, .layout = layout_rec } };
+    return .{ .foreign = .{ .size = e.attrs.size, .flags = e.attrs.flags, .write_epoch = e.write_epoch, .layout = layout_rec } };
 }
 
 /// The record resolving `block` of foreign tree-mapped file `ino`, off the

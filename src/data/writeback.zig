@@ -276,9 +276,9 @@ pub fn flushOne(deps: Deps, io: Io, unit: *Unit) Disposition {
                             stats.writeback_stale_token_retries.inc();
                             continue;
                         },
-                        error.NotFound => {
-                            // 6. Verified-NotFound: never resurrect a dead inode.
-                            stats.writeback_orphan_discards.inc();
+                        error.NotFound, error.BlockConflict => {
+                            // 6. Verified-NotFound / foreign conflict: discard orphan mint.
+                            if (e == error.NotFound) stats.writeback_orphan_discards.inc();
                             fsck_guard.deinit();
                             mint.abandon();
                             _ = staging.releaseStaged(deps.pool, deps.seg, deps.cache, key, staged_gen);

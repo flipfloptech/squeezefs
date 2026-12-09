@@ -243,6 +243,8 @@ pub const Entry = struct {
     attrs: record.InodeValue,
     /// The holder's size epoch the page carried (`GrantPageHead.size_epoch`).
     size_epoch: u64 = 0,
+    /// The holder's in-place write epoch the page carried (`GrantPageHead.write_epoch`).
+    write_epoch: u64 = 0,
     /// Sorted by name (the holder pages them in name order).
     xattrs: []Xattr,
     xattrs_complete: bool,
@@ -915,6 +917,7 @@ pub const Reader = struct {
             if (first) {
                 e.attrs = record.InodeValue.decode(&std.mem.toBytes(page.head.attrs)) catch return error.Wire;
                 e.size_epoch = page.head.size_epoch;
+                e.write_epoch = page.head.write_epoch;
                 first = false;
             }
             var carried: usize = 0;

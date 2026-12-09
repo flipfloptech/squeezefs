@@ -149,9 +149,16 @@ pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.print("\"rewrite_shadow_fence_drops\":{d},\"rewrite_shadow_displaced_drift\":{d},\"rewrite_shadow_save_overflow\":{d}}}", .{ counters.tripwireCount("rewrite_shadow_fence_drops"), counters.tripwireCount("rewrite_shadow_displaced_drift"), counters.tripwireCount("rewrite_shadow_save_overflow") });
 }
 
+pub const Cas = struct {
+    expected: ?Binding = null,
+    full_block: bool = false,
+    expected_write_epoch: u64 = 0,
+};
+
 const Shadowed = struct {
     binding: Binding,
     proof: seams.DmaProof,
+    cas: Cas = .{},
 };
 
 /// A parked key: the map's A (the durable publisher at close displaces
@@ -413,6 +420,10 @@ pub const Epochs = struct {
     /// that re-registers folds it back as our orphan mint). Every verdict
     /// but `base_moved` consumes `guard`.
     pub fn record(self: *Epochs, ino: u64, block: u32, base: Base, new: Binding, proof: seams.DmaProof, min_size: u64, guard: block_alloc.InflightAllocGuard, striped: bool) Allocator.Error!RecordVerdict {
+        return self.recordWithCas(ino, block, base, new, proof, min_size, guard, striped, .{});
+    }
+
+    pub fn recordWithCas(self: *Epochs, ino: u64, block: u32, base: Base, new: Binding, proof: seams.DmaProof, min_size: u64, guard: block_alloc.InflightAllocGuard, striped: bool, cas: Cas) Allocator.Error!RecordVerdict {
         if (!self.enabled or !striped) {
             var g = guard;
             g.deinit();
@@ -479,7 +490,12 @@ pub const Epochs = struct {
             e.parked_bytes += self.block_size;
             stats.rewrite_shadow_parked_bytes.add(self.block_size);
         } else stats.rewrite_shadow_fresh_records.inc();
-        e.shadow.putAssumeCapacity(block, .{ .binding = new, .proof = proof });
+        const merged_cas: Cas = if (e.shadow.get(block)) |prev_sh| .{
+            .expected = prev_sh.cas.expected,
+            .full_block = prev_sh.cas.full_block or cas.full_block,
+            .expected_write_epoch = prev_sh.cas.expected_write_epoch,
+        } else cas;
+        e.shadow.putAssumeCapacity(block, .{ .binding = new, .proof = proof, .cas = merged_cas });
         e.guards.appendAssumeCapacity(guard);
         e.recorded_bytes += self.block_size;
         e.min_size = @max(e.min_size, min_size);
@@ -663,7 +679,13 @@ pub const Epochs = struct {
                 self.reregister(io, e);
                 return .transient;
             }
-            inserts_buf[n] = .{ .block = kv.key_ptr.*, .binding = kv.value_ptr.binding };
+            inserts_buf[n] = .{
+                .block = kv.key_ptr.*,
+                .binding = kv.value_ptr.binding,
+                .expected = kv.value_ptr.cas.expected,
+                .full_block = kv.value_ptr.cas.full_block,
+                .expected_write_epoch = kv.value_ptr.cas.expected_write_epoch,
+            };
             proofs_buf[n] = kv.value_ptr.proof;
             n += 1;
         }
@@ -686,13 +708,13 @@ pub const Epochs = struct {
                         self.dropEpoch(io, e);
                         return .fence_dropped;
                     },
-                    error.NotFound => {
-                        // The ino never comes back: every key the epoch
-                        // minted is an orphan — the newest B per block and
-                        // each intermediate B parked as the epoch's (freed
+                    error.NotFound, error.BlockConflict => {
+                        // The ino is gone or a foreign conditional merge conflicted:
+                        // every key the epoch minted is an orphan — the newest B per
+                        // block and each intermediate B parked as the epoch's (freed
                         // under their guards, which `dropEpoch` drops after).
-                        // The map's A keys belong to the destroy.
-                        stats.rewrite_shadow_orphan_discards.inc();
+                        // The map's A keys belong to the holder/destroy.
+                        if (err == error.NotFound) stats.rewrite_shadow_orphan_discards.inc();
                         for (inserts_buf[0..n]) |ins| _ = cs.free.free(io, ins.binding);
                         for (e.displaced.items) |p| if (p.origin == .epoch) {
                             _ = cs.free.free(io, p.binding);
@@ -715,20 +737,22 @@ pub const Epochs = struct {
         // and the key is freed too (the map no longer names it).
         var drift: [seams.MergeOutcome.max_displaced]Binding = undefined;
         var n_drift: usize = 0;
-        for (outcome.slice()) |d| {
-            var parked = false;
-            for (e.displaced.items) |p| if (p.binding.eql(d)) {
-                parked = true;
-            };
-            if (!parked) {
-                // One line per site: the key rides the tripwire's own detail
-                // (a second `log.err` would be a second error line for the
-                // runner's "logs an error" law — the drift tests declare one).
-                var detail: [160]u8 = undefined;
-                const text = std.fmt.bufPrint(&detail, "the save displaced a binding the epoch never parked: ino {d} vol {x} off {d} (unwritten {}), {d} parked key(s)", .{ e.ino, d.vol_tag, d.offset, d.unwritten, e.displaced.items.len }) catch "the save displaced a binding the epoch never parked";
-                stats.rewrite_shadow_displaced_drift.fire(text);
-                drift[n_drift] = d;
-                n_drift += 1;
+        if (!outcome.freed_by_holder) {
+            for (outcome.slice()) |d| {
+                var parked = false;
+                for (e.displaced.items) |p| if (p.binding.eql(d)) {
+                    parked = true;
+                };
+                if (!parked) {
+                    // One line per site: the key rides the tripwire's own detail
+                    // (a second `log.err` would be a second error line for the
+                    // runner's "logs an error" law — the drift tests declare one).
+                    var detail: [160]u8 = undefined;
+                    const text = std.fmt.bufPrint(&detail, "the save displaced a binding the epoch never parked: ino {d} vol {x} off {d} (unwritten {}), {d} parked key(s)", .{ e.ino, d.vol_tag, d.offset, d.unwritten, e.displaced.items.len }) catch "the save displaced a binding the epoch never parked";
+                    stats.rewrite_shadow_displaced_drift.fire(text);
+                    drift[n_drift] = d;
+                    n_drift += 1;
+                }
             }
         }
         stats.rewrite_shadow_swaps.inc();
@@ -739,12 +763,12 @@ pub const Epochs = struct {
         // amplifier in the tree"), then drop the live-owner registrations:
         // the merge's on the keys it displaced, every B guard (an
         // intermediate B among the parked keys is an unpublished mint until
-        // its free — decision 0003 §AH.1). The epoch leaves sight only now:
-        // the map binds B, so a write landing between the save and here
-        // bases on B either way.
+        // its free — decision 0003 §AH.1). When `freed_by_holder`, the holder
+        // already freed the authoritative `.map` displaced bindings, so only
+        // local `.epoch` intermediates are freed here.
         for (e.displaced.items) |d| {
             cs.purge.purge(d.binding);
-            _ = cs.free.free(io, d.binding);
+            if (!outcome.freed_by_holder or d.origin == .epoch) _ = cs.free.free(io, d.binding);
         }
         for (drift[0..n_drift]) |d| {
             cs.purge.purge(d);

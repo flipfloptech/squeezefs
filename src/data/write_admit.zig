@@ -550,6 +550,15 @@ pub const WritePath = struct {
     /// (`parked_gate_wall_refusals`); the gate's next capacity closes it.
     full_wall_said: std.atomic.Value(bool) = .init(false),
 
+    /// Optional hook invoked on every landed write/patch (`touchedStamp`):
+    /// bumps the plane's per-ino in-place write epoch (`shared_write_model`).
+    on_write_touch: ?WriteTouchHook = null,
+
+    pub const WriteTouchHook = struct {
+        ctx: *anyopaque,
+        bump: *const fn (ctx: *anyopaque, ino: u64) void,
+    };
+
     pub const RingClaim = struct {
         ctx: *anyopaque,
         bytes: *const fn (*anyopaque) u64,
@@ -701,6 +710,7 @@ pub const WritePath = struct {
     fn touchedStamp(ctx: ?*anyopaque, ino: u64, ordinal: u32) void {
         const self: *WritePath = @ptrCast(@alignCast(ctx.?));
         self.touched.stampOrdinal(ino, ordinal);
+        if (self.on_write_touch) |h| h.bump(h.ctx, ino);
     }
 
     pub fn patchDeps(self: *WritePath) sole_owner_patch.Deps {
@@ -851,6 +861,17 @@ pub const WritePath = struct {
     fn overlayOpen(ctx: ?*anyopaque, ino: u64, block: u32) bool {
         const self: *WritePath = @ptrCast(@alignCast(ctx.?));
         return self.overlay.hasCustody(ino, block);
+    }
+
+    /// True iff `(ino, block)` has any unlanded local custody (parked buffer,
+    /// rewrite epoch shadow, or open device overlay) — consulted by the
+    /// holder's `servedMergeBlocks` under the level-3 block lock.
+    pub fn hasBlockCustody(self: *WritePath, ino: u64, block: u32) bool {
+        return self.table.has(ino, block) or self.epochs.bindsBlock(ino, block) or self.overlay.hasCustody(ino, block);
+    }
+
+    pub fn acquireBlockLock(self: *WritePath, io: Io, ino: u64, block: u32) seams.BlockLocks.Guard {
+        return self.locks.acquire(io, ino, block, .writeback_flush);
     }
 
     pub fn fsyncCtx(self: *WritePath) fsync_mod.Ctx {
@@ -1177,10 +1198,15 @@ pub const WritePath = struct {
             //    (decision 0003 §AP), never the gate.
             const small = extent.isSmall(pc.len, bs);
             const existing = self.table.get(req.ino, pc.block);
+            const foreign_we: u64 = if (existing == null) self.map.foreignWriteEpoch(req.ino) else 0;
             const base_passthrough = if (live_binding) |b| (if (self.vols.byTag(b.vol_tag)) |v| v.passthrough else false) else true;
             const continues_overlay = if (existing) |x| x.repr == .extent and x.repr.extent.base_deferred else false;
             if (small and (!stream_adjacent or continues_overlay) and (existing == null or existing.?.repr == .extent) and (existing != null or base_passthrough)) arm_f: {
-                const e = existing orelse self.table.checkoutExtent(req.ino, pc.block, has_existing, live_binding) orelse break :arm_f;
+                const e = existing orelse blk_f: {
+                    const fresh = self.table.checkoutExtent(req.ino, pc.block, has_existing, live_binding) orelse break :arm_f;
+                    fresh.foreign_write_epoch = foreign_we;
+                    break :blk_f fresh;
+                };
                 // No I/O: a hole's page is zeros, a deferred overlay's page
                 // waits under its mask for the base (the fold's seed).
                 e.repr.extent.merge(self.gpa, pc.rel, data) catch return error.OutOfMemory;
@@ -1226,6 +1252,7 @@ pub const WritePath = struct {
                     },
                     error.InputOutput => return error.InputOutput,
                 };
+                seeded.foreign_write_epoch = foreign_we;
                 _ = self.table.recordWrite(seeded, pc.rel, data) catch |err| switch (err) {
                     error.PoolExhausted => {
                         try self.parkAtPoolCap(io, g, &held, req, pc.block, &gate);
@@ -1258,6 +1285,7 @@ pub const WritePath = struct {
                         var runs: [cov.CoverageUnion.max_runs]cov.Run = undefined;
                         if (p.seam.take(p.seam.ctx, req.ino, pc.block, pc.rel, data.ptr, &runs)) |ad| {
                             const adopted = self.table.checkoutAdopting(req.ino, pc.block, has_existing, live_binding, slot, ad.cell, runs[0..ad.n_runs]);
+                            adopted.foreign_write_epoch = foreign_we;
                             stats.admit_write_accumulate_bytes.add(pc.len);
                             if (adopted.coverage.isFull(@intCast(bs))) {
                                 hint = .upload;
@@ -1268,11 +1296,13 @@ pub const WritePath = struct {
                         self.table.unreserveEntry(slot);
                     }
                 }
-                break :blk_g self.table.checkout(req.ino, pc.block, has_existing, live_binding) orelse {
+                const fresh = self.table.checkout(req.ino, pc.block, has_existing, live_binding) orelse {
                     // The pool is at its cap: the gate parks, never a lost byte.
                     try self.parkAtPoolCap(io, g, &held, req, pc.block, &gate);
                     continue;
                 };
+                fresh.foreign_write_epoch = foreign_we;
+                break :blk_g fresh;
             };
             if (e.repr == .extent) {
                 // A larger or stream-adjacent piece on an extent entry: the
@@ -1801,7 +1831,7 @@ pub const WritePath = struct {
                             for (mints[0..n_mints]) |*m| m.disarm();
                             return error.WriterGuardFenced;
                         },
-                        error.NotFound => return error.InputOutput,
+                        error.NotFound, error.BlockConflict => return error.InputOutput,
                         error.Transient => return error.InputOutput,
                         error.OutOfMemory => return error.OutOfMemory,
                     };

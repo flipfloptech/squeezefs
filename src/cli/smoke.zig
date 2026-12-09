@@ -3838,6 +3838,178 @@ test "smoke: A HOLDER'S TRUNCATE BETWEEN A JOINER'S PUBLISH AND ITS CLAIM WINS �
     std.debug.print("smoke: claim epoch: A's truncate crossed B's claim and won (1 MiB on both mounts, zeros past the cut after a grow); fsck clean\n", .{});
 }
 
+test "smoke: CONCURRENT MULTI-HOST SHARED-FILE WRITES — A (holder) + B + C JOINED: (1) A, B, C write 32 distinct 4 KiB slices each (96 slices) inside the SAME 4 MiB block 0 in parallel — every slice byte-exact on A, B, C (zero lost sub-block updates); (2) B writes odd blocks (1,3,5,7) and C writes even blocks (2,4,6,8) of A's file in parallel — all 8 blocks present and byte-exact (no whole-layout clobber); (3) B caches block 0, A executes a size-neutral W1 4 KiB overwrite without fsync/sleep, B immediately reads A's new bytes; fsck --offline --scrub 0 findings, 0 tripwires" {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    try rig.formatSet(false);
+    try rig.mountAsSet(&.{});
+    _ = try rig.awaitReady(0);
+    const b = try Peer.init(rig, "b");
+    defer b.deinit();
+    try b.spawnAsSet(&.{});
+    _ = try b.awaitReady();
+    const c = try Peer.init(rig, "c");
+    defer c.deinit();
+    try c.spawnAsSet(&.{});
+    _ = try c.awaitReady();
+    // A creates a 4 MiB striped file (zeroed) and a 36 MiB sparse-ready file for disjoint blocks.
+    {
+        const out = try rig.onMount("mkdir shared && dd if=/dev/zero of=shared/same bs=1M count=4 conv=fsync status=none && dd if=/dev/zero of=shared/disjoint bs=1M count=4 conv=fsync status=none && echo ok");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+    // (1) Three concurrent writers (A=0, B=1, C=2) write 32 distinct 4 KiB slices each
+    // inside the EXACT SAME 4 MiB block 0 of `shared/same`.
+    const py_same =
+        \\import os, sys
+        \\path, who = sys.argv[1], int(sys.argv[2])
+        \\fd = os.open(path, os.O_RDWR)
+        \\try:
+        \\    for i in range(32):
+        \\        slot = i * 3 + who
+        \\        byte = (0x41 + who + (i % 16)) & 0xFF
+        \\        os.pwrite(fd, bytes([byte]) * 4096, slot * 4096)
+        \\    os.fsync(fd)
+        \\finally:
+        \\    os.close(fd)
+    ;
+    var pa: [256]u8 = undefined;
+    var pb: [256]u8 = undefined;
+    var pc: [256]u8 = undefined;
+    const f_a = try std.fmt.bufPrint(&pa, "{s}/shared/same", .{rig.mp});
+    const f_b = try std.fmt.bufPrint(&pb, "{s}/shared/same", .{b.mp});
+    const f_c = try std.fmt.bufPrint(&pc, "{s}/shared/same", .{c.mp});
+    var wa = try std.process.spawn(io, .{ .argv = &.{ "python3", "-c", py_same, f_a, "0" }, .stdin = .ignore });
+    var wb = try std.process.spawn(io, .{ .argv = &.{ "python3", "-c", py_same, f_b, "1" }, .stdin = .ignore });
+    var wc = try std.process.spawn(io, .{ .argv = &.{ "python3", "-c", py_same, f_c, "2" }, .stdin = .ignore });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try wa.wait(io));
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try wb.wait(io));
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try wc.wait(io));
+
+    const py_verify_same =
+        \\import os, sys
+        \\for label, path in [("A", sys.argv[1]), ("B", sys.argv[2]), ("C", sys.argv[3])]:
+        \\    fd = os.open(path, os.O_RDONLY)
+        \\    try:
+        \\        data = os.pread(fd, 96 * 4096, 0)
+        \\    finally:
+        \\        os.close(fd)
+        \\    bad = 0
+        \\    for i in range(32):
+        \\        for who in range(3):
+        \\            slot = i * 3 + who
+        \\            want = bytes([(0x41 + who + (i % 16)) & 0xFF]) * 4096
+        \\            if data[slot*4096:(slot+1)*4096] != want:
+        \\                bad += 1
+        \\    if bad:
+        \\        print(f"FAIL {label}: {bad}/96 slices lost or mismatched")
+        \\        sys.exit(1)
+        \\print("same-block ok")
+    ;
+    {
+        const r = try std.process.run(gpa, io, .{ .argv = &.{ "python3", "-c", py_verify_same, f_a, f_b, f_c } });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0 or !std.mem.eql(u8, r.stdout, "same-block ok\n")) {
+            std.debug.print("\n--- same-block concurrent verify failed:\nstdout={s}\nstderr={s}\n", .{ r.stdout, r.stderr });
+            return error.SameBlockLostUpdate;
+        }
+    }
+    // (2) Two foreign writers (B=odd blocks 1,3,5,7; C=even blocks 2,4,6,8) write disjoint
+    // 4 MiB blocks of A's file in parallel — neither may clobber the other's bindings.
+    const py_disjoint =
+        \\import os, sys
+        \\path, parity = sys.argv[1], int(sys.argv[2])
+        \\fd = os.open(path, os.O_RDWR)
+        \\try:
+        \\    for blk in (1, 3, 5, 7) if parity == 1 else (2, 4, 6, 8):
+        \\        os.pwrite(fd, bytes([0x30 + blk]) * (4 * 1024 * 1024), blk * 4 * 1024 * 1024)
+        \\    os.fsync(fd)
+        \\finally:
+        \\    os.close(fd)
+    ;
+    var da: [256]u8 = undefined;
+    var db: [256]u8 = undefined;
+    var dc: [256]u8 = undefined;
+    const d_a = try std.fmt.bufPrint(&da, "{s}/shared/disjoint", .{rig.mp});
+    const d_b = try std.fmt.bufPrint(&db, "{s}/shared/disjoint", .{b.mp});
+    const d_c = try std.fmt.bufPrint(&dc, "{s}/shared/disjoint", .{c.mp});
+    var wdb = try std.process.spawn(io, .{ .argv = &.{ "python3", "-c", py_disjoint, d_b, "1" }, .stdin = .ignore });
+    var wdc = try std.process.spawn(io, .{ .argv = &.{ "python3", "-c", py_disjoint, d_c, "0" }, .stdin = .ignore });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try wdb.wait(io));
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try wdc.wait(io));
+    const py_verify_disjoint =
+        \\import os, sys
+        \\for label, path in [("A", sys.argv[1]), ("B", sys.argv[2]), ("C", sys.argv[3])]:
+        \\    fd = os.open(path, os.O_RDONLY)
+        \\    try:
+        \\        for blk in range(1, 9):
+        \\            got = os.pread(fd, 4096, blk * 4 * 1024 * 1024)
+        \\            want = bytes([0x30 + blk]) * 4096
+        \\            if got != want:
+        \\                print(f"FAIL {label} blk {blk}: got {got[:4]!r} want {want[:4]!r}")
+        \\                sys.exit(1)
+        \\    finally:
+        \\        os.close(fd)
+        \\print("disjoint-blocks ok")
+    ;
+    {
+        const r = try std.process.run(gpa, io, .{ .argv = &.{ "python3", "-c", py_verify_disjoint, d_a, d_b, d_c } });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0 or !std.mem.eql(u8, r.stdout, "disjoint-blocks ok\n")) {
+            std.debug.print("\n--- disjoint-block concurrent verify failed:\nstdout={s}\nstderr={s}\n", .{ r.stdout, r.stderr });
+            return error.DisjointBlockLostUpdate;
+        }
+    }
+    // (3) Immediate remote-reader visibility of Holder A's size-neutral W1 4 KiB overwrite
+    // (no fsync, no sleep): B reads offset 0 (token + cached), A overwrites offset 0 in place,
+    // B reads offset 0 immediately and must see A's new bytes.
+    const py_w1_vis =
+        \\import os, sys
+        \\fa, fb = sys.argv[1], sys.argv[2]
+        \\fdb = os.open(fb, os.O_RDONLY)
+        \\fda = os.open(fa, os.O_RDWR)
+        \\try:
+        \\    _ = os.pread(fdb, 4096, 0)
+        \\    want = b"\xEE" * 4096
+        \\    os.pwrite(fda, want, 0)
+        \\    got = os.pread(fdb, 4096, 0)
+        \\    if got != want:
+        \\        print(f"FAIL w1 visibility: B read {got[:4]!r}, want {want[:4]!r}")
+        \\        sys.exit(1)
+        \\finally:
+        \\    os.close(fda)
+        \\    os.close(fdb)
+        \\print("w1-visibility ok")
+    ;
+    {
+        const r = try std.process.run(gpa, io, .{ .argv = &.{ "python3", "-c", py_w1_vis, f_a, f_b } });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0 or !std.mem.eql(u8, r.stdout, "w1-visibility ok\n")) {
+            std.debug.print("\n--- W1 visibility verify failed:\nstdout={s}\nstderr={s}\n", .{ r.stdout, r.stderr });
+            return error.W1StaleRemoteRead;
+        }
+    }
+    for ([_][]const u8{ try rig.stats(), try b.stats(), try c.stats() }) |st| {
+        defer gpa.free(st);
+        try expectMustStayZero(st);
+    }
+    try c.umount();
+    try c.expectCleanExit("C's clean unmount");
+    try b.umount();
+    try b.expectCleanExit("B's clean unmount");
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    _ = try fsckClean(rig, "the concurrent multi-host shared-file row");
+    std.debug.print("smoke: concurrent multi-host shared-file: 3-way same-block 96×4KiB, 2-way disjoint 8×4MiB, and immediate W1 visibility all byte-exact; fsck clean\n", .{});
+}
+
 /// The foreign-write row (A JOINED MEMBER'S APPEND …) in one posture: A's
 /// files and their mirror in the work dir, B's writes applied to both, the
 /// mounts judged against the mirror before and after both remount.
@@ -20795,6 +20967,87 @@ test "smoke: A FOREIGN BLOCK MAP THE TOKEN CANNOT SERVE ANSWERS EIO, NEVER ZEROS
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
     _ = try fsckClean(rig, "the resolve-fault row");
     std.debug.print("smoke: resolve faults: B's read and write of a block map its token could not serve answered EIO; A's file intact; fsck clean\n", .{});
+}
+
+test "smoke: A JOINED MEMBER WRITES TO A HOLDER'S BLOCK-MAP TREE FILE — mount A (manager) + B JOINED, no write cache, 512 KiB blocks under 64 KiB nodes → A writes `k/big` (192 MiB: tree-mapped, `kvmap_crossings` 1) → B overwrites 4 KiB inside block 100 AND appends 512 KiB past EOF via conditional `merge_blocks` (0 `foreign_publish_kvmap_refusals`) → both regions byte-exact on A and B; fsck --offline --scrub 0 findings" {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    var bs_buf: [16]u8 = undefined;
+    try rig.formatSetWith(false, &.{ "--meta-node-kib", "64", "--block-size", try std.fmt.bufPrint(&bs_buf, "{d}", .{kvmap_peer_block}) });
+    try rig.spawnMount(&.{});
+    _ = try rig.awaitReady(0);
+    const b = try Peer.init(rig, "b");
+    defer b.deinit();
+    try b.spawn(&.{});
+    _ = try b.awaitReady();
+    {
+        const out = try rig.onMount("mkdir k && dd if=/dev/zero of=k/big bs=1048576 count=192 conv=fsync status=none && echo ok");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+    {
+        const sa = try rig.stats();
+        defer gpa.free(sa);
+        try testing.expectEqual(@as(?u64, 1), numberAfter(sa, "\"kvmap_crossings\":"));
+    }
+    // B overwrites 4 KiB at block 100 (offset 50 MiB + 4096) and appends 512 KiB at EOF (192 MiB).
+    const py_kvmap_w =
+        \\import os, sys
+        \\fb, fa = sys.argv[1], sys.argv[2]
+        \\fd = os.open(fb, os.O_RDWR)
+        \\try:
+        \\    os.pwrite(fd, b"\xAB" * 4096, 100 * 512 * 1024 + 4096)
+        \\    os.pwrite(fd, b"\xCD" * (512 * 1024), 192 * 1024 * 1024)
+        \\    os.fsync(fd)
+        \\finally:
+        \\    os.close(fd)
+        \\for label, path in [("A", fa), ("B", fb)]:
+        \\    st = os.stat(path)
+        \\    assert st.st_size == 192 * 1024 * 1024 + 512 * 1024, f"{label} size {st.st_size}"
+        \\    fd = os.open(path, os.O_RDONLY)
+        \\    try:
+        \\        mid = os.pread(fd, 8192, 100 * 512 * 1024)
+        \\        assert mid[:4096] == b"\x00" * 4096 and mid[4096:] == b"\xAB" * 4096, f"{label} mid mismatch"
+        \\        tail = os.pread(fd, 512 * 1024, 192 * 1024 * 1024)
+        \\        assert tail == b"\xCD" * (512 * 1024), f"{label} tail mismatch"
+        \\    finally:
+        \\        os.close(fd)
+        \\print("kvmap-foreign-write ok")
+    ;
+    var pa: [256]u8 = undefined;
+    var pb: [256]u8 = undefined;
+    const f_a = try std.fmt.bufPrint(&pa, "{s}/k/big", .{rig.mp});
+    const f_b = try std.fmt.bufPrint(&pb, "{s}/k/big", .{b.mp});
+    {
+        const r = try std.process.run(gpa, io, .{ .argv = &.{ "python3", "-c", py_kvmap_w, f_b, f_a } });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0 or !std.mem.eql(u8, r.stdout, "kvmap-foreign-write ok\n")) {
+            std.debug.print("\n--- kvmap foreign write failed:\nstdout={s}\nstderr={s}\n", .{ r.stdout, r.stderr });
+            return error.KvmapForeignWriteFailed;
+        }
+    }
+    {
+        const sb = try b.stats();
+        defer gpa.free(sb);
+        try testing.expectEqual(@as(?u64, 0), numberAfter(sb, "\"foreign_publish_kvmap_refusals\":"));
+        try expectMustStayZero(sb);
+    }
+    {
+        const sa = try rig.stats();
+        defer gpa.free(sa);
+        try expectMustStayZero(sa);
+    }
+    try b.umount();
+    try b.expectCleanExit("B's clean unmount after kvmap foreign write");
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    _ = try fsckClean(rig, "the kvmap foreign-write row");
+    std.debug.print("smoke: kvmap foreign write: B overwrote block 100 and appended 512 KiB on A's 192 MiB tree-mapped file (0 kvmap refusals); byte-exact on A and B; fsck clean\n", .{});
 }
 
 test "smoke: THE FLEET READ SHARD — mount A (the coordinator) + B JOINED with the fleet on: B enrolls at A as a READ worker over its own manager link (job_remote_workers 1 on A) → 1 GiB of fsync'd files, 512 MiB written on each side → `scrub --online <A>` partitions 2 ways: shard 0 on A online, shard 1 LEASED to B, run by B's engine over B's own plane (B's scrub_blocks_scanned grows, job_fleet_worker_shards 1), PROPOSED as read_shard_result and merged on A (dispatched 1 = completed 1, relocal 0; every block scanned, 0 findings) → `scrub --online --throttle 5` again: B's residue stretched by the duty cycle, kill -9 B inside it → A's departure expires the lease (fencing +1), the residue is LOST and the local view re-run (relocal 1), the job completes whole, 0 findings; the engagement counters per side" {

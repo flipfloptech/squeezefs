@@ -673,14 +673,15 @@ fn mountMain(ctx: *Ctx) u8 {
         // coherence; `KvFs.landForGrant`).
         // ... and a grant of an object this holder deleted is `gone`
         // (decision 0003 §DH: its bytes left with its FORGET).
-        wp.holder.prepare = .{ .ctx = &fs, .run = &landForGrant, .pending = &grantPending, .size_epoch = &grantSizeEpoch, .deleted = &grantDeleted };
+        wp.holder.prepare = .{ .ctx = &fs, .run = &landForGrant, .pending = &grantPending, .size_epoch = &grantSizeEpoch, .write_epoch = &grantWriteEpoch, .deleted = &grantDeleted };
         // ... and this mount's own extending write on an object a member
         // holds a grant on lands before its ack (register-then-check's
         // writer half, `KvFs.landIfWatched`).
         // A delete a member may hold a grant on kicks the destroy that
         // recalls it, and a file gone at its holder drops this mount's
         // kernel view of it (decision 0003 §DH).
-        fs.bindForeignWatch(.{ .ctx = wp, .held = &holderHeld, .may_hold = &holderMayHold, .drop_kernel_view = &dropKernelView });
+        fs.bindForeignWatch(.{ .ctx = wp, .held = &holderHeld, .may_hold = &holderMayHold, .drop_kernel_view = &dropKernelView, .recall = &holderRecall });
+        fs.bindForeignWrite(.{ .ctx = wp, .write = &shipForeignWriteFn, .fsync = &shipForeignFsyncFn });
         // The read divert: a foreign slot's records come under a token or
         // answer the typed EAGAIN, never off this mount's cache; a token
         // whose records served the kernel stays this mount's at its holder
@@ -700,8 +701,11 @@ fn mountMain(ctx: *Ctx) u8 {
         // the plane.
         plane.bindForeignLayout(wp.foreignLayout());
         plane.bindForeignPublish(wp.foreignPublish());
+        plane.bindForeignMerge(wp.foreignMerge());
         wp.bindServedPublish(plane.servedPublishFace());
         wp.bindServedTruncate(fs.servedTruncateFace());
+        wp.bindServedWrite(fs.servedWriteFace());
+        wp.bindServedMerge(plane.servedMergeFace());
         // A recall purges the plane's tiers of the object's blocks before
         // it acks (the plane outlives the wire).
         wp.sink.bindPlane(plane);
@@ -1156,8 +1160,10 @@ fn mountMain(ctx: *Ctx) u8 {
     // a stopped plane).
     if (wire) |wp| {
         fs.bindForeignWatch(null);
+        fs.bindForeignWrite(null);
         plane.bindForeignLayout(null);
         plane.bindForeignPublish(null);
+        plane.bindForeignMerge(null);
         xv_bound.?.bindDialer(null);
         wp.stop();
     }
@@ -1331,6 +1337,11 @@ fn grantSizeEpoch(ctx: *anyopaque, object: u64) u64 {
     return fs.data.size_epochs.current(object) + 1;
 }
 
+fn grantWriteEpoch(ctx: *anyopaque, object: u64) u64 {
+    const fs: *BackendFs = @ptrCast(@alignCast(ctx));
+    return fs.data.writeEpochOf(object);
+}
+
 /// `SQUEEZEFS_TEST_FOREIGN_CLAIM_HOLD` (a FIFO path; unset or `off` = none).
 fn claimHoldPath(env: *const std.process.Environ.Map) ?[]const u8 {
     const raw = knobs.parseStr(env.get("SQUEEZEFS_TEST_FOREIGN_CLAIM_HOLD")) orelse return null;
@@ -1369,6 +1380,21 @@ fn holderMayHold(ctx: *anyopaque, local: u64) bool {
 fn dropKernelView(ctx: *anyopaque, local: u64) void {
     const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
     wp.dropKernelView(local);
+}
+
+fn holderRecall(ctx: *anyopaque, local: u64) void {
+    const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
+    wp.recallObject(local);
+}
+
+fn shipForeignWriteFn(ctx: *anyopaque, global: u64, offset: u64, data: []const u8, flags: u16) errors.Error!?sym_xv.record_ship.WriteFace.WriteResult {
+    const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
+    return wp.shipForeignWrite(global, offset, data, flags);
+}
+
+fn shipForeignFsyncFn(ctx: *anyopaque, global: u64, datasync: bool) errors.Error!?void {
+    const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
+    return wp.shipForeignFsync(global, datasync);
 }
 
 fn stripeFloor(be: *meta_set.MetaSet) sym_xv.stripe.Floor {

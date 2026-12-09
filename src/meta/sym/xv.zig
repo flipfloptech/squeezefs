@@ -29,6 +29,7 @@ pub const guards = @import("xv/guards.zig");
 pub const dir_rename = @import("xv/dir_rename.zig");
 pub const ops = @import("xv/ops.zig");
 pub const record_ship = @import("xv/record_ship.zig");
+pub const shared_write_model = @import("xv/shared_write_model.zig");
 pub const stripe = @import("xv/stripe.zig");
 pub const set_bind = if (builtin.os.tag == .linux) @import("xv/set_bind.zig") else struct {};
 
@@ -59,6 +60,7 @@ test {
     _ = dir_rename;
     _ = ops;
     _ = record_ship;
+    _ = shared_write_model;
     _ = stripe;
     if (builtin.os.tag == .linux) _ = set_bind;
     _ = @import("xv/two_holders.zig");

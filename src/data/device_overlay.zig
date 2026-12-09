@@ -497,6 +497,8 @@ pub const Record = struct {
     core: Core,
     /// `null` ⇔ fresh/hole (gaps are zeros — law 5); IMMUTABLE.
     old_binding: ?Binding,
+    /// Foreign holder's write epoch observed when this overlay was installed (0 on local).
+    foreign_write_epoch: u64 = 0,
     /// The unpublished destination (the written twin of the reservation
     /// when `reserved`).
     dest: Binding,
@@ -1204,6 +1206,7 @@ pub const Overlay = struct {
             .fsck_guard = block_alloc.InflightAllocGuard.register(pm.alloc, pm.minted.idx),
             .mint = mint,
             .fence_token = self.deps.map.currentFencing(req.ino),
+            .foreign_write_epoch = self.deps.map.foreignWriteEpoch(req.ino),
         };
         if (overwrite) {
             // ONE (3.5) section: re-check the epoch ∧ capture the old
@@ -1517,7 +1520,11 @@ pub const Overlay = struct {
             // displaces — parked here as the A key (the gap serve stays the
             // Hole's zeros), read after the epoch probe (`write_epoch.Base`).
             const base: epoch_mod.Base = if (rec.old_binding) |old| .{ .map = old } else self.deps.epochs.baseFor(self.deps.map, rec.key.ino, rec.key.block);
-            const v = self.deps.epochs.record(rec.key.ino, rec.key.block, base, new_key, proof, min_size, guard, true) catch |e| switch (e) {
+            const v = self.deps.epochs.recordWithCas(rec.key.ino, rec.key.block, base, new_key, proof, min_size, guard, true, .{
+                .expected = rec.old_binding,
+                .full_block = covered_app_bytes >= bs,
+                .expected_write_epoch = rec.foreign_write_epoch,
+            }) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
             };
             switch (v) {
@@ -1564,7 +1571,13 @@ pub const Overlay = struct {
         var displaced: seams.MergeOutcome = .{};
         while (true) {
             const token = @max(self.deps.map.currentFencing(rec.key.ino), rec.fence_token);
-            displaced = self.deps.map.merge(.{ .ino = rec.key.ino, .inserts = &.{.{ .block = rec.key.block, .binding = new_key }}, .min_size = min_size, .proofs = &.{proof}, .fencing = token }) catch |e| switch (e) {
+            displaced = self.deps.map.merge(.{ .ino = rec.key.ino, .inserts = &.{.{
+                .block = rec.key.block,
+                .binding = new_key,
+                .expected = rec.old_binding,
+                .full_block = covered_app_bytes >= bs,
+                .expected_write_epoch = rec.foreign_write_epoch,
+            }}, .min_size = min_size, .proofs = &.{proof}, .fencing = token }) catch |e| switch (e) {
                 error.FencingTokenExpired => {
                     rec.fence_token = self.deps.map.currentFencing(rec.key.ino);
                     continue;
@@ -1575,8 +1588,8 @@ pub const Overlay = struct {
                     self.teardown(rec);
                     return error.WriterGuardFenced;
                 },
-                error.NotFound => {
-                    stats.writeback_orphan_discards_overlay.inc();
+                error.NotFound, error.BlockConflict => {
+                    if (e == error.NotFound) stats.writeback_orphan_discards_overlay.inc();
                     stats.overlay_supersessions.inc();
                     _ = rec.core.supersede();
                     self.teardown(rec);

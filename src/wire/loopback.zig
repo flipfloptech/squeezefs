@@ -236,6 +236,9 @@ const FamilyEcho = struct {
                 break :blk .{ .ok = .{ .free_blocks = .{ .head = .{ .n = @intCast(n), .reserved = @splat(0) }, .verdicts = scratch[0..n] } } };
             },
             .supply_stripe_inos => .{ .ok = .{ .supply_stripe_inos = .{ .head = .{ .n = 0, .reserved = @splat(0) }, .items = &.{} } } },
+            .ship_write => |r| .{ .ok = .{ .ship_write = .{ .kind = 0, .has_inode = 0, .reserved = 0, .written = r.head.len, .new_size = r.head.offset + r.head.len, .inode = attrs, .reserved2 = @splat(0) } } },
+            .merge_blocks => |r| .{ .ok = .{ .merge_blocks = .{ .kind = 0, .clipped = 0, .reserved = @splat(0), .new_size = r.head.min_size } } },
+            .ship_fsync => .{ .ok = .{ .ship_fsync = .{ .kind = 0, .reserved = @splat(0) } } },
             // @anchor:ops_jobs_loopback_echo — the job block's canned shapes.
             .job_enroll => .{ .ok = .{ .job_enroll = .{ .heartbeat_ms = 10_000, .lease_ttl_ms = 30_000 } } },
             .shard_assign => .{ .ok = .{ .shard_assign = .none } },
@@ -357,6 +360,13 @@ test "four in-process daemons exchange every verb family's shape over the hub: e
     try testing.expectEqual(@as(usize, 2), fv.free_blocks.verdicts.len);
     const ss = try c.call(.{ .supply_stripe_inos = .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .dir = 9, .mode = 0o755, .uid = 0, .gid = 0, .reserved2 = 0, .ts_ns = 1 }, .indices = &.{ 0, 1 } } });
     try testing.expectEqual(@as(usize, 0), ss.supply_stripe_inos.items.len);
+    const sw = try c.call(.{ .ship_write = .{ .head = .{ .volume = 0, .flags = 0, .len = 4, .ino = 9, .offset = 0 }, .data = "abcd" } });
+    try testing.expectEqual(@as(u32, 4), sw.ship_write.written);
+    const mb_entries = [_]verbs.MergeBlockEntryWire{.{ .block = 0, .flags = 0, .expected_mapping = @splat(0), .new_mapping = @splat(1) }};
+    const mb = try c.call(.{ .merge_blocks = .{ .head = .{ .volume = 0, .n_entries = 1, .n_proofs = 0, .reserved = 0, .ino = 9, .min_size = 4096, .claim_epoch = 0, .expected_write_epoch = 0 }, .entries = &mb_entries, .proofs = &.{} } });
+    try testing.expectEqual(@as(u64, 4096), mb.merge_blocks.new_size);
+    const sf = try c.call(.{ .ship_fsync = .{ .volume = 0, .datasync = 0, .reserved = @splat(0), .ino = 9 } });
+    try testing.expectEqual(@as(u8, 0), sf.ship_fsync.kind);
     // Ping is the service's own.
     // @anchor:ops_jobs_loopback_calls — the job block's six verbs.
     _ = try c.call(.{ .job_enroll = .{ .pr_key = 0, .caps = 0, .reserved = 0 } });

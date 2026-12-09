@@ -295,6 +295,13 @@ pub const FileView = struct {
 pub const MapInsert = struct {
     block: u32,
     binding: Binding,
+    /// For foreign conditional delta merge (`merge_blocks`): the block's old
+    /// binding this write seeded from (`null` = hole), whether the entire
+    /// block was overwritten (`full_block = true` ⇒ unconditional replace),
+    /// and the holder's write epoch observed when seeding (`0` = unchecked).
+    expected: ?Binding = null,
+    full_block: bool = false,
+    expected_write_epoch: u64 = 0,
 };
 
 pub const MergeError = error{
@@ -304,6 +311,10 @@ pub const MergeError = error{
     WriterGuardFenced,
     /// Verified: the ino is gone (reclaimed) — discard orphans, never resurrect.
     NotFound,
+    /// Foreign conditional delta merge conflicted with a concurrent writer on
+    /// the same block: discard the speculative block and fall back to
+    /// holder-serialized `ship_write`.
+    BlockConflict,
     /// A device/commit transient: the caller's never-lossy ladder.
     Transient,
     OutOfMemory,
@@ -348,6 +359,10 @@ pub const MergeOutcome = struct {
     /// (`dropHolds`). Null = nothing held (a merge that displaced nothing,
     /// a fake map).
     holds: ?ReleaseHolds = null,
+    /// True when a foreign `merge_blocks` succeeded at the holder and the
+    /// holder already freed the authoritative displaced bindings (caller must
+    /// NOT double-free `origin == .map` parked keys).
+    freed_by_holder: bool = false,
 
     /// The ONE save's width: the most blocks one merge inserts, and so the
     /// most a rewrite epoch shadows before its close (`write_epoch`) —
@@ -455,6 +470,9 @@ pub const MapSeam = struct {
         /// error channel and returns null (a hole) for one, so a caller
         /// that resolved under a moved epoch never trusts that hole.
         resolve_fault: *const fn (ctx: *anyopaque, ino: u64) u64,
+        /// Optional foreign holder's write epoch observed on the token page
+        /// for `ino` (0 on local files or tests without a foreign token).
+        foreign_write_epoch: ?*const fn (ctx: *anyopaque, ino: u64) u64 = null,
     };
 
     /// A COLLAPSE_RANGE / INSERT_RANGE at the block grain (charter §6.6;
@@ -518,6 +536,11 @@ pub const MapSeam = struct {
 
     pub fn resolveFault(self: MapSeam, ino: u64) u64 {
         return self.vtable.resolve_fault(self.ctx, ino);
+    }
+
+    pub fn foreignWriteEpoch(self: MapSeam, ino: u64) u64 {
+        const f = self.vtable.foreign_write_epoch orelse return 0;
+        return f(self.ctx, ino);
     }
 };
 
@@ -712,6 +735,27 @@ pub const BlockLocks = struct {
         lock_order.acquiredTry(.block);
         stats.block_lock_acquires.inc();
         return .{ .lock = l };
+    }
+
+    /// Acquire a sorted, deduplicated set of level-3 stripes in strictly
+    /// ascending order (zero self-deadlock and zero ABBA deadlock).
+    pub fn acquireStripes(self: *BlockLocks, io: Io, stripes: []const usize) void {
+        if (stripes.len == 0) return;
+        lock_order.acquiring(.block);
+        for (stripes) |s| {
+            stats.block_lock_acquires.inc();
+            self.locks[s].lockUncancelable(io);
+        }
+    }
+
+    pub fn releaseStripes(self: *BlockLocks, io: Io, stripes: []const usize) void {
+        if (stripes.len == 0) return;
+        var i = stripes.len;
+        while (i > 0) {
+            i -= 1;
+            self.locks[stripes[i]].unlock(io);
+        }
+        lock_order.released(.block);
     }
 };
 

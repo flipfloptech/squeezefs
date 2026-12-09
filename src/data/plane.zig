@@ -604,6 +604,21 @@ pub const DataPlane = struct {
     /// mutations of a foreign-slot file — the layout publish"): bound with
     /// the layout face; null = a merge on a foreign record is refused.
     foreign_publish: ?ForeignPublish = null,
+    /// Conditional block-delta merge ship (`merge_blocks`, verb `0x0308`):
+    /// replaces whole-layout overwrite for foreign `mapMerge` so concurrent
+    /// writers on disjoint blocks and > 5.2 GiB `kvmap` files merge cleanly
+    /// at the holder, and same-block sub-block races return `conflict`.
+    foreign_merge: ?ForeignMerge = null,
+    /// Per-ino in-place write epoch (bumped SeqCst on W1/publish once any
+    /// remote peer has requested a token grant; `shared_write_model`).
+    write_epochs: [RESOLVE_FAULT_ROWS]Atomic(u64) = @splat(.init(0)),
+    /// Flipped true (SeqCst) on the first token grant page read; stays false
+    /// on solo mounts so single-node W1 pays zero atomic RMWs.
+    remote_peers_seen: Atomic(bool) = .init(false),
+    /// Per-ino foreign block-conflict epoch (bumped when `merge_blocks`
+    /// answers `conflict`; observed by `KvFs.writeStriped` to fall back to
+    /// holder-serialized `ship_write`).
+    conflict_epochs: [RESOLVE_FAULT_ROWS]Atomic(u64) = @splat(.init(0)),
     /// The filesystem's parked size claims (decision 0003 §AL.5): an
     /// extending write's size is readable before it is durable, so the
     /// plane's reads and its write side fold it as the attr replies do.
@@ -620,6 +635,9 @@ pub const DataPlane = struct {
         /// off this mount's view of the holder's tree, which it does not
         /// maintain (a joiner read 32 MiB of zeros off it).
         mapRecord: *const fn (ctx: *anyopaque, gpa: Allocator, ino: u64, block: u32) Error!MapVerdict,
+        /// Zero-alloc read of the cached token entry's `write_epoch` for `ino`
+        /// (0 if not foreign or not cached).
+        writeEpoch: ?*const fn (ctx: *anyopaque, ino: u64) u64 = null,
 
         pub const MapVerdict = union(enum) {
             /// This mount's slot: read the tree.
@@ -638,7 +656,7 @@ pub const DataPlane = struct {
             /// The token page: the inode's size, its record flags and the
             /// carried `layout` xattr's value when one is held (owned by
             /// `gpa`).
-            foreign: struct { size: u64, flags: u32 = 0, layout: ?[]u8 },
+            foreign: struct { size: u64, flags: u32 = 0, write_epoch: u64 = 0, layout: ?[]u8 },
         };
     };
 
@@ -697,6 +715,200 @@ pub const DataPlane = struct {
 
     pub fn bindForeignPublish(self: *DataPlane, f: ?ForeignPublish) void {
         self.foreign_publish = f;
+    }
+
+    pub const ForeignMerge = struct {
+        ctx: *anyopaque,
+        ship: *const fn (ctx: *anyopaque, ino: u64, req: verbs.MergeBlocksReq) errors.Error!record_ship.MergeBlocksOut,
+    };
+
+    pub fn bindForeignMerge(self: *DataPlane, f: ?ForeignMerge) void {
+        self.foreign_merge = f;
+    }
+
+    fn writeEpochCell(self: *DataPlane, ino: u64) *Atomic(u64) {
+        return &self.write_epochs[@intCast(dlm.splitmix64(ino) % RESOLVE_FAULT_ROWS)];
+    }
+
+    /// Holder-side per-ino in-place write epoch (biased by +1 so 0 means
+    /// "unchecked"; arms `remote_peers_seen` SeqCst so subsequent W1 patches
+    /// bump it — `shared_write_model.W1Watch`).
+    pub fn writeEpochOf(self: *DataPlane, ino: u64) u64 {
+        if (!self.remote_peers_seen.load(.monotonic)) self.remote_peers_seen.store(true, .seq_cst);
+        return self.writeEpochCell(ino).load(.seq_cst) + 1;
+    }
+
+    /// Bump the holder's in-place write epoch (SeqCst Dekker pair with
+    /// token grant's `watch` raise). Zero-cost on solo mounts.
+    pub fn bumpWriteEpoch(self: *DataPlane, ino: u64) void {
+        if (!self.remote_peers_seen.load(.monotonic)) return;
+        _ = self.writeEpochCell(ino).fetchAdd(1, .seq_cst);
+    }
+
+    fn bumpWriteEpochCb(ctx: *anyopaque, ino: u64) void {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        self.bumpWriteEpoch(ino);
+    }
+
+    fn conflictEpochCell(self: *DataPlane, ino: u64) *Atomic(u64) {
+        return &self.conflict_epochs[@intCast(dlm.splitmix64(ino) % RESOLVE_FAULT_ROWS)];
+    }
+
+    pub fn conflictEpoch(self: *DataPlane, ino: u64) u64 {
+        return self.conflictEpochCell(ino).load(.acquire);
+    }
+
+    fn noteBlockConflict(self: *DataPlane, ino: u64) void {
+        _ = self.conflictEpochCell(ino).fetchAdd(1, .release);
+    }
+
+    /// Holder-side conditional block-delta merge (`record_ship.MergeFace`).
+    pub fn servedMergeFace(self: *DataPlane) record_ship.MergeFace {
+        return .{ .ctx = self, .merge = &servedMergeBlocks };
+    }
+
+    fn mappingEqual(a: Mapping, b: Mapping, chunk: u64) bool {
+        return a.sameRef(b, chunk) and a.incarnation == b.incarnation and a.rel_off == b.rel_off and a.len == b.len and a.whole_block == b.whole_block and a.unwritten == b.unwritten;
+    }
+
+    fn servedMergeBlocks(ctx: *anyopaque, global_ino: u64, wire_req: verbs.MergeBlocksReq) record_ship.MergeFace.MergeResultError!record_ship.MergeFace.MergeResult {
+        comptime {
+            std.debug.assert(verbs.MAPPING_WIRE_LEN == layout.MAPPING_WIRE_LEN);
+            std.debug.assert(verbs.MERGE_BLOCKS_MAX >= seams.MergeOutcome.max_displaced);
+        }
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        const io = self.io;
+        const gpa = self.gpa;
+        const ino = route_table.effectiveIno(global_ino);
+        const n = wire_req.entries.len;
+        if (n == 0 or n > seams.MergeOutcome.max_displaced or wire_req.proofs.len > seams.MergeOutcome.max_displaced) return error.Rejected;
+
+        // Decode entries + proofs before taking any locks.
+        var inserts: [seams.MergeOutcome.max_displaced]seams.MapInsert = undefined;
+        var full_flags: [seams.MergeOutcome.max_displaced]bool = undefined;
+        var has_full_custody = false;
+        for (wire_req.entries, 0..) |we, i| {
+            const new_wire = std.mem.bytesToValue(layout.MappingWire, &we.new_mapping);
+            const new_m = Mapping.decode(new_wire, self.chunk) catch return error.Rejected;
+            const exp_m: ?Mapping = if (we.flags & verbs.MERGE_BLOCK_EXPECTED != 0)
+                (Mapping.decode(std.mem.bytesToValue(layout.MappingWire, &we.expected_mapping), self.chunk) catch return error.Rejected)
+            else
+                null;
+            const is_full = we.flags & verbs.MERGE_BLOCK_FULL != 0;
+            full_flags[i] = is_full;
+            inserts[i] = .{ .block = we.block, .binding = new_m, .expected = exp_m, .full_block = is_full };
+            if (is_full and self.wp.hasBlockCustody(ino, we.block)) has_full_custody = true;
+        }
+        var proofs: [seams.MergeOutcome.max_displaced]layout.DmaProof = undefined;
+        for (wire_req.proofs, 0..) |p, i| {
+            proofs[i] = .{ .vol_tag = p.vol_tag, .offset = p.offset, .len = p.len, .completed_ns = p.completed_ns };
+        }
+        // If a full-block overwrite meets local custody at the holder, flush
+        // it before locking so the merge cleanly replaces it.
+        if (has_full_custody) self.flushCustody(io, ino);
+
+        // Compute sorted, deduplicated level-3 block lock stripes (charter §1.2:
+        // level 3 BEFORE level 3.7, ascending stripe order = zero deadlock).
+        var stripes_buf: [seams.MergeOutcome.max_displaced]usize = undefined;
+        for (inserts[0..n], 0..) |ins, i| stripes_buf[i] = self.wp.locks.stripeOf(ino, ins.block);
+        std.mem.sort(usize, stripes_buf[0..n], {}, std.sort.asc(usize));
+        var n_stripes: usize = 0;
+        for (stripes_buf[0..n]) |s| {
+            if (n_stripes == 0 or stripes_buf[n_stripes - 1] != s) {
+                stripes_buf[n_stripes] = s;
+                n_stripes += 1;
+            }
+        }
+        const stripes = stripes_buf[0..n_stripes];
+        self.wp.locks.acquireStripes(io, stripes);
+        var locks_held = true;
+        defer if (locks_held) self.wp.locks.releaseStripes(io, stripes);
+
+        const layout_lock = self.lockLayout(io, ino);
+        var layout_held = true;
+        defer if (layout_held) layout_lock.release(io);
+
+        // 1. Check local custody and write_epoch + expected binding CAS.
+        var any_sub_block = false;
+        for (inserts[0..n], full_flags[0..n]) |ins, is_full| {
+            if (self.wp.hasBlockCustody(ino, ins.block)) return .conflict;
+            if (!is_full) any_sub_block = true;
+        }
+        if (any_sub_block and wire_req.head.expected_write_epoch != 0) {
+            if (self.writeEpochOf(ino) != wire_req.head.expected_write_epoch) return .conflict;
+        }
+        if (any_sub_block) {
+            const rec = (self.layoutRecord(ino) catch return error.Io);
+            defer if (rec) |r| gpa.free(r.value);
+            var prev_opt: ?layout.Layout = null;
+            if (rec) |r| {
+                const pl = layout.XattrLayout.decode(r.value, self.geo) catch return error.Io;
+                if (pl.kind != .striped) return .conflict;
+                prev_opt = pl;
+            } else {
+                if ((self.inodeSize(ino) catch return error.Io) == null) return error.Gone;
+            }
+            for (inserts[0..n], full_flags[0..n]) |ins, is_full| {
+                if (is_full) continue;
+                const cur: ?Mapping = if (prev_opt) |pl| blk: {
+                    if (pl.isKvmap()) {
+                        const head = pl.kvmapHead().?;
+                        if (head.sweep) |sw| if (ins.block >= sw) break :blk null;
+                        break :blk kvmap.lookup(self.mapStore(), gpa, ino, ins.block, self.chunk) catch return error.Io;
+                    }
+                    break :blk pl.lookup(self.chunk, ins.block);
+                } else null;
+                if (cur == null and ins.expected == null) continue;
+                if (cur != null and ins.expected != null and mappingEqual(cur.?, ins.expected.?, self.chunk)) continue;
+                return .conflict;
+            }
+        }
+
+        // 2. Apply delta merge under holder's own `mergeLocked` (handles inline,
+        //    kvmap crossing, and kvmapMerge transparently).
+        const claim_ep: ?u64 = if (wire_req.head.claim_epoch != 0) wire_req.head.claim_epoch - 1 else null;
+        var req: seams.MergeRequest = .{
+            .ino = ino,
+            .inserts = inserts[0..n],
+            .min_size = wire_req.head.min_size,
+            .proofs = proofs[0..wire_req.proofs.len],
+            .fencing = 1,
+            .size_epoch = claim_ep,
+        };
+        var clipped: u8 = 0;
+        var kept: [seams.MergeOutcome.max_displaced]seams.MapInsert = undefined;
+        if (claim_ep) |seen| if (self.size_epochs.setSince(ino, seen)) {
+            const cur_sz = (self.inodeSize(ino) catch return error.Io) orelse return error.Gone;
+            var kn: usize = 0;
+            for (req.inserts) |ins| {
+                if (@as(u64, ins.block) * self.block_size < cur_sz) {
+                    kept[kn] = ins;
+                    kn += 1;
+                } else clipped += 1;
+            }
+            req.inserts = kept[0..kn];
+            req.min_size = 0;
+            if (clipped != 0) stats.layout_map_merge_clipped_blocks.add(clipped);
+            if (kn == 0) return .{ .served = .{ .clipped = clipped, .new_size = cur_sz } };
+        };
+        var out = self.mergeLocked(req) catch |e| return switch (e) {
+            error.NotFound => error.Gone,
+            error.OutOfMemory => error.OutOfMemory,
+            error.BlockConflict => .conflict,
+            else => error.Io,
+        };
+
+        // Release locks BEFORE freeing displaced bindings (RES-1).
+        layout_lock.release(io);
+        layout_held = false;
+        self.wp.locks.releaseStripes(io, stripes);
+        locks_held = false;
+
+        for (out.slice()) |d| self.purgeSeam().purge(d);
+        self.freeBindings(io, out.slice());
+        out.dropHolds();
+        stats.layout_publishes_served.inc();
+        return .{ .served = .{ .clipped = clipped, .new_size = req.min_size } };
     }
 
     /// The HOLDER's side of a shipped publish (`record_ship.PublishFace`):
@@ -882,6 +1094,7 @@ pub const DataPlane = struct {
             .fence = .{ .ctx = self, .poll = &fencePoll },
         }) catch return error.OutOfMemory;
         errdefer self.wp.deinit(io);
+        self.wp.on_write_touch = .{ .ctx = self, .bump = &bumpWriteEpochCb };
         // The write cache's claim on the store (`enospc.storeCoversRing`):
         // the ring's resident footprint, read ahead of every fresh custody.
         if (self.stage) |*st| self.wp.ring_claim = .{ .ctx = &st.pool, .bytes = &ringClaimBytes };
@@ -1738,7 +1951,7 @@ pub const DataPlane = struct {
             error.OutOfMemory => error.OutOfMemory,
             error.NotFound => error.FileNotFound,
             error.WriterGuardFenced => error.WriterGuardFenced,
-            error.FencingTokenExpired, error.Transient => error.InputOutput,
+            error.FencingTokenExpired, error.Transient, error.BlockConflict => error.InputOutput,
         };
     }
 
@@ -3318,7 +3531,7 @@ pub const DataPlane = struct {
         return .{ .ctx = self, .vtable = &map_vtable };
     }
 
-    const map_vtable: seams.MapSeam.VTable = .{ .lookup = &mapLookup, .reserved = &mapReserved, .view = &mapView, .merge = &mapMerge, .punch = &mapPunch, .shift = &mapShift, .current_fencing = &mapFencing, .size_epoch = &mapSizeEpoch, .resolve_fault = &mapResolveFault };
+    const map_vtable: seams.MapSeam.VTable = .{ .lookup = &mapLookup, .reserved = &mapReserved, .view = &mapView, .merge = &mapMerge, .punch = &mapPunch, .shift = &mapShift, .current_fencing = &mapFencing, .size_epoch = &mapSizeEpoch, .resolve_fault = &mapResolveFault, .foreign_write_epoch = &mapForeignWriteEpoch };
 
     /// The layout record of `ino`: the xattr chain at the layout name's
     /// hash, the record named `layout` (owned bytes) and its chain slot.
@@ -3726,6 +3939,13 @@ pub const DataPlane = struct {
         return self.resolveFaultEpoch(ino);
     }
 
+    fn mapForeignWriteEpoch(ctx: *anyopaque, ino: u64) u64 {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        const f = self.foreign_layout orelse return 0;
+        const we = f.writeEpoch orelse return 0;
+        return we(f.ctx, ino);
+    }
+
     /// The inline map fold (pure): the current ascending entries and the
     /// inserts — in the CALLER's order (a rewrite epoch's save lists its
     /// shadowed blocks as they were fed) — folded into one ascending map,
@@ -3820,6 +4040,9 @@ pub const DataPlane = struct {
                 if (x.layout) |v| gpa.free(v);
                 foreign = true;
             },
+        };
+        if (foreign) if (self.foreign_merge != null) {
+            return self.shipMergeBlocks(req);
         };
         // The publish's working set is ONE pooled slab (`merge_scratch`):
         // the record's copy and the fold below (both within the slab by
@@ -3934,6 +4157,72 @@ pub const DataPlane = struct {
         stats.layout_map_merges.inc();
         stats.layout_map_merges_shipped.inc();
         stats.layout_map_merge_blocks.add(req.inserts.len);
+    }
+
+    /// Conditional block-delta merge ship (`merge_blocks`, verb `0x0308`):
+    /// ships ONLY `req.inserts` with expected bindings and `write_epoch` so
+    /// the holder merges them atomically into inline-map OR `kvmap` (> 5.2 GiB)
+    /// layouts without clobbering concurrent writers, and answers `.conflict`
+    /// on a same-block sub-block race.
+    fn shipMergeBlocks(self: *DataPlane, req: seams.MergeRequest) seams.MergeError!seams.MergeOutcome {
+        const fm = self.foreign_merge orelse return error.Transient;
+        if (req.inserts.len == 0 or req.inserts.len > verbs.MERGE_BLOCKS_MAX or req.proofs.len > verbs.MERGE_BLOCKS_MAX) return error.Transient;
+        var entries: [seams.MergeOutcome.max_displaced]verbs.MergeBlockEntryWire = undefined;
+        var expected_we: u64 = 0;
+        for (req.inserts, 0..) |ins, i| {
+            var flags: u32 = 0;
+            if (ins.full_block) flags |= verbs.MERGE_BLOCK_FULL;
+            var exp_bytes: [verbs.MAPPING_WIRE_LEN]u8 = @splat(0);
+            if (ins.expected) |exp| {
+                flags |= verbs.MERGE_BLOCK_EXPECTED;
+                exp_bytes = std.mem.toBytes(exp.encode());
+            }
+            if (ins.expected_write_epoch != 0 and expected_we == 0) expected_we = ins.expected_write_epoch;
+            entries[i] = .{
+                .block = ins.block,
+                .flags = flags,
+                .expected_mapping = exp_bytes,
+                .new_mapping = std.mem.toBytes(ins.binding.encode()),
+            };
+        }
+        var proofs: [seams.MergeOutcome.max_displaced]verbs.DmaProofWire = undefined;
+        for (req.proofs, 0..) |p, i| {
+            proofs[i] = .{ .vol_tag = p.vol_tag, .offset = p.offset, .len = p.len, .completed_ns = p.completed_ns };
+        }
+        const wire_req: verbs.MergeBlocksReq = .{
+            .head = .{
+                .volume = 0, // filled by `record_ship.shipMergeBlocks`
+                .n_entries = @intCast(req.inserts.len),
+                .n_proofs = @intCast(req.proofs.len),
+                .reserved = 0,
+                .ino = route_table.globalOfEffective(req.ino),
+                .min_size = req.min_size,
+                .claim_epoch = if (req.size_epoch) |ep| ep + 1 else 0,
+                .expected_write_epoch = expected_we,
+            },
+            .entries = entries[0..req.inserts.len],
+            .proofs = proofs[0..req.proofs.len],
+        };
+        const out = fm.ship(fm.ctx, route_table.globalOfEffective(req.ino), wire_req) catch |e| {
+            if (e == error.StaleHandle) return error.NotFound;
+            stats.layout_map_merge_failures.inc();
+            return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.Transient,
+            };
+        };
+        switch (out) {
+            .conflict => {
+                self.noteBlockConflict(req.ino);
+                return error.BlockConflict;
+            },
+            .served => |s| {
+                stats.layout_map_merges.inc();
+                stats.layout_map_merges_shipped.inc();
+                stats.layout_map_merge_blocks.add(req.inserts.len);
+                return .{ .clipped = s.clipped, .freed_by_holder = true };
+            },
+        }
     }
 
     /// `MapSeam.punch` (charter §6.6, decision 0003 §BH.4): under the

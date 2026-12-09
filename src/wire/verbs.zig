@@ -51,9 +51,11 @@ pub const InodeValueWire = record.InodeValueWire;
 pub const CLUSTER_WIRE_SCHEMA: u32 = 6;
 /// 2: `BlocksGranted` carries the holder's word (blocks, population, frontier).
 pub const MANAGER_SCHEMA: u32 = 2;
-/// The cross-owner / record-ship block (the reference's meta-ship 3).
-pub const META_SHIP_SCHEMA: u32 = 3;
-pub const TOKEN_SCHEMA: u32 = 1;
+/// The cross-owner / record-ship block (4: adds `ship_write`, `merge_blocks`,
+/// and `ship_fsync` for cross-node concurrent shared-file coherence).
+pub const META_SHIP_SCHEMA: u32 = 4;
+/// 2: `GrantPageHead` carries `write_epoch` for conditional delta-merge CAS.
+pub const TOKEN_SCHEMA: u32 = 2;
 /// The job fabric's block (`ops/jobs/frames.zig`): ours, starts at 1.
 pub const JOB_SCHEMA: u32 = job_frames.JOB_SCHEMA;
 /// The admin lane's block (`ops/jobs/admin_frames.zig`): ours, starts at 1.
@@ -101,6 +103,9 @@ pub const Verb = enum(u16) {
     record_ship = 0x0304,
     free_blocks = 0x0305,
     supply_stripe_inos = 0x0306,
+    ship_write = 0x0307,
+    merge_blocks = 0x0308,
+    ship_fsync = 0x0309,
     // ---- tokens 0x0400 ----
     token_grant = 0x0400,
     token_recall = 0x0401,
@@ -191,7 +196,7 @@ pub const Verb = enum(u16) {
     pub fn class(self: Verb) frame.Class {
         if (self.isHandshake()) return .handshake;
         return switch (self) {
-            .shard_assign, .result_submit, .read_shard_result => .bulk,
+            .shard_assign, .result_submit, .read_shard_result, .ship_write => .bulk,
             else => .control,
         };
     }
@@ -1076,6 +1081,11 @@ pub const GrantPageHead = extern struct {
     /// holder refuses a claim under an older epoch — a truncate crossed the
     /// write.
     size_epoch: u64 = 0,
+    /// The holder's per-ino in-place write epoch PLUS ONE (0 = none), read
+    /// BEFORE the records: a foreign sub-block `merge_blocks` presents it
+    /// so a holder W1 in-place patch between the token read and the merge
+    /// triggers `conflict` instead of clobbering the patch.
+    write_epoch: u64 = 0,
 
     pub fn check(self: GrantPageHead) bool {
         if (self.flags & PAGE_HAS_DIR != 0 and self.flags & PAGE_HAS_MAP != 0) return false;
@@ -1802,6 +1812,148 @@ pub const RecordShipReply = extern struct {
     }
 };
 
+// ---- Cross-node shared-file writes (`ship_write`, `merge_blocks`, `ship_fsync`) ----
+
+/// FUSE `max_write` bound (1 MiB): one FUSE write ships in one `ship_write` frame.
+pub const SHIP_WRITE_MAX: u32 = 1 << 20;
+pub const SHIP_WRITE_APPEND: u16 = 1 << 0;
+pub const SHIP_WRITE_SYNC: u16 = 1 << 1;
+pub const SHIP_WRITE_KILL_SUIDGID: u16 = 1 << 2;
+pub const SHIP_WRITE_KNOWN: u16 = SHIP_WRITE_APPEND | SHIP_WRITE_SYNC | SHIP_WRITE_KILL_SUIDGID;
+
+pub const ShipWriteHead = extern struct {
+    volume: u16,
+    flags: u16,
+    len: u32,
+    ino: u64,
+    offset: u64,
+
+    pub fn check(self: ShipWriteHead) bool {
+        return self.len <= SHIP_WRITE_MAX and self.flags & ~SHIP_WRITE_KNOWN == 0 and self.ino != 0;
+    }
+};
+
+pub const ShipWriteReq = struct {
+    head: ShipWriteHead,
+    data: []const u8,
+
+    pub fn encode(self: ShipWriteReq, b: *Builder) codec.BuildError!void {
+        std.debug.assert(self.head.len == self.data.len);
+        try b.put(ShipWriteHead, self.head);
+        try b.putBytes(self.data);
+        try b.putPadding(self.data.len, codec.TAIL_ALIGN);
+    }
+
+    pub fn decode(c: *Cursor) Error!ShipWriteReq {
+        const head = try c.take(ShipWriteHead);
+        const data = try c.takeBytes(head.len);
+        try c.takePadding(head.len, codec.TAIL_ALIGN);
+        return .{ .head = head, .data = data };
+    }
+};
+
+pub const ShipWriteReply = extern struct {
+    kind: u8,
+    has_inode: u8,
+    reserved: u16,
+    written: u32,
+    new_size: u64,
+    inode: InodeValueWire,
+    reserved2: [4]u8,
+
+    pub fn check(self: ShipWriteReply) bool {
+        return self.kind <= @backingInt(RecordShipReplyKind.gone) and self.has_inode <= 1;
+    }
+};
+
+/// `data/layout.MAPPING_WIRE_LEN` bytes (asserted equal at comptime in `plane.zig`).
+pub const MAPPING_WIRE_LEN: usize = 40;
+/// Bounded above `MergeOutcome.max_displaced` (512 × 88 B ≈ 45 KiB, well inside CONTROL_CAP).
+pub const MERGE_BLOCKS_MAX: usize = 512;
+pub const MERGE_BLOCK_FULL: u32 = 1 << 0;
+pub const MERGE_BLOCK_EXPECTED: u32 = 1 << 1;
+pub const MERGE_BLOCK_KNOWN: u32 = MERGE_BLOCK_FULL | MERGE_BLOCK_EXPECTED;
+
+pub const MergeBlockEntryWire = extern struct {
+    block: u32,
+    flags: u32,
+    expected_mapping: [MAPPING_WIRE_LEN]u8,
+    new_mapping: [MAPPING_WIRE_LEN]u8,
+
+    pub fn check(self: MergeBlockEntryWire) bool {
+        return self.flags & ~MERGE_BLOCK_KNOWN == 0;
+    }
+};
+
+pub const MergeBlocksHead = extern struct {
+    volume: u16,
+    n_entries: u16,
+    n_proofs: u16,
+    reserved: u16,
+    ino: u64,
+    min_size: u64,
+    claim_epoch: u64,
+    expected_write_epoch: u64,
+
+    pub fn check(self: MergeBlocksHead) bool {
+        return self.reserved == 0 and self.ino != 0 and self.n_entries >= 1 and self.n_entries <= MERGE_BLOCKS_MAX and self.n_proofs <= MERGE_BLOCKS_MAX;
+    }
+};
+
+pub const MergeBlocksReq = struct {
+    head: MergeBlocksHead,
+    entries: []align(1) const MergeBlockEntryWire,
+    proofs: []align(1) const DmaProofWire,
+
+    pub fn encode(self: MergeBlocksReq, b: *Builder) codec.BuildError!void {
+        std.debug.assert(self.head.n_entries == self.entries.len and self.head.n_proofs == self.proofs.len);
+        try b.put(MergeBlocksHead, self.head);
+        try b.putView(MergeBlockEntryWire, self.entries);
+        try b.putView(DmaProofWire, self.proofs);
+    }
+
+    pub fn decode(c: *Cursor) Error!MergeBlocksReq {
+        const head = try c.take(MergeBlocksHead);
+        const entries = try c.takeArray(MergeBlockEntryWire, head.n_entries);
+        for (entries) |e| if (!e.check()) return error.Malformed;
+        const proofs = try c.takeArray(DmaProofWire, head.n_proofs);
+        return .{ .head = head, .entries = entries, .proofs = proofs };
+    }
+};
+
+pub const MergeBlocksReplyKind = enum(u8) { served = 0, slot_moved = 1, gone = 2, conflict = 3 };
+
+pub const MergeBlocksReply = extern struct {
+    kind: u8,
+    clipped: u8,
+    reserved: [6]u8,
+    new_size: u64,
+
+    pub fn check(self: MergeBlocksReply) bool {
+        return self.kind <= @backingInt(MergeBlocksReplyKind.conflict);
+    }
+};
+
+pub const ShipFsyncReq = extern struct {
+    volume: u16,
+    datasync: u8,
+    reserved: [5]u8,
+    ino: u64,
+
+    pub fn check(self: ShipFsyncReq) bool {
+        return self.datasync <= 1 and self.ino != 0;
+    }
+};
+
+pub const ShipFsyncReply = extern struct {
+    kind: u8,
+    reserved: [7]u8,
+
+    pub fn check(self: ShipFsyncReply) bool {
+        return self.kind <= @backingInt(RecordShipReplyKind.gone);
+    }
+};
+
 pub const FreeBlocksHead = extern struct { volume: u16, n: u16, reserved: u32, vol_tag: u64, lease_epoch: u64 };
 pub const FreeBlocksReq = HeadWithArray(FreeBlocksHead, u64, "n", std.math.maxInt(u16));
 
@@ -1875,6 +2027,9 @@ pub fn ReqType(comptime v: Verb) type {
         .record_ship => RecordShipReq,
         .free_blocks => FreeBlocksReq,
         .supply_stripe_inos => SupplyStripeInosReq,
+        .ship_write => ShipWriteReq,
+        .merge_blocks => MergeBlocksReq,
+        .ship_fsync => ShipFsyncReq,
         .token_grant => TokenGrantReq,
         .token_recall => TokenRecallReq,
         .token_release => TokenReleaseReq,
@@ -1937,6 +2092,9 @@ pub fn RepType(comptime v: Verb) type {
         .record_ship => RecordShipReply,
         .free_blocks => FreeVerdicts,
         .supply_stripe_inos => StripeInosSupplied,
+        .ship_write => ShipWriteReply,
+        .merge_blocks => MergeBlocksReply,
+        .ship_fsync => ShipFsyncReply,
         .token_grant => GrantPage,
         .token_recall => RecallVerdict,
         .token_release => Released,

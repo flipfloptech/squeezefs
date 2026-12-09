@@ -85,6 +85,12 @@ pub const stats = struct {
     pub var foreign_publish_ships: counters.ShardedCounter = .{};
     pub var foreign_publish_served: counters.ShardedCounter = .{};
     pub var foreign_publish_refusals: counters.ShardedCounter = .{};
+    /// Cross-node sub-block `ship_write` / `merge_blocks` / `ship_fsync` counters.
+    pub var foreign_write_ships: counters.ShardedCounter = .{};
+    pub var foreign_write_served: counters.ShardedCounter = .{};
+    pub var foreign_merge_conflicts: counters.ShardedCounter = .{};
+    pub var foreign_fsync_ships: counters.ShardedCounter = .{};
+    pub var foreign_fsync_served: counters.ShardedCounter = .{};
     /// The holder's own-cache and kernel invalidations after a served verb.
     pub var served_mutation_invals: counters.ShardedCounter = .{};
     pub var served_mutation_prunes: counters.ShardedCounter = .{};
@@ -239,6 +245,46 @@ pub const TruncateFace = struct {
     deleted: ?*const fn (ctx: *anyopaque, global: u64) bool = null,
 };
 
+/// Holder-side face for cross-node `ship_write` and `ship_fsync`.
+pub const WriteFace = struct {
+    ctx: *anyopaque,
+    write: *const fn (ctx: *anyopaque, global: u64, offset: u64, data: []const u8, flags: u16) WriteResultError!WriteResult,
+    fsync: *const fn (ctx: *anyopaque, global: u64, datasync: bool) WriteResultError!void,
+
+    pub const WriteResult = struct { written: u32, new_size: u64, inode: ?InodeValue = null };
+    pub const WriteResultError = error{ OutOfMemory, SlotMoved, Gone, Deferred, PermissionDenied, FileTooBig, NoSpaceLeft, InvalidArgument, Io };
+};
+
+/// Holder-side face for conditional block-delta merge (`merge_blocks`).
+pub const MergeFace = struct {
+    ctx: *anyopaque,
+    merge: *const fn (ctx: *anyopaque, global: u64, req: verbs.MergeBlocksReq) MergeResultError!MergeResult,
+
+    pub const MergeResult = union(enum) {
+        served: struct { clipped: u8 = 0, new_size: u64 = 0 },
+        conflict,
+    };
+    pub const MergeResultError = error{ OutOfMemory, SlotMoved, Gone, Deferred, Rejected, Io };
+};
+
+/// Client-side result of `shipMergeBlocks`.
+pub const MergeBlocksOut = union(enum) {
+    served: struct { clipped: u8 = 0, new_size: u64 = 0 },
+    conflict,
+};
+
+pub const ShipWriteError = ShipError || error{ PermissionDenied, FileTooBig, NoSpaceLeft, InvalidArgument };
+
+pub fn writeCoreError(e: ShipWriteError) errors.Error {
+    return switch (e) {
+        error.PermissionDenied => error.PermissionDenied,
+        error.FileTooBig => error.FileTooBig,
+        error.NoSpaceLeft => error.NoSpaceLeft,
+        error.InvalidArgument => error.InvalidArgument,
+        else => |s| coreError(s),
+    };
+}
+
 /// `Gone`: the holder has no live record of the object (decision 0003 §DH).
 pub const ShipError = error{ OutOfMemory, SlotMoved, HolderUnreachable, Deferred, Io, Rejected, ValueTooLarge, NoAttribute, Gone };
 
@@ -373,6 +419,179 @@ fn request(volume: u16, global: u64, call: Call, lease_epoch: u64) verbs.RecordS
     return .{ .head = head, .name = name, .value = value, .proofs = proofs };
 }
 
+/// Ship a sub-block data write directly to the file's slot holder (`ship_write`).
+/// Returns `null` if a redirect moved the slot to this mount (apply locally).
+pub fn shipWrite(resolver: ops.Resolver, volume: u16, global: u64, offset: u64, data: []const u8, flags: u16) ShipWriteError!?WriteFace.WriteResult {
+    var home = try resolve(resolver, global);
+    var redirected = false;
+    while (true) {
+        switch (home) {
+            .local => return null,
+            .foreign => |f| {
+                const req: verbs.ShipWriteReq = .{
+                    .head = .{ .volume = volume, .flags = flags, .len = @intCast(data.len), .ino = global, .offset = offset },
+                    .data = data,
+                };
+                const rep = f.link.call(f.link.ctx, .{ .ship_write = req }) catch |e| switch (e) {
+                    error.SlotMoved, error.StaleHolderView => {
+                        if (redirected) return error.SlotMoved;
+                        redirected = true;
+                        stats.record_ship_redirects.inc();
+                        home = switch (resolver.refresh(resolver.ctx, route_table.slotOf(global))) {
+                            .local => .local,
+                            .foreign => |g| .{ .foreign = .{ .holder = g.holder, .link = g.link } },
+                            .unreachable_ => return error.HolderUnreachable,
+                        };
+                        continue;
+                    },
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Deferred => return error.Deferred,
+                    error.Rejected => return error.Rejected,
+                    error.PermissionDenied => return error.PermissionDenied,
+                    error.FileTooBig => return error.FileTooBig,
+                    error.NoSpaceLeft => return error.NoSpaceLeft,
+                    error.InvalidArgument => return error.InvalidArgument,
+                    error.ConnectionLost, error.HolderUnreachable, error.NotManager => return error.HolderUnreachable,
+                    else => return error.Io,
+                };
+                const r = rep.ship_write;
+                if (r.kind == @backingInt(verbs.RecordShipReplyKind.gone)) return error.Gone;
+                if (r.kind == @backingInt(verbs.RecordShipReplyKind.slot_moved)) {
+                    if (redirected) return error.SlotMoved;
+                    redirected = true;
+                    stats.record_ship_redirects.inc();
+                    home = switch (resolver.refresh(resolver.ctx, route_table.slotOf(global))) {
+                        .local => .local,
+                        .foreign => |g| .{ .foreign = .{ .holder = g.holder, .link = g.link } },
+                        .unreachable_ => return error.HolderUnreachable,
+                    };
+                    continue;
+                }
+                stats.foreign_write_ships.inc();
+                return .{
+                    .written = r.written,
+                    .new_size = r.new_size,
+                    .inode = if (r.has_inode != 0) (InodeValue.decode(&std.mem.toBytes(r.inode)) catch return error.Io) else null,
+                };
+            },
+        }
+    }
+}
+
+/// Ship a conditional block-delta merge to the file's slot holder (`merge_blocks`).
+/// Returns `null` if a redirect moved the slot to this mount (apply locally).
+pub fn shipMergeBlocks(resolver: ops.Resolver, volume: u16, global: u64, req_in: verbs.MergeBlocksReq) ShipError!?MergeBlocksOut {
+    var home = try resolve(resolver, global);
+    var redirected = false;
+    var req = req_in;
+    req.head.volume = volume;
+    req.head.ino = global;
+    while (true) {
+        switch (home) {
+            .local => return null,
+            .foreign => |f| {
+                const rep = f.link.call(f.link.ctx, .{ .merge_blocks = req }) catch |e| switch (e) {
+                    error.SlotMoved, error.StaleHolderView => {
+                        if (redirected) return error.SlotMoved;
+                        redirected = true;
+                        stats.record_ship_redirects.inc();
+                        home = switch (resolver.refresh(resolver.ctx, route_table.slotOf(global))) {
+                            .local => .local,
+                            .foreign => |g| .{ .foreign = .{ .holder = g.holder, .link = g.link } },
+                            .unreachable_ => return error.HolderUnreachable,
+                        };
+                        continue;
+                    },
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Deferred => return error.Deferred,
+                    error.Rejected => {
+                        stats.foreign_publish_refusals.inc();
+                        return error.Rejected;
+                    },
+                    error.ConnectionLost, error.HolderUnreachable, error.NotManager => {
+                        stats.foreign_publish_refusals.inc();
+                        return error.HolderUnreachable;
+                    },
+                    else => {
+                        stats.foreign_publish_refusals.inc();
+                        return error.Io;
+                    },
+                };
+                const r = rep.merge_blocks;
+                if (r.kind == @backingInt(verbs.MergeBlocksReplyKind.gone)) {
+                    stats.foreign_publish_refusals.inc();
+                    return error.Gone;
+                }
+                if (r.kind == @backingInt(verbs.MergeBlocksReplyKind.conflict)) {
+                    return .conflict;
+                }
+                if (r.kind == @backingInt(verbs.MergeBlocksReplyKind.slot_moved)) {
+                    if (redirected) return error.SlotMoved;
+                    redirected = true;
+                    stats.record_ship_redirects.inc();
+                    home = switch (resolver.refresh(resolver.ctx, route_table.slotOf(global))) {
+                        .local => .local,
+                        .foreign => |g| .{ .foreign = .{ .holder = g.holder, .link = g.link } },
+                        .unreachable_ => return error.HolderUnreachable,
+                    };
+                    continue;
+                }
+                stats.record_ships.inc();
+                stats.foreign_publish_ships.inc();
+                return .{ .served = .{ .clipped = r.clipped, .new_size = r.new_size } };
+            },
+        }
+    }
+}
+
+/// Ship an `fsync` / `fdatasync` of a foreign-slot file to its slot holder (`ship_fsync`).
+/// Returns `null` if a redirect moved the slot to this mount.
+pub fn shipFsync(resolver: ops.Resolver, volume: u16, global: u64, datasync: bool) ShipError!?void {
+    var home = try resolve(resolver, global);
+    var redirected = false;
+    while (true) {
+        switch (home) {
+            .local => return null,
+            .foreign => |f| {
+                const req: verbs.ShipFsyncReq = .{ .volume = volume, .datasync = @intFromBool(datasync), .reserved = @splat(0), .ino = global };
+                const rep = f.link.call(f.link.ctx, .{ .ship_fsync = req }) catch |e| switch (e) {
+                    error.SlotMoved, error.StaleHolderView => {
+                        if (redirected) return error.SlotMoved;
+                        redirected = true;
+                        stats.record_ship_redirects.inc();
+                        home = switch (resolver.refresh(resolver.ctx, route_table.slotOf(global))) {
+                            .local => .local,
+                            .foreign => |g| .{ .foreign = .{ .holder = g.holder, .link = g.link } },
+                            .unreachable_ => return error.HolderUnreachable,
+                        };
+                        continue;
+                    },
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Deferred => return error.Deferred,
+                    error.Rejected => return error.Rejected,
+                    error.ConnectionLost, error.HolderUnreachable, error.NotManager => return error.HolderUnreachable,
+                    else => return error.Io,
+                };
+                const r = rep.ship_fsync;
+                if (r.kind == @backingInt(verbs.RecordShipReplyKind.gone)) return error.Gone;
+                if (r.kind == @backingInt(verbs.RecordShipReplyKind.slot_moved)) {
+                    if (redirected) return error.SlotMoved;
+                    redirected = true;
+                    stats.record_ship_redirects.inc();
+                    home = switch (resolver.refresh(resolver.ctx, route_table.slotOf(global))) {
+                        .local => .local,
+                        .foreign => |g| .{ .foreign = .{ .holder = g.holder, .link = g.link } },
+                        .unreachable_ => return error.HolderUnreachable,
+                    };
+                    continue;
+                }
+                stats.foreign_fsync_ships.inc();
+                return;
+            },
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The served side.
 // ---------------------------------------------------------------------------
@@ -431,6 +650,20 @@ pub const ServedSink = struct {
             stats.served_mutation_prunes.inc();
         }
     }
+
+    /// After a served data mutation (`ship_write` / `merge_blocks`) whose own
+    /// path already reconciled holder custody under the holder's block locks:
+    /// drop the holder's attr cache and invalidate its kernel pages + attrs.
+    pub fn noteServedData(self: *const ServedSink, global: u64) void {
+        if (self.caches) |c| c.dropAttr(c.ctx, global);
+        const k = self.kernel orelse return;
+        k.invalInode(k.ctx, global, 0, 0) catch return;
+        stats.served_mutation_invals.inc();
+        if (self.caps.writeback_cache and self.caps.prune_capable) {
+            k.prune(k.ctx, &.{global}) catch return;
+            stats.served_mutation_prunes.inc();
+        }
+    }
 };
 
 /// The holder's wire face for `record_ship`, over the plane's store.
@@ -453,6 +686,10 @@ pub fn RecordShipService(comptime Store: type) type {
         /// same release/acquire pair). A holder without one rejects every
         /// shipped size change.
         truncate: std.atomic.Value(?*const TruncateFace) = .init(null),
+        /// Cross-node `ship_write` / `ship_fsync` face (the filesystem's).
+        write_face: std.atomic.Value(?*const WriteFace) = .init(null),
+        /// Cross-node conditional delta `merge_blocks` face (the data plane's).
+        merge_face: std.atomic.Value(?*const MergeFace) = .init(null),
 
         pub fn armPublish(self: *Self, face: ?*const PublishFace) void {
             self.publish.store(face, .release);
@@ -462,8 +699,114 @@ pub fn RecordShipService(comptime Store: type) type {
             self.truncate.store(face, .release);
         }
 
+        pub fn armWrite(self: *Self, face: ?*const WriteFace) void {
+            self.write_face.store(face, .release);
+        }
+
+        pub fn armMerge(self: *Self, face: ?*const MergeFace) void {
+            self.merge_face.store(face, .release);
+        }
+
         pub fn register(self: *Self, svc: *service.Service) void {
             svc.register(.record_ship, .{ .ctx = self, .serve = &serve });
+            svc.register(.ship_write, .{ .ctx = self, .serve = &serveShipWrite });
+            svc.register(.merge_blocks, .{ .ctx = self, .serve = &serveMergeBlocks });
+            svc.register(.ship_fsync, .{ .ctx = self, .serve = &serveShipFsync });
+        }
+
+        fn serveShipWrite(ctx: *anyopaque, req: *const service.Request, _: []u8) service.Answer {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const r = req.payload.ship_write;
+            if (r.head.volume != self.plane.volume) return service.Answer.rejected("ship_write names a volume this node does not hold");
+            if (!self.plane.isLocal(r.head.ino)) {
+                return .{ .ok = .{ .ship_write = .{ .kind = @backingInt(verbs.RecordShipReplyKind.slot_moved), .has_inode = 0, .reserved = 0, .written = 0, .new_size = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } };
+            }
+            const face = self.write_face.load(.acquire) orelse return service.Answer.rejected("ship_write face not armed");
+            const res = face.write(face.ctx, r.head.ino, r.head.offset, r.data, r.head.flags) catch |e| return switch (e) {
+                error.SlotMoved => .{ .ok = .{ .ship_write = .{ .kind = @backingInt(verbs.RecordShipReplyKind.slot_moved), .has_inode = 0, .reserved = 0, .written = 0, .new_size = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } },
+                error.Gone => blk: {
+                    stats.record_ships_gone.inc();
+                    break :blk .{ .ok = .{ .ship_write = .{ .kind = @backingInt(verbs.RecordShipReplyKind.gone), .has_inode = 0, .reserved = 0, .written = 0, .new_size = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } };
+                },
+                error.Deferred => service.Answer.deferred("ship_write deferred at holder"),
+                error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving ship_write"),
+                error.PermissionDenied => service.Answer.refused(error.PermissionDenied, "ship_write refused by inode flags"),
+                error.FileTooBig => service.Answer.refused(error.FileTooBig, "ship_write past file size limit"),
+                error.NoSpaceLeft => service.Answer.refused(error.NoSpaceLeft, "ship_write out of space"),
+                error.InvalidArgument => service.Answer.refused(error.InvalidArgument, "ship_write invalid argument"),
+                error.Io => service.Answer.refused(error.InputOutput, "ship_write I/O error at holder"),
+            };
+            stats.foreign_write_served.inc();
+            if (self.served_ship) |ss| if (req.peer) |p| ss.note(ss.ctx, r.head.volume, route_table.slotOf(r.head.ino), p);
+            self.sink.noteServedData(r.head.ino);
+            var w: verbs.ShipWriteReply = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .has_inode = 0, .reserved = 0, .written = res.written, .new_size = res.new_size, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) };
+            if (res.inode) |v| {
+                w.has_inode = 1;
+                w.inode = std.mem.bytesToValue(verbs.InodeValueWire, &v.encode());
+            }
+            return .{ .ok = .{ .ship_write = w } };
+        }
+
+        fn serveMergeBlocks(ctx: *anyopaque, req: *const service.Request, _: []u8) service.Answer {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const r = req.payload.merge_blocks;
+            if (r.head.volume != self.plane.volume) return service.Answer.rejected("merge_blocks names a volume this node does not hold");
+            if (!self.plane.isLocal(r.head.ino)) {
+                return .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.slot_moved), .clipped = 0, .reserved = @splat(0), .new_size = 0 } } };
+            }
+            if (self.truncate.load(.acquire)) |tface| if (tface.deleted) |deleted| if (deleted(tface.ctx, r.head.ino)) {
+                stats.record_ships_gone.inc();
+                return .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.gone), .clipped = 0, .reserved = @splat(0), .new_size = 0 } } };
+            };
+            const face = self.merge_face.load(.acquire) orelse return service.Answer.rejected("merge_blocks face not armed");
+            const res = face.merge(face.ctx, r.head.ino, r) catch |e| return switch (e) {
+                error.SlotMoved => .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.slot_moved), .clipped = 0, .reserved = @splat(0), .new_size = 0 } } },
+                error.Gone => blk: {
+                    stats.record_ships_gone.inc();
+                    break :blk .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.gone), .clipped = 0, .reserved = @splat(0), .new_size = 0 } } };
+                },
+                error.Deferred => service.Answer.deferred("merge_blocks deferred at holder"),
+                error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving merge_blocks"),
+                error.Rejected => service.Answer.rejected("merge_blocks rejected (proof missing or corrupt)"),
+                error.Io => service.Answer.refused(error.InputOutput, "merge_blocks I/O error at holder"),
+            };
+            switch (res) {
+                .conflict => {
+                    stats.foreign_merge_conflicts.inc();
+                    return .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.conflict), .clipped = 0, .reserved = @splat(0), .new_size = 0 } } };
+                },
+                .served => |s| {
+                    // Durability barrier on holder's ring before replying (same law as record_ship).
+                    self.plane.apply.barrier() catch return service.Answer.refused(error.InputOutput, "merge_blocks barrier failed");
+                    stats.record_served.inc();
+                    stats.foreign_publish_served.inc();
+                    if (self.served_ship) |ss| if (req.peer) |p| ss.note(ss.ctx, r.head.volume, route_table.slotOf(r.head.ino), p);
+                    self.sink.noteServedData(r.head.ino);
+                    return .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.served), .clipped = s.clipped, .reserved = @splat(0), .new_size = s.new_size } } };
+                },
+            }
+        }
+
+        fn serveShipFsync(ctx: *anyopaque, req: *const service.Request, _: []u8) service.Answer {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const r = req.payload.ship_fsync;
+            if (r.volume != self.plane.volume) return service.Answer.rejected("ship_fsync names a volume this node does not hold");
+            if (!self.plane.isLocal(r.ino)) {
+                return .{ .ok = .{ .ship_fsync = .{ .kind = @backingInt(verbs.RecordShipReplyKind.slot_moved), .reserved = @splat(0) } } };
+            }
+            const face = self.write_face.load(.acquire) orelse return service.Answer.rejected("ship_fsync face not armed");
+            face.fsync(face.ctx, r.ino, r.datasync != 0) catch |e| return switch (e) {
+                error.SlotMoved => .{ .ok = .{ .ship_fsync = .{ .kind = @backingInt(verbs.RecordShipReplyKind.slot_moved), .reserved = @splat(0) } } },
+                error.Gone => blk: {
+                    stats.record_ships_gone.inc();
+                    break :blk .{ .ok = .{ .ship_fsync = .{ .kind = @backingInt(verbs.RecordShipReplyKind.gone), .reserved = @splat(0) } } };
+                },
+                error.Deferred => service.Answer.deferred("ship_fsync deferred at holder"),
+                error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving ship_fsync"),
+                else => service.Answer.refused(error.InputOutput, "ship_fsync failed at holder"),
+            };
+            stats.foreign_fsync_served.inc();
+            return .{ .ok = .{ .ship_fsync = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .reserved = @splat(0) } } };
         }
 
         fn serve(ctx: *anyopaque, req: *const service.Request, _: []u8) service.Answer {

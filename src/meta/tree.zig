@@ -415,7 +415,10 @@ pub const KvTree = struct {
 
     /// Format a fresh, empty tree: claim one extent (`.internal` — tree
     /// roots are format/checkpoint internals), write an empty leaf root
-    /// spanning the whole key space, publish it pinned.
+    /// spanning the whole key space, and publish it. Control/flat roots
+    /// (`forestSlot() == null`) are pinned; a forest slot tree's level-0 leaf
+    /// root stays evictable inside the node-cache budget (charter §5.3:
+    /// interiors and dirty nodes pin, not cold slot leaves).
     pub fn create(gpa: Allocator, cache: *NodeCache, alloc: *const alloc_ext.ExtentAllocator, identity: TreeIdentity, seq: *NodeSeqHandle) (Error || error{NoSpace})!*KvTree {
         const extent = try alloc.claimInternal();
         errdefer alloc.releaseUnpublished(extent);
@@ -447,7 +450,7 @@ pub const KvTree = struct {
         }, &.{}, 0, null);
         defer w.deinit(gpa);
         try cache.loader.writeImage(cache.loader.ctx, addr, w.image);
-        const root_node = try writtenNode(cache, addr, w.image, true, identity.forestSlot());
+        const root_node = try writtenNode(cache, addr, w.image, identity.forestSlot() == null, identity.forestSlot());
         defer root_node.release();
         try cache.publish(root_node);
         const t = try init(gpa, cache, identity, .{ .addr = addr, .seq = ns }, seq, 0);
@@ -459,7 +462,8 @@ pub const KvTree = struct {
     /// superblock → ledger → roots; a lease's install). The root loads
     /// under the slot's frame screen; its incarnation and header id are
     /// verified against the pointer (a torn or stale ledger word never
-    /// installs an unverified root), it is stamped with the slot and pinned.
+    /// installs an unverified root), it is stamped with the slot, and pinned
+    /// iff it is an interior (`level > 0`) or a non-slot root.
     pub fn open(gpa: Allocator, cache: *NodeCache, identity: TreeIdentity, root: RootPtr, seq: *NodeSeqHandle) Error!*KvTree {
         return openVerified(gpa, cache, identity, root, seq, .writer, null) catch |e| switch (e) {
             error.RootStale => error.Corrupt, // never: the writer posture logs and answers Corrupt itself
@@ -520,7 +524,7 @@ pub const KvTree = struct {
             return error.Corrupt;
         }
         if (identity.forestSlot()) |slot| n.stampForestSlot(slot);
-        n.pin();
+        if (n.level > 0 or identity.forestSlot() == null) n.pin();
         return init(gpa, cache, identity, root, seq, 0);
     }
 
@@ -2036,4 +2040,112 @@ test "a journal frame's kind maps 1:1 onto the record kind (put, delta, delete)"
     try testing.expectEqual(RecordKind.put, kindOf(.put));
     try testing.expectEqual(RecordKind.delta, kindOf(.delta));
     try testing.expectEqual(RecordKind.delete, kindOf(.delete));
+}
+
+test "forest slot roots: level-0 leaf roots stay unpinned inside the node-cache budget, evict and reload cleanly, while the control root and level>=1 interiors stay pinned" {
+    const gpa = testing.allocator;
+    var vol = try smo.TestVolume.init(gpa, .{ .budget_nodes = 4 });
+    defer vol.deinit();
+
+    // Control tree (forest_slot == null): root stays pinned even at level 0.
+    const control = try vol.createTree(.control);
+    try testing.expectEqual(@as(u64, 1), vol.cache.pinned_nodes.load());
+    {
+        const cr = try control.getNode(control.rootPtr().addr);
+        defer cr.release();
+        try testing.expect(cr.isPinned());
+    }
+
+    // Touch 20 single-leaf forest slot trees on a 4-node budget.
+    var slot_trees: [20]*KvTree = undefined;
+    var vbuf: [64]u8 = undefined;
+    for (0..slot_trees.len) |i| {
+        const slot = key.guestForestSlot(@intCast(i + 1));
+        const t = try vol.createTree(.{ .slot = slot });
+        slot_trees[i] = t;
+        const k = key.inodeKey(key.guestLocalIno(@intCast(i + 1), 1));
+        try t.insert(&k, testValue(i + 1, 24, &vbuf));
+        try vol.flushDirty(t);
+    }
+
+    // Only the control tree's root is pinned; none of the 20 level-0 slot
+    // roots pins memory outside the node-cache budget.
+    try testing.expectEqual(@as(u64, 1), vol.cache.pinned_nodes.load());
+    try vol.cache.evictToBudget();
+    try testing.expect(vol.cache.cachedBytes() <= vol.cache.cfg.budget_bytes);
+
+    // Every evicted slot root reloads on demand with its forest slot stamped
+    // and serves its flushed record intact.
+    for (slot_trees, 0..) |t, i| {
+        const k = key.inodeKey(key.guestLocalIno(@intCast(i + 1), 1));
+        try expectLookup(t, &k, testValue(i + 1, 24, &vbuf));
+        const r = try t.getNode(t.rootPtr().addr);
+        defer r.release();
+        try testing.expect(!r.isPinned());
+        try testing.expectEqual(t.forest_slot, r.forestSlot());
+    }
+
+    // Compacting a single-leaf slot root keeps its successor unpinned.
+    {
+        const t = slot_trees[0];
+        const k = key.inodeKey(key.guestLocalIno(1, 1));
+        const leaf = try t.resolveLeaf(&k);
+        defer leaf.release();
+        var out: smo.MaintenanceOutcome = .{};
+        try testing.expect(try smo.compactForDefrag(t, &vol.ctx, leaf, &out));
+        const r = try t.getNode(t.rootPtr().addr);
+        defer r.release();
+        try testing.expect(!r.isPinned());
+        try testing.expectEqual(@as(u64, 1), vol.cache.pinned_nodes.load());
+    }
+
+    // Reopening a level-0 slot tree on a fresh cache leaves its root unpinned,
+    // while reopening the control tree pins its root.
+    var fresh = try vol.freshCache();
+    defer fresh.deinit();
+    const reopened_ctrl = try KvTree.open(gpa, fresh, .control, control.rootPtr(), vol.seq);
+    defer reopened_ctrl.destroy();
+    try testing.expectEqual(@as(u64, 1), fresh.pinned_nodes.load());
+    const reopened_slot = try KvTree.open(gpa, fresh, slot_trees[0].identity, slot_trees[0].rootPtr(), vol.seq);
+    defer reopened_slot.destroy();
+    try testing.expectEqual(@as(u64, 1), fresh.pinned_nodes.load());
+    try fresh.evictAllClean();
+    try testing.expectEqual(@as(?*CachedNode, null), fresh.tryGet(reopened_slot.rootPtr().addr));
+    const cr_hit = fresh.tryGet(reopened_ctrl.rootPtr().addr) orelse return error.TestUnexpectedResult;
+    cr_hit.release();
+
+    // Growing a forest slot tree to height 2 pins its level-1 interior root
+    // (leaves stay unpinned); collapsing back to level 0 drops the interior
+    // pin and leaves the surviving level-0 root unpinned and evictable.
+    const grow_tree = slot_trees[1];
+    var big: [4096]u8 = undefined;
+    @memset(&big, 0xAB);
+    for (0..40) |j| {
+        const k = key.inodeKey(key.guestLocalIno(2, @intCast(j + 1)));
+        try grow_tree.insert(&k, &big);
+    }
+    try vol.flushDirty(grow_tree);
+    try testing.expect(try grow_tree.rootLevel() >= 1);
+    try testing.expectEqual(@as(u64, 2), vol.cache.pinned_nodes.load());
+    {
+        const gr = try grow_tree.getNode(grow_tree.rootPtr().addr);
+        defer gr.release();
+        try testing.expect(gr.isPinned());
+    }
+    // Delete almost everything so the leaves merge and the root collapses.
+    for (1..40) |j| {
+        const k = key.inodeKey(key.guestLocalIno(2, @intCast(j + 1)));
+        try grow_tree.delete(&k);
+    }
+    try vol.flushDirty(grow_tree);
+    vol.cache.setDurableTail(std.math.maxInt(u64));
+    _ = try leaf_merge.mergeUnderfull(grow_tree, &vol.ctx, true, null);
+    try testing.expectEqual(@as(u8, 0), try grow_tree.rootLevel());
+    try testing.expectEqual(@as(u64, 1), vol.cache.pinned_nodes.load());
+    {
+        const collapsed = try grow_tree.getNode(grow_tree.rootPtr().addr);
+        defer collapsed.release();
+        try testing.expect(!collapsed.isPinned());
+        try testing.expectEqual(grow_tree.forest_slot, collapsed.forestSlot());
+    }
 }

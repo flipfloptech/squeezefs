@@ -443,7 +443,7 @@ pub fn tryMergeNode(t: *KvTree, ctx: *SmoContext, n: *CachedNode, out: *Maintena
 /// route on the serialized SMO task is a protocol bug, surfaced loud).
 fn siblingOf(t: *KvTree, sep: []const u8, ptr: []const u8, level: u8) Error!*CachedNode {
     const iv = key.InteriorValue.decode(ptr) catch return error.Corrupt;
-    const s = try t.cache.get(iv.childAddr());
+    const s = try t.getNode(iv.childAddr());
     errdefer s.release();
     if (s.node_seq != iv.childSeq() or s.level != level or s.state.isSuperseded()) {
         log.err("merge sibling probe: separator names 0x{x}@{d} but the object is seq {d} level {d} superseded={}", .{ iv.childAddr(), iv.childSeq(), s.node_seq, s.level, s.state.isSuperseded() });
@@ -522,7 +522,7 @@ fn takeBothOverlays(gpa: Allocator, left: *node_cache.NodeDirty, right: *node_ca
 /// child; chains across levels.
 fn collapseRootChain(t: *KvTree, ctx: *SmoContext, out: *MaintenanceOutcome, forced_retirement: bool) Error!void {
     while (true) {
-        const root = try t.cache.get(t.rootPtr().addr);
+        const root = try t.getNode(t.rootPtr().addr);
         defer root.release();
         if (!try smoRootCollapse(t, ctx, root, out, forced_retirement)) return;
     }
@@ -728,7 +728,7 @@ pub fn smoRootCollapse(t: *KvTree, ctx: *SmoContext, root: *CachedNode, out: *Ma
         return false; // two or more children
     }
     const iv = key.InteriorValue.decode(first.value) catch return error.Corrupt;
-    const child = try cache.get(iv.childAddr());
+    const child = try t.getNode(iv.childAddr());
     defer child.release();
     if (child.node_seq != iv.childSeq() or child.state.isSuperseded() or child.level + 1 != root.level) {
         log.err("root collapse: the sole separator names 0x{x}@{d} level {d} but the object is seq {d} level {d} superseded={}", .{ iv.childAddr(), iv.childSeq(), root.level - 1, child.node_seq, child.level, child.state.isSuperseded() });
@@ -774,7 +774,7 @@ pub fn smoRootCollapse(t: *KvTree, ctx: *SmoContext, root: *CachedNode, out: *Ma
             log.err("double supersede of root 0x{x} (SMO serialization violated)", .{root.addr});
             return error.Corrupt;
         };
-        child.pin();
+        if (child.level > 0 or t.forest_slot == null) child.pin();
         try t.storeRoot(.{ .addr = child.addr, .seq = child.node_seq });
         try cache.retire(root);
         root.unlockWrite(io);

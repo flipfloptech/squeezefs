@@ -1124,7 +1124,7 @@ pub fn smoReplace(t: *KvTree, ctx: *SmoContext, n: *CachedNode, out: *Maintenanc
             const ns = try t.seq.mint();
             const last = i + 1 == parts.len;
             const max_key: []const u8 = if (last) n.max_key else part[part.len - 1].key;
-            const pinned = n.level > 0 or (is_root and parts.len == 1);
+            const pinned = n.level > 0 or (t.forest_slot == null and is_root and parts.len == 1);
             const succ = try writeSuccessor(cache, .{
                 .node_addr = dst,
                 .node_seq = ns,

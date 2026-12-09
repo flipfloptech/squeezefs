@@ -37,23 +37,28 @@ shared-disk model.
 
 ## Status
 
-Release train `0.3.0` (tag `v0.3.0`, 2026-12-06, verdict on Linux 7.4-rc5 with the FUSE module
-rebuilt for the abort fix named below; `0.2.0` of 2026-11-29 was the last train judged on 7.3.1).
-The on-disk format and the wire protocol are forward-only: an older binary refuses a newer volume,
-and a mount refuses an unknown format bit loudly. Treat it as pre-production software: every release
-runs xfstests (`-g auto`), LTP, pjdfstest, mdtest and the project's own smoke and crash-consistency
-rows on the floor kernel (the few adjudicated exceptions are listed with their reasons in
-`docs/gates/`), and the NVMe-oF fencing rows once more across two guests under the kernel's default
-native multipath (`scripts/dev/y-rig cross`) — but it has not seen a production fleet yet. Since the
-release the gate train has kept `dev` green (three consecutive full gates per head), and the defects
-it found under load — a slot handover's hold-time waits, seven causes deep — are fixed and recorded in
-`docs/gates/flakes.md`.
+Release train `0.3.1` (tag `v0.3.1`, 2026-12-07 — a client-side point release over `v0.3.0` of
+2026-12-06 adding lazy binding in the `LD_PRELOAD` shim and fixing the client's spin-before-park
+regime; daemon, format and wire are unchanged, so `0.3.0`'s suite verdict on Linux 7.4-rc5 with the
+FUSE module rebuilt for the abort fix named below stands alongside `0.3.1`'s full gate; `0.2.0` of
+2026-11-29 was the last train judged on 7.3.1). The on-disk format and the wire protocol are
+forward-only: an older binary refuses a newer volume, and a mount refuses an unknown format bit
+loudly. Treat it as pre-production software: every release runs xfstests (`-g auto`), LTP,
+pjdfstest, mdtest and the project's own smoke and crash-consistency rows on the floor kernel (the
+few adjudicated exceptions are listed with their reasons in `docs/gates/`), and the NVMe-oF fencing
+rows once more across two guests under the kernel's default native multipath (`scripts/dev/y-rig
+cross`) — but it has not seen a production fleet yet. Since `0.3.0` the gate train has kept `dev`
+green (three consecutive full gates per code head), and the defects retired under load — a slot
+handover's hold-time waits (seven causes deep) and the full-store ENOSPC carve-accounting race —
+are fixed and recorded in `docs/gates/flakes.md`.
 
-Indicative data rates of `0.3.0` on the development workstation (32 threads, RAM-backed NVMe
-namespaces, 2 metadata + 2 data volumes, fio psync 20 s rows, 2026-12-07; `docs/evidence/perf-v030-rows.md`),
-by the way an application reaches the daemon — the kernel FUSE mount, the `LD_PRELOAD` shim's
-shared-memory ring, and the shim's direct arm (a trusted client reading and writing the data devices
-itself under leases):
+Indicative rates of `0.3.1` on the development workstation (32 threads, RAM-backed NVMe namespaces,
+2 metadata + 2 data volumes, 2026-12-07; data rows fio psync 20 s measured on `0.3.0`,
+`docs/evidence/perf-v030-rows.md`, with ring 4 KiB reads verified at parity in `0.3.1`;
+`mdtest -n 10000 -u -i 1` 32 ranks under lazy binding, `docs/evidence/il-lazy-binding.md`), by the
+way an application reaches the daemon — the kernel FUSE mount, the `LD_PRELOAD` shim's shared-memory
+ring, and the shim's direct arm (a trusted client reading and writing the data devices itself under
+leases):
 
 | | FUSE mount | ring | direct |
 |---|---|---|---|
@@ -63,15 +68,21 @@ itself under leases):
 | 64 KiB random write, depth 16 × 4 | 24.8 GB/s | 29.7 GB/s | 66.9 GB/s |
 | 1 MiB sequential read, depth 16 × 4 | 84.0 GB/s | 84.3 GB/s | 86.5 GB/s |
 | 1 MiB sequential write, depth 16 × 4 | 42.1 GB/s | 44.2 GB/s | 75.8 GB/s |
+| `mdtest` open + close, 32 ranks (`0.3.1`) | 841 k ops/s | 657 k ops/s | 723 k ops/s |
+| `mdtest` file creation, 32 ranks (`0.3.1`) | 204 k ops/s | 150 k ops/s | 179 k ops/s |
 
-Metadata on the same class of rig (`mdtest -n 10000 -u`, 32 ranks, 2026-10-28 on Linux 7.3):
-≈ 257 k file creates/s, 328 k removes/s, 284 k mkdir/s, 283 k rmdir/s
-(`docs/evidence/rung-10-perf-matrix-9811f84.md`); the comparison against ext4 and xfs on the same
-substrate is `docs/evidence/rung-10-localfs-comparison.md`. Those are RAM figures: a mount on image
-files over one consumer SSD runs at the device's own latency — 4 KiB random reads at queue depth 1
-measured 16.1 k IOPS through SqueezeFS against 16.3 k for a plain file on the same SSD (2026-12-06)
-— so judge the filesystem at depth, or through the bypass, and put image files on a `chattr +C`
-(nodatacow) directory on btrfs.
+In `0.3.1` the shim defers binding a file to its first read or write (no round trip on `open`,
+`docs/evidence/il-lazy-binding.md`), lifting preloaded `mdtest` open+close from 197 k to 657 k
+ops/s (ring) and 215 k to 723 k ops/s (direct), and file creation from 110 k to 150 k / 88 k to
+179 k ops/s, while staying at parity on the ring read rows. The 7.4 `mdtest` figures above ran
+under the host's thermal cap; uncapped on the same class of rig (`mdtest -n 10000 -u`, 32 ranks,
+2026-10-28 on Linux 7.3) the plain mount measured ≈ 257 k file creates/s, 328 k removes/s, 284 k
+mkdir/s, 283 k rmdir/s (`docs/evidence/rung-10-perf-matrix-9811f84.md`; comparison against ext4 and
+xfs on the same substrate in `docs/evidence/rung-10-localfs-comparison.md`). Those are RAM figures:
+a mount on image files over one consumer SSD runs at the device's own latency — 4 KiB random reads
+at queue depth 1 measured 16.1 k IOPS through SqueezeFS against 16.3 k for a plain file on the same
+SSD (2026-12-06) — so judge the filesystem at depth, or through the bypass, and put image files on
+a `chattr +C` (nodatacow) directory on btrfs.
 
 ## Requirements
 

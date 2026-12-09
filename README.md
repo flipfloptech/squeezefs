@@ -1,11 +1,12 @@
 # SqueezeFS
 
-SqueezeFS is a shared-disk parallel filesystem for Linux, written in Zig. A client daemon on every
-node mounts the same **volume set** — one or more **metadata volumes** and one or more **data
-volumes**, local NVMe or NVMe-oF namespaces — and every read-write mount is an equal metadata
-writer. There is no lock server, directory service or database: the volumes are the coordination
-plane. The design target is thousands of simultaneously mounted clients reading and writing, rarely
-the same files.
+SqueezeFS is a shared-disk parallel filesystem for Linux, written in Zig, built for ML/AI, fintech,
+genomics and general HPC workloads. A client daemon on every node mounts the same **volume set** —
+one or more **metadata volumes** and one or more **data volumes**, local NVMe or NVMe-oF
+namespaces — and every read-write mount is an equal metadata writer. There is no lock server,
+directory service or database: the volumes are the coordination plane, and thousands of
+simultaneously mounted clients read and write both independent and shared files under GPFS-style
+token coherence and automatic directory striping.
 
 If you know Lustre: a metadata volume plays the MDT, a data volume the OST, and there is no MDS/OSS
 tier in between — every client talks to the devices directly. Reading and writing follow the GPFS

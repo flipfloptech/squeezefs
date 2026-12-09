@@ -226,6 +226,7 @@ pub fn connectOnce(gpa: std.mem.Allocator, io: Io, ep: endpoint.EndpointWire, se
     mux.cells = gpa.alloc(Cell, MUX_IN_FLIGHT) catch return error.OutOfMemory;
     errdefer gpa.free(mux.cells);
     for (mux.cells) |*c| c.* = .{};
+    mux.last_activity_ns.store(clock.monotonicNs(), .monotonic);
     mux.reader = std.Thread.spawn(.{}, Mux.readerMain, .{mux}) catch return error.ThreadSpawnFailed;
     return mux;
 }
@@ -297,6 +298,10 @@ pub const Mux = struct {
     reader: std.Thread = undefined,
     poisoned: std.atomic.Value(bool) = .init(false),
     closing: std.atomic.Value(bool) = .init(false),
+    /// Monotonic timestamp (ns) of the last completed send or received reply
+    /// on this session; used by `SharedLink.keepaliveIfIdle` to keep quiet
+    /// manager links warm below `session.SESSION_IDLE_TIMEOUT_MS`.
+    last_activity_ns: std.atomic.Value(u64) = .init(0),
     /// Fired once on an unexpected session death (not `close`). The
     /// membership link uses this to park and hold acks at once.
     on_lost: ?*const fn (ctx: ?*anyopaque) void = null,
@@ -304,6 +309,10 @@ pub const Mux = struct {
 
     pub fn isPoisoned(self: *const Mux) bool {
         return self.poisoned.load(.acquire);
+    }
+
+    pub fn lastActivityNs(self: *const Mux) u64 {
+        return self.last_activity_ns.load(.monotonic);
     }
 
     /// The byte stream the session reads and writes.
@@ -349,6 +358,7 @@ pub const Mux = struct {
             self.poison();
             return error.ConnectionLost;
         };
+        self.last_activity_ns.store(clock.monotonicNs(), .monotonic);
         const deadline = clock.monotonicNs() + @as(u64, CALL_REPLY_BOUND_MS) * std.time.ns_per_ms;
         while (cell.done.load(.acquire) == 0) {
             const now = clock.monotonicNs();
@@ -397,6 +407,7 @@ pub const Mux = struct {
     }
 
     fn deliver(self: *Mux, in: session.Incoming) void {
+        self.last_activity_ns.store(clock.monotonicNs(), .monotonic);
         const idx: usize = @intCast(in.header.correlation & 0xFFFF_FFFF);
         const gen: u32 = @intCast(in.header.correlation >> 32);
         if (idx >= self.cells.len) {

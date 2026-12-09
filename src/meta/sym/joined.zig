@@ -76,6 +76,7 @@ const park = @import("membership/park_reclaim.zig");
 const wire_auth = @import("../../wire/auth.zig");
 const dialer = @import("../../wire/dialer.zig");
 const endpoint = @import("../../wire/endpoint.zig");
+const wire_session = @import("../../wire/session.zig");
 const verbs = @import("../../wire/verbs.zig");
 
 comptime {
@@ -317,6 +318,37 @@ pub const SharedLink = struct {
         return self.ep;
     }
 
+    /// Half of `SESSION_IDLE_TIMEOUT_MS` (60 s): ping an already-live quiet
+    /// manager link before the server's idle reaper can close it and trigger
+    /// a false-alarm link-loss park (non-home joined volumes send no periodic
+    /// membership renewals).
+    pub const IDLE_KEEPALIVE_MS: u64 = wire_session.SESSION_IDLE_TIMEOUT_MS / 2;
+
+    /// True while a live, unpoisoned mux stands on this link.
+    pub fn hasLiveMux(self: *SharedLink) bool {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const m = self.mux orelse return false;
+        return !m.isPoisoned();
+    }
+
+    /// Ping an already-live mux that has been quiet for at least `idle_ns`.
+    /// Never dials a new session if no live mux stands; releases `self.lock`
+    /// before the RPC (retired muxes stay allocated until `deinit`).
+    pub fn keepaliveIfIdle(self: *SharedLink, now_ns: u64, idle_ns: u64) bool {
+        const m: *dialer.Mux = blk: {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            const cur = self.mux orelse return false;
+            if (cur.isPoisoned()) return false;
+            if (now_ns -| cur.lastActivityNs() < idle_ns) return false;
+            break :blk cur;
+        };
+        const reply_buf = ReplyBuf.get() catch return false;
+        _ = m.callTyped(.{ .ping = .{} }, reply_buf) catch return false;
+        return true;
+    }
+
     /// Dial now (re-resolving first) without a verb: the session stands
     /// for the next call.
     pub fn dial(self: *SharedLink) errors.Error!void {
@@ -466,11 +498,12 @@ pub const JoinedSet = struct {
     /// key to be observed registered again. Cleared by this volume's own
     /// beat. Peers do not `clear` while any of these is set (W26).
     succession_key_outstanding: std.atomic.Value(bool) = .init(false),
-    /// Set when this volume parks for a succession. Cleared only after
-    /// `successionReregister` adopts or registers a key for this park.
-    /// A still-visible key from the previous manager must not unpark, or
-    /// an in-flight acked journal write can be fenced and fail-stop.
-    reregister_pending: std.atomic.Value(bool) = .init(false),
+    /// Set when this volume parks for a succession. Cleared after
+    /// `successionReregister`, or — when parked ONLY by `onManagerLinkLost` —
+    /// once the same manager answers a ping with page 0 and our host
+    /// registration unchanged.
+    reregister: ReregisterWord = .{},
+    last_link_probe_ns: std.atomic.Value(u64) = .init(0),
     /// This volume re-registered after the last unregistration it observed
     /// (the beat's report, a refused write, a read's drain barrier), so it
     /// owes nothing to a peer's later park (decision 0004 §4.10: "every
@@ -523,6 +556,94 @@ pub const JoinedSet = struct {
     /// The host's registration on a PR-capable metadata namespace (null =
     /// no device fence: a file, a loop device, RESCAP 0, the seam).
     fence: ?*host_fence.Joiner = null,
+
+    /// Post-succession re-registration word, packed as `(gen << 2) | state`:
+    /// - `none`: no re-registration owed; a standing host key may clear a park.
+    /// - `link_lost`: parked ONLY by `onManagerLinkLost` (no device refusal,
+    ///   unregistration or successor page observed). Cleared either by a real
+    ///   `successionReregister`, OR by a same-manager liveness probe via an
+    ///   exact CAS on `(gen, link_lost)` so any concurrent device event
+    ///   (`confirmed`) or new link loss (`gen + 1`) rejects the clear.
+    /// - `confirmed`: a device event (refusal, unregistration or successor
+    ///   page) confirmed a succession; cleared ONLY by `successionReregister`.
+    pub const ReregisterWord = struct {
+        pub const State = enum(u2) { none = 0, link_lost = 1, confirmed = 2 };
+
+        word: std.atomic.Value(u64) = .init(0),
+
+        pub fn init(s: State) ReregisterWord {
+            return .{ .word = .init(@backingInt(s)) };
+        }
+
+        fn pack(gen: u62, s: State) u64 {
+            return (@as(u64, gen) << 2) | @backingInt(s);
+        }
+
+        pub fn stateOf(raw: u64) State {
+            return @fromBackingInt(@intCast(@as(u2, @truncate(raw))));
+        }
+
+        pub fn state(self: *const ReregisterWord) State {
+            // Acquire pairs with acq_rel CASes in mark*/clear*.
+            return stateOf(self.word.load(.acquire));
+        }
+
+        pub fn snapshot(self: *const ReregisterWord) u64 {
+            return self.word.load(.acquire);
+        }
+
+        pub fn isPending(self: *const ReregisterWord) bool {
+            return self.state() != .none;
+        }
+
+        /// Device-confirmed succession: dominates `none` and `link_lost`.
+        pub fn markConfirmed(self: *ReregisterWord) void {
+            var cur = self.word.load(.acquire);
+            while (true) {
+                const gen: u62 = @intCast(cur >> 2);
+                const next = pack(gen, .confirmed);
+                if (cur == next) return;
+                if (self.word.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |seen| cur = seen else return;
+            }
+        }
+
+        /// Manager TCP link died: enters (or bumps generation of) `link_lost`,
+        /// never downgrading `confirmed`. Returns true iff state is `link_lost`.
+        pub fn markLinkLost(self: *ReregisterWord) bool {
+            var cur = self.word.load(.acquire);
+            while (true) {
+                if (stateOf(cur) == .confirmed) return false;
+                const gen: u62 = @intCast(cur >> 2);
+                const next = pack(gen +% 1, .link_lost);
+                if (self.word.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |seen| cur = seen else return true;
+            }
+        }
+
+        /// Real re-registration landed: clears `link_lost` and `confirmed`.
+        pub fn clearReregistered(self: *ReregisterWord) void {
+            var cur = self.word.load(.acquire);
+            while (true) {
+                const gen: u62 = @intCast(cur >> 2);
+                const next = pack(gen, .none);
+                if (cur == next) return;
+                if (self.word.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |seen| cur = seen else return;
+            }
+        }
+
+        /// Same-manager liveness confirmed: clears ONLY the exact `link_lost`
+        /// generation snapshotted before the probe. Fails if a device event
+        /// upgraded to `confirmed` or a new link loss bumped `gen`.
+        pub fn clearIfUnchangedLinkLost(self: *ReregisterWord, snap: u64) bool {
+            if (stateOf(snap) != .link_lost) return false;
+            const gen: u62 = @intCast(snap >> 2);
+            return self.word.cmpxchgStrong(snap, pack(gen, .none), .acq_rel, .acquire) == null;
+        }
+    };
+
+    /// Minimum spacing between failed same-manager liveness probes while
+    /// parked on a link loss: first probe runs at once; retries back off so a
+    /// dead manager is not spammed every 80 ms follower tick.
+    const LINK_PROBE_MIN_INTERVAL_NS: u64 = 500 * std.time.ns_per_ms;
 
     /// The joined door (module doc): the census, the endpoint and the
     /// secret off the projection, the dial, `JoinAppender`. The region's
@@ -1175,34 +1296,51 @@ pub const JoinedSet = struct {
         return ans;
     }
 
-    /// The manager mux died (clean unmount or crash). Park at once so
-    /// acks are held before a successor's preempt-all can fence an
-    /// in-flight journal write. A reply timeout does not take this path.
+    /// The manager mux died (clean unmount, crash, or idle reap / TCP reset).
+    /// Park at once so acks are held before a successor's preempt-all can
+    /// fence an in-flight journal write. Marks `link_lost` (not `confirmed`)
+    /// so `probeSameManagerIfLinkLost` can release the park if the same
+    /// manager is still alive and our host stayed registered. A reply timeout
+    /// does not take this path.
     fn onManagerLinkLost(ctx: ?*anyopaque) void {
         const self: *JoinedSet = @ptrCast(@alignCast(ctx.?));
         if (self.left.load(.acquire)) return;
         log.warn("meta volume {s}: the manager link was lost — parked to hold acks until a successor admits the reclaim", .{self.be.path});
-        parkForSuccession(self);
+        parkForSuccessionMode(self, .link_lost);
     }
 
     fn parkForSuccession(ctx: ?*anyopaque) void {
         const self: *JoinedSet = @ptrCast(@alignCast(ctx.?));
+        parkForSuccessionMode(self, .confirmed);
+    }
+
+    fn parkForSuccessionMode(self: *JoinedSet, mode: enum { link_lost, confirmed }) void {
         if (self.membershipHoldActive()) return;
         // No device fence (a file, a loop device, RESCAP 0): there is no
         // metadata registration for the succession hold to wait on. Upgrading
         // a T_self park to succession would keep the gate parked until
         // T_park_max and poison the joiner (the kill-matrix rows).
         if (self.fence == null) return;
-        _ = self.park_gate.parkFor(.succession, clock.monotonicNs());
-        self.reregister_pending.store(true, .release);
+        const now = clock.monotonicNs();
+        // Mark `reregister` and reopen `resolution` BEFORE parking `park_gate`
+        // so neither `censusBeat` nor any observer seeing `park_gate.isParked()`
+        // can observe a stale `.none` word and release the park prematurely.
+        switch (mode) {
+            .confirmed => self.reregister.markConfirmed(),
+            .link_lost => {
+                _ = self.reregister.markLinkLost();
+                // Allow the next follower tick to probe immediately.
+                self.last_link_probe_ns.store(0, .monotonic);
+            },
+        }
         _ = self.resolution.reopen();
+        _ = self.park_gate.parkFor(.succession, now);
         // The other volumes must publish a post-park registration before
         // this one releases a held write (W26). Marking ourselves would
         // deadlock: each side waits for a flag only the other clears.
         // A volume with no commit of its own never takes the T_self park,
         // so its beat never reaches `successionReregister` (that bails
         // unless this gate is parked) and the preempt-all's key stays gone.
-        const now = clock.monotonicNs();
         for (self.peers) |be| {
             if (be == self.be) continue;
             const js = be.joined orelse continue;
@@ -1214,7 +1352,13 @@ pub const JoinedSet = struct {
             const owes_key = !js.post_preempt_registered.load(.acquire);
             if (owes_key) {
                 js.succession_key_outstanding.store(true, .release);
-                js.reregister_pending.store(true, .release);
+                switch (mode) {
+                    .confirmed => js.reregister.markConfirmed(),
+                    .link_lost => {
+                        _ = js.reregister.markLinkLost();
+                        js.last_link_probe_ns.store(0, .monotonic);
+                    },
+                }
             }
             _ = js.park_gate.parkFor(.succession, now);
             if (owes_key) _ = js.resolution.reopen();
@@ -1227,14 +1371,105 @@ pub const JoinedSet = struct {
     /// preempt-all, and treating it as a clear lets an acked landing hit
     /// the fence and fail-stop.
     fn registrationClearsPark(self: *const JoinedSet) bool {
-        return !self.reregister_pending.load(.acquire);
+        return !self.reregister.isPending();
     }
 
     /// A device write refusal while this succession park still owes a
     /// re-registration, or while the gate is already parked, is Held.
     pub fn writeRefusalIsHeld(self: *const JoinedSet) bool {
         if (self.readmit.obs.manages or !self.readmit.obs.own_page_live) return false;
-        return self.park_gate.isParked() or self.reregister_pending.load(.acquire);
+        return self.park_gate.isParked() or self.reregister.isPending();
+    }
+
+    const LinkTruth = struct {
+        ctx: *anyopaque,
+        read: *const fn (ctx: *anyopaque) TruthSample,
+    };
+
+    const TruthSample = struct {
+        page0_writer: u64 = 0,
+        page0_term: u64 = 0,
+        page0_live: bool = false,
+        report: member_fence.ReportView = .{},
+    };
+
+    fn liveDeviceTruth(ctx: *anyopaque) TruthSample {
+        const self: *JoinedSet = @ptrCast(@alignCast(ctx));
+        var sample: TruthSample = .{ .report = self.reservationReport() };
+        const pages = devicePages(self.be.gpa, self.be) catch return sample;
+        defer self.be.gpa.free(pages);
+        var views: [64]member_fence.PageView = undefined;
+        if (page0Owner(fillPageViews(pages, &views))) |p0| {
+            sample.page0_writer = p0.writer_id;
+            sample.page0_term = p0.term;
+            sample.page0_live = true;
+        }
+        return sample;
+    }
+
+    /// Judge whether `sample` confirms the SAME manager and a standing host
+    /// registration, or proves a succession / unregistration (`confirmed`).
+    const SameManagerCheck = enum { still_same, confirmed_succession, inconclusive };
+
+    fn judgeSameManager(self: *const JoinedSet, s: TruthSample) SameManagerCheck {
+        if (s.report.readable and !s.report.host_registered) return .confirmed_succession;
+        if (s.page0_live and self.mgr_writer != 0) {
+            if (s.page0_writer != self.mgr_writer or (self.mgr_term != 0 and s.page0_term != self.mgr_term)) {
+                return .confirmed_succession;
+            }
+        }
+        if (!s.report.readable or !s.report.host_registered) return .inconclusive;
+        if (!s.page0_live or self.mgr_writer == 0) return .inconclusive;
+        return .still_same;
+    }
+
+    /// Off-checkpoint probe (called from `JoinedHalf.follow`): if this volume
+    /// is parked ONLY because `onManagerLinkLost` fired (e.g. a quiet session
+    /// reaped by `SESSION_IDLE_TIMEOUT_MS` or a transient TCP reset), verify
+    /// that the same manager still answers `ping` while appender 0's page and
+    /// our host registration remain unchanged, then clear `link_lost` via an
+    /// ABA-proof CAS. A cleanly unmounted or crashed manager fails `ping`
+    /// (`ECONNREFUSED`), and any device unregistration or successor page
+    /// upgrades the word to `confirmed` so only `successionReregister` clears.
+    pub fn probeSameManagerIfLinkLost(self: *JoinedSet) void {
+        if (self.reregister.state() != .link_lost) return;
+        const now = clock.monotonicNs();
+        const prev = self.last_link_probe_ns.load(.monotonic);
+        if (prev != 0 and now -| prev < LINK_PROBE_MIN_INTERVAL_NS) return;
+        self.last_link_probe_ns.store(now, .monotonic);
+        _ = self.probeSameManagerWith(.{ .ctx = self, .read = &liveDeviceTruth });
+    }
+
+    fn probeSameManagerWith(self: *JoinedSet, truth: LinkTruth) bool {
+        const snap = self.reregister.snapshot();
+        if (ReregisterWord.stateOf(snap) != .link_lost) return false;
+        if (self.left.load(.acquire) or self.membershipHoldActive()) return false;
+        switch (self.judgeSameManager(truth.read(truth.ctx))) {
+            .still_same => {},
+            .confirmed_succession => {
+                self.reregister.markConfirmed();
+                return false;
+            },
+            .inconclusive => return false,
+        }
+        _ = self.link.call(.{ .ping = .{} }) catch return false;
+        switch (self.judgeSameManager(truth.read(truth.ctx))) {
+            .still_same => {},
+            .confirmed_succession => {
+                self.reregister.markConfirmed();
+                return false;
+            },
+            .inconclusive => return false,
+        }
+        if (!self.link.hasLiveMux()) return false;
+        if (!self.reregister.clearIfUnchangedLinkLost(snap)) return false;
+        self.succession_key_outstanding.store(false, .release);
+        log.info("meta volume {s}: manager link re-established to the same manager (writer {d}, term {d}) while host stayed registered — releasing link-loss park", .{ self.be.path, self.mgr_writer, self.mgr_term });
+        if (!self.peerKeyOutstanding() and self.park_gate.reason == .succession) {
+            _ = self.park_gate.release(0, 0);
+            _ = self.resolution.clear();
+        }
+        return true;
     }
 
     /// Capture the generation, reopen the word, and park. The lane waits
@@ -1427,11 +1662,15 @@ pub const JoinedSet = struct {
         // Fall through so the beat still repoints at the successor and a
         // two-volume joiner can re-register (F6). The latch below is skipped.
         const report = self.reservationReport();
-        if (report.readable and !report.host_registered) self.post_preempt_registered.store(false, .release);
+        if (report.readable and !report.host_registered) {
+            self.post_preempt_registered.store(false, .release);
+            if (self.park_gate.isParked()) self.reregister.markConfirmed();
+        }
         if (report.readable and report.host_registered and self.registrationClearsPark()) self.succession_key_outstanding.store(false, .release);
         self.readmit.hold_clear = self.peerKeyOutstanding();
         const verdict = self.readmit.beat(who, mapped, report);
         if (self.readmit.obs.successor_page) {
+            self.reregister.markConfirmed();
             self.link.repointIfMoved();
             if (self.park_gate.isParked()) {
                 if (page0Owner(mapped)) |p0| {
@@ -1585,7 +1824,7 @@ pub const JoinedSet = struct {
                     log.warn("meta volume {s}: re-registered this host under key {x:0>16} after a succession", .{ self.be.path, f.client.key });
                     self.post_preempt_registered.store(true, .release);
                     self.succession_key_outstanding.store(false, .release);
-                    self.reregister_pending.store(false, .release);
+                    self.reregister.clearReregistered();
                     if (!self.peerKeyOutstanding() and self.park_gate.isParked()) {
                         _ = self.park_gate.release(0, 0);
                         _ = self.resolution.clear();
@@ -2376,7 +2615,8 @@ test "member fence: a held membership beat does not park for succession" {
     js.member_beat_held = .init(true);
     js.member_beat_hold_done = .init(false);
     js.member_beat_hold_path = null;
-    js.reregister_pending = .init(false);
+    js.reregister = .{};
+    js.last_link_probe_ns = .init(0);
     js.resolution = .{};
     js.readmit = member_fence.Readmit.joiner();
     // Non-null so this row is the hold, not the no-fence case. The callback
@@ -2390,7 +2630,7 @@ test "member fence: a held membership beat does not park for succession" {
     JoinedSet.parkForSuccession(@ptrCast(&js));
     try testing.expect(js.park_gate.isParked());
     try testing.expectEqual(park.Reason.succession, js.park_gate.reason);
-    try testing.expect(js.reregister_pending.load(.acquire));
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.confirmed, js.reregister.state());
     try testing.expectEqual(member_fence.Resolution.State.pending, js.resolution.snapshot().state);
     try testing.expect(!js.registrationClearsPark());
     try testing.expect(js.writeRefusalIsHeld());
@@ -2412,7 +2652,8 @@ test "member fence: a peer that re-registered since its unregistration is parked
         js.member_beat_held = .init(false);
         js.member_beat_hold_done = .init(false);
         js.member_beat_hold_path = null;
-        js.reregister_pending = .init(false);
+        js.reregister = .{};
+        js.last_link_probe_ns = .init(0);
         js.succession_key_outstanding = .init(false);
         js.resolution = .{};
         js.readmit = member_fence.Readmit.joiner();
@@ -2425,22 +2666,22 @@ test "member fence: a peer that re-registered since its unregistration is parked
     js_b.post_preempt_registered = .init(false);
     JoinedSet.parkForSuccession(@ptrCast(&js_b));
     try testing.expect(js_b.park_gate.isParked());
-    try testing.expect(js_b.reregister_pending.load(.acquire));
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.confirmed, js_b.reregister.state());
     // The cross-volume hold stands: v0 is parked, and its beat releases it
     // once v1's key is back. It owes no key of its own.
     try testing.expect(js_a.park_gate.isParked());
-    try testing.expect(!js_a.reregister_pending.load(.acquire));
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.none, js_a.reregister.state());
     try testing.expect(!js_a.succession_key_outstanding.load(.acquire));
     try testing.expect(js_a.registrationClearsPark());
     try testing.expect(!js_b.peerKeyOutstanding());
     // A peer that has not re-registered since it was unregistered owes one.
     _ = js_a.park_gate.release(0, 0);
     _ = js_b.park_gate.release(0, 0);
-    js_b.reregister_pending.store(false, .release);
+    js_b.reregister.clearReregistered();
     js_a.post_preempt_registered.store(false, .release);
     JoinedSet.parkForSuccession(@ptrCast(&js_b));
     try testing.expect(js_a.park_gate.isParked());
-    try testing.expect(js_a.reregister_pending.load(.acquire));
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.confirmed, js_a.reregister.state());
     try testing.expect(js_a.succession_key_outstanding.load(.acquire));
     try testing.expect(js_b.peerKeyOutstanding());
 }
@@ -2614,4 +2855,276 @@ fn endpointRecordFuzz(_: void, smith: *std.testing.Smith) !void {
 
 test "fuzz: the manager endpoint record decoder is total on arbitrary bytes" {
     try fuzzkit.fuzz({}, endpointRecordFuzz, .{});
+}
+
+test "member fence: an idle-reaped manager link (same manager alive, host still registered) releases the link-loss park; a stopped manager stays parked" {
+    const listener_mod = @import("../../wire/listener.zig");
+    const service_mod = @import("../../wire/service.zig");
+    const gpa = testing.allocator;
+    const secret: wire_auth.Secret = @splat(0x5A);
+    var svc: service_mod.Service = .init;
+    const l = try listener_mod.Listener.start(gpa, testing.io, .{ .explicit = try endpoint.parseEndpoint("127.0.0.1:0") }, &svc, secret, .{ .raw_cpus = 2, .nofile = 1 << 16 });
+    var listening = true;
+    defer if (listening) l.stop();
+
+    const FixedTruth = struct {
+        sample: JoinedSet.TruthSample,
+        fn read(ctx: *anyopaque) JoinedSet.TruthSample {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.sample;
+        }
+        fn face(self: *@This()) JoinedSet.LinkTruth {
+            return .{ .ctx = self, .read = &read };
+        }
+    };
+
+    var path_buf = "test-idle-link".*;
+    var be: KvBackend = undefined;
+    be.path = &path_buf;
+    var fence_sentinel: host_fence.Joiner = undefined;
+    var js: JoinedSet = undefined;
+    js.be = &be;
+    js.peers = &.{};
+    js.left = .init(false);
+    js.member_beat_held = .init(false);
+    js.member_beat_hold_done = .init(false);
+    js.member_beat_hold_path = null;
+    js.reregister = .{};
+    js.last_link_probe_ns = .init(0);
+    js.succession_key_outstanding = .init(false);
+    js.post_preempt_registered = .init(false);
+    js.resolution = .{};
+    js.readmit = member_fence.Readmit.joiner();
+    js.fence = &fence_sentinel;
+    js.mgr_writer = 0xA0;
+    js.mgr_term = 1;
+    js.park_gate = park.ParkGate.arm(testing.io, 0, 48_000);
+    js.link = SharedLink.init(gpa, testing.io, l.advertised, secret, .{ .node_token = 0xC, .writer_id = 0xC0, .mount_slot = 1, .reserved = 0 });
+    defer js.link.deinit();
+    js.link.on_session_lost = .{ .ctx = &js, .call = &JoinedSet.onManagerLinkLost };
+
+    try js.link.dial();
+    try testing.expect(js.link.hasLiveMux());
+
+    // Keepalive on a quiet live mux refreshes activity without parking.
+    const act0 = js.link.mux.?.lastActivityNs();
+    try testing.expect(!js.link.keepaliveIfIdle(act0, SharedLink.IDLE_KEEPALIVE_MS * std.time.ns_per_ms));
+    try testing.expect(js.link.keepaliveIfIdle(act0 + SharedLink.IDLE_KEEPALIVE_MS * std.time.ns_per_ms, SharedLink.IDLE_KEEPALIVE_MS * std.time.ns_per_ms));
+    try testing.expect(js.link.mux.?.lastActivityNs() >= act0);
+    try testing.expect(!js.park_gate.isParked());
+
+    // 1. Simulate SESSION_IDLE_TIMEOUT_MS reaping a quiet connection while
+    //    the manager is still alive and our host is still registered.
+    try testing.expectEqual(@as(u32, 1), l.severAllConnections());
+    const deadline1 = clock.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!js.park_gate.isParked() and clock.monotonicNs() < deadline1) std.Thread.yield() catch {};
+    try testing.expect(js.park_gate.isParked());
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.link_lost, js.reregister.state());
+    try testing.expect(!js.registrationClearsPark());
+    // Keepalive never dials a poisoned mux on its own.
+    try testing.expect(!js.link.keepaliveIfIdle(clock.monotonicNs() + 1_000_000_000_000, 1));
+
+    var same_truth: FixedTruth = .{ .sample = .{
+        .page0_writer = 0xA0,
+        .page0_term = 1,
+        .page0_live = true,
+        .report = .{ .readable = true, .rtype = nvme.RTYPE_WEAR, .host_registered = true },
+    } };
+    try testing.expect(js.probeSameManagerWith(same_truth.face()));
+    try testing.expect(js.registrationClearsPark());
+    try testing.expect(!js.park_gate.isParked());
+    try testing.expectEqual(member_fence.Resolution.State.cleared, js.resolution.snapshot().state);
+    try testing.expect(js.link.hasLiveMux());
+
+    // 2. If a successor page appears before the probe, link_lost upgrades to
+    //    confirmed and stays parked even while the listener is up.
+    try testing.expectEqual(@as(u32, 1), l.severAllConnections());
+    const deadline2 = clock.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!js.park_gate.isParked() and clock.monotonicNs() < deadline2) std.Thread.yield() catch {};
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.link_lost, js.reregister.state());
+    var succ_truth: FixedTruth = .{ .sample = .{
+        .page0_writer = 0xB0,
+        .page0_term = 2,
+        .page0_live = true,
+        .report = .{ .readable = true, .rtype = nvme.RTYPE_WEAR, .host_registered = true },
+    } };
+    try testing.expect(!js.probeSameManagerWith(succ_truth.face()));
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.confirmed, js.reregister.state());
+    try testing.expect(js.park_gate.isParked());
+    try testing.expect(!js.registrationClearsPark());
+
+    // Clear manually to test case 3 (clean manager unmount: Listener.stop).
+    js.reregister.clearReregistered();
+    _ = js.park_gate.release(0, 0);
+    _ = js.resolution.clear();
+    try js.link.dial();
+
+    // 3. Clean manager unmount closes the listening socket before client
+    //    connections: onManagerLinkLost parks, ping gets ECONNREFUSED, and
+    //    the park stays held until a successor preempts and we re-register.
+    listening = false;
+    l.stop();
+    const deadline3 = clock.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!js.park_gate.isParked() and clock.monotonicNs() < deadline3) std.Thread.yield() catch {};
+    try testing.expect(js.park_gate.isParked());
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.link_lost, js.reregister.state());
+    try testing.expect(!js.probeSameManagerWith(same_truth.face()));
+    try testing.expect(js.park_gate.isParked());
+    try testing.expect(!js.registrationClearsPark());
+}
+
+test "member fence: a two-volume link loss parks both volumes as link_lost, never downgrades a confirmed peer, and both release once the same manager answers" {
+    const listener_mod = @import("../../wire/listener.zig");
+    const service_mod = @import("../../wire/service.zig");
+    const gpa = testing.allocator;
+    const secret: wire_auth.Secret = @splat(0x5B);
+    var svc: service_mod.Service = .init;
+    const l = try listener_mod.Listener.start(gpa, testing.io, .{ .explicit = try endpoint.parseEndpoint("127.0.0.1:0") }, &svc, secret, .{ .raw_cpus = 2, .nofile = 1 << 16 });
+    defer l.stop();
+
+    const FixedTruth = struct {
+        sample: JoinedSet.TruthSample,
+        fn read(ctx: *anyopaque) JoinedSet.TruthSample {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.sample;
+        }
+        fn face(self: *@This()) JoinedSet.LinkTruth {
+            return .{ .ctx = self, .read = &read };
+        }
+    };
+
+    var p0_buf = "test-v0".*;
+    var p1_buf = "test-v1".*;
+    var be0: KvBackend = undefined;
+    var be1: KvBackend = undefined;
+    be0.path = &p0_buf;
+    be1.path = &p1_buf;
+    var fence_sentinel: host_fence.Joiner = undefined;
+    var js0: JoinedSet = undefined;
+    var js1: JoinedSet = undefined;
+    var peers = [_]*KvBackend{ &be0, &be1 };
+    inline for (.{ .{ &js0, &be0 }, .{ &js1, &be1 } }) |pair| {
+        const js: *JoinedSet = pair[0];
+        const be: *KvBackend = pair[1];
+        be.joined = js;
+        js.be = be;
+        js.peers = &peers;
+        js.left = .init(false);
+        js.member_beat_held = .init(false);
+        js.member_beat_hold_done = .init(false);
+        js.member_beat_hold_path = null;
+        js.reregister = .{};
+        js.last_link_probe_ns = .init(0);
+        js.succession_key_outstanding = .init(false);
+        js.post_preempt_registered = .init(false);
+        js.resolution = .{};
+        js.readmit = member_fence.Readmit.joiner();
+        js.fence = &fence_sentinel;
+        js.mgr_writer = 0xA0;
+        js.mgr_term = 1;
+        js.park_gate = park.ParkGate.arm(testing.io, 0, 48_000);
+        js.link = SharedLink.init(gpa, testing.io, l.advertised, secret, .{ .node_token = 0xC, .writer_id = 0xC0, .mount_slot = 2, .reserved = 0 });
+    }
+    defer js0.link.deinit();
+    defer js1.link.deinit();
+    js0.link.on_session_lost = .{ .ctx = &js0, .call = &JoinedSet.onManagerLinkLost };
+    js1.link.on_session_lost = .{ .ctx = &js1, .call = &JoinedSet.onManagerLinkLost };
+
+    // Quiet v1 loses its idle link: both v1 and peer v0 park as link_lost.
+    JoinedSet.onManagerLinkLost(@ptrCast(&js1));
+    try testing.expect(js0.park_gate.isParked() and js1.park_gate.isParked());
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.link_lost, js0.reregister.state());
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.link_lost, js1.reregister.state());
+    try testing.expect(js0.succession_key_outstanding.load(.acquire));
+
+    var same_truth: FixedTruth = .{ .sample = .{
+        .page0_writer = 0xA0,
+        .page0_term = 1,
+        .page0_live = true,
+        .report = .{ .readable = true, .rtype = nvme.RTYPE_WEAR, .host_registered = true },
+    } };
+    // Follower walks v0 then v1: both clear and unpark in one pass.
+    try testing.expect(js0.probeSameManagerWith(same_truth.face()));
+    try testing.expect(js1.probeSameManagerWith(same_truth.face()));
+    try testing.expect(!js0.park_gate.isParked() and !js1.park_gate.isParked());
+    try testing.expect(js0.registrationClearsPark() and js1.registrationClearsPark());
+    try testing.expect(!js0.succession_key_outstanding.load(.acquire));
+
+    // A confirmed succession on v0 is never downgraded by a link loss on v1.
+    JoinedSet.parkForSuccession(@ptrCast(&js0));
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.confirmed, js0.reregister.state());
+    JoinedSet.onManagerLinkLost(@ptrCast(&js1));
+    try testing.expectEqual(JoinedSet.ReregisterWord.State.confirmed, js0.reregister.state());
+    try testing.expect(!js0.probeSameManagerWith(same_truth.face()));
+    try testing.expect(js0.park_gate.isParked());
+}
+
+fn ReregisterModel(comptime check_gen: bool, comptime check_confirmed: bool, comptime fire_device: bool) type {
+    return struct {
+        const Self = @This();
+        pub const thread_count: usize = 2;
+        /// 0 = none, 1 = link_lost, 2 = confirmed.
+        state: u8 = 1,
+        gen: u8 = 1,
+        snap_gen: u8 = 0,
+        second_loss: bool = false,
+        device_confirmed: bool = false,
+        pc: [2]u8 = @splat(0),
+
+        pub fn init() Self {
+            return .{};
+        }
+        pub fn done(self: *const Self, t: usize) bool {
+            return switch (t) {
+                0 => self.pc[0] == 2,
+                else => self.pc[1] == 1,
+            };
+        }
+        pub fn step(self: *Self, t: usize) void {
+            if (t == 0) {
+                switch (self.pc[0]) {
+                    // Snapshot before the ping.
+                    0 => self.snap_gen = self.gen,
+                    // Clear after the ping succeeded.
+                    1 => {
+                        const ok_state = if (check_confirmed) self.state == 1 else self.state != 0;
+                        const ok_gen = if (check_gen) self.gen == self.snap_gen else true;
+                        if (ok_state and ok_gen) self.state = 0;
+                    },
+                    else => unreachable,
+                }
+            } else if (fire_device) {
+                // Device event (unregistered / successor page): dominates.
+                self.state = 2;
+                self.device_confirmed = true;
+            } else {
+                // A second onManagerLinkLost (e.g. manager unmounted right
+                // after the ping): bumps gen and re-arms link_lost.
+                if (self.state != 2) {
+                    self.state = 1;
+                    self.gen += 1;
+                    self.second_loss = true;
+                }
+            }
+            self.pc[t] += 1;
+        }
+        pub fn invariant(self: *const Self) !void {
+            if (self.device_confirmed and self.state != 2) return error.ConfirmedCleared;
+        }
+        pub fn final(self: *const Self) !void {
+            // If the second link loss happened AFTER the probe snapshotted
+            // (so snap_gen < gen), a stale probe must never leave state == 0.
+            if (self.second_loss and self.snap_gen < self.gen and self.state == 0) return error.SecondLinkLossCleared;
+        }
+    };
+}
+
+test "model: ReregisterWord's generation-checked CAS never clears a confirmed succession or a newer link loss; dropping either check fails" {
+    const explorer = @import("../../model/explorer.zig");
+    try explorer.expectHolds(ReregisterModel(true, true, false), .{});
+    try explorer.expectHolds(ReregisterModel(true, true, true), .{});
+    // Weakening 1: drop the generation check — a stale probe clears a second link loss.
+    try explorer.expectFails(ReregisterModel(false, true, false), .{}, error.FinalViolated);
+    // Weakening 2: drop the confirmed check — a stale probe clears a device-confirmed park.
+    try explorer.expectFails(ReregisterModel(true, false, true), .{}, error.InvariantViolated);
 }

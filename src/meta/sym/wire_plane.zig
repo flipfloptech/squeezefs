@@ -437,7 +437,22 @@ const JoinedHalf = struct {
                 const g = self.granted_generation.load(.monotonic);
                 if (g > lifecycle_stats.volume_config_generation.load()) self.plane.learnSetConfig(g);
             }
+            self.maintainManagerLinks();
             sleepTick();
+        }
+    }
+
+    /// Keep every joined volume's live manager link warm below
+    /// `SESSION_IDLE_TIMEOUT_MS` (non-home volumes carry no periodic
+    /// membership renewals) and probe any `link_lost` park to release it if
+    /// the same manager is still alive while our host stayed registered.
+    fn maintainManagerLinks(self: *JoinedHalf) void {
+        const now = clock.monotonicNs();
+        const idle_ns = joined.SharedLink.IDLE_KEEPALIVE_MS * std.time.ns_per_ms;
+        for (self.plane.set.volumes) |be| {
+            const js = be.joined orelse continue;
+            js.probeSameManagerIfLinkLost();
+            _ = js.link.keepaliveIfIdle(now, idle_ns);
         }
     }
 

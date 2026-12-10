@@ -47,6 +47,7 @@ const derive = @import("../core/derive.zig");
 const target_mod = @import("target.zig");
 const guard = @import("../meta/guard.zig");
 const json_scan = @import("../core/json_scan.zig");
+const fuzzkit = @import("../core/fuzzkit.zig");
 
 comptime {
     if (builtin.os.tag != .linux) @compileError("cli/status is Linux only (charter §1.2); gate the import on builtin.os.tag");
@@ -168,7 +169,7 @@ pub fn heapUsedBytes(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
         const bits_here: usize = @intCast(@min(alloc_ext.page_bits, total -| first_bit));
         var i: usize = 0;
         while (i < bits_here) : (i += 1) {
-            if (b.bits[i / 8] & (@as(u8, 1) << @intCast(i % 8)) != 0) set_bits += 1;
+            if (b.bits[i / @bitSizeOf(u8)] & (@as(u8, 1) << @intCast(i % @bitSizeOf(u8))) != 0) set_bits += 1;
         }
     }
     return set_bits * sb.node_size;
@@ -259,7 +260,17 @@ fn readHolderPages(gpa: std.mem.Allocator, dev: *device_loader.DeviceLoader, sb:
 /// records name): records and DISTINCT block indices (a block's refs
 /// sort together within one tree; across trees the distinct count is a
 /// sorted merge of each tree's blocks).
+/// Distinct `(vol_tag, block_idx)` set shared across every MDT in a multi-MDT
+/// census so a CoW-shared block referenced from two metadata volumes is counted
+/// once instead of once per MDT.
+pub const VolBlock = struct { vol_tag: u64, block_idx: u64 };
+pub const SeenBlocks = std.AutoHashMapUnmanaged(VolBlock, void);
+
 pub fn readRefCensus(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, pool: *uring_fs.Pool, path: []const u8, sb: superblock.Superblock, rec: *const ledger.LedgerRecord, cfg: *const set_config.Config, out: *std.ArrayList(VolCensus)) ClassifyError!void {
+    return readRefCensusWithSeen(gpa, io, env, pool, path, sb, rec, cfg, null, out);
+}
+
+pub fn readRefCensusWithSeen(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, pool: *uring_fs.Pool, path: []const u8, sb: superblock.Superblock, rec: *const ledger.LedgerRecord, cfg: *const set_config.Config, seen: ?*SeenBlocks, out: *std.ArrayList(VolCensus)) ClassifyError!void {
     const mode = uring_fs.registerMetaDevice(gpa, env, path) catch return error.DeviceRefused;
     var dev: device_loader.DeviceLoader = .{ .gpa = gpa, .pool = pool, .path = path, .mode = mode, .ledger_base = sb.root_ledger.start, .bitmap_base = sb.alloc_bitmap.start };
     const layout = node.NodeLayout.new(sb.node_size, null) catch return error.Unexpected;
@@ -348,7 +359,14 @@ pub fn readRefCensus(gpa: std.mem.Allocator, io: Io, env: *const std.process.Env
         std.mem.sort(u64, blocks.items, {}, std.sort.asc(u64));
         var last_block: ?u64 = null;
         for (blocks.items) |b| {
-            if (last_block == null or last_block.? != b) census.blocks += 1;
+            if (last_block == null or last_block.? != b) {
+                if (seen) |sb_set| {
+                    const gop = try sb_set.getOrPut(gpa, .{ .vol_tag = d.vol_tag, .block_idx = b });
+                    if (!gop.found_existing) census.blocks += 1;
+                } else {
+                    census.blocks += 1;
+                }
+            }
             last_block = b;
         }
         try out.append(gpa, census);
@@ -776,7 +794,7 @@ pub fn writeDataEntry(w: *Io.Writer, index: usize, block_size: u64, e: DataEntry
         .refused => |why| try w.print("REFUSED ({s})\n", .{why}),
         .unreadable => |err| try w.print("UNREADABLE ({s})\n", .{@errorName(err)}),
         .ok => |o| {
-            try w.print("{s}, v{d} gen {d}, {d} MiB ({d} B), block {d} B, chunk {d} B, compression {t}, encryption {s}\n", .{ copyVerdict(o.slot == .backup), data_superblock.version_v2, o.generation, o.sb.volume_len >> 20, o.sb.volume_len, o.sb.block_size, o.sb.chunk_size, o.sb.compression, o.sb.encryption.name() });
+            try w.print("{s}, v{d} gen {d}, {d} MiB ({d} B), block {d} B, chunk {d} B, compression {t}, encryption {s}\n", .{ copyVerdict(o.slot == .backup), data_superblock.version_v2, o.generation, o.sb.volume_len / derive.MiB, o.sb.volume_len, o.sb.block_size, o.sb.chunk_size, o.sb.compression, o.sb.encryption.name() });
             try entryField(w, "identity");
             try w.writeAll("device ");
             try writeUuid(w, o.sb.device_uuid);
@@ -871,10 +889,13 @@ pub const MountView = struct {
     stats: ?[]const u8,
 };
 
+/// Upper bound on a mount's `.stats` JSON document (well above the ~few KiB emitted).
+const max_stats_bytes: usize = 16 << 20;
+
 fn readMountStats(gpa: std.mem.Allocator, io: Io, mountpoint: []const u8) ?[]u8 {
     const path = std.fmt.allocPrint(gpa, "{s}/.stats", .{mountpoint}) catch return null;
     defer gpa.free(path);
-    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch null;
+    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_stats_bytes)) catch null;
 }
 
 /// The set section (public so the tests read it from a buffer): the set's
@@ -1023,11 +1044,13 @@ pub fn run(p: cli.Process, s: args.Status) u8 {
     const reason_bufs = gpa.alloc([512]u8, records.len) catch return outOfMemory(p);
     defer gpa.free(reason_bufs);
     for (records, datas) |dv, *d| d.* = .{ .vol = dv, .probe = .retired, .live = if (live_stats) |ls| parseLiveDataStats(ls, dv.vol_tag) else null };
+    var seen_blocks: SeenBlocks = .empty;
+    defer seen_blocks.deinit(gpa);
     if (configured) |c| for (metas, owned) |*e, *o| {
         if (records.len == 0) break;
         const sb = e.snap.sb orelse continue;
         const r = if (e.rec) |*rr| rr else continue;
-        readRefCensus(gpa, p.io, p.env, pool, e.path, sb, r, c, &o.census) catch |err| {
+        readRefCensusWithSeen(gpa, p.io, p.env, pool, e.path, sb, r, c, &seen_blocks, &o.census) catch |err| {
             p.stderr.print("squeezefs status: cannot read the reference census of {s}: {s}\n", .{ e.path, @errorName(err) }) catch {};
             return cli.exit_failed;
         };
@@ -1251,4 +1274,19 @@ test "the set section and the summary: identity, the config (present, absent, re
     out.clearRetainingCapacity();
     try writeSummary(&out.writer, meta, null, &.{});
     try testing.expectEqualStrings("summary: 2/2 metadata volume(s) healthy, 1/2 mounted; data volumes unknown\n", out.written());
+}
+
+fn parseLiveDataStatsFuzz(_: void, smith: *std.testing.Smith) !void {
+    const vol_tag = smith.value(u64);
+    var buf: [1024]u8 = undefined;
+    const len = smith.slice(&buf);
+    _ = parseLiveDataStats(buf[0..len], vol_tag);
+    _ = parseLiveDataStats(buf[0..len], 0xfeed);
+}
+
+test "fuzz: parseLiveDataStats is total on arbitrary .stats JSON" {
+    try fuzzkit.fuzz({}, parseLiveDataStatsFuzz, .{ .corpus = &.{
+        fuzzkit.slice("{\"data_volumes\":[{\"vol_tag\":\"vol-000000000000feed\",\"ordinal\":0,\"used_blocks\":12,\"free_blocks\":88,\"virgin_blocks\":80,\"capacity_blocks\":100,\"fresh_supply_latched\":false}]}"),
+        fuzzkit.slice("{\"vol_tag\":\"vol-000000000000feed\""),
+    } });
 }

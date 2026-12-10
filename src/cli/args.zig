@@ -1187,11 +1187,11 @@ fn parseClients(words: []const []const u8, diag: *Refusal) Error!Verb {
         }
         const pos = try exactlyTwo(&c, target_what, "the client id (<16 hex>)");
         try checkTarget(pos[0], diag);
-        if (pos[1].len == 0 or pos[1].len > 16) {
+        if (pos[1].len == 0 or pos[1].len > @sizeOf(u64) * 2) {
             diag.* = .{ .bad_client_id = pos[1] };
             return error.Refused;
         }
-        const id = std.fmt.parseInt(u64, pos[1], 16) catch {
+        const id = std.fmt.parseInt(u64, pos[1], 16) catch { // hexadecimal client id radix
             diag.* = .{ .bad_client_id = pos[1] };
             return error.Refused;
         };

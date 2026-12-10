@@ -835,7 +835,37 @@ fn runsOurExe(pid: linux.pid_t) bool {
     var ours: linux.Statx = undefined;
     if (linux.errno(linux.statx(linux.AT.FDCWD, exe, 0, .{ .INO = true }, &theirs)) != .SUCCESS) return false;
     if (linux.errno(linux.statx(linux.AT.FDCWD, "/proc/self/exe", 0, .{ .INO = true }, &ours)) != .SUCCESS) return false;
-    return theirs.ino == ours.ino and theirs.dev_major == ours.dev_major and theirs.dev_minor == ours.dev_minor;
+    if (theirs.ino == ours.ino and theirs.dev_major == ours.dev_major and theirs.dev_minor == ours.dev_minor) return true;
+    // A live daemon whose binary was replaced on disk (e.g. `zig build install`
+    // or a package upgrade) keeps the old deleted inode under `/proc/<pid>/exe`,
+    // and two installed copies of `squeezefs` carry distinct inodes. Compare the
+    // resolved exe paths (stripping Linux's `" (deleted)"` suffix) so another
+    // live `squeezefs` holder is recognized immediately instead of sitting out
+    // udev's 5 s wait as "not a squeezefs process".
+    var tbuf: [linux.PATH_MAX]u8 = undefined;
+    const tn = linux.readlink(exe.ptr, &tbuf, tbuf.len);
+    if (linux.errno(tn) != .SUCCESS) return false;
+    var obuf: [linux.PATH_MAX]u8 = undefined;
+    const on = linux.readlink("/proc/self/exe", &obuf, obuf.len);
+    if (linux.errno(on) != .SUCCESS) return false;
+    return exeMatches(tbuf[0..tn], obuf[0..on]);
+}
+
+/// Does `/proc/<pid>/exe`'s readlink target `theirs` identify another
+/// `squeezefs` process (same binary path after stripping Linux's `" (deleted)"`
+/// suffix on a replaced executable, or any binary named `squeezefs`)?
+pub fn exeMatches(theirs: []const u8, ours: []const u8) bool {
+    const t = stripDeletedExe(theirs);
+    const o = stripDeletedExe(ours);
+    if (t.len == 0) return false;
+    if (std.mem.eql(u8, t, o)) return true;
+    const base = if (std.mem.lastIndexOfScalar(u8, t, '/')) |i| t[i + 1 ..] else t;
+    return std.mem.eql(u8, base, "squeezefs");
+}
+
+fn stripDeletedExe(path: []const u8) []const u8 {
+    const suffix = " (deleted)";
+    return if (std.mem.endsWith(u8, path, suffix)) path[0 .. path.len - suffix.len] else path;
 }
 
 /// The locker pid of an exclusive flock on `(dev, ino)` held through an open
@@ -2176,6 +2206,19 @@ fn procTextFuzz(_: void, smith: *std.testing.Smith) !void {
     const text = buf[0..len];
     _ = parseUuid(text);
     _ = parseStartTicks(text);
+}
+
+test "exeMatches recognizes a rebuilt/deleted squeezefs binary and other squeezefs installs without misclassifying udev or flock" {
+    const built = "/home/user/squeezefs-zig/zig-out/bin/squeezefs";
+    try testing.expect(exeMatches(built ++ " (deleted)", built));
+    try testing.expect(exeMatches("/usr/local/bin/squeezefs", built));
+    try testing.expect(exeMatches("/usr/local/bin/squeezefs (deleted)", "/tmp/test-bin"));
+    try testing.expect(exeMatches("/tmp/test-bin (deleted)", "/tmp/test-bin"));
+    try testing.expect(!exeMatches("/usr/bin/flock", built));
+    try testing.expect(!exeMatches("/usr/bin/flock (deleted)", built));
+    try testing.expect(!exeMatches("/usr/lib/systemd/systemd-udevd", built));
+    try testing.expect(!exeMatches("/usr/bin/squeezefs-helper", built));
+    try testing.expect(!exeMatches("", built));
 }
 
 test "fuzz: the boot-id uuid and the /proc/<pid>/stat start-ticks parsers are total on arbitrary text" {

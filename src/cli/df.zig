@@ -64,26 +64,35 @@ pub const DataRow = struct {
     }
 };
 
+/// IEC binary unit step (1 KiB = 1024 B) and fixed-point decimal display scales
+/// (tenths for `x.y` formatting, thousandths for rounded 0.1% percentages, and
+/// 3-digit comma groups).
+const iec_step: u128 = 1024;
+const tenth_scale: u128 = 10;
+const iec_carry_tenths: u128 = iec_step * tenth_scale;
+const pct_tenths_scale: u128 = 1000;
+const comma_group_digits: usize = 3;
+
 fn fmtBytes(buf: *[16]u8, bytes: u64) []const u8 {
-    if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "?";
+    if (bytes < iec_step) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "?";
     const units = [_][]const u8{ "KiB", "MiB", "GiB", "TiB", "PiB" };
     var idx: usize = 0;
-    var unit: u128 = 1024;
-    while (idx + 1 < units.len and @as(u128, bytes) >= unit * 1024) : (idx += 1) {
-        unit *= 1024;
+    var unit: u128 = iec_step;
+    while (idx + 1 < units.len and @as(u128, bytes) >= unit * iec_step) : (idx += 1) {
+        unit *= iec_step;
     }
-    var tenths: u128 = (@as(u128, bytes) * 10 + unit / 2) / unit;
-    if (tenths >= 10240 and idx + 1 < units.len) {
+    var tenths: u128 = (@as(u128, bytes) * tenth_scale + unit / 2) / unit;
+    if (tenths >= iec_carry_tenths and idx + 1 < units.len) {
         idx += 1;
-        unit *= 1024;
-        tenths = (@as(u128, bytes) * 10 + unit / 2) / unit;
+        unit *= iec_step;
+        tenths = (@as(u128, bytes) * tenth_scale + unit / 2) / unit;
     }
-    return std.fmt.bufPrint(buf, "{d}.{d} {s}", .{ @as(u64, @intCast(tenths / 10)), @as(u64, @intCast(tenths % 10)), units[idx] }) catch "?";
+    return std.fmt.bufPrint(buf, "{d}.{d} {s}", .{ @as(u64, @intCast(tenths / tenth_scale)), @as(u64, @intCast(tenths % tenth_scale)), units[idx] }) catch "?";
 }
 
 fn fmtPct(buf: *[8]u8, n: u64, d: u64) []const u8 {
-    const tenths: u64 = if (d == 0) 0 else @intCast((@as(u128, n) * 1000 + d / 2) / d);
-    return std.fmt.bufPrint(buf, "{d}.{d}%", .{ tenths / 10, tenths % 10 }) catch "?";
+    const tenths: u64 = if (d == 0) 0 else @intCast((@as(u128, n) * pct_tenths_scale + d / 2) / d);
+    return std.fmt.bufPrint(buf, "{d}.{d}%", .{ tenths / @as(u64, tenth_scale), tenths % @as(u64, tenth_scale) }) catch "?";
 }
 
 fn fmtCommas(buf: *[32]u8, n: u64) []const u8 {
@@ -92,7 +101,7 @@ fn fmtCommas(buf: *[32]u8, n: u64) []const u8 {
     var out_i: usize = 0;
     for (digits, 0..) |ch, i| {
         const rem = digits.len - i;
-        if (i != 0 and rem % 3 == 0) {
+        if (i != 0 and rem % comma_group_digits == 0) {
             buf[out_i] = ',';
             out_i += 1;
         }
@@ -316,10 +325,12 @@ pub fn run(p: cli.Process, d: args.Df) u8 {
         data_rows.append(p.gpa, .{ .vol_tag = dv.vol_tag, .uri = dv.uri, .size_bytes = dv.volume_len, .capacity_bytes = (dv.capacity_blocks -| 1) * block_size, .allocated_bytes = 0 }) catch return cli.exit_failed;
     }
     if (conf.data.len != 0) {
+        var seen_blocks: status.SeenBlocks = .empty;
+        defer seen_blocks.deinit(p.gpa);
         for (probed.items) |*mp| {
             var census: std.ArrayList(status.VolCensus) = .empty;
             defer census.deinit(p.gpa);
-            status.readRefCensus(p.gpa, p.io, p.env, pool, mp.path, mp.sb, &mp.rec, conf, &census) catch |e| {
+            status.readRefCensusWithSeen(p.gpa, p.io, p.env, pool, mp.path, mp.sb, &mp.rec, conf, &seen_blocks, &census) catch |e| {
                 p.stderr.print("squeezefs df: cannot read the reference census of {s}: {s}\n", .{ mp.path, @errorName(e) }) catch {};
                 return cli.exit_failed;
             };

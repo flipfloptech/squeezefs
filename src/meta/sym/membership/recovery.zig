@@ -488,6 +488,7 @@ pub const Driver = struct {
             freed.term = p.term;
             freed.head_hint = p.head_hint;
             freed.ledger_tail_seq = p.head_hint;
+            freed.recovered_by_term = p.recovered_by_term;
             self.vol.vt.writePage(self.vol.ctx, &freed) catch return n;
             // Only THEN the ring's extents return to the heap (no durable
             // page names them any more) — the leave's pages-barrier-
@@ -819,6 +820,7 @@ pub const Driver = struct {
         defer unwritten.deinit(gpa);
         try self.vol.vt.orphanImages(self.vol.ctx, gpa, p.appender_id, remaining.items, kept.items, &orphans, &unwritten);
         if (orphans.items.len != 0) {
+            log.info("recovery: appender {d}: C13 census reclaimed {d} orphan metadata node extent(s) (first extent {d})", .{ p.appender_id, orphans.items.len, orphans.items[0] });
             stats.dead_appender_orphans.add(orphans.items.len);
             try self.vol.vt.returnExtents(self.vol.ctx, orphans.items);
         }

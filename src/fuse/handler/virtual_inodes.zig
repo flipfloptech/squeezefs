@@ -392,16 +392,19 @@ pub const Registry = struct {
         self.dropLocked(g, 1);
     }
 
-    /// FORGET (the one that evicts the ino from the lookup table): every
-    /// kernel reference dropped — one per LOOKUP answered with this
-    /// generation, the mint's and every share's.
-    pub fn forget(self: *Registry, ino: u64) void {
+    /// FORGET: return `nlookup` kernel lookup references (clamped to
+    /// `g.kernel`). Called on every FUSE_FORGET for a virtual ino (never gated
+    /// on `open_table`'s `evicted` flag, so a leader's FORGET arriving before
+    /// a concurrent shared-lookup waiter reaches `opens.noteLookup` cannot
+    /// drop the waiter's kernel pin).
+    pub fn forget(self: *Registry, ino: u64, nlookup: u64) void {
+        if (nlookup == 0) return;
         self.lock.lock();
         defer self.lock.unlock();
         const g = self.findLocked(ino) orelse return;
-        const n = g.kernel;
-        g.kernel = 0;
-        self.dropLocked(g, n);
+        const drop = @min(nlookup, g.kernel);
+        g.kernel -= @intCast(drop);
+        self.dropLocked(g, drop);
     }
 
     /// READ: the slice `[off, off + dest.len)` of the frozen bytes copied
@@ -488,7 +491,7 @@ test "two lookups mint two distinct frozen generations; reads slice the snapshot
     try testing.expectEqual(@as(?usize, 0), r.read(b, 100, &buf));
     // OPEN pins; FORGET alone does not free; RELEASE then ring eviction does.
     try testing.expect(r.pin(a));
-    r.forget(a);
+    r.forget(a, 1);
     try testing.expectEqual(@as(?u64, 8), r.size(a));
     r.unpin(a);
     try testing.expectEqual(@as(?u64, 8), r.size(a)); // the ring still holds it
@@ -504,7 +507,7 @@ test "the FIFO ring evicts in mint order at the cap; a retired generation is EST
     while (i < REGISTRY_CAP) : (i += 1) {
         const ino = try r.mint(.config, try owned(testing.allocator, "x"));
         if (i == 0) first = ino;
-        r.forget(ino); // the kernel forgot every one: the ring alone holds them
+        r.forget(ino, 1); // the kernel forgot every one: the ring alone holds them
     }
     try testing.expectEqual(REGISTRY_CAP, r.liveCount());
     try testing.expectEqual(@as(?u64, 1), r.size(first));
@@ -517,21 +520,21 @@ test "the FIFO ring evicts in mint order at the cap; a retired generation is EST
     try testing.expect(r.read(first, 0, &buf) == null);
     try testing.expectEqual(@as(?u64, 2), r.size(n));
     try testing.expectEqual(evicted0, stats.stats_generations_evicted.load()); // forgotten ⇒ not an eviction of a live kernel ref
-    r.forget(n);
+    r.forget(n, 1);
     // A generation the kernel still references AND has open survives the ring.
     const held = try r.mint(.config, try owned(testing.allocator, "held"));
     try testing.expect(r.pin(held));
     i = 0;
     while (i < REGISTRY_CAP) : (i += 1) {
         const ino = try r.mint(.config, try owned(testing.allocator, "z"));
-        r.forget(ino);
+        r.forget(ino, 1);
     }
     try testing.expectEqual(evicted0 + 1, stats.stats_generations_evicted.load());
     try testing.expectEqual(@as(?u64, 4), r.size(held));
     try testing.expectEqual(REGISTRY_CAP + 1, r.liveCount());
     r.unpin(held);
     try testing.expectEqual(@as(?u64, 4), r.size(held));
-    r.forget(held);
+    r.forget(held, 1);
     try testing.expect(r.size(held) == null);
     try testing.expectEqual(REGISTRY_CAP, r.liveCount());
     // A wrong-class ino over a live seq is stale too.
@@ -608,9 +611,20 @@ test "one render in flight per class, in arrival order (decision 0003 §CC.2): l
     }
     try testing.expectEqual(shares0 + 7, stats.stats_generation_shares.load());
     try testing.expectEqual(@as(usize, 2), r.liveCount());
-    // The evicting FORGET of the shared ino returns all eight references.
-    r.forget(outs[0].ino);
-    try testing.expectEqual(@as(?u64, 7), r.size(outs[0].ino)); // the ring's reference keeps it
+    // Partial FORGETs decrement by exact `nlookup`: dropping 7 of 8 shared
+    // references leaves the 8th waiter pinned even after ring eviction, and
+    // the final FORGET(1) frees it cleanly.
+    for (0..REGISTRY_CAP) |_| {
+        const fill = try r.mint(.config, try owned(testing.allocator, "z"));
+        r.forget(fill, 1);
+    }
+    r.forget(outs[0].ino, 7);
+    try testing.expectEqual(@as(?u64, 7), r.size(outs[0].ino));
+    try testing.expect(r.pin(outs[0].ino));
+    r.unpin(outs[0].ino);
+    r.forget(outs[0].ino, 1);
+    try testing.expect(r.size(outs[0].ino) == null);
+    r.forget(lead.ino, 1);
     // Sequential lookups with nothing in flight: a render each, distinct.
     const a = try r.lookup(io, .stats, FlightRenderer.render, &fr, testing.allocator);
     const b = try r.lookup(io, .stats, FlightRenderer.render, &fr, testing.allocator);
@@ -638,7 +652,7 @@ test "read-your-own-effects under a herd (decision 0003 §CC.6): sixteen threads
                     return;
                 };
                 if (FlightRenderer.valueOf(reg, got) < mine) _ = failed.fetchAdd(1, .monotonic);
-                reg.forget(got.ino);
+                reg.forget(got.ino, 1);
             }
         }
     };

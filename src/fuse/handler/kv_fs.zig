@@ -3611,8 +3611,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         }
 
         pub fn forget(self: *Self, c: *Ctx, a: filesystem.ForgetArgs) void {
+            if (virtual_inodes.isVirtualIno(a.ino)) return self.virtuals.forget(a.ino, a.nlookup);
             if (!a.evicted) return;
-            if (virtual_inodes.isVirtualIno(a.ino)) return self.virtuals.forget(a.ino);
             self.forgetParent(a.ino);
             const local = localOf(a.ino) catch return;
             self.data.forgetShape(local);

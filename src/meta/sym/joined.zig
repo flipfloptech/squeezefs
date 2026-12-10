@@ -2116,19 +2116,34 @@ pub const JoinedSet = struct {
         unreadable,
     };
 
-    /// Poll the page until the successor's recovery wrote it `Recovered`
-    /// or `deadline_ns` passed (every `ENDPOINT_POLL_STEP_MS`): the
-    /// manager's death-ledger poll recovers the region within its cadence
-    /// after the eviction, and nothing of this incarnation is written
-    /// meanwhile (it is retired).
+    /// Pure classification of our own appender page for `awaitRecovered`.
+    /// A `.free` page that still carries our exact incarnation identity and
+    /// term is `recovery.releaseRecovered`'s transition after step 8 (a clean
+    /// leave clears `identity` to `.none`), preserving `ledger_tail_seq ==
+    /// ring.head` and `recovered_by_term`.
+    pub fn classifyRecoveredPage(maybe: ?page.Page, self_identity: page.Identity, self_term: u64) RecoveredPage {
+        const p = maybe orelse return .unreadable;
+        if (!p.identity.sameMount(self_identity)) return .foreign;
+        if (p.state == .recovered) return .{ .recovered = .{ .head = p.ledger_tail_seq, .term = p.recovered_by_term } };
+        if (p.state == .free and p.identity.eql(self_identity) and p.term == self_term) {
+            return .{ .recovered = .{ .head = p.ledger_tail_seq, .term = p.recovered_by_term } };
+        }
+        return .{ .pending = p.state };
+    }
+
+    /// Poll the page until the successor's recovery wrote it `Recovered` (or
+    /// `releaseRecovered` already moved it `Recovered → Free` under our exact
+    /// incarnation identity and term) or `deadline_ns` passed (every
+    /// `ENDPOINT_POLL_STEP_MS`): the manager's death-ledger poll recovers the
+    /// region within its cadence after the eviction, and nothing of this
+    /// incarnation is written meanwhile (it is retired).
     pub fn awaitRecovered(self: *JoinedSet, deadline_ns: u64) RecoveredPage {
+        const self_term = self.core().page.term;
         while (true) {
-            const verdict: RecoveredPage = if (self.readOwnPage()) |maybe| blk: {
-                const p = maybe orelse break :blk .unreadable;
-                if (!p.identity.sameMount(self.identity)) break :blk .foreign;
-                if (p.state == .recovered) break :blk .{ .recovered = .{ .head = p.ledger_tail_seq, .term = p.recovered_by_term } };
-                break :blk .{ .pending = p.state };
-            } else |_| .unreadable;
+            const verdict: RecoveredPage = if (self.readOwnPage()) |maybe|
+                classifyRecoveredPage(maybe, self.identity, self_term)
+            else |_|
+                .unreadable;
             switch (verdict) {
                 .pending, .unreadable => if (clock.monotonicNs() < deadline_ns) {
                     self.be.io.sleep(.fromMilliseconds(ENDPOINT_POLL_STEP_MS), .awake) catch {};
@@ -3127,4 +3142,51 @@ test "model: ReregisterWord's generation-checked CAS never clears a confirmed su
     try explorer.expectFails(ReregisterModel(false, true, false), .{}, error.FinalViolated);
     // Weakening 2: drop the confirmed check — a stale probe clears a device-confirmed park.
     try explorer.expectFails(ReregisterModel(true, false, true), .{}, error.InvariantViolated);
+}
+
+test "classifyRecoveredPage accepts releaseRecovered's Free page carrying our exact incarnation identity and term, never spinning to T_park_max; rejects clean leaves, foreign owners, and other incarnations" {
+    const id: page.Identity = .{ .node_token = 0xaaaa, .mount_slot = 7, .writer_id = 0x1111 };
+    const term: u64 = 3;
+    const head: u64 = 98_304;
+    const rec_term: u64 = 4;
+
+    var live = page.Page.free(1, 1, .{});
+    live.state = .live;
+    live.identity = id;
+    live.term = term;
+    try testing.expectEqual(JoinedSet.RecoveredPage{ .pending = .live }, JoinedSet.classifyRecoveredPage(live, id, term));
+
+    var rec = live;
+    rec.state = .recovered;
+    rec.ledger_tail_seq = head;
+    rec.head_hint = head;
+    rec.recovered_by_term = rec_term;
+    try testing.expectEqual(JoinedSet.RecoveredPage{ .recovered = .{ .head = head, .term = rec_term } }, JoinedSet.classifyRecoveredPage(rec, id, term));
+
+    // After recovery.releaseRecovered: Free with our exact identity, term, head and recovered_by_term.
+    var released = page.Page.free(1, 2, .{});
+    released.identity = id;
+    released.term = term;
+    released.head_hint = head;
+    released.ledger_tail_seq = head;
+    released.recovered_by_term = rec_term;
+    try testing.expectEqual(JoinedSet.RecoveredPage{ .recovered = .{ .head = head, .term = rec_term } }, JoinedSet.classifyRecoveredPage(released, id, term));
+
+    // Clean leave clears identity to `.none` → foreign, never treated as recovered.
+    const clean_leave = page.Page.free(1, 3, .{});
+    try testing.expectEqual(JoinedSet.RecoveredPage.foreign, JoinedSet.classifyRecoveredPage(clean_leave, id, term));
+
+    // A later incarnation on the same mount (different writer_id or term) is not our recovery.
+    var newer = released;
+    newer.identity.writer_id = 0x2222;
+    try testing.expectEqual(JoinedSet.RecoveredPage{ .pending = .free }, JoinedSet.classifyRecoveredPage(newer, id, term));
+    var other_term = released;
+    other_term.term = term + 1;
+    try testing.expectEqual(JoinedSet.RecoveredPage{ .pending = .free }, JoinedSet.classifyRecoveredPage(other_term, id, term));
+
+    // Another mount owns the page → foreign; missing page → unreadable.
+    var foreign = released;
+    foreign.identity.node_token = 0xbbbb;
+    try testing.expectEqual(JoinedSet.RecoveredPage.foreign, JoinedSet.classifyRecoveredPage(foreign, id, term));
+    try testing.expectEqual(JoinedSet.RecoveredPage.unreadable, JoinedSet.classifyRecoveredPage(null, id, term));
 }

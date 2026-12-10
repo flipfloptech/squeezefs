@@ -1718,6 +1718,8 @@ test "linux: a dead in-process region recovered over the real backend by the man
         const p1b = (try aset.manager.readPageOf(1)).?;
         try testing.expectEqual(page.State.free, p1b.state);
         try testing.expectEqual(p1.term, p1b.term);
+        try testing.expectEqual(p1.recovered_by_term, p1b.recovered_by_term);
+        try testing.expectEqual(p1.ledger_tail_seq, p1b.ledger_tail_seq);
         try expectDeadWindowRecovered(live.set, keys.items);
     }
     // The remount: nothing unrecovered, every record durable.

@@ -1793,7 +1793,7 @@ fn registerDeviceKind(gpa: Allocator, env: *const std.process.Environ.Map, path:
         if (openPath(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .DIRECT = true }, 0)) |fd| {
             _ = linux.close(fd);
             stats.direct_paths.inc();
-            log.info("{s} device {s}: O_DIRECT (grain {d} B from {s}, buffer alignment {d} B) — every byte bypasses the host page cache", .{ kind, path, grain, probe.source.label(), mem_align });
+            log.debug("{s} device {s}: O_DIRECT (grain {d} B from {s}, buffer alignment {d} B) — every byte bypasses the host page cache", .{ kind, path, grain, probe.source.label(), mem_align });
             break :trial .{ .direct = .{ .grain = grain, .mem_align = mem_align } };
         } else |e| {
             if (e == error.InvalidArgument and !st.is_bdev) {

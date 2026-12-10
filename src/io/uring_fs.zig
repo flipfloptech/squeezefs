@@ -1747,23 +1747,33 @@ fn lookupMetaReadmit(path: []const u8) ?MetaReadmit {
 }
 
 pub fn registerMetaDevice(gpa: Allocator, env: *const std.process.Environ.Map, path: []const u8) RegisterError!MetaIoMode {
+    return registerDeviceKind(gpa, env, path, "metadata");
+}
+
+/// Same O_DIRECT probe and registry admission for a data volume (OST) read
+/// through the `uring_fs` pool (e.g. `squeezefs status` probing data superblocks).
+pub fn registerDataDevice(gpa: Allocator, env: *const std.process.Environ.Map, path: []const u8) RegisterError!MetaIoMode {
+    return registerDeviceKind(gpa, env, path, "data");
+}
+
+fn registerDeviceKind(gpa: Allocator, env: *const std.process.Environ.Map, path: []const u8, kind: []const u8) RegisterError!MetaIoMode {
     // The door every metadata user passes (open, join, format, fsck,
     // `appender clear`, the shim): a node of a fencing registrant's
     // controller is refused before any cached registration answers — a
     // name the host's own node held before may be the fencer's now
     // (decision 0003 §DG.16).
     const st = (align_probe.statPath(path) catch null) orelse {
-        log.err("metadata device {s}: cannot stat", .{path});
+        log.err("{s} device {s}: cannot stat", .{ kind, path });
         return error.CannotStat;
     };
     var nb: [256]u8 = undefined;
     if (align_probe.fencerNodeHostnqn(st, &nb)) |nqn| {
-        log.err("metadata device {s}: the namespace node belongs to a fencing registrant's controller (hostnqn {s}) — REFUSED: use the host's own node of the namespace (decision 0003 §DG.16)", .{ path, nqn });
+        log.err("{s} device {s}: the namespace node belongs to a fencing registrant's controller (hostnqn {s}) — REFUSED: use the host's own node of the namespace (decision 0003 §DG.16)", .{ kind, path, nqn });
         return error.FencerNode;
     }
     if (metaIoMode(path)) |m| return m;
     if (!st.is_bdev and !st.is_file) {
-        log.err("metadata device {s}: neither a block device nor a regular file — REFUSING", .{path});
+        log.err("{s} device {s}: neither a block device nor a regular file — REFUSING", .{ kind, path });
         return error.NotADeviceOrFile;
     }
     const probe = align_probe.probeGrain(path);
@@ -1775,7 +1785,7 @@ pub fn registerMetaDevice(gpa: Allocator, env: *const std.process.Environ.Map, p
     const mem_align = align_probe.memAlignFor(probe.mem_align, grain);
 
     const mode: MetaIoMode = if (knobs.boolKnob("SQUEEZEFS_TEST_META_BUFFERED", env)) seam: {
-        log.warn("metadata device {s}: SQUEEZEFS_TEST_META_BUFFERED=1 keeps it BUFFERED (the pre-posture control arm); meta_io_buffered_fallback counts it", .{path});
+        log.warn("{s} device {s}: SQUEEZEFS_TEST_META_BUFFERED=1 keeps it BUFFERED (the pre-posture control arm); meta_io_buffered_fallback counts it", .{ kind, path });
         stats.buffered_fallback.inc();
         break :seam .buffered;
     } else trial: {
@@ -1783,15 +1793,15 @@ pub fn registerMetaDevice(gpa: Allocator, env: *const std.process.Environ.Map, p
         if (openPath(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true, .DIRECT = true }, 0)) |fd| {
             _ = linux.close(fd);
             stats.direct_paths.inc();
-            log.info("metadata device {s}: O_DIRECT (grain {d} B from {s}, buffer alignment {d} B) — every byte bypasses the host page cache", .{ path, grain, probe.source.label(), mem_align });
+            log.info("{s} device {s}: O_DIRECT (grain {d} B from {s}, buffer alignment {d} B) — every byte bypasses the host page cache", .{ kind, path, grain, probe.source.label(), mem_align });
             break :trial .{ .direct = .{ .grain = grain, .mem_align = mem_align } };
         } else |e| {
             if (e == error.InvalidArgument and !st.is_bdev) {
                 stats.buffered_fallback.inc();
-                log.err("metadata volume {s}: the filesystem refuses O_DIRECT (EINVAL) — falling back to BUFFERED; a shared LUN must never see this (meta_io_buffered_fallback counts it)", .{path});
+                log.err("{s} volume {s}: the filesystem refuses O_DIRECT (EINVAL) — falling back to BUFFERED; a shared LUN must never see this (meta_io_buffered_fallback counts it)", .{ kind, path });
                 break :trial .buffered;
             }
-            log.err("metadata device {s}: O_DIRECT open failed ({s}); shared-LUN metadata I/O must bypass the host page cache (design-symmetric-metadata §5.12) and a block device that refuses it cannot serve a coherent set — REFUSING", .{ path, @errorName(e) });
+            log.err("{s} device {s}: O_DIRECT open failed ({s}); shared-LUN metadata I/O must bypass the host page cache (design-symmetric-metadata §5.12) and a block device that refuses it cannot serve a coherent set — REFUSING", .{ kind, path, @errorName(e) });
             return error.DirectOpenRefused;
         }
     };

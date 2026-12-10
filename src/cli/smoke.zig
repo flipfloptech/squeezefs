@@ -1254,6 +1254,8 @@ test "smoke: a TWO-MEMBER metadata set through the binary — format sqmeta://a,
         try testing.expect(std.mem.indexOf(u8, r.stdout, "member 0 of 2") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "member 1 of 2") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "set config on member 0 (this is member 1 of 2)") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "data volumes (OST): 2/2 healthy") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "device     ok (primary)") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "set summary: 2/2 formatted metadata volume(s)") != null);
     }
     // Mount the set, build the tree, read the gauges.
@@ -1300,6 +1302,8 @@ test "smoke: a TWO-MEMBER metadata set through the binary — format sqmeta://a,
         defer rig.freeRun(r);
         if (!r.term.success()) std.debug.print("\nstatus mp: {s}\n", .{r.stderr});
         try testing.expect(r.term.success());
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "data volumes (OST): 2/2 healthy") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "         live       used ") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "set summary: 2/2 formatted metadata volume(s)") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "2/2 mounted") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "  live       ") != null);
@@ -12355,10 +12359,12 @@ test "smoke: a SET format — meta + 2 data files + lz4 + aes-256-gcm → both d
         try testing.expect(r.term.success());
         try testing.expect(std.mem.indexOf(u8, r.stdout, "data volumes 2") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, d0p) != null and std.mem.indexOf(u8, r.stdout, d1p) != null);
-        // Two volume rows and, since rung 4, their two reference-census rows.
+        // Two volume rows in set_config, two reference-census rows, and two OST probe rows.
         try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, " active "));
         try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, "  refs       vol-"));
-        try testing.expectEqual(@as(usize, 4), std.mem.count(u8, r.stdout, "vol-"));
+        try testing.expectEqual(@as(usize, 6), std.mem.count(u8, r.stdout, "vol-"));
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "data volumes (OST): 2/2 healthy") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "device     ok (primary)") != null);
     }
     // A re-format refuses: the meta volume first; with the meta forced, a data volume.
     {

@@ -930,6 +930,152 @@ pub fn deriveBindings(store: Store, gpa: Allocator, ino: u64, chunk: u64, out: *
 }
 
 // ---------------------------------------------------------------------------
+// §5.4 Chunked clone extraction (online + offline CoW clone of kvmap files).
+// ---------------------------------------------------------------------------
+
+pub const CloneError = Error || error{MappingDamaged};
+
+pub const CloneBinding = struct {
+    src_block: u32,
+    dst_block: u32,
+    mapping: Mapping,
+};
+
+pub const CloneChunk = struct {
+    /// Canonical non-overlapping records in destination block coordinates.
+    dest_recs: std.ArrayList(Rec) = .empty,
+    /// Per-block bindings (ascending by `src_block` / `dst_block`), at most
+    /// `budget_indices` entries so every chunk fits well inside one journal
+    /// transaction.
+    bindings: std.ArrayList(CloneBinding) = .empty,
+    /// Next source block index to resume from; null when `[from, end_excl)` is
+    /// exhausted.
+    next_src: ?u32 = null,
+
+    pub fn deinit(self: *CloneChunk, gpa: Allocator) void {
+        self.dest_recs.deinit(gpa);
+        self.bindings.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
+/// Plan ONE clone chunk over source blocks `[from, end_excl)` of `src_ino`,
+/// shifting each emitted binding to `dst_base + (src_block - src_base)` and
+/// capping the chunk at `budget_indices` effective bindings (resolving covering
+/// floor runs and any superseding points inside a run per the read law;
+/// skipping `unwritten` preallocations as logical holes; refusing `damaged`
+/// mappings with `error.MappingDamaged`).
+pub fn planCloneChunk(
+    store: Store,
+    gpa: Allocator,
+    src_ino: u64,
+    from: u32,
+    end_excl: u64,
+    src_base: u32,
+    dst_base: u32,
+    budget_indices: u32,
+    chunk: u64,
+) CloneError!CloneChunk {
+    assert(budget_indices >= 1);
+    assert(src_base <= from);
+    const limit: u64 = @min(end_excl, key.BLOCK_INDEX_MAP_BLOB);
+    var out: CloneChunk = .{};
+    errdefer out.deinit(gpa);
+    if (from >= limit) return out;
+
+    var cur: u64 = from;
+    while (cur < limit and out.bindings.items.len < budget_indices) {
+        const left: usize = @as(usize, budget_indices) - out.bindings.items.len;
+        const ask: usize = @min(SCAN_PAGE, left + 1);
+        var page: std.ArrayList(Rec) = .empty;
+        defer page.deinit(gpa);
+        var active: ?Rec = null;
+        if (try lookupFloor(store, gpa, src_ino, @intCast(cur), chunk)) |fl| {
+            if (fl.covers(@intCast(cur))) active = fl;
+        }
+        try rangeBounded(store, gpa, src_ino, @intCast(cur), @intCast(limit - 1), ask, chunk, &page);
+        const page_full = page.items.len == ask;
+        var pi: usize = 0;
+
+        while (cur < limit and out.bindings.items.len < budget_indices) {
+            const next_rec: ?Rec = if (pi < page.items.len and page.items[pi].index < limit) page.items[pi] else null;
+            if (active == null) {
+                const nr = next_rec orelse {
+                    if (page_full) {
+                        const last_key = page.items[page.items.len - 1].index;
+                        cur = @as(u64, last_key) + 1;
+                    } else {
+                        cur = limit;
+                    }
+                    break;
+                };
+                cur = nr.index;
+                if (nr.isRun()) {
+                    active = nr;
+                    pi += 1;
+                    continue;
+                }
+                const m = nr.bindingAt(@intCast(cur), chunk);
+                if (m.damaged) return error.MappingDamaged;
+                if (!m.unwritten) {
+                    const src_b: u32 = @intCast(cur);
+                    const dst_b: u32 = dst_base + (src_b - src_base);
+                    try out.bindings.append(gpa, .{ .src_block = src_b, .dst_block = dst_b, .mapping = m });
+                }
+                cur += 1;
+                pi += 1;
+                continue;
+            }
+
+            const cov = active.?;
+            if (next_rec) |nr| if (nr.index == cur) {
+                pi += 1;
+                if (nr.isRun()) {
+                    active = nr;
+                    continue;
+                }
+                const m = nr.bindingAt(@intCast(cur), chunk);
+                if (m.damaged) return error.MappingDamaged;
+                if (!m.unwritten) {
+                    const src_b: u32 = @intCast(cur);
+                    const dst_b: u32 = dst_base + (src_b - src_base);
+                    try out.bindings.append(gpa, .{ .src_block = src_b, .dst_block = dst_b, .mapping = m });
+                }
+                cur += 1;
+                if (cur >= cov.end()) active = null;
+                continue;
+            };
+
+            if (page_full and pi == page.items.len) break;
+            var stop = @min(limit, cov.end());
+            if (next_rec) |nr| stop = @min(stop, nr.index);
+            const rem_budget: u64 = @as(u64, budget_indices) - out.bindings.items.len;
+            const take = @min(stop - cur, rem_budget);
+            var off: u64 = 0;
+            while (off < take) : (off += 1) {
+                const src_b: u32 = @intCast(cur + off);
+                const m = cov.bindingAt(src_b, chunk);
+                if (m.damaged) return error.MappingDamaged;
+                if (!m.unwritten) {
+                    const dst_b: u32 = dst_base + (src_b - src_base);
+                    try out.bindings.append(gpa, .{ .src_block = src_b, .dst_block = dst_b, .mapping = m });
+                }
+            }
+            cur += take;
+            if (cur >= cov.end()) active = null;
+        }
+    }
+
+    if (out.bindings.items.len != 0) {
+        try out.dest_recs.ensureTotalCapacity(gpa, out.bindings.items.len);
+        for (out.bindings.items) |b| out.dest_recs.appendAssumeCapacity(Rec.point(b.dst_block, b.mapping));
+        out.dest_recs.items.len = canonicalize(out.dest_recs.items, chunk);
+    }
+    out.next_src = if (cur < limit) @intCast(cur) else null;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // §3.2 The window store — the read side's partial store.
 // ---------------------------------------------------------------------------
 
@@ -1756,6 +1902,58 @@ test "the window store: a fill answers hits inside its span (mapping or a defini
     try wc.fill(INO + 3, 0, &.{ run(0, 4096, 1, 0, 0), run(4096, 4096, 1, 4096, 0) }, false);
     try testing.expect(wc.probe(INO + 3, 4095) != null);
     try testing.expect(wc.probe(INO + 3, 4096) == null);
+}
+
+test "planCloneChunk splits huge runs by index budget, shifts coordinates, respects superseding points, skips unwritten, and refuses damaged" {
+    const gpa = testing.allocator;
+    var ts: TestStore = .{ .gpa = gpa };
+    defer ts.deinit();
+    const s = ts.store();
+    // Run [0, 1200) on vol 1, superseding point at 500 on vol 2, unwritten at
+    // 1300, sparse run [1500, 1510) on vol 1.
+    try seed(&ts, run(0, 1200, 1, 100, 10));
+    try seed(&ts, Rec.point(500, wb(2, 9000, 77)));
+    try seed(&ts, Rec.point(1300, Mapping.unwrittenBlock(1, 5000 * CHUNK, 1)));
+    try seed(&ts, run(1500, 10, 1, 6000, 50));
+
+    // Walk [100, 1505) into dst starting at 20 with budget 512.
+    var total_bindings: usize = 0;
+    var chunks: usize = 0;
+    var saw_500 = false;
+    var saw_unwritten = false;
+    var cursor: ?u32 = 100;
+    while (cursor) |from| {
+        var ch = try planCloneChunk(s, gpa, INO, from, 1505, 100, 20, 512, CHUNK);
+        defer ch.deinit(gpa);
+        chunks += 1;
+        try testing.expect(ch.bindings.items.len <= 512);
+        for (ch.bindings.items) |b| {
+            try testing.expectEqual(20 + (b.src_block - 100), b.dst_block);
+            if (b.src_block == 500) {
+                saw_500 = true;
+                try testing.expectEqual(@as(u64, 2), b.mapping.vol_tag);
+                try testing.expectEqual(@as(u64, 9000 * CHUNK), b.mapping.offset);
+            }
+            if (b.src_block == 1300) saw_unwritten = true;
+            total_bindings += 1;
+        }
+        // Every chunk's dest_recs covers the exact same count as bindings.
+        var rec_sum: usize = 0;
+        for (ch.dest_recs.items) |r| rec_sum += r.len;
+        try testing.expectEqual(ch.bindings.items.len, rec_sum);
+        cursor = ch.next_src;
+    }
+    // [100..1200) = 1100 blocks + [1500..1505) = 5 blocks => 1105 total (1300 skipped).
+    try testing.expectEqual(@as(usize, 1105), total_bindings);
+    try testing.expectEqual(@as(usize, 3), chunks);
+    try testing.expect(saw_500);
+    try testing.expect(!saw_unwritten);
+
+    // Damaged mapping refuses cleanly.
+    var dm = wb(1, 7777, 1);
+    dm.damaged = true;
+    try seed(&ts, Rec.point(2000, dm));
+    try testing.expectError(error.MappingDamaged, planCloneChunk(s, gpa, INO, 1995, 2005, 1995, 0, 64, CHUNK));
 }
 
 test "stats JSON names every instrument" {

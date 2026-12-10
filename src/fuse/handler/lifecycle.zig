@@ -773,7 +773,18 @@ pub fn Dispatcher(comptime Transport: type) type {
                     return codec.replyLseek(out, u, r.offset);
                 },
                 .copy_file_range => |a| {
+                    // Level (1): canonical pair exclusive guard on (src, dest)
+                    // (recalls direct WRITE leases on both and collapses to one
+                    // guard when both hash to the same stripe or are identical).
+                    const g = self.guards.acquirePair(self.io, ino, .exclusive, a.nodeid_out, .exclusive);
+                    defer g.release(self.io);
                     const r = try fs.vtable.copy_file_range(fs.impl, c, .{ .ino_in = ino, .fh_in = a.fh_in, .off_in = a.off_in, .ino_out = a.nodeid_out, .fh_out = a.fh_out, .off_out = a.off_out, .len = a.len, .flags = a.flags });
+                    if (r.size != 0) {
+                        self.opens.noteWrite(a.nodeid_out, clock.monotonicNs()) catch {
+                            fuse_owed_note_overflows.inc();
+                            try fs.vtable.flush(fs.impl, c, .{ .ino = a.nodeid_out, .fh = a.fh_out, .lock_owner = 0, .drain = true });
+                        };
+                    }
                     return codec.replyWrite(out, u, r.size);
                 },
                 .destroy => {

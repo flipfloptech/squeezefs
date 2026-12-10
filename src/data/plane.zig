@@ -1809,6 +1809,51 @@ pub const DataPlane = struct {
         return @intCast((cap - fixed) / layout.MAP_ENTRY_WIRE_LEN);
     }
 
+    pub fn kvmapChunk(self: *const DataPlane) u32 {
+        return self.kvmap_chunk;
+    }
+
+    /// Stamp `BLOCK_MAP_TREE` on every metadata volume before publishing
+    /// `TREE_BLOCK_MAP` records (idempotent ratchet).
+    pub fn stampBlockMapTree(self: *DataPlane) Error!void {
+        self.backend.stampBlockMapTree() catch |e| return KvBackend.coreError(e);
+    }
+
+    /// Seal an open pack block before taking a CoW clone pin on one of its
+    /// tenants (call outside the `(3.7)` layout lock per RES-1 so the seal's
+    /// census `refcount + released == committed + inflight + 1` stays exact).
+    pub fn sealOpenPackForClone(self: *DataPlane, m: Mapping) void {
+        if (!m.whole_block) if (self.packer) |*p| {
+            _ = p.sealBlock(m.vol_tag, m.offset);
+        };
+    }
+
+    /// Clone-side W1 pin (`BlockAllocator.pinBlockRetrying`): raises the RAM
+    /// refcount `N → N + 1` with SeqCst incarnation validation so concurrent
+    /// W1 patches immediately fall back to CoW. Returns `false` if the block
+    /// is untracked on this mount (e.g. a foreign daemon's grant) or unstable.
+    pub fn pinForClone(self: *DataPlane, m: Mapping) bool {
+        if (!m.whole_block) if (self.packer) |*p| {
+            if (p.isOpenBlock(m.vol_tag, m.offset)) return false;
+        };
+        const v = self.vols.byTag(m.vol_tag) orelse return false;
+        return v.alloc.pinBlockRetrying(v.alloc.idxOf(m.offset)) == .pinned;
+    }
+
+    /// Roll back a pin acquired by `pinForClone` when a clone tx aborts before
+    /// committing.
+    pub fn unpinForClone(self: *DataPlane, m: Mapping) void {
+        const v = self.vols.byTag(m.vol_tag) orelse return;
+        v.alloc.unpin(v.alloc.idxOf(m.offset));
+    }
+
+    /// Drop cached layout/kvmap state for `ino` after a direct map mutation
+    /// (clone / copy_file_range).
+    pub fn invalidateMapCache(self: *DataPlane, ino: u64) void {
+        self.view.forget(ino);
+        self.windows.invalidate(ino);
+    }
+
     pub fn refsSeam(self: *DataPlane) layout.RefsSeam {
         return .{ .ctx = self, .stage_add = &refsStageAdd, .stage_release = &refsStageRelease };
     }

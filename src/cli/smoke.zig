@@ -22383,3 +22383,365 @@ test "shim smoke: FIEMAP UNDER THE INTERPOSER (charter §4 FIEMAP, decision 0003
         }
     }
 }
+
+test "smoke: ONLINE AND OFFLINE COW CLONE (EMPTY, INLINE, LIVE STAGED, OPEN PACK, STRIPED, TREE-MAPPED KVMAP) ON A 2-MDT + 2-OST SET — online `squeezefs clone <mp>` (both host-prefixed and set-relative paths), standard `cp` and `copy_file_range(2)` (full, partial aligned, overwrite, unaligned sub-block, overlap EINVAL, clone-of-clone) share blocks zero-DMA with 0 extra blocks allocated, W1 CoW overwrites stay independent, `fsck --online` 0 findings, unlinking originals leaves clones byte-exact and unlinking all reclaims to 0, live offline-URI refusal names another squeezefs process immediately, and offline `squeezefs clone` of kvmap + striped across MDTs passes `fsck --offline --scrub` with 0 findings" {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+
+    // 2-MDT + 2-OST set, 64 KiB meta nodes, 512 KiB data blocks so a 192 MiB
+    // file (384+ blocks > 340 inlineMapCap) crosses cleanly into kvmap.
+    for ([_][:0]const u8{ rig.img, rig.img2, rig.d0, rig.d1 }, [_]u64{ volume_len, volume_len, data_len, data_len }) |p, len| {
+        const f = try Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, len);
+    }
+    {
+        const r = try rig.squeezefs(&.{ "format", "--meta-node-kib", "64", "--block-size", "524288", rig.set_uri, rig.data_uri });
+        defer rig.freeRun(r);
+        if (!r.term.success()) std.debug.print("\nformat: {s}\n", .{r.stderr});
+        try testing.expect(r.term.success());
+    }
+
+    try rig.spawnMountOf(rig.set_uri, &.{});
+    _ = try rig.awaitReady(0);
+
+    // Helper: live mount space used via kernel statfs (`DataPlane.statfs()`),
+    // and offline/checkpointed space via `squeezefs df --json <target>`.
+    const liveDataUsed = struct {
+        fn read(r: *Rig) !u64 {
+            const out = try r.onMount("df -B1 --output=used . | tail -n 1 | tr -d ' '");
+            defer r.gpa.free(out);
+            return std.fmt.parseInt(u64, std.mem.trimEnd(u8, out, "\n\r "), 10);
+        }
+    }.read;
+    const dfJsonUsed = struct {
+        fn read(r: *Rig, target_arg: []const u8) !u64 {
+            const out = try r.squeezefs(&.{ "df", "--json", target_arg });
+            defer r.freeRun(out);
+            try testing.expect(out.term.success());
+            return numberAfter(out.stdout, "\"used_bytes\":") orelse return error.DfMissingUsed;
+        }
+    }.read;
+
+    // 1. Seed all layout shapes across directories spread over both MDTs:
+    //    empty, inline (2 KiB), packed (64 KiB fsync'd into an open pack),
+    //    striped (4 MiB + 12345 B), tree-mapped kvmap (192 MiB + 7777 B),
+    //    and a freshly written un-fsync'd staged file (64 KiB).
+    var sha_inl: [64]u8 = undefined;
+    var sha_pack: [64]u8 = undefined;
+    var sha_striped: [64]u8 = undefined;
+    var sha_big: [64]u8 = undefined;
+    var sha_staged: [64]u8 = undefined;
+    {
+        const out = try rig.onMount(
+            \\mkdir -p d0 d1 d2 d3 &&
+            \\: > d0/empty &&
+            \\dd if=/dev/urandom of=d0/inl bs=2048 count=1 status=none &&
+            \\dd if=/dev/urandom of=d0/pack bs=65536 count=1 conv=fsync status=none &&
+            \\dd if=/dev/urandom of=d0/striped bs=1 count=$((4*1048576 + 12345)) iflag=fullblock conv=fsync status=none 2>/dev/null || (dd if=/dev/urandom of=d0/striped bs=1048576 count=4 iflag=fullblock status=none && dd if=/dev/urandom of=d0/striped bs=12345 count=1 oflag=append conv=notrunc,fsync status=none) &&
+            \\dd if=/dev/urandom of=d0/big_kvmap bs=1048576 count=192 iflag=fullblock status=none &&
+            \\dd if=/dev/urandom of=d0/big_kvmap bs=7777 count=1 oflag=append conv=notrunc,fsync status=none &&
+            \\sha256sum d0/inl d0/pack d0/striped d0/big_kvmap | awk '{print $1}'
+        );
+        defer gpa.free(out);
+        var it = std.mem.tokenizeScalar(u8, out, '\n');
+        @memcpy(&sha_inl, it.next().?);
+        @memcpy(&sha_pack, it.next().?);
+        @memcpy(&sha_striped, it.next().?);
+        @memcpy(&sha_big, it.next().?);
+    }
+    // Verify big_kvmap genuinely crossed into kvmap!
+    {
+        const st = try rig.stats();
+        defer gpa.free(st);
+        try testing.expect((numberAfter(st, "\"kvmap_crossings\":") orelse 0) >= 1);
+    }
+
+    // 2. Snapshot live used bytes BEFORE CoW clones of pack, striped, big_kvmap.
+    const used_before_clones = try liveDataUsed(rig);
+    const cow0 = blk: {
+        const st = try rig.stats();
+        defer gpa.free(st);
+        break :blk numberAfter(st, "\"fuse_copy_file_range_cow_blocks\":") orelse 0;
+    };
+
+    // 2a. Online `squeezefs clone <mp>` with MOUNTPOINT-PREFIXED paths (exact
+    //     UX shape the user typed) on the 192+ MiB kvmap file across dirs/MDTs!
+    {
+        const host_src = try std.fmt.allocPrint(gpa, "{s}/d0/big_kvmap", .{rig.mp});
+        defer gpa.free(host_src);
+        const host_dst = try std.fmt.allocPrint(gpa, "{s}/d1/big_kvmap.clone", .{rig.mp});
+        defer gpa.free(host_dst);
+        const r = try rig.squeezefs(&.{ "clone", rig.mp, host_src, host_dst });
+        defer rig.freeRun(r);
+        if (!r.term.success()) std.debug.print("\nonline kvmap clone: {s}\n", .{r.stderr});
+        try testing.expect(r.term.success());
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "online metadata-only CoW, nothing DMA'd") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "385 block(s) shared, 0 bytes copied") != null);
+    }
+    // 2b. Set-relative paths: clone of clone (refcount 3), striped, open-pack,
+    //     inline, empty, AND standard `cp` of big_kvmap!
+    inline for (.{
+        .{ "/d1/big_kvmap.clone", "/d3/big_kvmap.clone2", "385 block(s) shared, 0 bytes copied" },
+        .{ "/d0/striped", "/d2/striped.clone", "9 block(s) shared, 0 bytes copied" },
+        .{ "/d0/pack", "/d1/pack.clone", "1 block(s) shared, 0 bytes copied" },
+        .{ "/d0/inl", "/d2/inl.clone", "0 block(s) shared, 2048 bytes copied" },
+        .{ "/d0/empty", "/d3/empty.clone", "0 block(s) shared, 0 bytes copied" },
+    }) |row| {
+        const r = try rig.squeezefs(&.{ "clone", rig.mp, row[0], row[1] });
+        defer rig.freeRun(r);
+        if (!r.term.success()) std.debug.print("\nonline clone {s}->{s}: {s}\n", .{ row[0], row[1], r.stderr });
+        try testing.expect(r.term.success());
+        try testing.expect(std.mem.indexOf(u8, r.stdout, row[2]) != null);
+    }
+    // Standard `cp` uses copy_file_range(2) on Linux -> zero extra blocks!
+    {
+        const out = try rig.onMount("cp d0/big_kvmap d2/big_kvmap.cp && echo ok");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+
+    // Live data blocks allocated MUST NOT have grown! (0 extra blocks for ~580 MiB of clones!)
+    const used_after_clones = try liveDataUsed(rig);
+    try testing.expectEqual(used_before_clones, used_after_clones);
+    {
+        const st = try rig.stats();
+        defer gpa.free(st);
+        const cow1 = numberAfter(st, "\"fuse_copy_file_range_cow_blocks\":") orelse 0;
+        // 385 (clone) + 385 (clone2) + 9 (striped) + 1 (pack) + 385 (cp) = 1165 blocks!
+        try testing.expect(cow1 >= cow0 + 1165);
+    }
+
+    // 2c. Live STAGED (un-fsync'd) file cloned online promotes & clones cleanly!
+    {
+        const out = try rig.onMount("dd if=/dev/urandom of=d0/staged_live bs=65536 count=1 status=none && sha256sum d0/staged_live | awk '{print $1}'");
+        defer gpa.free(out);
+        @memcpy(&sha_staged, std.mem.trimEnd(u8, out, "\n"));
+        const r = try rig.squeezefs(&.{ "clone", rig.mp, "/d0/staged_live", "/d1/staged_live.clone" });
+        defer rig.freeRun(r);
+        if (!r.term.success()) std.debug.print("\nonline staged clone: {s}\n", .{r.stderr});
+        try testing.expect(r.term.success());
+    }
+
+    // 2d. Byte-exact sha256 verification on EVERY clone!
+    {
+        const out = try rig.onMount("sha256sum d2/inl.clone d1/pack.clone d2/striped.clone d1/big_kvmap.clone d3/big_kvmap.clone2 d2/big_kvmap.cp d1/staged_live.clone | awk '{print $1}' && stat -c %s d3/empty.clone");
+        defer gpa.free(out);
+        var it = std.mem.tokenizeScalar(u8, out, '\n');
+        try testing.expectEqualStrings(&sha_inl, it.next().?);
+        try testing.expectEqualStrings(&sha_pack, it.next().?);
+        try testing.expectEqualStrings(&sha_striped, it.next().?);
+        try testing.expectEqualStrings(&sha_big, it.next().?);
+        try testing.expectEqualStrings(&sha_big, it.next().?);
+        try testing.expectEqualStrings(&sha_big, it.next().?);
+        try testing.expectEqualStrings(&sha_staged, it.next().?);
+        try testing.expectEqualStrings("0", it.next().?);
+    }
+
+    // 3. Direct copy_file_range(2) edge cases: partial aligned middle blocks,
+    //    unaligned sub-block copy, overwrite existing file, and overlap EINVAL.
+    {
+        const src_p = try std.fmt.allocPrintSentinel(gpa, "{s}/d0/big_kvmap", .{rig.mp}, 0);
+        defer gpa.free(src_p);
+        const partial_p = try std.fmt.allocPrintSentinel(gpa, "{s}/d2/partial_aligned", .{rig.mp}, 0);
+        defer gpa.free(partial_p);
+        const unaligned_p = try std.fmt.allocPrintSentinel(gpa, "{s}/d3/unaligned", .{rig.mp}, 0);
+        defer gpa.free(unaligned_p);
+
+        const sfd: linux.fd_t = @intCast(linux.open(src_p.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0));
+        defer _ = linux.close(sfd);
+        const pfd: linux.fd_t = @intCast(linux.open(partial_p.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644));
+        defer _ = linux.close(pfd);
+        const ufd: linux.fd_t = @intCast(linux.open(unaligned_p.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644));
+        defer _ = linux.close(ufd);
+
+        // Partial aligned: 5 blocks (2.5 MiB) starting at block 10 of big_kvmap -> offset 0.
+        var off_in: i64 = 10 * 524288;
+        var off_out: i64 = 0;
+        const n1 = linux.copy_file_range(sfd, &off_in, pfd, &off_out, 5 * 524288, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(n1));
+        try testing.expectEqual(@as(usize, 5 * 524288), n1);
+
+        // Overwrite existing partial_aligned [0..2 blocks) with blocks [20..22) of big_kvmap.
+        off_in = 20 * 524288;
+        off_out = 0;
+        const n2 = linux.copy_file_range(sfd, &off_in, pfd, &off_out, 2 * 524288, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(n2));
+        try testing.expectEqual(@as(usize, 2 * 524288), n2);
+
+        // Unaligned sub-block copy: offset 1234 -> offset 5678, length 99999.
+        off_in = 1234;
+        off_out = 5678;
+        const n3 = linux.copy_file_range(sfd, &off_in, ufd, &off_out, 99999, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(n3));
+        try testing.expectEqual(@as(usize, 99999), n3);
+
+        // Self-copy overlap refuses EINVAL.
+        off_in = 0;
+        off_out = 4096;
+        const n_ov = linux.copy_file_range(pfd, &off_in, pfd, &off_out, 8192, 0);
+        try testing.expectEqual(linux.E.INVAL, linux.errno(n_ov));
+    }
+    {
+        const out = try rig.onMount(
+            \\cmp -n $((2*524288)) d2/partial_aligned <(dd if=d0/big_kvmap bs=524288 skip=20 count=2 status=none) &&
+            \\cmp -i $((2*524288)):0 -n $((3*524288)) d2/partial_aligned <(dd if=d0/big_kvmap bs=524288 skip=12 count=3 status=none) &&
+            \\cmp -i 5678:1234 -n 99999 d3/unaligned d0/big_kvmap &&
+            \\echo partial-exact
+        );
+        defer gpa.free(out);
+        try testing.expectEqualStrings("partial-exact\n", out);
+    }
+
+    // 4. CoW write-independence (W1 CoW fallback!): mutate originals AND one
+    //    clone; untouched clones MUST retain their exact original sha256!
+    {
+        const out = try rig.onMount(
+            \\printf 'ORIGINAL-MUTATED-STRIPED' | dd of=d0/striped bs=1 seek=$((2*524288 + 100)) conv=notrunc,fsync status=none &&
+            \\printf 'ORIGINAL-MUTATED-KVMAP'   | dd of=d0/big_kvmap bs=1 seek=$((100*524288 + 200)) conv=notrunc,fsync status=none &&
+            \\printf 'CLONE1-MUTATED-KVMAP'     | dd of=d1/big_kvmap.clone bs=1 seek=$((100*524288 + 200)) conv=notrunc,fsync status=none &&
+            \\printf 'ORIGINAL-MUTATED-PACK'    | dd of=d0/pack bs=1 seek=4096 conv=notrunc,fsync status=none &&
+            \\sha256sum d2/striped.clone d3/big_kvmap.clone2 d2/big_kvmap.cp d1/pack.clone d0/big_kvmap d1/big_kvmap.clone | awk '{print $1}'
+        );
+        defer gpa.free(out);
+        var it = std.mem.tokenizeScalar(u8, out, '\n');
+        try testing.expectEqualStrings(&sha_striped, it.next().?);
+        try testing.expectEqualStrings(&sha_big, it.next().?);
+        try testing.expectEqualStrings(&sha_big, it.next().?);
+        try testing.expectEqualStrings(&sha_pack, it.next().?);
+        const sha_orig_mut = it.next().?;
+        const sha_clone1_mut = it.next().?;
+        try testing.expect(!std.mem.eql(u8, &sha_big, sha_orig_mut));
+        try testing.expect(!std.mem.eql(u8, &sha_big, sha_clone1_mut));
+        try testing.expect(!std.mem.eql(u8, sha_orig_mut, sha_clone1_mut));
+    }
+
+    // 5. Online fsck clean (0 findings across C2/C3/C8/C11/C12) + zero tripwires!
+    {
+        var got = try fsckOnline(rig, rig.mp, null);
+        defer got.report.deinit(gpa);
+        if (got.report.findings.len != 0) for (got.report.findings) |f| std.debug.print("  online fsck unexpected: {f}\n", .{f});
+        try testing.expectEqual(@as(usize, 0), got.report.findings.len);
+        try testing.expectEqual(@as(u8, 0), got.code);
+    }
+    {
+        const st = try rig.stats();
+        defer gpa.free(st);
+        inline for (.{ "\"pack_pin_refcount_drift\":", "\"routing_split_refused\":", "\"release_free_unheld\":", "\"lock_order_inversions\":", "\"meta_kv_block_refs_drift\":" }) |tw| {
+            try testing.expectEqual(@as(?u64, 0), numberAfter(st, tw));
+        }
+    }
+
+    // 6. Live offline-URI refusal (`proc.zig` fix): passing `sqmeta://...`
+    //    while mounted refuses immediately naming another squeezefs process
+    //    (NEVER "not a squeezefs process" / 5 s wait).
+    {
+        const t0 = clock.monotonicNs();
+        const r = try rig.squeezefs(&.{ "clone", rig.set_uri, "/d0/striped", "/d0/should_fail" });
+        defer rig.freeRun(r);
+        const dt_ms = (clock.monotonicNs() -| t0) / std.time.ns_per_ms;
+        try testing.expect(!r.term.success());
+        try testing.expect(std.mem.indexOf(u8, r.stderr, "another squeezefs process") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stderr, "not a squeezefs process") == null);
+        try testing.expect(dt_ms < 3000);
+    }
+
+    // 7. Unlink originals -> surviving clones stay intact & byte-exact;
+    //    unlink ALL remaining files -> data blocks reclaim cleanly to 0!
+    {
+        const out = try rig.onMount("rm -f d0/big_kvmap d0/striped d0/pack d1/big_kvmap.clone d2/big_kvmap.cp && sha256sum d3/big_kvmap.clone2 d2/striped.clone d1/pack.clone | awk '{print $1}'");
+        defer gpa.free(out);
+        var it = std.mem.tokenizeScalar(u8, out, '\n');
+        try testing.expectEqualStrings(&sha_big, it.next().?);
+        try testing.expectEqualStrings(&sha_striped, it.next().?);
+        try testing.expectEqualStrings(&sha_pack, it.next().?);
+    }
+    {
+        const out = try rig.onMount("rm -rf d0 d1 d2 d3 && mkdir -p d0 d1 d2 && echo cleared");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("cleared\n", out);
+        // Wait for corpse destroy + kvmap sweep to return every block to free.
+        const deadline = clock.monotonicNs() + 30 * std.time.ns_per_s;
+        var used: u64 = 1;
+        while (clock.monotonicNs() < deadline) {
+            used = try liveDataUsed(rig);
+            if (used == 0) break;
+            sleepMs(100);
+        }
+        try testing.expectEqual(@as(u64, 0), used);
+    }
+
+    // 8. Offline `squeezefs clone` of BOTH a tree-mapped kvmap file (>192 MiB)
+    //    AND a striped file on the 2-MDT set -> `fsck --offline --scrub` 0
+    //    findings -> remount byte-exact sha256 -> clean unmount -> fsck 0!
+    var sha_off_big: [64]u8 = undefined;
+    var sha_off_str: [64]u8 = undefined;
+    {
+        const out = try rig.onMount(
+            \\dd if=/dev/urandom of=d0/off_str bs=1048576 count=4 iflag=fullblock conv=fsync status=none &&
+            \\dd if=/dev/urandom of=d0/off_big bs=1048576 count=192 iflag=fullblock status=none &&
+            \\dd if=/dev/urandom of=d0/off_big bs=3333 count=1 oflag=append conv=notrunc,fsync status=none &&
+            \\sha256sum d0/off_str d0/off_big | awk '{print $1}'
+        );
+        defer gpa.free(out);
+        var it = std.mem.tokenizeScalar(u8, out, '\n');
+        @memcpy(&sha_off_str, it.next().?);
+        @memcpy(&sha_off_big, it.next().?);
+    }
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+
+    // Snapshot checkpointed multi-MDT `squeezefs df --json` BEFORE offline clones:
+    // cross-MDT CoW clones MUST NOT double-count shared blocks!
+    const df_used_before = try dfJsonUsed(rig, rig.set_uri);
+    {
+        const r1 = try rig.squeezefs(&.{ "clone", rig.set_uri, "/d0/off_big", "/d1/off_big.clone" });
+        defer rig.freeRun(r1);
+        if (!r1.term.success()) std.debug.print("\noffline kvmap clone: {s}\n", .{r1.stderr});
+        try testing.expect(r1.term.success());
+        try testing.expect(std.mem.indexOf(u8, r1.stdout, "385 block(s) shared, 0 bytes copied") != null);
+
+        const r2 = try rig.squeezefs(&.{ "clone", rig.set_uri, "/d0/off_str", "/d2/off_str.clone" });
+        defer rig.freeRun(r2);
+        if (!r2.term.success()) std.debug.print("\noffline striped clone: {s}\n", .{r2.stderr});
+        try testing.expect(r2.term.success());
+        try testing.expect(std.mem.indexOf(u8, r2.stdout, "8 block(s) shared, 0 bytes copied") != null);
+    }
+    const df_used_after = try dfJsonUsed(rig, rig.set_uri);
+    try testing.expectEqual(df_used_before, df_used_after);
+    {
+        const r = try rig.squeezefs(&.{ "fsck", "--offline", "--scrub", rig.set_uri });
+        defer rig.freeRun(r);
+        if (!r.term.success() or std.mem.indexOf(u8, r.stdout, "findings: 0 (clean)") == null) {
+            std.debug.print("\n--- fsck --offline --scrub after offline kvmap clone ({f}) ---\n{s}\n--- stderr ---\n{s}\n", .{ r.term, r.stdout, r.stderr });
+            return error.FsckNotClean;
+        }
+    }
+    // Remount and confirm byte-exact reads of both offline clones, then clean fsck.
+    const mark2 = try rig.logLen();
+    try rig.spawnMountOf(rig.set_uri, &.{});
+    _ = try rig.awaitReady(mark2);
+    {
+        const out = try rig.onMount("sha256sum d0/off_str d2/off_str.clone d0/off_big d1/off_big.clone | awk '{print $1}'");
+        defer gpa.free(out);
+        var it = std.mem.tokenizeScalar(u8, out, '\n');
+        try testing.expectEqualStrings(&sha_off_str, it.next().?);
+        try testing.expectEqualStrings(&sha_off_str, it.next().?);
+        try testing.expectEqualStrings(&sha_off_big, it.next().?);
+        try testing.expectEqualStrings(&sha_off_big, it.next().?);
+    }
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    {
+        const r = try rig.squeezefs(&.{ "fsck", "--offline", "--scrub", rig.set_uri });
+        defer rig.freeRun(r);
+        if (!r.term.success() or std.mem.indexOf(u8, r.stdout, "findings: 0 (clean)") == null) {
+            std.debug.print("\n--- final fsck --offline --scrub ({f}) ---\n{s}\n--- stderr ---\n{s}\n", .{ r.term, r.stdout, r.stderr });
+            return error.FsckNotClean;
+        }
+    }
+    std.debug.print("smoke[cow-clone]: 2-MDT+2-OST online+offline CoW clone (empty/inline/staged/open-pack/striped/192MiB-kvmap + cp + partial/unaligned/overlap copy_file_range + W1 CoW + full reclaim + fsck online & offline scrub) — ALL CLEAN\n", .{});
+}

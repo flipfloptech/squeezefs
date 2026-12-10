@@ -29,8 +29,6 @@ const target = @import("target.zig");
 const status = @import("status.zig");
 const superblock = @import("../meta/superblock.zig");
 const ledger = @import("../meta/ledger.zig");
-const alloc_ext = @import("../meta/alloc_ext.zig");
-const device_loader = @import("../meta/device_loader.zig");
 const inos = @import("../meta/inos.zig");
 const set_config = @import("../data/set_config.zig");
 const uring_fs = @import("../io/uring_fs.zig");
@@ -60,7 +58,49 @@ pub const DataRow = struct {
     size_bytes: u64,
     capacity_bytes: u64,
     allocated_bytes: u64,
+
+    pub fn freeBytes(self: DataRow) u64 {
+        return self.capacity_bytes -| self.allocated_bytes;
+    }
 };
+
+fn fmtBytes(buf: *[16]u8, bytes: u64) []const u8 {
+    if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "?";
+    const units = [_][]const u8{ "KiB", "MiB", "GiB", "TiB", "PiB" };
+    var idx: usize = 0;
+    var unit: u128 = 1024;
+    while (idx + 1 < units.len and @as(u128, bytes) >= unit * 1024) : (idx += 1) {
+        unit *= 1024;
+    }
+    var tenths: u128 = (@as(u128, bytes) * 10 + unit / 2) / unit;
+    if (tenths >= 10240 and idx + 1 < units.len) {
+        idx += 1;
+        unit *= 1024;
+        tenths = (@as(u128, bytes) * 10 + unit / 2) / unit;
+    }
+    return std.fmt.bufPrint(buf, "{d}.{d} {s}", .{ @as(u64, @intCast(tenths / 10)), @as(u64, @intCast(tenths % 10)), units[idx] }) catch "?";
+}
+
+fn fmtPct(buf: *[8]u8, n: u64, d: u64) []const u8 {
+    const tenths: u64 = if (d == 0) 0 else @intCast((@as(u128, n) * 1000 + d / 2) / d);
+    return std.fmt.bufPrint(buf, "{d}.{d}%", .{ tenths / 10, tenths % 10 }) catch "?";
+}
+
+fn fmtCommas(buf: *[32]u8, n: u64) []const u8 {
+    var raw: [24]u8 = undefined;
+    const digits = std.fmt.bufPrint(&raw, "{d}", .{n}) catch return "?";
+    var out_i: usize = 0;
+    for (digits, 0..) |ch, i| {
+        const rem = digits.len - i;
+        if (i != 0 and rem % 3 == 0) {
+            buf[out_i] = ',';
+            out_i += 1;
+        }
+        buf[out_i] = ch;
+        out_i += 1;
+    }
+    return buf[0..out_i];
+}
 
 pub const Report = struct {
     block_size: u64,
@@ -94,14 +134,96 @@ pub const Report = struct {
     }
 
     pub fn writeText(self: Report, w: *Io.Writer) Io.Writer.Error!void {
-        const pct: u64 = if (self.capacity_bytes == 0) 0 else self.used_bytes * 100 / self.capacity_bytes;
-        try w.print("Data:   capacity {d} MiB  used {d} MiB ({d}%)  free {d} MiB  (block {d} B)\n", .{ self.capacity_bytes >> 20, self.used_bytes >> 20, pct, self.freeBytes() >> 20, self.block_size });
-        try w.print("Inodes: space {d}  minted {d}  free {d}\n", .{ self.inodes_total, self.inodes_used, self.inodes_total -| self.inodes_used });
-        try w.writeAll("DATA VOLUME         SIZE MiB  CAPACITY MiB  ALLOCATED MiB  URI\n");
-        for (self.data) |d| try w.print("vol-{x:0>16} {d:>8} {d:>13} {d:>14}  {s}\n", .{ d.vol_tag, d.size_bytes >> 20, d.capacity_bytes >> 20, d.allocated_bytes >> 20, d.uri });
-        try w.writeAll("META VOLUME  SIZE MiB  HEAP MiB  HEAP USED MiB  HEAP FREE MiB  NEXT_INO  CHECKPOINT\n");
-        for (self.meta) |m| try w.print("{s}  {d}  {d}  {d}  {d}  {d}  seq {d}\n", .{ m.path, m.size_bytes >> 20, m.kv_heap_bytes >> 20, m.kv_heap_used_bytes >> 20, m.heapFree() >> 20, m.next_ino, m.checkpoint_seq });
+        var b1: [16]u8 = undefined;
+        var b2: [16]u8 = undefined;
+        var b3: [16]u8 = undefined;
+        var b4: [16]u8 = undefined;
+        var p1: [8]u8 = undefined;
+
+        // 1. Metadata volumes (MDT) first, matching `squeezefs status`.
+        var meta_heap_total: u64 = 0;
+        var meta_heap_used: u64 = 0;
+        for (self.meta) |m| {
+            meta_heap_total +|= m.kv_heap_bytes;
+            meta_heap_used +|= m.kv_heap_used_bytes;
+        }
+        const meta_heap_avail = meta_heap_total -| meta_heap_used;
+        try w.print("metadata volumes (MDT): {d} volume(s), {s} / {s} ({s}) heap used, {s} avail\n", .{
+            self.meta.len,
+            fmtBytes(&b1, meta_heap_used),
+            fmtBytes(&b2, meta_heap_total),
+            fmtPct(&p1, meta_heap_used, meta_heap_total),
+            fmtBytes(&b3, meta_heap_avail),
+        });
+        if (self.meta.len > 0) {
+            try w.print("  {s:<7}  {s:>9}  {s:>9}  {s:>9}  {s:>9}  {s:>6}  {s:<11}  {s}\n", .{ "MDT", "SIZE", "HEAP", "USED", "AVAIL", "USE%", "CHECKPOINT", "PATH" });
+            for (self.meta, 0..) |m, i| {
+                var id_buf: [16]u8 = undefined;
+                var seq_buf: [24]u8 = undefined;
+                const mdt_id = std.fmt.bufPrint(&id_buf, "mdt {d}", .{i}) catch "mdt ?";
+                const seq_s = std.fmt.bufPrint(&seq_buf, "seq {d}", .{m.checkpoint_seq}) catch "seq ?";
+                try w.print("  {s:<7}  {s:>9}  {s:>9}  {s:>9}  {s:>9}  {s:>6}  {s:<11}  {s}\n", .{
+                    mdt_id,
+                    fmtBytes(&b1, m.size_bytes),
+                    fmtBytes(&b2, m.kv_heap_bytes),
+                    fmtBytes(&b3, m.kv_heap_used_bytes),
+                    fmtBytes(&b4, m.heapFree()),
+                    fmtPct(&p1, m.kv_heap_used_bytes, m.kv_heap_bytes),
+                    seq_s,
+                    m.path,
+                });
+            }
+        }
+
+        // 2. Data volumes (OST) second.
+        try w.writeByte('\n');
+        if (self.data.len == 0) {
+            try w.writeAll("data volumes (OST): none\n");
+        } else {
+            try w.print("data volumes (OST): {d} volume(s), {s} / {s} ({s}) used, {s} avail (block {s})\n", .{
+                self.data.len,
+                fmtBytes(&b1, self.used_bytes),
+                fmtBytes(&b2, self.capacity_bytes),
+                fmtPct(&p1, self.used_bytes, self.capacity_bytes),
+                fmtBytes(&b3, self.freeBytes()),
+                fmtBytes(&b4, self.block_size),
+            });
+            try w.print("  {s:<7}  {s:<20}  {s:>9}  {s:>9}  {s:>9}  {s:>9}  {s:>6}  {s}\n", .{ "OST", "VOLUME", "SIZE", "CAPACITY", "USED", "AVAIL", "USE%", "PATH" });
+            for (self.data, 0..) |d, i| {
+                var id_buf: [16]u8 = undefined;
+                var tag_buf: [24]u8 = undefined;
+                const ost_id = std.fmt.bufPrint(&id_buf, "ost {d}", .{i}) catch "ost ?";
+                const vol_s = std.fmt.bufPrint(&tag_buf, "vol-{x:0>16}", .{d.vol_tag}) catch "vol-?";
+                try w.print("  {s:<7}  {s:<20}  {s:>9}  {s:>9}  {s:>9}  {s:>9}  {s:>6}  {s}\n", .{
+                    ost_id,
+                    vol_s,
+                    fmtBytes(&b1, d.size_bytes),
+                    fmtBytes(&b2, d.capacity_bytes),
+                    fmtBytes(&b3, d.allocated_bytes),
+                    fmtBytes(&b4, d.freeBytes()),
+                    fmtPct(&p1, d.allocated_bytes, d.capacity_bytes),
+                    d.uri,
+                });
+            }
+        }
+
+        // 3. Inodes footer.
+        try w.writeByte('\n');
+        var c1: [32]u8 = undefined;
+        var c2: [32]u8 = undefined;
+        var c3: [32]u8 = undefined;
+        try w.print("inodes: {s} minted, {s} free (of {s})\n", .{
+            fmtCommas(&c1, self.inodes_used),
+            fmtCommas(&c2, self.inodes_total -| self.inodes_used),
+            fmtCommas(&c3, self.inodes_total),
+        });
     }
+};
+
+const MetaProbe = struct {
+    path: []const u8,
+    sb: superblock.Superblock,
+    rec: ledger.LedgerRecord,
 };
 
 pub fn run(p: cli.Process, d: args.Df) u8 {
@@ -125,18 +247,25 @@ pub fn run(p: cli.Process, d: args.Df) u8 {
     defer meta_rows.deinit(p.gpa);
     var data_rows: std.ArrayList(DataRow) = .empty;
     defer data_rows.deinit(p.gpa);
+    var probed: std.ArrayList(MetaProbe) = .empty;
+    defer {
+        for (probed.items) |*mp| mp.rec.deinit(p.gpa);
+        probed.deinit(p.gpa);
+    }
     var cfg: ?set_config.Config = null;
     defer if (cfg) |*c| c.deinit(p.gpa);
     var inodes_used: u64 = inos.ROOT_INO;
     var block_size: u64 = 0;
-    for (meta.paths, 0..) |path, i| {
+
+    // 1. Probe every metadata volume and read member 0's set_config.
+    for (meta.paths) |path| {
         var reason_buf: [512]u8 = undefined;
         const snap = status.classify(p.gpa, p.env, pool, path, &reason_buf) catch |e| {
             p.stderr.print("squeezefs df: cannot read {s}: {s}\n", .{ path, @errorName(e) }) catch {};
             return cli.exit_failed;
         };
         const sb = snap.sb orelse {
-            p.stderr.print("squeezefs df: {s} is not a formatted v4 metadata volume — volume not formatted\n", .{path}) catch {};
+            p.stderr.print("squeezefs df: {s} is not a formatted v{d} metadata volume — volume not formatted\n", .{ path, superblock.version_v5 }) catch {};
             return cli.exit_failed;
         };
         var rec = (status.newestLedger(p.gpa, p.env, pool, path, sb) catch |e| {
@@ -146,14 +275,15 @@ pub fn run(p: cli.Process, d: args.Df) u8 {
             p.stderr.print("squeezefs df: {s} has no valid ledger record — corruption\n", .{path}) catch {};
             return cli.exit_failed;
         };
-        defer rec.deinit(p.gpa);
+        var rec_owned = true;
+        defer if (rec_owned) rec.deinit(p.gpa);
         const heap_used = status.heapUsedBytes(p.gpa, p.env, pool, path, sb) catch |e| {
             p.stderr.print("squeezefs df: cannot read the heap bitmap of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
             return cli.exit_failed;
         };
         meta_rows.append(p.gpa, .{ .path = path, .size_bytes = sb.volume_len, .kv_heap_bytes = sb.heap.len, .kv_heap_used_bytes = heap_used, .next_ino = rec.next_ino, .checkpoint_seq = rec.seq }) catch return cli.exit_failed;
         inodes_used +|= rec.next_ino -| inos.LOCAL_INO_BASE;
-        if (i == 0) {
+        if (cfg == null and (meta.paths.len == 1 or rec.membership_stamp.member_position == 0)) {
             var cfg_reason: [512]u8 = undefined;
             const read = status.readSetConfig(p.gpa, p.io, p.env, pool, path, sb, &rec, &cfg_reason) catch |e| {
                 p.stderr.print("squeezefs df: cannot read the control tree of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
@@ -171,19 +301,33 @@ pub fn run(p: cli.Process, d: args.Df) u8 {
                 .config => |c| cfg = c,
             }
             block_size = cfg.?.block_size;
+        }
+        probed.append(p.gpa, .{ .path = path, .sb = sb, .rec = rec }) catch return cli.exit_failed;
+        rec_owned = false;
+    }
+    const conf = &(cfg orelse {
+        p.stderr.writeAll("squeezefs df: no member 0 in the metadata URI — cannot read set_config\n") catch {};
+        return cli.exit_failed;
+    });
+
+    // 2. Initialize data rows and sum durable reference censuses across ALL MDTs.
+    for (conf.data) |dv| {
+        if (dv.state == .retired) continue;
+        data_rows.append(p.gpa, .{ .vol_tag = dv.vol_tag, .uri = dv.uri, .size_bytes = dv.volume_len, .capacity_bytes = (dv.capacity_blocks -| 1) * block_size, .allocated_bytes = 0 }) catch return cli.exit_failed;
+    }
+    if (conf.data.len != 0) {
+        for (probed.items) |*mp| {
             var census: std.ArrayList(status.VolCensus) = .empty;
             defer census.deinit(p.gpa);
-            if (cfg.?.data.len != 0) status.readRefCensus(p.gpa, p.io, p.env, pool, path, sb, &rec, &cfg.?, &census) catch |e| {
-                p.stderr.print("squeezefs df: cannot read the reference census of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+            status.readRefCensus(p.gpa, p.io, p.env, pool, mp.path, mp.sb, &mp.rec, conf, &census) catch |e| {
+                p.stderr.print("squeezefs df: cannot read the reference census of {s}: {s}\n", .{ mp.path, @errorName(e) }) catch {};
                 return cli.exit_failed;
             };
-            for (cfg.?.data) |dv| {
-                if (dv.state == .retired) continue;
-                var allocated: u64 = 0;
-                for (census.items) |vc| if (vc.vol_tag == dv.vol_tag) {
-                    allocated = vc.blocks * block_size;
+            for (census.items) |vc| {
+                for (data_rows.items) |*dr| if (dr.vol_tag == vc.vol_tag) {
+                    dr.allocated_bytes +|= vc.blocks * block_size;
+                    break;
                 };
-                data_rows.append(p.gpa, .{ .vol_tag = dv.vol_tag, .uri = dv.uri, .size_bytes = dv.volume_len, .capacity_bytes = (dv.capacity_blocks -| 1) * block_size, .allocated_bytes = allocated }) catch return cli.exit_failed;
             }
         }
     }
@@ -218,6 +362,15 @@ test "the df report: the JSON key set is pinned, heap_used + heap_free == heap, 
     try testing.expectEqual(meta_rows[0].kv_heap_bytes, meta_rows[0].heapFree() + meta_rows[0].kv_heap_used_bytes);
     out.clearRetainingCapacity();
     try r.writeText(&out.writer);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "Data:   capacity 508 MiB  used 12 MiB (2%)  free 496 MiB") != null);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "vol-000000000000feed") != null);
+    const txt = out.written();
+    const meta_pos = std.mem.indexOf(u8, txt, "metadata volumes (MDT): 1 volume(s), 100.0 MiB / 900.0 MiB (11.1%) heap used, 800.0 MiB avail\n") orelse return error.TestExpectedNeedle;
+    const data_pos = std.mem.indexOf(u8, txt, "data volumes (OST): 1 volume(s), 12.0 MiB / 508.0 MiB (2.4%) used, 496.0 MiB avail (block 4.0 MiB)\n") orelse return error.TestExpectedNeedle;
+    const ino_pos = std.mem.indexOf(u8, txt, "inodes: 41 minted, 72,057,594,037,927,895 free (of 72,057,594,037,927,936)\n") orelse return error.TestExpectedNeedle;
+    // Metadata precedes data, matching `squeezefs status`.
+    try testing.expect(meta_pos < data_pos and data_pos < ino_pos);
+    try testing.expect(std.mem.indexOf(u8, txt, "mdt 0") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "ost 0") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "vol-000000000000feed") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "/dev/m") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "/dev/d0") != null);
 }

@@ -104,36 +104,6 @@ pub const Report = struct {
     }
 };
 
-/// The durable heap-bitmap population of a v4 volume: the newest valid
-/// slot of every page (A/B by generation), bits over the extent count.
-pub fn heapUsedBytes(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, pool: *uring_fs.Pool, path: []const u8, sb: superblock.Superblock) status.ClassifyError!u64 {
-    const mode = uring_fs.registerMetaDevice(gpa, env, path) catch return error.DeviceRefused;
-    var dev: device_loader.DeviceLoader = .{ .gpa = gpa, .pool = pool, .path = path, .mode = mode, .ledger_base = sb.root_ledger.start, .bitmap_base = sb.alloc_bitmap.start };
-    const total = sb.totalExtents();
-    const pages = alloc_ext.bitmapPagesFor(total);
-    const region = try dev.readRange(gpa, sb.alloc_bitmap.start, @intCast(alloc_ext.bitmapRegionLen(total)));
-    defer gpa.free(region);
-    var set_bits: u64 = 0;
-    var page: u64 = 0;
-    while (page < pages) : (page += 1) {
-        var best: ?alloc_ext.DecodedPage = null;
-        for ([_]u8{ 0, 1 }) |slot| {
-            const off: usize = @intCast(alloc_ext.pageSlotOffset(page, slot));
-            const decoded = alloc_ext.decodeBitmapPage(region[off..], @intCast(page)) catch continue;
-            if (best == null or decoded.generation > best.?.generation) best = decoded;
-        }
-        const b = best orelse continue;
-        // Only the bits inside the extent count (the last page's tail is padding).
-        const first_bit = page * alloc_ext.page_bits;
-        const bits_here: usize = @intCast(@min(alloc_ext.page_bits, total -| first_bit));
-        var i: usize = 0;
-        while (i < bits_here) : (i += 1) {
-            if (b.bits[i / 8] & (@as(u8, 1) << @intCast(i % 8)) != 0) set_bits += 1;
-        }
-    }
-    return set_bits * sb.node_size;
-}
-
 pub fn run(p: cli.Process, d: args.Df) u8 {
     var resolved = target.resolve(p.gpa, p.io, d.target) catch |e| {
         target.writeRefusal(p.stderr, "df", d.target, e) catch {};
@@ -177,7 +147,7 @@ pub fn run(p: cli.Process, d: args.Df) u8 {
             return cli.exit_failed;
         };
         defer rec.deinit(p.gpa);
-        const heap_used = heapUsedBytes(p.gpa, p.env, pool, path, sb) catch |e| {
+        const heap_used = status.heapUsedBytes(p.gpa, p.env, pool, path, sb) catch |e| {
             p.stderr.print("squeezefs df: cannot read the heap bitmap of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
             return cli.exit_failed;
         };

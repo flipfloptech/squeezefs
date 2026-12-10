@@ -476,7 +476,7 @@ pub const Config = struct {
     /// The human summary (`format`, `mount`, `config show`).
     pub fn writeSummary(self: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll("  set config ");
-        try self.writeSettings(w);
+        try self.writeSettings(w, "; ");
         try w.print("\n  data volumes {d}", .{self.data.len});
         if (self.lifecycleDiverged()) try w.writeAll(" (VOLUME_LIFECYCLE: the set has diverged from its birth state)");
         try w.writeAll("\n");
@@ -491,16 +491,17 @@ pub const Config = struct {
         }
     }
 
-    /// The set-wide settings as one `; `-separated run (no prefix, no
-    /// newline): what `writeSummary` and `status`'s `config` line share.
-    pub fn writeSettings(self: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("generation {d}; block {d} B; chunk {d} B; capacity {d} B ({d} MiB); compression {s}; encryption {s}", .{ self.config_generation, self.block_size, self.chunk_size, self.capacity, self.capacity >> 20, @tagName(self.compression), self.encryption.name() });
+    /// The set-wide settings as one run of fields joined by `sep` (no
+    /// prefix, no newline): what `writeSummary` (`; `) and `status`'s
+    /// `config` line (`, `) share.
+    pub fn writeSettings(self: *const Config, w: *std.Io.Writer, sep: []const u8) std.Io.Writer.Error!void {
+        try w.print("generation {d}{s}block {d} B{s}chunk {d} B{s}capacity {d} B ({d} MiB){s}compression {s}{s}encryption {s}", .{ self.config_generation, sep, self.block_size, sep, self.chunk_size, sep, self.capacity, self.capacity >> 20, sep, @tagName(self.compression), sep, self.encryption.name() });
         if (self.encryption != .none) {
-            try w.print("; key {s} id {x} (resolution: --encrypt-key → SQUEEZEFS_ENCRYPT_KEY_FILE → {s}/{x}.key)", .{ transform.KEY_WRAP_SCHEME_NAME, &self.key_id, transform.KEY_DIR, &self.key_id });
-            if (self.next_key) |nk| try w.print("; ROTATION WINDOW OPEN: next key id {x} ({s}/{x}.key; `defrag --rekey` sweeps every block onto it and flips the primary last)", .{ &nk.key_id, transform.KEY_DIR, &nk.key_id });
+            try w.print("{s}key {s} id {x} (resolution: --encrypt-key → SQUEEZEFS_ENCRYPT_KEY_FILE → {s}/{x}.key)", .{ sep, transform.KEY_WRAP_SCHEME_NAME, &self.key_id, transform.KEY_DIR, &self.key_id });
+            if (self.next_key) |nk| try w.print("{s}ROTATION WINDOW OPEN: next key id {x} ({s}/{x}.key; `defrag --rekey` sweeps every block onto it and flips the primary last)", .{ sep, &nk.key_id, transform.KEY_DIR, &nk.key_id });
         }
-        if (self.inline_max != 0) try w.print("; inline_max override {d}", .{self.inline_max});
-        try w.print("; dir spread depth {d}", .{self.dir_spread_depth});
+        if (self.inline_max != 0) try w.print("{s}inline_max override {d}", .{ sep, self.inline_max });
+        try w.print("{s}dir spread depth {d}", .{ sep, self.dir_spread_depth });
         if (self.dir_spread_depth == 0) try w.writeAll(" (directories follow their parent's member; `config set-dir-spread-depth N` spreads the top N levels)");
     }
 };

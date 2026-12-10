@@ -38,6 +38,7 @@ const appender_page = @import("../meta/sym/appender_page.zig");
 const appender_dir = @import("../meta/sym/appender_dir.zig");
 const journal = @import("../meta/journal.zig");
 const device_loader = @import("../meta/device_loader.zig");
+const alloc_ext = @import("../meta/alloc_ext.zig");
 const data_superblock = @import("../data/data_superblock.zig");
 const set_config = @import("../data/set_config.zig");
 const dir_place = @import("../meta/routing/dir_place.zig");
@@ -140,6 +141,37 @@ pub fn newestLedger(gpa: std.mem.Allocator, env: *const std.process.Environ.Map,
     const img = try dev.readRange(gpa, sb.root_ledger.start, @intCast(sb.root_ledger.len));
     defer gpa.free(img);
     return ledger.newestValid(gpa, img);
+}
+
+/// The durable heap-bitmap population of a v5 volume, in bytes: the newest
+/// valid slot of every page (A/B by generation), bits over the extent count
+/// (`status`'s metadata usage, `df`'s heap column).
+pub fn heapUsedBytes(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, pool: *uring_fs.Pool, path: []const u8, sb: superblock.Superblock) ClassifyError!u64 {
+    const mode = uring_fs.registerMetaDevice(gpa, env, path) catch return error.DeviceRefused;
+    var dev: device_loader.DeviceLoader = .{ .gpa = gpa, .pool = pool, .path = path, .mode = mode, .ledger_base = sb.root_ledger.start, .bitmap_base = sb.alloc_bitmap.start };
+    const total = sb.totalExtents();
+    const pages = alloc_ext.bitmapPagesFor(total);
+    const region = try dev.readRange(gpa, sb.alloc_bitmap.start, @intCast(alloc_ext.bitmapRegionLen(total)));
+    defer gpa.free(region);
+    var set_bits: u64 = 0;
+    var page: u64 = 0;
+    while (page < pages) : (page += 1) {
+        var best: ?alloc_ext.DecodedPage = null;
+        for ([_]u8{ 0, 1 }) |slot| {
+            const off: usize = @intCast(alloc_ext.pageSlotOffset(page, slot));
+            const decoded = alloc_ext.decodeBitmapPage(region[off..], @intCast(page)) catch continue;
+            if (best == null or decoded.generation > best.?.generation) best = decoded;
+        }
+        const b = best orelse continue;
+        // Only the bits inside the extent count (the last page's tail is padding).
+        const first_bit = page * alloc_ext.page_bits;
+        const bits_here: usize = @intCast(@min(alloc_ext.page_bits, total -| first_bit));
+        var i: usize = 0;
+        while (i < bits_here) : (i += 1) {
+            if (b.bits[i / 8] & (@as(u8, 1) << @intCast(i % 8)) != 0) set_bits += 1;
+        }
+    }
+    return set_bits * sb.node_size;
 }
 
 fn writeUuid(w: *Io.Writer, u: [16]u8) Io.Writer.Error!void {
@@ -400,18 +432,30 @@ pub fn readSetConfig(gpa: std.mem.Allocator, io: Io, env: *const std.process.Env
 }
 
 // ---------------------------------------------------------------------------
-// The report: ONE grammar for every block — a metadata volume, a data volume,
-// the set. A header `<label>: <what it is>, <qualifiers>`; key lines, two
-// spaces then the key padded to the column, fields separated by `; `; and a
-// closing `summary: <kind>, …` line. One blank line between blocks, the set
-// block last. Anomalies are UPPERCASE (MOUNTED, DEGRADED, MISMATCH,
-// UNREADABLE, …). A device that holds no volume of ours is ONE line naming
-// why, whichever kind it was meant to be.
+// The report: three sections of one shape — the metadata volumes, the data
+// volumes, the set. A section opens at the left margin with its totals
+// (`metadata volumes (MDT): …`, `data volumes (OST): …`, `volume set: …`).
+// A volume is an entry, `  mdt N  <uuid> [<state>] <path>` and
+// `  ost N  vol-… [<state>] <path>`, its facts on detail lines in the
+// entry column (nine spaces, the key padded to 11); the set's own facts sit
+// in the section column (two spaces, the key padded to 11). Fields are
+// separated by `, `; anomalies are UPPERCASE (DEGRADED, MISMATCH, BLANK,
+// UNREADABLE, …). The closing `summary:` line judges the whole set.
 // ---------------------------------------------------------------------------
 
-/// A key line's lead: two spaces, the key padded to the column.
-fn field(w: *Io.Writer, name: []const u8) Io.Writer.Error!void {
+/// A section fact's lead: two spaces, the key padded to the column.
+fn sectionField(w: *Io.Writer, name: []const u8) Io.Writer.Error!void {
     try w.print("  {s:<11}", .{name});
+}
+
+/// An entry fact's lead: under the entry's id, the key padded to the column.
+fn entryField(w: *Io.Writer, name: []const u8) Io.Writer.Error!void {
+    try w.print("         {s:<11}", .{name});
+}
+
+/// An entry's lead, `  mdt 0  ` / `  ost 12 `: nine columns wide.
+fn entryHead(w: *Io.Writer, kind: []const u8, index: usize) Io.Writer.Error!void {
+    try w.print("  {s} {d:<3}", .{ kind, index });
 }
 
 /// `n / d` as a percentage with one decimal, rounded half up (`0.0%` when
@@ -421,13 +465,17 @@ fn writePct(w: *Io.Writer, n: u64, d: u64) Io.Writer.Error!void {
     try w.print("{d}.{d}%", .{ tenths / 10, tenths % 10 });
 }
 
-/// Every volume's size, both kinds: `N MiB (N B)`.
-fn writeSize(w: *Io.Writer, bytes: u64) Io.Writer.Error!void {
-    try w.print("{d} MiB ({d} B)", .{ bytes >> 20, bytes });
+/// `U MiB / C MiB (P%)`: every usage figure, both kinds and both sections.
+fn writeUsage(w: *Io.Writer, used_bytes: u64, capacity_bytes: u64) Io.Writer.Error!void {
+    try w.print("{d} MiB / {d} MiB (", .{ used_bytes >> 20, capacity_bytes >> 20 });
+    try writePct(w, used_bytes, capacity_bytes);
+    try w.writeByte(')');
 }
 
-/// The header qualifier of a volume read from its tail copy, both kinds.
-const dur5_note = ", DEGRADED: read from the DUR-5 tail copy (sector 0 is unreadable)";
+/// The `device` line's verdict on which superblock copy answered, both kinds.
+fn copyVerdict(from_backup: bool) []const u8 {
+    return if (from_backup) "DEGRADED (DUR-5 tail copy: sector 0 unreadable)" else "ok (primary)";
+}
 
 /// The census note on a `refs` or `usage` line.
 fn writeMovingNote(w: *Io.Writer, slots_moving: u32) Io.Writer.Error!void {
@@ -440,70 +488,155 @@ pub const ClientsRead = union(enum) {
     unreadable: anyerror,
 };
 
-/// One metadata volume's block (public so the tests read it from a buffer).
-pub fn writeMetaBlock(w: *Io.Writer, label: []const u8, snap: Snapshot, rec: ?ledger.LedgerRecord, census: []const VolCensus, clients: ?ClientsRead, mounted: bool) Io.Writer.Error!void {
-    switch (snap.prior) {
-        .blank => return w.print("{s}: not formatted (zeroed superblock) — run `squeezefs format` first\n", .{label}),
-        .legacy => |v| return w.print("{s}: a pre-v{d} squeezefs format (version {d}), which this binary does not mount — reformat required\n", .{ label, superblock.version_v5, v }),
-        .refused => |reason| return w.print("{s}: superblock refused: {s}\n", .{ label, reason }),
-        .foreign => |hit| return w.print("{s}: not formatted as SqueezeFS, but carries {f} — `squeezefs format` refuses it without --force\n", .{ label, hit }),
-        .formatted => {},
+/// One metadata volume as the report reads it.
+pub const MetaEntry = struct {
+    path: []const u8,
+    snap: Snapshot,
+    rec: ?ledger.LedgerRecord = null,
+    /// The durable heap-bitmap population (`heapUsedBytes`); null unread.
+    heap_used: ?u64 = null,
+    census: []const VolCensus = &.{},
+    clients: ?ClientsRead = null,
+    mounted: bool = false,
+
+    /// A formatted volume with a valid ledger record.
+    pub fn isHealthy(self: MetaEntry) bool {
+        return self.snap.prior == .formatted and self.rec != null;
     }
-    const sb = snap.sb.?;
-    try w.print("{s}: SqueezeFS metadata volume, format v{d}", .{ label, superblock.version_v5 });
-    if (rec) |r| try w.print(", member {d} of {d}", .{ r.membership_stamp.member_position, r.membership_stamp.member_count });
-    try w.writeAll(if (sb.symmetricPlaneStamped()) ", symmetric" else ", single-writer");
-    if (snap.slot == .backup) try w.writeAll(dur5_note);
+};
+
+/// One metadata volume's entry (public so the tests read it from a buffer).
+pub fn writeMetaEntry(w: *Io.Writer, index: usize, e: MetaEntry) Io.Writer.Error!void {
+    try entryHead(w, "mdt", index);
+    const sb = switch (e.snap.prior) {
+        .formatted => e.snap.sb.?,
+        .blank => {
+            try w.print("(no superblock) [not formatted] {s}\n", .{e.path});
+            try entryField(w, "device");
+            return w.writeAll("BLANK (zeroed superblock) — run `squeezefs format` first\n");
+        },
+        .legacy => |v| {
+            try w.print("(no superblock) [legacy] {s}\n", .{e.path});
+            try entryField(w, "device");
+            return w.print("LEGACY (a pre-v{d} format, version {d}, which this binary does not mount) — reformat required\n", .{ superblock.version_v5, v });
+        },
+        .refused => |reason| {
+            try w.print("(no superblock) [refused] {s}\n", .{e.path});
+            try entryField(w, "device");
+            return w.print("REFUSED ({s})\n", .{reason});
+        },
+        .foreign => |hit| {
+            try w.print("(no superblock) [foreign] {s}\n", .{e.path});
+            try entryField(w, "device");
+            return w.print("FOREIGN ({f}) — `squeezefs format` refuses it without --force\n", .{hit});
+        },
+    };
+    try writeUuid(w, sb.uuid);
+    try w.print(" [{s}] {s}\n", .{ if (e.mounted) "mounted" else "not mounted", e.path });
+
+    try entryField(w, "device");
+    try w.print("{s}, v{d}, {d} MiB ({d} B), node {d} B, {s}, features 0x{x} ro 0x{x}\n", .{ copyVerdict(e.snap.slot == .backup), superblock.version_v5, sb.volume_len >> 20, sb.volume_len, sb.node_size, if (sb.symmetricPlaneStamped()) "symmetric" else "single-writer", sb.features_incompat, sb.features_ro });
+
+    try entryField(w, "identity");
+    try w.writeAll("set ");
+    try writeUuid(w, sb.set_uuid);
+    if (e.rec) |r| try w.print(", member {d} of {d}, set epoch {d}", .{ r.membership_stamp.member_position, r.membership_stamp.member_count, r.membership_stamp.set_epoch });
+    try w.print(", hash_seed 0x{x}\n", .{sb.hash_seed});
+
+    try entryField(w, "layout");
+    try w.print("journal {d} B at {d}, ledger {d} B at {d}, bitmap {d} B at {d}, heap {d} extent(s) ({d} B) at {d}\n", .{ sb.journal.len, sb.journal.start, sb.root_ledger.len, sb.root_ledger.start, sb.alloc_bitmap.len, sb.alloc_bitmap.start, sb.totalExtents(), sb.heap.len, sb.heap.start });
+
+    if (e.heap_used) |used| {
+        try entryField(w, "usage");
+        try writeUsage(w, used, sb.heap.len);
+        try w.print(", {d}/{d} extent(s) in use", .{ used / sb.node_size, sb.totalExtents() });
+        if (e.rec) |r| try w.print(", next_ino {d} ({d} inode(s) minted)", .{ r.next_ino, r.next_ino -| 2 });
+        try w.writeByte('\n');
+    }
+
+    try entryField(w, "ledger");
+    const r = e.rec orelse return w.print("NONE valid in any of the 32 slots — corruption (a v{d} superblock always has one)\n", .{superblock.version_v5});
+    try w.print("seq {d} (slot {d}), journal tail {d}, bitmap generation {d}, node_seq watermark {d}\n", .{ r.seq, r.slotIndex(), r.journal_tail_seq, r.alloc_bitmap_generation, r.node_seq_watermark });
+
+    try entryField(w, "roots");
+    for (r.tree_roots, 0..) |t, i| try w.print("{s}{t}@{d}/{d}", .{ if (i == 0) "" else ", ", t.id, t.node_addr, t.node_seq });
     try w.writeByte('\n');
 
-    try field(w, "volume");
-    try writeSize(w, sb.volume_len);
-    try w.print("; node {d} B; journal {d} B at {d}; ledger {d} B at {d}; bitmap {d} B at {d}; heap {d} extents ({d} B) at {d}; features 0x{x} ro 0x{x}\n", .{ sb.node_size, sb.journal.len, sb.journal.start, sb.root_ledger.len, sb.root_ledger.start, sb.alloc_bitmap.len, sb.alloc_bitmap.start, sb.totalExtents(), sb.heap.len, sb.heap.start, sb.features_incompat, sb.features_ro });
-
-    try field(w, "identity");
-    try w.writeAll("uuid ");
-    try writeUuid(w, sb.uuid);
-    try w.writeAll("; set ");
-    try writeUuid(w, sb.set_uuid);
-    try w.print("; hash_seed 0x{x}\n", .{sb.hash_seed});
-
-    try field(w, "ledger");
-    if (rec) |r| {
-        try w.print("seq {d} (slot {d}); journal tail {d}; next_ino {d}; bitmap generation {d}; node_seq watermark {d}; set epoch {d}; roots", .{ r.seq, r.slotIndex(), r.journal_tail_seq, r.next_ino, r.alloc_bitmap_generation, r.node_seq_watermark, r.membership_stamp.set_epoch });
-        for (r.tree_roots) |t| try w.print(" {t}@{d}/{d}", .{ t.id, t.node_addr, t.node_seq });
-        try w.writeByte('\n');
-    } else try w.print("NONE valid in any of the 32 slots — corruption (a v{d} superblock always has one)\n", .{superblock.version_v5});
-
-    for (census) |vc| {
-        try field(w, "refs");
+    for (e.census) |vc| {
+        try entryField(w, "refs");
         try w.print("vol-{x:0>16}: {d} reference(s) over {d} block(s)", .{ vc.vol_tag, vc.references, vc.blocks });
         try writeMovingNote(w, vc.slots_moving);
         try w.writeByte('\n');
     }
 
-    if (clients) |c| switch (c) {
+    if (e.clients) |c| switch (c) {
         .rows => |rows| {
             if (rows.len == 0) {
-                try field(w, "clients");
+                try entryField(w, "clients");
                 try w.writeAll("none registered\n");
             }
-            for (rows) |r| {
-                try field(w, "clients");
-                try w.print("{t} {x:0>16}; pid {d}; {s}; age {d}s\n", .{ r.kind, r.id, r.pid, r.state.name(), r.age_s });
+            for (rows) |cr| {
+                try entryField(w, "clients");
+                try w.print("{t} {x:0>16}, pid {d}, {s}, age {d}s\n", .{ cr.kind, cr.id, cr.pid, cr.state.name(), cr.age_s });
             }
         },
-        .unreadable => |e| {
-            try field(w, "clients");
-            try w.print("UNREADABLE ({s})\n", .{@errorName(e)});
+        .unreadable => |err| {
+            try entryField(w, "clients");
+            try w.print("UNREADABLE ({s})\n", .{@errorName(err)});
         },
     };
+}
 
-    const mount_word = if (mounted) "MOUNTED by a live daemon (writer guard held)" else "not mounted";
-    if (rec) |r| {
-        try w.print("summary: metadata v{d}, {d} MiB, checkpoint seq {d}, {d} inode(s) minted, {s}\n", .{ superblock.version_v5, sb.volume_len >> 20, r.seq, r.next_ino -| 2, mount_word });
-    } else {
-        try w.print("summary: metadata v{d}, {d} MiB, LEDGER MISSING, {s}\n", .{ superblock.version_v5, sb.volume_len >> 20, mount_word });
+/// The metadata volumes, summed.
+pub const MetaTotals = struct {
+    members: usize = 0,
+    healthy: usize = 0,
+    mounted: usize = 0,
+    heap_used: u64 = 0,
+    heap_bytes: u64 = 0,
+    inodes_minted: u64 = 0,
+    set_uuid: ?[16]u8 = null,
+    set_uuid_mismatch: bool = false,
+    expected_members: ?u16 = null,
+    set_epoch: ?u64 = null,
+
+    pub fn of(entries: []const MetaEntry) MetaTotals {
+        var t: MetaTotals = .{ .members = entries.len };
+        for (entries) |e| {
+            if (e.mounted) t.mounted += 1;
+            const sb = e.snap.sb orelse continue;
+            if (t.set_uuid) |first| {
+                if (!std.mem.eql(u8, &first, &sb.set_uuid)) t.set_uuid_mismatch = true;
+            } else t.set_uuid = sb.set_uuid;
+            if (e.heap_used) |used| {
+                t.heap_used +|= used;
+                t.heap_bytes +|= sb.heap.len;
+            }
+            const r = e.rec orelse continue;
+            t.healthy += 1;
+            t.inodes_minted +|= r.next_ino -| 2;
+            if (t.expected_members == null) t.expected_members = r.membership_stamp.member_count;
+            if (t.set_epoch == null) t.set_epoch = r.membership_stamp.set_epoch;
+        }
+        return t;
     }
+};
+
+/// The metadata section (public so the tests read it from a buffer).
+pub fn writeMetaSection(w: *Io.Writer, entries: []const MetaEntry) Io.Writer.Error!void {
+    const t = MetaTotals.of(entries);
+    try w.print("metadata volumes (MDT): {d}/{d} healthy, ", .{ t.healthy, t.members });
+    try writeUsage(w, t.heap_used, t.heap_bytes);
+    try w.print(" heap used, {d}/{d} mounted, {d} inode(s) minted\n", .{ t.mounted, t.members, t.inodes_minted });
+    if (t.set_uuid_mismatch) {
+        try sectionField(w, "warning");
+        try w.writeAll("set uuid MISMATCH across the metadata volumes\n");
+    }
+    if (t.expected_members) |want| if (want != t.members) {
+        try sectionField(w, "warning");
+        try w.print("the URI names {d} metadata volume(s), the ledger records a {d}-member set\n", .{ t.members, want });
+    };
+    for (entries, 0..) |e, i| try writeMetaEntry(w, i, e);
 }
 
 /// What reading one data volume's superblock copies found.
@@ -535,7 +668,7 @@ pub const LiveDataStats = struct {
 /// One data volume: its `set_config` record, what its device says, its
 /// references summed over every metadata volume's census, and (on a
 /// mountpoint target) the live allocator's row.
-pub const DataVolumeRow = struct {
+pub const DataEntry = struct {
     vol: set_config.DataVolume,
     probe: DataProbe,
     references: u64 = 0,
@@ -545,7 +678,7 @@ pub const DataVolumeRow = struct {
 
     /// The device is the volume `set_config` names (a tail-copy read
     /// included: DEGRADED is reported, but the volume serves).
-    pub fn isHealthy(self: DataVolumeRow) bool {
+    pub fn isHealthy(self: DataEntry) bool {
         return switch (self.probe) {
             .ok => |o| !o.identity_mismatch,
             else => false,
@@ -629,64 +762,95 @@ pub fn probeDataVolume(gpa: std.mem.Allocator, env: *const std.process.Environ.M
     };
 }
 
-/// A data volume's label: its uri as `sqdata://` (the scheme `format` takes).
-fn writeDataLabel(w: *Io.Writer, v: set_config.DataVolume) Io.Writer.Error!void {
-    if (v.uri.len == 0) try w.writeAll("(retired; no uri)") else try w.print("sqdata://{s}", .{v.uri});
-}
+/// One data volume's entry (public so the tests read it from a buffer).
+pub fn writeDataEntry(w: *Io.Writer, index: usize, block_size: u64, e: DataEntry) Io.Writer.Error!void {
+    const v = e.vol;
+    try entryHead(w, "ost", index);
+    try w.print("vol-{x:0>16} [{s}] {s}\n", .{ v.vol_tag, v.state.name(), if (v.uri.len == 0) "(no uri)" else v.uri });
 
-/// One data volume's block (public so the tests read it from a buffer).
-pub fn writeDataBlock(w: *Io.Writer, block_size: u64, row: DataVolumeRow) Io.Writer.Error!void {
-    const v = row.vol;
-    try writeDataLabel(w, v);
-    const o = switch (row.probe) {
-        .retired => return w.print(": SqueezeFS data volume vol-{x:0>16}, retired — the record is kept; the device is not read\n", .{v.vol_tag}),
-        .blank => return w.print(": not formatted (zeroed superblock) — set_config names vol-{x:0>16} ({s}) here\n", .{ v.vol_tag, v.state.name() }),
-        .foreign => |hit| return w.print(": not formatted as SqueezeFS, but carries {f} — set_config names vol-{x:0>16} ({s}) here\n", .{ hit, v.vol_tag, v.state.name() }),
-        .refused => |why| return w.print(": superblock refused: {s} — set_config names vol-{x:0>16} ({s}) here\n", .{ why, v.vol_tag, v.state.name() }),
-        .unreadable => |e| return w.print(": UNREADABLE ({s}) — set_config names vol-{x:0>16} ({s}) here\n", .{ @errorName(e), v.vol_tag, v.state.name() }),
-        .ok => |ok| ok,
-    };
-    try w.print(": SqueezeFS data volume vol-{x:0>16}, format v{d}, {s}", .{ v.vol_tag, data_superblock.version_v2, v.state.name() });
-    if (o.slot == .backup) try w.writeAll(dur5_note);
-    try w.writeByte('\n');
-
-    try field(w, "volume");
-    try writeSize(w, o.sb.volume_len);
-    try w.print("; block {d} B; chunk {d} B; compression {t}; encryption {s}; generation {d}\n", .{ o.sb.block_size, o.sb.chunk_size, o.sb.compression, o.sb.encryption.name(), o.generation });
-
-    try field(w, "identity");
-    try w.writeAll("device ");
-    try writeUuid(w, o.sb.device_uuid);
-    try w.writeAll("; set ");
-    try writeUuid(w, o.sb.set_uuid);
-    if (o.identity_mismatch) try w.print("; MISMATCH with set_config: {s}\n", .{o.mismatch_detail}) else try w.writeAll("; matches set_config\n");
+    try entryField(w, "device");
+    switch (e.probe) {
+        .retired => return w.writeAll("retired (the record is kept; the device is not read)\n"),
+        .blank => try w.print("BLANK (zeroed superblock) — set_config expects vol-{x:0>16} here\n", .{v.vol_tag}),
+        .foreign => |hit| try w.print("FOREIGN ({f}) — set_config expects vol-{x:0>16} here\n", .{ hit, v.vol_tag }),
+        .refused => |why| try w.print("REFUSED ({s})\n", .{why}),
+        .unreadable => |err| try w.print("UNREADABLE ({s})\n", .{@errorName(err)}),
+        .ok => |o| {
+            try w.print("{s}, v{d} gen {d}, {d} MiB ({d} B), block {d} B, chunk {d} B, compression {t}, encryption {s}\n", .{ copyVerdict(o.slot == .backup), data_superblock.version_v2, o.generation, o.sb.volume_len >> 20, o.sb.volume_len, o.sb.block_size, o.sb.chunk_size, o.sb.compression, o.sb.encryption.name() });
+            try entryField(w, "identity");
+            try w.writeAll("device ");
+            try writeUuid(w, o.sb.device_uuid);
+            try w.writeAll(", set ");
+            try writeUuid(w, o.sb.set_uuid);
+            if (o.identity_mismatch) try w.print(", MISMATCH with set_config ({s})\n", .{o.mismatch_detail}) else try w.writeAll(", matches set_config\n");
+        },
+    }
 
     if (v.fabric) |f| {
-        try field(w, "fabric");
+        try entryField(w, "fabric");
         try f.writeText(w);
         try w.writeByte('\n');
     }
 
-    try field(w, "usage");
-    try w.print("{d} reference(s) over {d} of {d} block(s); {d} MiB of {d} MiB (", .{ row.references, row.blocks, v.capacity_blocks, (row.blocks *| block_size) >> 20, (v.capacity_blocks *| block_size) >> 20 });
-    try writePct(w, row.blocks, v.capacity_blocks);
-    try w.writeByte(')');
-    try writeMovingNote(w, row.slots_moving);
+    try entryField(w, "usage");
+    try writeUsage(w, e.blocks *| block_size, v.capacity_blocks *| block_size);
+    try w.print(", {d}/{d} block(s) referenced ({d} ref(s))", .{ e.blocks, v.capacity_blocks, e.references });
+    try writeMovingNote(w, e.slots_moving);
     try w.writeByte('\n');
 
-    if (row.live) |lv| {
-        try field(w, "live");
-        try w.print("used {d}; free {d}; virgin {d}; capacity {d} block(s); ordinal {d}", .{ lv.used_blocks, lv.free_blocks, lv.virgin_blocks, lv.capacity_blocks, lv.ordinal });
-        if (lv.fresh_supply_latched) try w.writeAll("; FRESH SUPPLY LATCHED (ENOSPC)");
+    if (e.live) |lv| {
+        try entryField(w, "live");
+        try w.print("used {d}, free {d}, virgin {d}, capacity {d} block(s) (ordinal {d})", .{ lv.used_blocks, lv.free_blocks, lv.virgin_blocks, lv.capacity_blocks, lv.ordinal });
+        if (lv.fresh_supply_latched) try w.writeAll(" — FRESH SUPPLY LATCHED (ENOSPC)");
         try w.writeByte('\n');
     }
-
-    try w.print("summary: data v{d}, {d} MiB, {d} of {d} block(s) used (", .{ data_superblock.version_v2, o.sb.volume_len >> 20, row.blocks, v.capacity_blocks });
-    try writePct(w, row.blocks, v.capacity_blocks);
-    try w.writeAll(if (o.identity_mismatch) "), UNHEALTHY (identity mismatch)\n" else if (o.slot == .backup) "), DEGRADED (sector 0 unreadable)\n" else "), healthy\n");
 }
 
-/// What the set block knows of `set_config` (read on member 0 only).
+/// The data volumes, summed: health over the active and draining ones;
+/// capacity and use over every volume that still holds blocks.
+pub const DataTotals = struct {
+    counted: usize = 0,
+    healthy: usize = 0,
+    disabled: usize = 0,
+    retired: usize = 0,
+    used_blocks: u64 = 0,
+    capacity_blocks: u64 = 0,
+    references: u64 = 0,
+
+    pub fn of(entries: []const DataEntry) DataTotals {
+        var t: DataTotals = .{};
+        for (entries) |e| switch (e.vol.state) {
+            .active, .draining, .disabled => {
+                if (e.vol.state == .disabled) t.disabled += 1 else {
+                    t.counted += 1;
+                    if (e.isHealthy()) t.healthy += 1;
+                }
+                t.used_blocks +|= e.blocks;
+                t.capacity_blocks +|= e.vol.capacity_blocks;
+                t.references +|= e.references;
+            },
+            .retired => t.retired += 1,
+        };
+        return t;
+    }
+};
+
+/// The data section (public so the tests read it from a buffer). `cfg` null:
+/// the set config was not read, so the data volumes are not known.
+pub fn writeDataSection(w: *Io.Writer, cfg: ?*const set_config.Config, entries: []const DataEntry) Io.Writer.Error!void {
+    const c = cfg orelse return w.writeAll("data volumes (OST): unknown (the set config was not read)\n");
+    if (entries.len == 0) return w.writeAll("data volumes (OST): none\n");
+    const t = DataTotals.of(entries);
+    try w.print("data volumes (OST): {d}/{d} healthy, ", .{ t.healthy, t.counted });
+    try writeUsage(w, t.used_blocks *| c.block_size, t.capacity_blocks *| c.block_size);
+    try w.print(" used, {d}/{d} block(s) ({d} ref(s))", .{ t.used_blocks, t.capacity_blocks, t.references });
+    if (t.disabled != 0) try w.print(", {d} disabled", .{t.disabled});
+    if (t.retired != 0) try w.print(", {d} retired", .{t.retired});
+    try w.writeByte('\n');
+    for (entries, 0..) |e, i| try writeDataEntry(w, i, c.block_size, e);
+}
+
+/// What the set section knows of `set_config` (read on member 0 only).
 pub const ConfigView = union(enum) {
     config: *const set_config.Config,
     /// Member 0's control tree holds no record.
@@ -694,45 +858,9 @@ pub const ConfigView = union(enum) {
     refused: []const u8,
     /// Member 0 is not among the volumes the URI names.
     elsewhere,
-};
 
-/// The metadata volumes, summed.
-pub const SetSummary = struct {
-    members: usize = 0,
-    formatted: usize = 0,
-    mounted: usize = 0,
-    total_bytes: u64 = 0,
-    inodes_minted: u64 = 0,
-    set_uuid: ?[16]u8 = null,
-    set_uuid_mismatch: bool = false,
-    expected_members: ?u16 = null,
-    set_epoch: ?u64 = null,
-};
-
-/// The data volumes, summed: health over the active and draining ones;
-/// capacity and use over every volume that still holds blocks.
-const DataTotals = struct {
-    counted: usize = 0,
-    healthy: usize = 0,
-    disabled: usize = 0,
-    retired: usize = 0,
-    used_blocks: u64 = 0,
-    capacity_blocks: u64 = 0,
-
-    fn of(rows: []const DataVolumeRow) DataTotals {
-        var t: DataTotals = .{};
-        for (rows) |r| switch (r.vol.state) {
-            .active, .draining, .disabled => {
-                if (r.vol.state == .disabled) t.disabled += 1 else {
-                    t.counted += 1;
-                    if (r.isHealthy()) t.healthy += 1;
-                }
-                t.used_blocks +|= r.blocks;
-                t.capacity_blocks +|= r.vol.capacity_blocks;
-            },
-            .retired => t.retired += 1,
-        };
-        return t;
+    fn configured(self: ConfigView) ?*const set_config.Config {
+        return if (self == .config) self.config else null;
     }
 };
 
@@ -749,14 +877,35 @@ fn readMountStats(gpa: std.mem.Allocator, io: Io, mountpoint: []const u8) ?[]u8 
     return Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch null;
 }
 
-/// The live daemon's lines: the `.stats` headline, read by key name, and
-/// the holder's `df` rule (charter §5.5: used = the bitmap population minus
-/// this writer's own unconsumed grant window; absent on a `--single-writer`
-/// mount, where both gauges read 0).
-fn writeLiveLines(w: *Io.Writer, m: MountView) Io.Writer.Error!void {
-    try field(w, "live");
+/// The set section (public so the tests read it from a buffer): the set's
+/// identity, its config, and on a mountpoint the live daemon — the
+/// `.stats` headline, read by key name, and the holder's `df` rule
+/// (charter §5.5: used = the bitmap population minus this writer's own
+/// unconsumed grant window; absent on a `--single-writer` mount, where both
+/// gauges read 0).
+pub fn writeSetSection(w: *Io.Writer, meta: MetaTotals, cfg: ConfigView, mount: ?MountView) Io.Writer.Error!void {
+    try w.writeAll("volume set: ");
+    if (meta.set_uuid) |u| try writeUuid(w, u) else try w.writeAll("(unknown)");
+    if (meta.expected_members) |n| try w.print(", {d}-member", .{n});
+    if (meta.set_epoch) |e| try w.print(", set epoch {d}", .{e});
+    try w.writeByte('\n');
+
+    try sectionField(w, "config");
+    switch (cfg) {
+        .config => |c| {
+            try c.writeSettings(w, ", ");
+            if (c.lifecycleDiverged()) try w.writeAll(", VOLUME_LIFECYCLE: the set has diverged from its birth state");
+            try w.writeByte('\n');
+        },
+        .absent => try w.writeAll("NONE (member 0's control tree holds no set_config record — a volume that predates it: reformat)\n"),
+        .refused => |why| try w.print("REFUSED ({s})\n", .{why}),
+        .elsewhere => try w.writeAll("on member 0, which this URI does not name\n"),
+    }
+
+    const m = mount orelse return;
+    try sectionField(w, "live");
     const text = m.stats orelse return w.print("{s}: .stats UNREADABLE\n", .{m.mountpoint});
-    try w.print("{s}: daemon pid {d}; fuse_ops {d}; in flight {d}; invariant_tripwires {d}; volume_failed {}; live inodes {d}; stats payload {d} B\n", .{
+    try w.print("{s}: daemon pid {d}, fuse_ops {d}, in flight {d}, invariant_tripwires {d}, volume_failed {}, live inodes {d}, stats payload {d} B\n", .{
         m.mountpoint,
         json_scan.number(text, "pid") orelse 0,
         json_scan.number(text, "fuse_ops") orelse 0,
@@ -769,81 +918,21 @@ fn writeLiveLines(w: *Io.Writer, m: MountView) Io.Writer.Error!void {
     const population = json_scan.number(text, "data_alloc_bitmap_population") orelse 0;
     if (population != 0) {
         const window = json_scan.number(text, "block_grant_window_remaining") orelse 0;
-        try field(w, "alloc");
-        try w.print("bitmap population {d} block(s); own grant window {d} ⇒ df used {d} block(s)\n", .{ population, window, population -| window });
+        try sectionField(w, "alloc");
+        try w.print("bitmap population {d} block(s), own grant window {d} ⇒ df used {d} block(s)\n", .{ population, window, population -| window });
     }
 }
 
-/// The set's block, last (public so the tests read it from a buffer).
-pub fn writeSetBlock(w: *Io.Writer, label: []const u8, sum: SetSummary, cfg: ConfigView, rows: []const DataVolumeRow, mount: ?MountView) Io.Writer.Error!void {
-    try w.print("{s}: SqueezeFS volume set, {d} metadata volume(s)", .{ label, sum.members });
-    if (cfg == .config) try w.print(", {d} data volume(s)", .{cfg.config.data.len});
-    try w.writeByte('\n');
-
-    if (sum.set_uuid) |u| {
-        try field(w, "identity");
-        try w.writeAll("set ");
-        try writeUuid(w, u);
-        if (sum.expected_members) |n| try w.print("; {d}-member set", .{n});
-        if (sum.set_epoch) |e| try w.print("; set epoch {d}", .{e});
-        try w.writeByte('\n');
-    }
-
-    try field(w, "config");
-    switch (cfg) {
-        .config => |c| {
-            try c.writeSettings(w);
-            if (c.lifecycleDiverged()) try w.writeAll("; VOLUME_LIFECYCLE: the set has diverged from its birth state");
-            try w.writeByte('\n');
-        },
-        .absent => try w.writeAll("NONE — member 0's control tree holds no set_config record (a volume that predates it: reformat)\n"),
-        .refused => |why| try w.print("REFUSED: {s}\n", .{why}),
-        .elsewhere => try w.writeAll("on member 0, which this URI does not name\n"),
-    }
-
-    if (sum.set_uuid_mismatch) {
-        try field(w, "warning");
-        try w.writeAll("set uuid MISMATCH across the metadata volumes\n");
-    }
-    if (sum.expected_members) |want| if (want != sum.members) {
-        try field(w, "warning");
-        try w.print("the URI names {d} metadata volume(s); the ledger records a {d}-member set\n", .{ sum.members, want });
-    };
-
-    if (mount) |m| try writeLiveLines(w, m);
-
-    try w.print("summary: set, metadata {d}/{d} formatted, {d} MiB, {d} inode(s) minted, {d}/{d} mounted", .{ sum.formatted, sum.members, sum.total_bytes >> 20, sum.inodes_minted, sum.mounted, sum.members });
-    switch (cfg) {
-        .config => |c| if (c.data.len == 0) try w.writeAll("; data none") else {
-            const t = DataTotals.of(rows);
-            try w.print("; data {d}/{d} healthy, {d} of {d} block(s) used (", .{ t.healthy, t.counted, t.used_blocks, t.capacity_blocks });
-            try writePct(w, t.used_blocks, t.capacity_blocks);
-            try w.print("), {d} MiB of {d} MiB", .{ (t.used_blocks *| c.block_size) >> 20, (t.capacity_blocks *| c.block_size) >> 20 });
-            if (t.disabled != 0) try w.print(", {d} disabled", .{t.disabled});
-            if (t.retired != 0) try w.print(", {d} retired", .{t.retired});
-        },
-        else => try w.writeAll("; data unknown (set_config unread)"),
-    }
-    try w.writeByte('\n');
+/// The closing line: the whole set's verdict in both kinds.
+pub fn writeSummary(w: *Io.Writer, meta: MetaTotals, cfg: ?*const set_config.Config, data: []const DataEntry) Io.Writer.Error!void {
+    try w.print("summary: {d}/{d} metadata volume(s) healthy, {d}/{d} mounted", .{ meta.healthy, meta.members, meta.mounted, meta.members });
+    const c = cfg orelse return w.writeAll("; data volumes unknown\n");
+    if (data.len == 0) return w.writeAll("; no data volumes\n");
+    const t = DataTotals.of(data);
+    try w.print("; {d}/{d} data volume(s) healthy, ", .{ t.healthy, t.counted });
+    try writePct(w, t.used_blocks, t.capacity_blocks);
+    try w.print(" used ({d} MiB / {d} MiB)\n", .{ (t.used_blocks *| c.block_size) >> 20, (t.capacity_blocks *| c.block_size) >> 20 });
 }
-
-const MemberProbe = struct {
-    path: []const u8,
-    reason_buf: [512]u8 = undefined,
-    cfg_reason: [512]u8 = undefined,
-    snap: Snapshot = undefined,
-    rec: ?ledger.LedgerRecord = null,
-    cfg: ?SetConfigRead = null,
-    mounted: bool = false,
-
-    fn deinit(self: *MemberProbe, gpa: std.mem.Allocator) void {
-        if (self.rec) |*r| r.deinit(gpa);
-        if (self.cfg) |*c| switch (c.*) {
-            .config => |*conf| conf.deinit(gpa),
-            else => {},
-        };
-    }
-};
 
 pub fn run(p: cli.Process, s: args.Status) u8 {
     var resolved = target_mod.resolve(p.gpa, p.io, s.target) catch |e| {
@@ -851,10 +940,9 @@ pub fn run(p: cli.Process, s: args.Status) u8 {
         return cli.exit_failed;
     };
     defer resolved.deinit(p.gpa);
-    const meta_uri = resolved.meta_uri;
     var members: [uri.MAX_MEMBERS][]const u8 = undefined;
     var udiag: uri.Refusal = undefined;
-    const meta = uri.parse(.meta, meta_uri, &members, &udiag) catch {
+    const meta = uri.parse(.meta, resolved.meta_uri, &members, &udiag) catch {
         p.stderr.print("squeezefs status: {f}\n", .{udiag}) catch {};
         return cli.exit_usage;
     };
@@ -863,122 +951,115 @@ pub fn run(p: cli.Process, s: args.Status) u8 {
         return cli.exit_failed;
     };
     defer pool.deinit();
+    const gpa = p.gpa;
 
-    const probes = p.gpa.alloc(MemberProbe, meta.paths.len) catch {
-        p.stderr.writeAll("squeezefs status: out of memory\n") catch {};
-        return cli.exit_failed;
+    // Everything the entries borrow lives until the report is written.
+    const Owned = struct {
+        reason_buf: [512]u8 = undefined,
+        cfg_reason: [512]u8 = undefined,
+        cfg: ?SetConfigRead = null,
+        census: std.ArrayList(VolCensus) = .empty,
+        client_rows: ?[]guard.claim.Registration = null,
     };
+    const metas = gpa.alloc(MetaEntry, meta.paths.len) catch return outOfMemory(p);
+    defer gpa.free(metas);
+    const owned = gpa.alloc(Owned, meta.paths.len) catch return outOfMemory(p);
+    defer gpa.free(owned);
     var probed: usize = 0;
-    defer {
-        for (probes[0..probed]) |*m| m.deinit(p.gpa);
-        p.gpa.free(probes);
-    }
+    defer for (metas[0..probed], owned[0..probed]) |*e, *o| {
+        if (e.rec) |*r| r.deinit(gpa);
+        if (o.cfg) |*c| switch (c.*) {
+            .config => |*conf| conf.deinit(gpa),
+            else => {},
+        };
+        o.census.deinit(gpa);
+        if (o.client_rows) |cr| gpa.free(cr);
+    };
 
-    // 1. Every metadata volume: superblock, ledger, and member 0's set_config.
-    var sum: SetSummary = .{ .members = meta.paths.len };
+    // 1. Every metadata volume: superblock, ledger, heap, member 0's
+    //    set_config, the registrations.
     var cfg: ConfigView = .elsewhere;
-    for (meta.paths, 0..) |path, i| {
-        const m = &probes[i];
-        m.* = .{ .path = path };
+    for (meta.paths, metas, owned, 0..) |path, *e, *o, i| {
+        o.* = .{};
+        e.* = .{ .path = path, .snap = undefined };
+        e.snap = classify(gpa, p.env, pool, path, &o.reason_buf) catch |err| {
+            p.stderr.print("squeezefs status: cannot read {s}: {s}\n", .{ path, @errorName(err) }) catch {};
+            return cli.exit_failed;
+        };
         probed = i + 1;
-        m.snap = classify(p.gpa, p.env, pool, path, &m.reason_buf) catch |e| {
-            p.stderr.print("squeezefs status: cannot read {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+        e.mounted = writerGuardHeld(p.io, path);
+        const sb = e.snap.sb orelse continue;
+        e.heap_used = heapUsedBytes(gpa, p.env, pool, path, sb) catch null;
+        if (guard.gate.clients(gpa, p.io, p.env, pool, path, null)) |cr| {
+            o.client_rows = cr;
+            e.clients = .{ .rows = cr };
+        } else |err| e.clients = .{ .unreadable = err };
+        e.rec = newestLedger(gpa, p.env, pool, path, sb) catch |err| {
+            p.stderr.print("squeezefs status: cannot read the ledger of {s}: {s}\n", .{ path, @errorName(err) }) catch {};
             return cli.exit_failed;
         };
-        m.mounted = writerGuardHeld(p.io, path);
-        if (m.mounted) sum.mounted += 1;
-        const sb = m.snap.sb orelse continue;
-        sum.formatted += 1;
-        sum.total_bytes +|= sb.volume_len;
-        if (sum.set_uuid) |first| {
-            if (!std.mem.eql(u8, &first, &sb.set_uuid)) sum.set_uuid_mismatch = true;
-        } else sum.set_uuid = sb.set_uuid;
-        m.rec = newestLedger(p.gpa, p.env, pool, path, sb) catch |e| {
-            p.stderr.print("squeezefs status: cannot read the ledger of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
-            return cli.exit_failed;
-        };
-        const r = if (m.rec) |*rr| rr else continue;
-        sum.inodes_minted +|= r.next_ino -| 2;
-        if (sum.expected_members == null) sum.expected_members = r.membership_stamp.member_count;
-        if (sum.set_epoch == null) sum.set_epoch = r.membership_stamp.set_epoch;
+        const r = if (e.rec) |*rr| rr else continue;
         if (r.membership_stamp.member_position != 0) continue;
-        m.cfg = readSetConfig(p.gpa, p.io, p.env, pool, path, sb, r, &m.cfg_reason) catch |e| {
-            p.stderr.print("squeezefs status: cannot read the control tree of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+        o.cfg = readSetConfig(gpa, p.io, p.env, pool, path, sb, r, &o.cfg_reason) catch |err| {
+            p.stderr.print("squeezefs status: cannot read the control tree of {s}: {s}\n", .{ path, @errorName(err) }) catch {};
             return cli.exit_failed;
         };
-        const read = &m.cfg.?;
+        const read = &o.cfg.?;
         cfg = switch (read.*) {
             .config => |*c| .{ .config = c },
             .absent => .absent,
             .refused => |why| .{ .refused = why },
         };
     }
+    const configured = cfg.configured();
 
-    const live_stats: ?[]u8 = if (resolved.via_mount and sum.formatted > 0) readMountStats(p.gpa, p.io, s.target) else null;
-    defer if (live_stats) |ls| p.gpa.free(ls);
-
-    const records: []const set_config.DataVolume = if (cfg == .config) cfg.config.data else &.{};
-    const rows = p.gpa.alloc(DataVolumeRow, records.len) catch {
-        p.stderr.writeAll("squeezefs status: out of memory\n") catch {};
-        return cli.exit_failed;
-    };
-    defer p.gpa.free(rows);
-    for (records, rows) |dv, *row| row.* = .{ .vol = dv, .probe = .retired, .live = if (live_stats) |ls| parseLiveDataStats(ls, dv.vol_tag) else null };
-    const reason_bufs = p.gpa.alloc([512]u8, records.len) catch {
-        p.stderr.writeAll("squeezefs status: out of memory\n") catch {};
-        return cli.exit_failed;
-    };
-    defer p.gpa.free(reason_bufs);
-
-    // 2. A block per metadata volume, its census summed into the data rows.
-    for (probes, 0..) |*m, i| {
-        if (i != 0) p.stdout.writeByte('\n') catch return cli.exit_failed;
-        const label = std.fmt.allocPrint(p.gpa, "sqmeta://{s}", .{m.path}) catch return cli.exit_failed;
-        defer p.gpa.free(label);
-        var census: std.ArrayList(VolCensus) = .empty;
-        defer census.deinit(p.gpa);
-        if (m.snap.sb) |sb| if (m.rec) |*r| if (cfg == .config and records.len > 0) {
-            readRefCensus(p.gpa, p.io, p.env, pool, m.path, sb, r, cfg.config, &census) catch |e| {
-                p.stderr.print("squeezefs status: cannot read the reference census of {s}: {s}\n", .{ m.path, @errorName(e) }) catch {};
-                return cli.exit_failed;
-            };
-            for (census.items) |vc| for (rows) |*row| if (row.vol.vol_tag == vc.vol_tag) {
-                row.references +|= vc.references;
-                row.blocks +|= vc.blocks;
-                row.slots_moving +|= vc.slots_moving;
-                break;
-            };
+    // 2. Every data volume `set_config` records: each metadata volume's
+    //    census summed into it, its device read and judged, its live row.
+    const live_stats: ?[]u8 = if (resolved.via_mount) readMountStats(gpa, p.io, s.target) else null;
+    defer if (live_stats) |ls| gpa.free(ls);
+    const records: []const set_config.DataVolume = if (configured) |c| c.data else &.{};
+    const datas = gpa.alloc(DataEntry, records.len) catch return outOfMemory(p);
+    defer gpa.free(datas);
+    const reason_bufs = gpa.alloc([512]u8, records.len) catch return outOfMemory(p);
+    defer gpa.free(reason_bufs);
+    for (records, datas) |dv, *d| d.* = .{ .vol = dv, .probe = .retired, .live = if (live_stats) |ls| parseLiveDataStats(ls, dv.vol_tag) else null };
+    if (configured) |c| for (metas, owned) |*e, *o| {
+        if (records.len == 0) break;
+        const sb = e.snap.sb orelse continue;
+        const r = if (e.rec) |*rr| rr else continue;
+        readRefCensus(gpa, p.io, p.env, pool, e.path, sb, r, c, &o.census) catch |err| {
+            p.stderr.print("squeezefs status: cannot read the reference census of {s}: {s}\n", .{ e.path, @errorName(err) }) catch {};
+            return cli.exit_failed;
         };
-        // The registrations (the claim holder under the ONE staleness law).
-        var client_rows: ?[]guard.claim.Registration = null;
-        defer if (client_rows) |cr| p.gpa.free(cr);
-        var clients: ?ClientsRead = null;
-        if (m.snap.prior == .formatted) {
-            if (guard.gate.clients(p.gpa, p.io, p.env, pool, m.path, null)) |cr| {
-                client_rows = cr;
-                clients = .{ .rows = cr };
-            } else |e| clients = .{ .unreadable = e };
-        }
-        writeMetaBlock(p.stdout, label, m.snap, m.rec, census.items, clients, m.mounted) catch return cli.exit_failed;
-    }
+        e.census = o.census.items;
+        for (o.census.items) |vc| for (datas) |*d| if (d.vol.vol_tag == vc.vol_tag) {
+            d.references +|= vc.references;
+            d.blocks +|= vc.blocks;
+            d.slots_moving +|= vc.slots_moving;
+            break;
+        };
+    };
+    const totals = MetaTotals.of(metas);
+    for (datas, reason_bufs) |*d, *rb| d.probe = probeDataVolume(gpa, p.env, pool, configured.?, d.vol, totals.set_uuid, rb);
 
-    // 3. A block per data volume: its device read and judged.
-    var data_healthy = true;
-    for (rows, reason_bufs) |*row, *rb| {
-        row.probe = probeDataVolume(p.gpa, p.env, pool, cfg.config, row.vol, sum.set_uuid, rb);
-        if ((row.vol.state == .active or row.vol.state == .draining) and !row.isHealthy()) data_healthy = false;
-        p.stdout.writeByte('\n') catch return cli.exit_failed;
-        writeDataBlock(p.stdout, cfg.config.block_size, row.*) catch return cli.exit_failed;
+    // 3. The report: the metadata section, the data section, the set, the verdict.
+    const w = p.stdout;
+    writeMetaSection(w, metas) catch return cli.exit_failed;
+    if (totals.healthy > 0) {
+        w.writeByte('\n') catch return cli.exit_failed;
+        writeDataSection(w, configured, datas) catch return cli.exit_failed;
+        w.writeByte('\n') catch return cli.exit_failed;
+        writeSetSection(w, totals, cfg, if (resolved.via_mount) .{ .mountpoint = s.target, .stats = live_stats } else null) catch return cli.exit_failed;
     }
+    writeSummary(w, totals, configured, datas) catch return cli.exit_failed;
+    w.flush() catch {};
+    const data = DataTotals.of(datas);
+    return if (totals.healthy == totals.members and !totals.set_uuid_mismatch and data.healthy == data.counted) cli.exit_ok else cli.exit_failed;
+}
 
-    // 4. The set, last.
-    if (sum.formatted > 0) {
-        p.stdout.writeByte('\n') catch return cli.exit_failed;
-        const mount: ?MountView = if (resolved.via_mount) .{ .mountpoint = s.target, .stats = live_stats } else null;
-        writeSetBlock(p.stdout, meta_uri, sum, cfg, rows, mount) catch return cli.exit_failed;
-    }
-    p.stdout.flush() catch {};
-    return if (sum.formatted == sum.members and !sum.set_uuid_mismatch and data_healthy) cli.exit_ok else cli.exit_failed;
+fn outOfMemory(p: cli.Process) u8 {
+    p.stderr.writeAll("squeezefs status: out of memory\n") catch {};
+    return cli.exit_failed;
 }
 
 // ---------------------------------------------------------------------------
@@ -987,62 +1068,65 @@ pub fn run(p: cli.Process, s: args.Status) u8 {
 
 const testing = std.testing;
 
-/// Every line of a report is a header (`<label>: …`), a key line (two
-/// spaces, the key padded to the column, a value), a `summary:` line, or
-/// the blank line between blocks.
-fn expectGrammar(text: []const u8) !void {
+/// Every line of a report is a section header (left margin), a section fact
+/// (two spaces, the key padded to 11), an entry (`  mdt N  ` / `  ost N  `),
+/// an entry fact (nine spaces, the key padded to 11), the `summary:` line,
+/// or the blank line between sections.
+fn expectShape(text: []const u8) !void {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
-        if (line.len == 0) continue;
-        if (std.mem.startsWith(u8, line, "summary: ")) continue;
-        if (line[0] != ' ') {
-            try testing.expect(std.mem.indexOf(u8, line, ": ") != null);
-            continue;
-        }
-        const ok = line.len > 13 and std.mem.startsWith(u8, line, "  ") and line[2] != ' ' and line[13] != ' ' and line[12] == ' ';
+        if (line.len == 0 or line[0] != ' ') continue;
+        const ok = if (std.mem.startsWith(u8, line, "  mdt ") or std.mem.startsWith(u8, line, "  ost "))
+            line.len > 9 and line[8] == ' ' and line[9] != ' '
+        else if (std.mem.startsWith(u8, line, "         "))
+            line.len > 20 and line[9] != ' ' and line[19] == ' ' and line[20] != ' '
+        else
+            line.len > 13 and line[2] != ' ' and line[12] == ' ' and line[13] != ' ';
         if (!ok) {
-            std.debug.print("\n--- off-grammar line: '{s}' ---\n", .{line});
-            return error.TestOffGrammar;
+            std.debug.print("\n--- off-shape line: '{s}' ---\n", .{line});
+            return error.TestOffShape;
         }
     }
 }
 
 const fixture_registration: guard.claim.Registration = .{ .kind = .writer, .id = 0x3de3064f0b38c743, .pid = 4242, .boot_id = @splat(0), .hostname_hash = 0, .heartbeat_ts_s = 0, .age_s = 6, .state = .live };
 
-test "the metadata block: a device that is not ours is one line; a formatted volume prints volume, identity, ledger, refs and clients in the key column, then its summary" {
-    var out: Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try writeMetaBlock(&out.writer, "sqmeta:///x", .{ .prior = .blank, .sb = null, .slot = .primary, .volume_len = 1 << 20 }, null, &.{}, null, false);
-    try testing.expectEqualStrings("sqmeta:///x: not formatted (zeroed superblock) — run `squeezefs format` first\n", out.written());
-    out.clearRetainingCapacity();
-
+test "the metadata section: totals over its entries; a formatted entry's device, identity, layout, usage, ledger, roots, refs and clients under its id; every other device one entry naming why" {
     const sb = superblock.testFixture();
     var roots = [_]ledger.TreeRoot{ .{ .id = .control, .node_addr = sb.heap.start, .node_seq = 7 }, .{ .id = .native_slot, .node_addr = sb.heap.start + sb.node_size, .node_seq = 8 } };
     const rec = ledger.bootstrapRecord(&roots, 42, 9, ledger.MembershipStamp.oneMember(sb.set_uuid));
     const rows = [_]guard.claim.Registration{fixture_registration};
-    try writeMetaBlock(&out.writer, "sqmeta:///x", .{ .prior = .formatted, .sb = sb, .slot = .primary, .volume_len = sb.volume_len }, rec, &.{.{ .vol_tag = 0xfeed, .references = 3, .blocks = 2, .slots_moving = 1 }}, .{ .rows = &rows }, true);
+    const entries = [_]MetaEntry{
+        .{ .path = "/dev/m0", .snap = .{ .prior = .formatted, .sb = sb, .slot = .primary, .volume_len = sb.volume_len }, .rec = rec, .heap_used = 3 * sb.node_size, .census = &.{.{ .vol_tag = 0xfeed, .references = 3, .blocks = 2, .slots_moving = 1 }}, .clients = .{ .rows = &rows }, .mounted = true },
+        .{ .path = "/dev/m1", .snap = .{ .prior = .blank, .sb = null, .slot = .primary, .volume_len = 1 << 20 } },
+    };
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeMetaSection(&out.writer, &entries);
     const text = out.written();
-    try expectGrammar(text);
-    try testing.expect(std.mem.startsWith(u8, text, "sqmeta:///x: SqueezeFS metadata volume, format v5, member 0 of 1, "));
-    try testing.expect(std.mem.indexOf(u8, text, "\n  volume     ") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  identity   uuid ") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "; next_ino 42; ") != null);
-    try testing.expect(std.mem.indexOf(u8, text, " control@") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  refs       vol-000000000000feed: 3 reference(s) over 2 block(s) — 1 slot(s) a live holder moved past its page under the read are not counted\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  clients    writer 3de3064f0b38c743; pid 4242; live; age 6s\n") != null);
-    // The clients sit inside the block: the summary closes it.
-    const want_summary = try std.fmt.allocPrint(testing.allocator, "\nsummary: metadata v5, {d} MiB, checkpoint seq {d}, 40 inode(s) minted, MOUNTED by a live daemon (writer guard held)\n", .{ sb.volume_len >> 20, rec.seq });
-    defer testing.allocator.free(want_summary);
-    try testing.expect(std.mem.endsWith(u8, text, want_summary));
+    try expectShape(text);
+    const want_head = try std.fmt.allocPrint(testing.allocator, "metadata volumes (MDT): 1/2 healthy, {d} MiB / {d} MiB (", .{ (3 * sb.node_size) >> 20, sb.heap.len >> 20 });
+    defer testing.allocator.free(want_head);
+    try testing.expect(std.mem.startsWith(u8, text, want_head));
+    try testing.expect(std.mem.indexOf(u8, text, " heap used, 1/2 mounted, 40 inode(s) minted\n  warning    the URI names 2 metadata volume(s), the ledger records a 1-member set\n  mdt 0  ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, " [mounted] /dev/m0\n         device     ok (primary), v5, ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n         identity   set ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, ", member 0 of 1, set epoch ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n         layout     journal ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, ", 3/") != null);
+    try testing.expect(std.mem.indexOf(u8, text, " extent(s) in use, next_ino 42 (40 inode(s) minted)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n         roots      control@") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n         refs       vol-000000000000feed: 3 reference(s) over 2 block(s) — 1 slot(s) a live holder moved past its page under the read are not counted\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n         clients    writer 3de3064f0b38c743, pid 4242, live, age 6s\n") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "  mdt 1  (no superblock) [not formatted] /dev/m1\n         device     BLANK (zeroed superblock) — run `squeezefs format` first\n"));
     out.clearRetainingCapacity();
 
-    // A missing ledger and unreadable registrations stay in the grammar.
-    try writeMetaBlock(&out.writer, "sqmeta:///x", .{ .prior = .formatted, .sb = sb, .slot = .backup, .volume_len = sb.volume_len }, null, &.{}, .{ .unreadable = error.DeviceRefused }, false);
-    try expectGrammar(out.written());
-    try testing.expect(std.mem.indexOf(u8, out.written(), dur5_note) != null);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "\n  ledger     NONE valid in any of the 32 slots") != null);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "\n  clients    UNREADABLE (DeviceRefused)\n") != null);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "summary: metadata v5, ") != null and std.mem.endsWith(u8, out.written(), ", LEDGER MISSING, not mounted\n"));
+    // A tail-copy read, a missing ledger and unreadable registrations keep the shape.
+    try writeMetaEntry(&out.writer, 0, .{ .path = "/dev/m0", .snap = .{ .prior = .formatted, .sb = sb, .slot = .backup, .volume_len = sb.volume_len }, .clients = .{ .unreadable = error.DeviceRefused } });
+    try expectShape(out.written());
+    try testing.expect(std.mem.indexOf(u8, out.written(), "device     DEGRADED (DUR-5 tail copy: sector 0 unreadable), v5, ") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\n         ledger     NONE valid in any of the 32 slots") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "         roots") == null);
 }
 
 test "the writer-guard probe reads false on a path nobody locks and on a missing path" {
@@ -1050,7 +1134,7 @@ test "the writer-guard probe reads false on a path nobody locks and on a missing
     try testing.expect(!writerGuardHeld(testing.io, "/proc/self/status"));
 }
 
-test "the data volume block: a healthy device in the key column with its live row; a mismatch, a tail-copy read and every device that is not ours named the metadata block's way; the live .stats row parsed by tag" {
+test "the data section: totals over its entries; a healthy device's device, identity, usage and live row under its id; a mismatch, a tail-copy read and every device that is not ours named on the device line; the live .stats row parsed by tag" {
     const sample_stats =
         \\{"pid":123,"volumes":[{"vol_tag":"vol-000000000000feed","ordinal":0,"used_blocks":12,"free_blocks":3,"virgin_blocks":85,"capacity_blocks":100,"fresh_supply_latched":false},{"vol_tag":"vol-000000000000beef","ordinal":1,"used_blocks":100,"free_blocks":0,"virgin_blocks":0,"capacity_blocks":100,"fresh_supply_latched":true}]}
     ;
@@ -1063,104 +1147,108 @@ test "the data volume block: a healthy device in the key column with its live ro
     try testing.expect(lv1.fresh_supply_latched);
     try testing.expectEqual(@as(?LiveDataStats, null), parseLiveDataStats(sample_stats, 0xdead));
 
-    const dsb: data_superblock.DataSuperblock = .{ .block_size = 4 << 20, .chunk_size = 4 << 20, .compression = .none, .encryption = .none, .volume_len = 408 << 20, .vol_tag = 0xfeed, .set_uuid = @splat(0xaa), .device_uuid = @splat(0x11), .features_incompat = 0 };
-    const vol: set_config.DataVolume = .{ .vol_tag = 0xfeed, .state = .active, .device_uuid = @splat(0x11), .added_ts = 0, .capacity_blocks = 100, .volume_len = 408 << 20, .uri = "/dev/data0" };
+    const set_uuid: [16]u8 = @splat(0xaa);
+    const vols = [_]set_config.DataVolume{
+        .{ .vol_tag = 0xfeed, .state = .active, .device_uuid = @splat(0x11), .added_ts = 0, .capacity_blocks = 100, .volume_len = 408 << 20, .uri = "/dev/data0" },
+        .{ .vol_tag = 0xbeef, .state = .active, .device_uuid = @splat(0x22), .added_ts = 0, .capacity_blocks = 100, .volume_len = 408 << 20, .uri = "/dev/data1" },
+    };
+    var conf = try set_config.birth(testing.allocator, set_uuid, .{ .compression = .none, .block_size = 4 << 20 }, null, &vols, dir_place.DEFAULT_DEPTH);
+    defer conf.deinit(testing.allocator);
+    const dsb: data_superblock.DataSuperblock = .{ .block_size = 4 << 20, .chunk_size = 4 << 20, .compression = .none, .encryption = .none, .volume_len = 408 << 20, .vol_tag = 0xfeed, .set_uuid = set_uuid, .device_uuid = @splat(0x11), .features_incompat = 0 };
+    const retired: set_config.DataVolume = .{ .vol_tag = 0xdead, .state = .retired, .device_uuid = @splat(0x33), .added_ts = 0, .capacity_blocks = 100, .volume_len = 408 << 20, .uri = "" };
+    const entries = [_]DataEntry{
+        .{ .vol = vols[0], .probe = .{ .ok = .{ .sb = dsb, .slot = .primary, .generation = 1, .identity_mismatch = false, .mismatch_detail = "" } }, .references = 25, .blocks = 20, .live = lv0 },
+        .{ .vol = vols[1], .probe = .{ .unreadable = error.CannotStat }, .live = lv1 },
+        .{ .vol = retired, .probe = .retired },
+    };
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-
-    var row: DataVolumeRow = .{ .vol = vol, .probe = .{ .ok = .{ .sb = dsb, .slot = .primary, .generation = 1, .identity_mismatch = false, .mismatch_detail = "" } }, .references = 25, .blocks = 20, .live = lv1 };
-    try writeDataBlock(&out.writer, 4 << 20, row);
-    try expectGrammar(out.written());
+    try writeDataSection(&out.writer, &conf, &entries);
+    try expectShape(out.written());
     try testing.expectEqualStrings(
-        \\sqdata:///dev/data0: SqueezeFS data volume vol-000000000000feed, format v2, active
-        \\  volume     408 MiB (427819008 B); block 4194304 B; chunk 4194304 B; compression none; encryption none; generation 1
-        \\  identity   device 11111111-1111-1111-1111-111111111111; set aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa; matches set_config
-        \\  usage      25 reference(s) over 20 of 100 block(s); 80 MiB of 400 MiB (20.0%)
-        \\  live       used 100; free 0; virgin 0; capacity 100 block(s); ordinal 1; FRESH SUPPLY LATCHED (ENOSPC)
-        \\summary: data v2, 408 MiB, 20 of 100 block(s) used (20.0%), healthy
+        \\data volumes (OST): 1/2 healthy, 80 MiB / 800 MiB (10.0%) used, 20/200 block(s) (25 ref(s)), 1 retired
+        \\  ost 0  vol-000000000000feed [active] /dev/data0
+        \\         device     ok (primary), v2 gen 1, 408 MiB (427819008 B), block 4194304 B, chunk 4194304 B, compression none, encryption none
+        \\         identity   device 11111111-1111-1111-1111-111111111111, set aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa, matches set_config
+        \\         usage      80 MiB / 400 MiB (20.0%), 20/100 block(s) referenced (25 ref(s))
+        \\         live       used 12, free 3, virgin 85, capacity 100 block(s) (ordinal 0)
+        \\  ost 1  vol-000000000000beef [active] /dev/data1
+        \\         device     UNREADABLE (CannotStat)
+        \\         usage      0 MiB / 400 MiB (0.0%), 0/100 block(s) referenced (0 ref(s))
+        \\         live       used 100, free 0, virgin 0, capacity 100 block(s) (ordinal 1) — FRESH SUPPLY LATCHED (ENOSPC)
+        \\  ost 2  vol-000000000000dead [retired] (no uri)
+        \\         device     retired (the record is kept; the device is not read)
         \\
     , out.written());
     out.clearRetainingCapacity();
 
-    row.probe.ok.identity_mismatch = true;
-    row.probe.ok.mismatch_detail = "device uuid";
-    row.probe.ok.slot = .backup;
-    row.live = null;
-    try writeDataBlock(&out.writer, 4 << 20, row);
-    try expectGrammar(out.written());
-    try testing.expect(std.mem.indexOf(u8, out.written(), dur5_note) != null);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "; MISMATCH with set_config: device uuid\n") != null);
-    try testing.expect(std.mem.endsWith(u8, out.written(), "), UNHEALTHY (identity mismatch)\n"));
+    var bad = entries[0];
+    bad.probe.ok.identity_mismatch = true;
+    bad.probe.ok.mismatch_detail = "device uuid";
+    bad.probe.ok.slot = .backup;
+    try writeDataEntry(&out.writer, 0, 4 << 20, bad);
+    try expectShape(out.written());
+    try testing.expect(std.mem.indexOf(u8, out.written(), "device     DEGRADED (DUR-5 tail copy: sector 0 unreadable), v2 gen 1, ") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), ", MISMATCH with set_config (device uuid)\n") != null);
     out.clearRetainingCapacity();
 
-    // A device that is not ours is ONE line, phrased as the metadata block's.
-    const cases = [_]struct { probe: DataProbe, want: []const u8 }{
-        .{ .probe = .blank, .want = "sqdata:///dev/data0: not formatted (zeroed superblock) — set_config names vol-000000000000feed (active) here\n" },
-        .{ .probe = .{ .refused = "bad magic" }, .want = "sqdata:///dev/data0: superblock refused: bad magic — set_config names vol-000000000000feed (active) here\n" },
-        .{ .probe = .{ .unreadable = error.CannotStat }, .want = "sqdata:///dev/data0: UNREADABLE (CannotStat) — set_config names vol-000000000000feed (active) here\n" },
-    };
-    for (cases) |c| {
-        row.probe = c.probe;
-        try writeDataBlock(&out.writer, 4 << 20, row);
-        try testing.expectEqualStrings(c.want, out.written());
+    for ([_]struct { probe: DataProbe, want: []const u8 }{
+        .{ .probe = .blank, .want = "device     BLANK (zeroed superblock) — set_config expects vol-000000000000feed here\n" },
+        .{ .probe = .{ .refused = "bad magic" }, .want = "device     REFUSED (bad magic)\n" },
+    }) |c| {
+        bad.probe = c.probe;
+        try writeDataEntry(&out.writer, 0, 4 << 20, bad);
+        try testing.expect(std.mem.indexOf(u8, out.written(), c.want) != null);
         out.clearRetainingCapacity();
     }
-    var retired = row;
-    retired.vol.state = .retired;
-    retired.probe = .retired;
-    try writeDataBlock(&out.writer, 4 << 20, retired);
-    try testing.expectEqualStrings("sqdata:///dev/data0: SqueezeFS data volume vol-000000000000feed, retired — the record is kept; the device is not read\n", out.written());
+
+    try writeDataSection(&out.writer, &conf, &.{});
+    try testing.expectEqualStrings("data volumes (OST): none\n", out.written());
+    out.clearRetainingCapacity();
+    try writeDataSection(&out.writer, null, &.{});
+    try testing.expectEqualStrings("data volumes (OST): unknown (the set config was not read)\n", out.written());
 }
 
-test "the set block: identity, config (present, absent, refused, on an unnamed member 0), the warnings and the live daemon in the key column; its summary sums the metadata and the data volumes" {
-    const sb = superblock.testFixture();
-    const vols = [_]set_config.DataVolume{
-        .{ .vol_tag = 0xfeed, .state = .active, .device_uuid = @splat(1), .added_ts = 0, .capacity_blocks = 100, .volume_len = 1 << 30, .uri = "/dev/d0" },
-        .{ .vol_tag = 0xbeef, .state = .active, .device_uuid = @splat(2), .added_ts = 0, .capacity_blocks = 100, .volume_len = 1 << 30, .uri = "/dev/d1" },
-    };
-    var conf = try set_config.birth(testing.allocator, sb.set_uuid, .{ .compression = .lz4, .block_size = 1 << 20 }, null, &vols, dir_place.DEFAULT_DEPTH);
-    // A retired volume's row (its record is never born retired: one later
-    // removal's, synthesized here for the summary's count).
-    const retired_vol: set_config.DataVolume = .{ .vol_tag = 0xdead, .state = .retired, .device_uuid = @splat(3), .added_ts = 0, .capacity_blocks = 100, .volume_len = 1 << 30, .uri = "" };
+test "the set section and the summary: identity, the config (present, absent, refused, on an unnamed member 0) and the live daemon in the section column; the summary judges both kinds" {
+    const set_uuid: [16]u8 = @splat(0xaa);
+    const vols = [_]set_config.DataVolume{.{ .vol_tag = 0xfeed, .state = .active, .device_uuid = @splat(1), .added_ts = 0, .capacity_blocks = 100, .volume_len = 1 << 30, .uri = "/dev/d0" }};
+    var conf = try set_config.birth(testing.allocator, set_uuid, .{ .compression = .none, .block_size = 1 << 20 }, null, &vols, dir_place.DEFAULT_DEPTH);
     defer conf.deinit(testing.allocator);
-    const dsb: data_superblock.DataSuperblock = .{ .block_size = 1 << 20, .chunk_size = 1 << 20, .compression = .none, .encryption = .none, .volume_len = 1 << 30, .vol_tag = 0xfeed, .set_uuid = sb.set_uuid, .device_uuid = @splat(1), .features_incompat = 0 };
-    const rows = [_]DataVolumeRow{
-        .{ .vol = vols[0], .probe = .{ .ok = .{ .sb = dsb, .slot = .primary, .generation = 1, .identity_mismatch = false, .mismatch_detail = "" } }, .blocks = 20 },
-        .{ .vol = vols[1], .probe = .{ .unreadable = error.CannotStat } },
-        .{ .vol = retired_vol, .probe = .retired },
-    };
-    const sum: SetSummary = .{ .members = 2, .formatted = 2, .mounted = 1, .total_bytes = 512 << 20, .inodes_minted = 80, .set_uuid = sb.set_uuid, .set_uuid_mismatch = true, .expected_members = 3, .set_epoch = 1 };
+    const meta: MetaTotals = .{ .members = 2, .healthy = 2, .mounted = 1, .set_uuid = set_uuid, .expected_members = 2, .set_epoch = 1 };
     const stats =
         \\{"pid":77,"fuse_ops":5,"fuse_ops_inflight":0,"invariant_tripwires":0,"volume_failed":false,"live_inodes":3,"data_alloc_bitmap_population":21,"block_grant_window_remaining":1}
     ;
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try writeSetBlock(&out.writer, "sqmeta:///m0,/m1", sum, .{ .config = &conf }, &rows, .{ .mountpoint = "/mnt/sqz", .stats = stats });
+    try writeSetSection(&out.writer, meta, .{ .config = &conf }, .{ .mountpoint = "/mnt/sqz", .stats = stats });
     const text = out.written();
-    try expectGrammar(text);
-    try testing.expect(std.mem.startsWith(u8, text, "sqmeta:///m0,/m1: SqueezeFS volume set, 2 metadata volume(s), 2 data volume(s)\n  identity   set "));
-    try testing.expect(std.mem.indexOf(u8, text, "; 3-member set; set epoch 1\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  config     generation ") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  warning    set uuid MISMATCH across the metadata volumes\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  warning    the URI names 2 metadata volume(s); the ledger records a 3-member set\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  live       /mnt/sqz: daemon pid 77; fuse_ops 5; ") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  alloc      bitmap population 21 block(s); own grant window 1 ⇒ df used 20 block(s)\n") != null);
-    try testing.expect(std.mem.endsWith(u8, text, "summary: set, metadata 2/2 formatted, 512 MiB, 80 inode(s) minted, 1/2 mounted; data 1/2 healthy, 20 of 200 block(s) used (10.0%), 20 MiB of 200 MiB, 1 retired\n"));
+    try expectShape(text);
+    try testing.expect(std.mem.startsWith(u8, text, "volume set: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa, 2-member, set epoch 1\n  config     generation "));
+    try testing.expect(std.mem.indexOf(u8, text, ", block 1048576 B, ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n  live       /mnt/sqz: daemon pid 77, fuse_ops 5, ") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "\n  alloc      bitmap population 21 block(s), own grant window 1 ⇒ df used 20 block(s)\n"));
     out.clearRetainingCapacity();
 
-    const views = [_]struct { cfg: ConfigView, want: []const u8 }{
-        .{ .cfg = .absent, .want = "\n  config     NONE — member 0's control tree holds no set_config record" },
-        .{ .cfg = .{ .refused = "bad magic" }, .want = "\n  config     REFUSED: bad magic\n" },
+    for ([_]struct { cfg: ConfigView, want: []const u8 }{
+        .{ .cfg = .absent, .want = "\n  config     NONE (member 0's control tree holds no set_config record" },
+        .{ .cfg = .{ .refused = "bad magic" }, .want = "\n  config     REFUSED (bad magic)\n" },
         .{ .cfg = .elsewhere, .want = "\n  config     on member 0, which this URI does not name\n" },
-    };
-    for (views) |v| {
-        try writeSetBlock(&out.writer, "sqmeta:///m1", .{ .members = 1, .formatted = 1, .set_uuid = sb.set_uuid }, v.cfg, &.{}, null);
-        try expectGrammar(out.written());
+    }) |v| {
+        try writeSetSection(&out.writer, meta, v.cfg, .{ .mountpoint = "/mnt/sqz", .stats = null });
+        try expectShape(out.written());
         try testing.expect(std.mem.indexOf(u8, out.written(), v.want) != null);
-        try testing.expect(std.mem.endsWith(u8, out.written(), "; data unknown (set_config unread)\n"));
+        try testing.expect(std.mem.endsWith(u8, out.written(), "\n  live       /mnt/sqz: .stats UNREADABLE\n"));
         out.clearRetainingCapacity();
     }
-    // A mountpoint whose `.stats` cannot be read still says so in the column.
-    try writeSetBlock(&out.writer, "sqmeta:///m0", .{ .members = 1, .formatted = 1 }, .absent, &.{}, .{ .mountpoint = "/mnt/sqz", .stats = null });
-    try testing.expect(std.mem.indexOf(u8, out.written(), "\n  live       /mnt/sqz: .stats UNREADABLE\n") != null);
+
+    const dsb: data_superblock.DataSuperblock = .{ .block_size = 1 << 20, .chunk_size = 1 << 20, .compression = .none, .encryption = .none, .volume_len = 1 << 30, .vol_tag = 0xfeed, .set_uuid = set_uuid, .device_uuid = @splat(1), .features_incompat = 0 };
+    const datas = [_]DataEntry{.{ .vol = vols[0], .probe = .{ .ok = .{ .sb = dsb, .slot = .primary, .generation = 1, .identity_mismatch = false, .mismatch_detail = "" } }, .blocks = 25 }};
+    try writeSummary(&out.writer, meta, &conf, &datas);
+    try testing.expectEqualStrings("summary: 2/2 metadata volume(s) healthy, 1/2 mounted; 1/1 data volume(s) healthy, 25.0% used (25 MiB / 100 MiB)\n", out.written());
+    out.clearRetainingCapacity();
+    try writeSummary(&out.writer, meta, &conf, &.{});
+    try testing.expectEqualStrings("summary: 2/2 metadata volume(s) healthy, 1/2 mounted; no data volumes\n", out.written());
+    out.clearRetainingCapacity();
+    try writeSummary(&out.writer, meta, null, &.{});
+    try testing.expectEqualStrings("summary: 2/2 metadata volume(s) healthy, 1/2 mounted; data volumes unknown\n", out.written());
 }

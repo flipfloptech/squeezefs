@@ -1035,12 +1035,13 @@ test "smoke: format → mount → the POSIX pass through the shell → umount �
         const r = try rig.squeezefs(&.{ "status", rig.meta_uri });
         defer rig.freeRun(r);
         try testing.expect(r.term.success());
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "SqueezeFS metadata volume, format v5") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "; next_ino 2;") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "not mounted") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "\n  config     generation 1; block 4194304 B; chunk 4194304 B") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "SqueezeFS volume set, 1 metadata volume(s), 0 data volume(s)\n") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "; data none\n") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "metadata volumes (MDT): 1/1 healthy, ") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "device     ok (primary), v5, ") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, ", next_ino 2 (0 inode(s) minted)") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, " [not mounted] ") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "\n  config     generation 1, block 4194304 B, chunk 4194304 B") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "data volumes (OST): none\n") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "; no data volumes\n") != null);
     }
     // The small tree + tarball on ext4.
     {
@@ -1077,7 +1078,7 @@ test "smoke: format → mount → the POSIX pass through the shell → umount �
         const r = try rig.squeezefs(&.{ "status", rig.meta_uri });
         defer rig.freeRun(r);
         try testing.expect(r.term.success());
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "MOUNTED by a live daemon") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, " [mounted] ") != null);
     }
     // The POSIX pass.
     {
@@ -1174,7 +1175,7 @@ test "smoke: format → mount → the POSIX pass through the shell → umount �
         const r = try rig.squeezefs(&.{ "status", rig.meta_uri });
         defer rig.freeRun(r);
         try testing.expect(r.term.success());
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "summary: metadata v5, 256 MiB, checkpoint seq ") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "metadata volumes (MDT): 1/1 healthy, ") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "not mounted") != null);
         std.debug.print("smoke: {s}", .{r.stdout[std.mem.lastIndexOf(u8, r.stdout, "summary:").?..]});
     }
@@ -1254,10 +1255,10 @@ test "smoke: a TWO-MEMBER metadata set through the binary — format sqmeta://a,
         try testing.expect(r.term.success());
         try testing.expect(std.mem.indexOf(u8, r.stdout, "member 0 of 2") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "member 1 of 2") != null);
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, "; matches set_config\n"));
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "SqueezeFS volume set, 2 metadata volume(s), 2 data volume(s)\n") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "summary: set, metadata 2/2 formatted") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "; data 2/2 healthy") != null);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, ", matches set_config\n"));
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "metadata volumes (MDT): 2/2 healthy, ") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "data volumes (OST): 2/2 healthy, ") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "summary: 2/2 metadata volume(s) healthy, 0/2 mounted; 2/2 data volume(s) healthy") != null);
     }
     // Mount the set, build the tree, read the gauges.
     try rig.spawnMountOf(rig.set_uri, &.{});
@@ -1303,9 +1304,8 @@ test "smoke: a TWO-MEMBER metadata set through the binary — format sqmeta://a,
         defer rig.freeRun(r);
         if (!r.term.success()) std.debug.print("\nstatus mp: {s}\n", .{r.stderr});
         try testing.expect(r.term.success());
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, "\n  live       used "));
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "summary: set, metadata 2/2 formatted") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, ", 2/2 mounted; data 2/2 healthy") != null);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, "\n         live       used "));
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "summary: 2/2 metadata volume(s) healthy, 2/2 mounted; 2/2 data volume(s) healthy") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "\n  live       /") != null);
     }
     {
@@ -12357,15 +12357,15 @@ test "smoke: a SET format — meta + 2 data files + lz4 + aes-256-gcm → both d
         const r = try rig.squeezefs(&.{ "status", rig.meta_uri });
         defer rig.freeRun(r);
         try testing.expect(r.term.success());
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "SqueezeFS volume set, 1 metadata volume(s), 2 data volume(s)\n") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "data volumes (OST): 2/2 healthy, ") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, d0p) != null and std.mem.indexOf(u8, r.stdout, d1p) != null);
-        // Two data volume blocks (each device judged against its record) and
-        // the metadata volume's two reference-census rows.
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, ", format v2, active\n"));
-        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, "; matches set_config\n"));
+        // Two data volume entries (each device judged against its record)
+        // and the metadata volume's two reference-census rows.
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, " [active] "));
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, ", matches set_config\n"));
         try testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.stdout, "  refs       vol-"));
         try testing.expectEqual(@as(usize, 4), std.mem.count(u8, r.stdout, "vol-"));
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "; data 2/2 healthy") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "; 2/2 data volume(s) healthy") != null);
     }
     // A re-format refuses: the meta volume first; with the meta forced, a data volume.
     {

@@ -13,6 +13,12 @@
 //!   concurrent_wakes — `.wake_as_load_store`: `wake` as a load followed by
 //!     a store instead of the CAS: both wakers read IDLE and both enqueue
 //!     (law 2 broken: queued twice).
+//!   publish_racing_scheduled_poll — `.elided_plain_load`: `wake` eliding
+//!     SCHEDULED/NOTIFIED with a plain load (no SeqCst RMW to drain the
+//!     producer's store buffer): the producer's `.release` queue push sits in
+//!     its store buffer while `wake` observes SCHEDULED and returns false,
+//!     then the runner executes `beginPoll` + empty scan + `endPollPending`
+//!     and parks as IDLE with the item stuck unseen in the queue.
 
 const std = @import("std");
 const explorer = @import("../model/explorer.zig");
@@ -189,8 +195,130 @@ test "a wake racing completion never enqueues" {
     try explorer.expectHolds(TaskModel(.wake_racing_completion, .{}), .{});
 }
 
+/// Store-buffering model of `publish → wake()` racing a SCHEDULED runner's
+/// `beginPoll → scan → endPollPending`: models x86_64 TSO where a plain
+/// `.release` queue store sits in the producer's store buffer until either
+/// a SeqCst fence/RMW or an asynchronous hardware drain flushes it.
+fn PublishStoreBufferModel(comptime elided_plain_load: bool) type {
+    return struct {
+        const Self = @This();
+        /// 0 = runner, 1 = producer, 2 = hardware store-buffer drainer.
+        pub const thread_count: usize = 3;
+
+        state: u8 = scheduled,
+        queue: u8 = 1,
+        data_buffered: bool = false,
+        data_visible: bool = false,
+        saw_data: bool = false,
+        rpc: u8 = 0,
+        ppc: u8 = 0,
+        dpc: u8 = 0,
+
+        pub fn init() Self {
+            return .{};
+        }
+        pub fn done(self: *const Self, t: usize) bool {
+            return switch (t) {
+                0 => self.rpc == 9,
+                1 => self.ppc == 9,
+                2 => self.dpc == 9,
+                else => unreachable,
+            };
+        }
+        pub fn step(self: *Self, t: usize) void {
+            switch (t) {
+                0 => self.runnerStep(),
+                1 => self.producerStep(),
+                2 => self.drainerStep(),
+                else => unreachable,
+            }
+        }
+        fn runnerStep(self: *Self) void {
+            switch (self.rpc) {
+                // beginPoll: SeqCst CAS SCHEDULED→RUNNING.
+                0 => {
+                    if (self.state == scheduled) {
+                        self.state = running;
+                        self.queue -= 1;
+                    }
+                    self.rpc = 1;
+                },
+                // scan inbound queue: observes only globally visible stores.
+                1 => {
+                    if (self.data_visible) self.saw_data = true;
+                    self.rpc = 2;
+                },
+                // endPollPending: SeqCst CAS RUNNING→IDLE (else NOTIFIED).
+                2 => {
+                    if (self.state == running) {
+                        self.state = idle;
+                        self.rpc = 9;
+                    } else {
+                        self.rpc = 3;
+                    }
+                },
+                // NOTIFIED→SCHEDULED re-enqueue.
+                3 => {
+                    self.state = scheduled;
+                    self.queue += 1;
+                    self.rpc = 9;
+                },
+                else => unreachable,
+            }
+        }
+        fn producerStep(self: *Self) void {
+            switch (self.ppc) {
+                // inbound.tryPush: `.release` store sits in the store buffer.
+                0 => {
+                    self.data_buffered = true;
+                    self.ppc = 1;
+                },
+                // wake(): plain load on SCHEDULED/NOTIFIED (weakening) vs SeqCst RMW (fix).
+                1 => {
+                    if (elided_plain_load and (self.state == scheduled or self.state == notified)) {
+                        // WEAKENED: returns false WITHOUT draining the store buffer.
+                        self.ppc = 9;
+                        return;
+                    }
+                    // SeqCst RMW drains the producer's store buffer before inspecting `state`.
+                    if (self.data_buffered) self.data_visible = true;
+                    switch (self.state) {
+                        idle => {
+                            self.state = scheduled;
+                            self.queue += 1;
+                        },
+                        running => self.state = notified,
+                        else => {},
+                    }
+                    self.ppc = 9;
+                },
+                else => unreachable,
+            }
+        }
+        fn drainerStep(self: *Self) void {
+            // Only fires once the producer has buffered its store.
+            if (!self.data_buffered) return;
+            self.data_visible = true;
+            self.dpc = 9;
+        }
+        pub fn invariant(self: *const Self) !void {
+            if (self.queue > 1) return error.QueuedTwice;
+        }
+        pub fn final(self: *const Self) !void {
+            if (!self.data_visible) return error.BufferNotDrained;
+            // Either the runner saw the pushed cell or the task is scheduled to scan again.
+            if (!self.saw_data and !(self.state == scheduled and self.queue == 1)) return error.LostWakeDeadlock;
+        }
+    };
+}
+
+test "publish racing SCHEDULED poll under TSO store buffering: SeqCst RMW on wake() never loses the wake; plain-load elision deadlocks" {
+    try explorer.expectHolds(PublishStoreBufferModel(false), .{});
+    try explorer.expectFails(PublishStoreBufferModel(true), .{}, error.FinalViolated);
+}
+
 test "task_state models: exhaustive within the explorer's default limits" {
-    inline for (.{ TaskModel(.wake_racing_poll, .{}), TaskModel(.concurrent_wakes, .{}), TaskModel(.wake_racing_completion, .{}) }) |Model| {
+    inline for (.{ TaskModel(.wake_racing_poll, .{}), TaskModel(.concurrent_wakes, .{}), TaskModel(.wake_racing_completion, .{}), PublishStoreBufferModel(false) }) |Model| {
         var report: explorer.Report = undefined;
         try explorer.explore(Model, testing.allocator, .{}, &report);
         try testing.expect(report.states > 1);

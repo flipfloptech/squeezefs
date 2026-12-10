@@ -51,40 +51,62 @@ pub const TaskState = struct {
 
     /// A wake from any thread. True ⇔ the caller must enqueue the task:
     /// `IDLE→SCHEDULED`. `RUNNING→NOTIFIED` leaves the enqueue to the runner
-    /// (law 1); SCHEDULED/NOTIFIED/COMPLETE are no-ops (law 2). acq_rel on
-    /// success pairs with `beginPoll`'s acquire: an enqueue-winning wake
-    /// publishes the waker's preceding writes (the CQE result, the futex
-    /// token) to the runner's next poll.
+    /// (law 1); SCHEDULED/NOTIFIED/COMPLETE are no-ops (law 2).
+    ///
+    /// SeqCst RMW on every non-complete path (including SCHEDULED/NOTIFIED):
+    /// pairs with `beginPoll`'s SeqCst CAS so a producer's preceding `.release`
+    /// queue push cannot sit in the CPU store buffer while a plain load of
+    /// `word` observes SCHEDULED/NOTIFIED and elides the wake, letting a racing
+    /// `beginPoll` + empty scan + `endPollPending` park the task as IDLE with
+    /// an unseen item in the queue (`task_state_model.zig` `publish_racing_scheduled_poll`).
     pub fn wake(self: *TaskState) bool {
         var cur: State = @fromBackingInt(self.word.load(.acquire));
         while (true) {
-            const next: State = switch (cur) {
-                .idle => .scheduled,
-                .running => .notified,
-                .scheduled, .notified, .complete => return false,
-            };
-            if (self.word.cmpxchgWeak(@backingInt(cur), @backingInt(next), .acq_rel, .acquire)) |actual| {
-                cur = @fromBackingInt(actual);
-                continue;
+            switch (cur) {
+                .idle => {
+                    if (self.word.cmpxchgWeak(@backingInt(State.idle), @backingInt(State.scheduled), .seq_cst, .acquire)) |actual| {
+                        cur = @fromBackingInt(actual);
+                        continue;
+                    }
+                    return true;
+                },
+                .running => {
+                    if (self.word.cmpxchgWeak(@backingInt(State.running), @backingInt(State.notified), .seq_cst, .acquire)) |actual| {
+                        cur = @fromBackingInt(actual);
+                        continue;
+                    }
+                    return false;
+                },
+                .scheduled, .notified => {
+                    // Drain the store buffer and re-verify `cur` atomically; if
+                    // the runner moved `word` to RUNNING or IDLE meanwhile, loop
+                    // and deliver the wake.
+                    if (self.word.cmpxchgStrong(@backingInt(cur), @backingInt(cur), .seq_cst, .acquire)) |actual| {
+                        cur = @fromBackingInt(actual);
+                        continue;
+                    }
+                    return false;
+                },
+                .complete => return false,
             }
-            return next == .scheduled;
         }
     }
 
     /// The runner takes a queue entry: `SCHEDULED→RUNNING`. False ⇒ a stale
     /// entry (the task completed or was re-queued through another path) —
-    /// skip it. acquire pairs with `wake`'s acq_rel.
+    /// skip it. SeqCst pairs with `wake`'s SeqCst RMW so the state transition
+    /// to RUNNING is globally ordered before the fiber's inbound scan.
     pub fn beginPoll(self: *TaskState) bool {
-        return self.word.cmpxchgStrong(@backingInt(State.scheduled), @backingInt(State.running), .acq_rel, .acquire) == null;
+        return self.word.cmpxchgStrong(@backingInt(State.scheduled), @backingInt(State.running), .seq_cst, .acquire) == null;
     }
 
     /// The poll returned Pending (the fiber parked): `RUNNING→IDLE`. On
     /// failure the state is NOTIFIED (a wake landed mid-poll) and ONLY the
     /// runner may leave it: a plain release store to SCHEDULED, and the
-    /// caller re-enqueues (true). release pairs with the next `beginPoll`'s
-    /// acquire so the fiber's parked frame is visible to its next runner.
+    /// caller re-enqueues (true). SeqCst on the CAS orders the empty scan
+    /// before IDLE and pairs with `wake`'s SeqCst RMW.
     pub fn endPollPending(self: *TaskState) bool {
-        if (self.word.cmpxchgStrong(@backingInt(State.running), @backingInt(State.idle), .release, .acquire)) |actual| {
+        if (self.word.cmpxchgStrong(@backingInt(State.running), @backingInt(State.idle), .seq_cst, .acquire)) |actual| {
             std.debug.assert(@as(State, @fromBackingInt(actual)) == .notified);
             self.word.store(@backingInt(State.scheduled), .release);
             return true;

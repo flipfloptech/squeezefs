@@ -534,60 +534,62 @@ pub const Error = error{Refused};
 pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
     const all =
         \\usage: squeezefs <verb> [flags] …
-        \\  squeezefs format [--single-writer] [--meta-node-kib N] [--meta-journal-mb N] [--dir-spread-depth N] [--block-size BYTES] [--compress none|lz4|zstd] [--encrypt none|aes-256-gcm|chacha20-poly1305 --encrypt-key PATH|-] [--force] sqmeta://<path> [sqdata://<path>…]
-        \\  squeezefs mount [-o opt[,opt…]] [--daemon --log-file PATH [--supervise]] [--join host:port] [--encrypt-key PATH|-] sqmeta://<path> <mountpoint>
-        \\  squeezefs umount [--lazy|-l] [--force] <mountpoint>
-        \\  squeezefs status sqmeta://<path>|<mountpoint>
-        \\  squeezefs clients [--json] sqmeta://<path>|<mountpoint>
-        \\  squeezefs clients detail [--json] sqmeta://<path>|<mountpoint> <id>
-        \\  squeezefs df [--json] sqmeta://<path>|<mountpoint>
-        \\  squeezefs clone sqmeta://<path>|<mountpoint> /src/file /dest/file
-        \\  squeezefs tune [--apply]
-        \\  squeezefs config show [--json] sqmeta://<path>|<mountpoint>
-        \\  squeezefs config set-dir-spread-depth N sqmeta://<path>
+        \\  squeezefs appender clear sqmeta://<path> <id>
+        \\  squeezefs appenders [--json] sqmeta://<path>
+        \\  squeezefs bench [-w] [-r] [--stat] [--del] [-t N] [-n N] [-s SIZE] [-b SIZE] [--rand] [--direct] [--time S] [-i N] [--abba] [--json] [--smoke] <mountpoint>
+        \\  squeezefs bench --hash [--json]
         \\  squeezefs claim clear sqmeta://<path>
         \\  squeezefs claim convert-pr --all-mounts-down sqmeta://<path>
-        \\  squeezefs appenders [--json] sqmeta://<path>
-        \\  squeezefs appender clear sqmeta://<path> <id>
-        \\  squeezefs volume list sqmeta://<path>[,…]
-        \\  squeezefs volume add-meta --take-slots K|s1,s2,… sqmeta://<path>[,…] <device>
-        \\  squeezefs volume remove-meta sqmeta://<path>[,…] <victim device>
-        \\  squeezefs volume repair-set sqmeta://<path>[,…]
-        \\  squeezefs volume enable-symmetric sqmeta://<path>[,…]
-        \\  squeezefs volume migrate-meta-slot sqmeta://<path>[,…] <slot> <target member index>
+        \\  squeezefs clients [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs clients detail [--json] sqmeta://<path>|<mountpoint> <id>
+        \\  squeezefs clone sqmeta://<path>|<mountpoint> /src/file /dest/file
+        \\  squeezefs config get-fabric-endpoints [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs config set-dir-spread-depth N sqmeta://<path>
+        \\  squeezefs config set-fabric-endpoints sqmeta://<path> vol-<tag>=<tcp|loop>:<traddr>:<trsvcid>:<subnqn>[,<path>…]…
+        \\  squeezefs config show [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs defrag [--data] [--pack] [--volume vol-<16 hex>] [--meta] [--fold] [--rebalance] [--report-only] [--throttle PCT] [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs defrag --rekey --encrypt-key <path|-> [--throttle PCT] <mountpoint>
+        \\  squeezefs df [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs format [--single-writer] [--meta-node-kib N] [--meta-journal-mb N] [--dir-spread-depth N] [--block-size BYTES] [--compress none|lz4|zstd] [--encrypt none|aes-256-gcm|chacha20-poly1305 --encrypt-key PATH|-] [--force] sqmeta://<path> [sqdata://<path>…]
         \\  squeezefs fsck [--online|--offline] [--json] [--scrub] [--throttle PCT] [--shards k/N] [--repair [--apply] [--quarantine-dir DIR]] sqmeta://<path>|<mountpoint>
-        \\  squeezefs scrub [--online|--offline] [--json] [--throttle PCT] sqmeta://<path>|<mountpoint>
         \\  squeezefs fsck merge-reports [--json] <report.json>…
-        \\  squeezefs volume add-data [--no-rebalance] sqmeta://<path>[,…]|<mountpoint> <device>
-        \\  squeezefs volume remove-data sqmeta://<path>[,…] vol-<16 hex>
-        \\  squeezefs volume undrain sqmeta://<path>[,…] vol-<16 hex>
-        \\  squeezefs volume waive-data-fence <mountpoint> vol-<16 hex>
         \\  squeezefs job list [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs job rotate-enroll sqmeta://<path>
         \\  squeezefs job status|pause|resume|cancel sqmeta://<path>|<mountpoint> job-<16 hex>
         \\  squeezefs job throttle <mountpoint> job-<16 hex> <pct>
         \\  squeezefs job worker sqmeta://<path>
-        \\  squeezefs job rotate-enroll sqmeta://<path>
-        \\  squeezefs defrag [--data] [--pack] [--volume vol-<16 hex>] [--meta] [--fold] [--rebalance] [--report-only] [--throttle PCT] [--json] sqmeta://<path>|<mountpoint>
-        \\  squeezefs defrag --rekey --encrypt-key <path|-> [--throttle PCT] <mountpoint>
-        \\  squeezefs bench [-w] [-r] [--stat] [--del] [-t N] [-n N] [-s SIZE] [-b SIZE] [--rand] [--direct] [--time S] [-i N] [--abba] [--json] [--smoke] <mountpoint>
-        \\  squeezefs bench --hash [--json]
-        \\  squeezefs nvmeof share [--subnqn NQN] [--transport tcp|loop] [--ip ADDR]… [--port N] [--allow-host NQN]… [--create-size SIZE] [--ns-uuid UUID] <backing>
-        \\  squeezefs nvmeof unshare <subnqn>
-        \\  squeezefs nvmeof list [--json]
-        \\  squeezefs nvmeof status [--json]
-        \\  squeezefs nvmeof restore
-        \\  squeezefs nvmeof adopt <subnqn>
-        \\  squeezefs nvmeof target status [--json] | setup | systemd-unit | stop
-        \\  squeezefs nvmeof connect [--transport tcp|loop] [--ip ADDR] [--port N] [--hostnqn NQN --hostid UUID] [--host-traddr ADDR] [--host-iface IF] [--nr-io-queues N] [--ns-uuid UUID] <subnqn>
-        \\  squeezefs nvmeof disconnect [--identity-only [--hostnqn NQN --hostid UUID]] <subnqn>
-        \\  squeezefs nvmeof resv-report [--json] [--pr-matrix --peer <dev> [--force]] <dev>
-        \\  squeezefs storage list [--json]
-        \\  squeezefs storage validate <path>
+        \\  squeezefs key check [--encrypt-key PATH|-] sqmeta://<path>
         \\  squeezefs key install [--force] sqmeta://<path> <keyfile|->
         \\  squeezefs key show sqmeta://<path>
-        \\  squeezefs key check [--encrypt-key PATH|-] sqmeta://<path>
-        \\  squeezefs config set-fabric-endpoints sqmeta://<path> vol-<tag>=<tcp|loop>:<traddr>:<trsvcid>:<subnqn>[,<path>…]…
-        \\  squeezefs config get-fabric-endpoints [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs key tls-init [--name CA-NAME] [--force] <dir>
+        \\  squeezefs key tls-issue --node NAME [--out DIR] [--force] <ca-dir>
+        \\  squeezefs mount [-o opt[,opt…]] [--daemon --log-file PATH [--supervise]] [--join host:port] [--encrypt-key PATH|-] sqmeta://<path> <mountpoint>
+        \\  squeezefs nvmeof adopt <subnqn>
+        \\  squeezefs nvmeof connect [--transport tcp|loop] [--ip ADDR] [--port N] [--hostnqn NQN --hostid UUID] [--host-traddr ADDR] [--host-iface IF] [--nr-io-queues N] [--ns-uuid UUID] <subnqn>
+        \\  squeezefs nvmeof disconnect [--identity-only [--hostnqn NQN --hostid UUID]] <subnqn>
+        \\  squeezefs nvmeof list [--json]
+        \\  squeezefs nvmeof restore
+        \\  squeezefs nvmeof resv-report [--json] [--pr-matrix --peer <dev> [--force]] <dev>
+        \\  squeezefs nvmeof share [--subnqn NQN] [--transport tcp|loop] [--ip ADDR]… [--port N] [--allow-host NQN]… [--create-size SIZE] [--ns-uuid UUID] <backing>
+        \\  squeezefs nvmeof status [--json]
+        \\  squeezefs nvmeof target status [--json] | setup | systemd-unit | stop
+        \\  squeezefs nvmeof unshare <subnqn>
+        \\  squeezefs scrub [--online|--offline] [--json] [--throttle PCT] sqmeta://<path>|<mountpoint>
+        \\  squeezefs status sqmeta://<path>|<mountpoint>
+        \\  squeezefs storage list [--json]
+        \\  squeezefs storage validate <path>
+        \\  squeezefs tune [--apply]
+        \\  squeezefs umount [--lazy|-l] [--force] <mountpoint>
+        \\  squeezefs volume add-data [--no-rebalance] sqmeta://<path>[,…]|<mountpoint> <device>
+        \\  squeezefs volume add-meta --take-slots K|s1,s2,… sqmeta://<path>[,…] <device>
+        \\  squeezefs volume enable-symmetric sqmeta://<path>[,…]
+        \\  squeezefs volume list sqmeta://<path>[,…]
+        \\  squeezefs volume migrate-meta-slot sqmeta://<path>[,…] <slot> <target member index>
+        \\  squeezefs volume remove-data sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>
+        \\  squeezefs volume remove-meta sqmeta://<path>[,…] <victim device>
+        \\  squeezefs volume repair-set sqmeta://<path>[,…]
+        \\  squeezefs volume undrain sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>
+        \\  squeezefs volume waive-data-fence <mountpoint> vol-<16 hex>
         \\  squeezefs --version
         \\
     ;
@@ -595,9 +597,9 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
     return switch (v) {
         .format => "usage: squeezefs format [--single-writer] [--meta-node-kib 64|128|256|512|1024] [--meta-journal-mb N] [--dir-spread-depth 0…254] [--block-size BYTES] [--compress none|lz4|zstd] [--encrypt none|aes-256-gcm|chacha20-poly1305 --encrypt-key PATH|-] [--force] sqmeta://<path> [sqdata://<path>…]\n",
         .mount => "usage: squeezefs mount [-o opt[,opt…]] [--daemon --log-file PATH [--supervise]] [--join host:port] [--encrypt-key PATH|-] sqmeta://<path> <mountpoint>\n",
-        .nvmeof => "usage: squeezefs nvmeof share [--subnqn NQN] [--transport tcp|loop] [--ip ADDR]… [--port N] [--allow-host NQN]… [--create-size SIZE] [--ns-uuid UUID] <backing>\n       squeezefs nvmeof unshare <subnqn>\n       squeezefs nvmeof list [--json]\n       squeezefs nvmeof status [--json]\n       squeezefs nvmeof restore\n       squeezefs nvmeof adopt <subnqn>\n       squeezefs nvmeof target status [--json] | setup | systemd-unit | stop\n       squeezefs nvmeof connect [--transport tcp|loop] [--ip ADDR] [--port N] [--hostnqn NQN --hostid UUID] [--host-traddr ADDR] [--host-iface IF] [--nr-io-queues N] [--ns-uuid UUID] <subnqn>\n       squeezefs nvmeof disconnect [--identity-only [--hostnqn NQN --hostid UUID]] <subnqn>\n       squeezefs nvmeof resv-report [--json] [--pr-matrix --peer <dev> [--force]] <dev>\n",
+        .nvmeof => "usage: squeezefs nvmeof adopt <subnqn>\n       squeezefs nvmeof connect [--transport tcp|loop] [--ip ADDR] [--port N] [--hostnqn NQN --hostid UUID] [--host-traddr ADDR] [--host-iface IF] [--nr-io-queues N] [--ns-uuid UUID] <subnqn>\n       squeezefs nvmeof disconnect [--identity-only [--hostnqn NQN --hostid UUID]] <subnqn>\n       squeezefs nvmeof list [--json]\n       squeezefs nvmeof restore\n       squeezefs nvmeof resv-report [--json] [--pr-matrix --peer <dev> [--force]] <dev>\n       squeezefs nvmeof share [--subnqn NQN] [--transport tcp|loop] [--ip ADDR]… [--port N] [--allow-host NQN]… [--create-size SIZE] [--ns-uuid UUID] <backing>\n       squeezefs nvmeof status [--json]\n       squeezefs nvmeof target status [--json] | setup | systemd-unit | stop\n       squeezefs nvmeof unshare <subnqn>\n",
         .storage => "usage: squeezefs storage list [--json]\n       squeezefs storage validate <path>\n",
-        .key => "usage: squeezefs key install [--force] sqmeta://<path> <keyfile|->\n       squeezefs key show sqmeta://<path>\n       squeezefs key check [--encrypt-key PATH|-] sqmeta://<path>\n       squeezefs key tls-init [--name CA-NAME] [--force] <dir>\n       squeezefs key tls-issue --node NAME [--out DIR] [--force] <ca-dir>\n",
+        .key => "usage: squeezefs key check [--encrypt-key PATH|-] sqmeta://<path>\n       squeezefs key install [--force] sqmeta://<path> <keyfile|->\n       squeezefs key show sqmeta://<path>\n       squeezefs key tls-init [--name CA-NAME] [--force] <dir>\n       squeezefs key tls-issue --node NAME [--out DIR] [--force] <ca-dir>\n",
 
         .umount => "usage: squeezefs umount [--lazy|-l] [--force] <mountpoint>\n",
         .status => "usage: squeezefs status sqmeta://<path>|<mountpoint>\n",
@@ -605,15 +607,15 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
         .df => "usage: squeezefs df [--json] sqmeta://<path>|<mountpoint>\n",
         .clone => "usage: squeezefs clone sqmeta://<path>|<mountpoint> /src/file /dest/file\n",
         .tune => "usage: squeezefs tune [--apply]\n",
-        .config => "usage: squeezefs config show [--json] sqmeta://<path>|<mountpoint>\n       squeezefs config set-fabric-endpoints sqmeta://<path> vol-<tag>=<tcp|loop>:<traddr>:<trsvcid>:<subnqn>[,<path>…]…\n       squeezefs config get-fabric-endpoints [--json] sqmeta://<path>|<mountpoint>\n       squeezefs config set-dir-spread-depth 0…254 sqmeta://<path>   (directories at depth ≤ N round-robin over the members; 0 = never below /'s children; the set must be unmounted; takes effect at the next mount)\n",
+        .config => "usage: squeezefs config get-fabric-endpoints [--json] sqmeta://<path>|<mountpoint>\n       squeezefs config set-dir-spread-depth 0…254 sqmeta://<path>   (directories at depth ≤ N round-robin over the members; 0 = never below /'s children; the set must be unmounted; takes effect at the next mount)\n       squeezefs config set-fabric-endpoints sqmeta://<path> vol-<tag>=<tcp|loop>:<traddr>:<trsvcid>:<subnqn>[,<path>…]…\n       squeezefs config show [--json] sqmeta://<path>|<mountpoint>\n",
         .claim_clear => "usage: squeezefs claim clear sqmeta://<path>\n",
         .convert_pr => "usage: squeezefs claim convert-pr --all-mounts-down sqmeta://<path>\n",
         .appenders => "usage: squeezefs appenders [--json] sqmeta://<path>\n",
         .appender_clear => "usage: squeezefs appender clear sqmeta://<path> <id>   (the set must be unmounted; the next mount's recovery fences the cleared page's host with its registration key: every live mount of the set on that host is fenced with it and fail-stops)\n",
         .fsck => "usage: squeezefs fsck [--online|--offline] [--json] [--scrub] [--throttle PCT] [--shards k/N] [--repair [--apply] [--quarantine-dir DIR]] sqmeta://<path>|<mountpoint>\n       squeezefs scrub [--online|--offline] [--json] [--throttle PCT] sqmeta://<path>|<mountpoint>\n",
         .fsck_merge => "usage: squeezefs fsck merge-reports [--json] <report.json>…\n",
-        .volume => "usage: squeezefs volume list sqmeta://<path>[,…]\n       squeezefs volume add-meta --take-slots K|s1,s2,… sqmeta://<path>[,…] <device>\n       squeezefs volume remove-meta sqmeta://<path>[,…] <victim device>\n       squeezefs volume repair-set sqmeta://<path>[,…]\n       squeezefs volume enable-symmetric sqmeta://<path>[,…]\n       squeezefs volume migrate-meta-slot sqmeta://<path>[,…] <slot> <target member index>\n       squeezefs volume add-data [--no-rebalance] sqmeta://<path>[,…]|<mountpoint> <device>\n       squeezefs volume remove-data sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>\n       squeezefs volume undrain sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>\n       squeezefs volume waive-data-fence <mountpoint> vol-<16 hex>\n",
-        .job => "usage: squeezefs job list [--json] sqmeta://<path>|<mountpoint>\n       squeezefs job status|pause|resume|cancel sqmeta://<path>|<mountpoint> job-<16 hex>\n       squeezefs job throttle <mountpoint> job-<16 hex> <pct>\n       squeezefs job worker sqmeta://<path>\n       squeezefs job rotate-enroll sqmeta://<path>\n",
+        .volume => "usage: squeezefs volume add-data [--no-rebalance] sqmeta://<path>[,…]|<mountpoint> <device>\n       squeezefs volume add-meta --take-slots K|s1,s2,… sqmeta://<path>[,…] <device>\n       squeezefs volume enable-symmetric sqmeta://<path>[,…]\n       squeezefs volume list sqmeta://<path>[,…]\n       squeezefs volume migrate-meta-slot sqmeta://<path>[,…] <slot> <target member index>\n       squeezefs volume remove-data sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>\n       squeezefs volume remove-meta sqmeta://<path>[,…] <victim device>\n       squeezefs volume repair-set sqmeta://<path>[,…]\n       squeezefs volume undrain sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>\n       squeezefs volume waive-data-fence <mountpoint> vol-<16 hex>\n",
+        .job => "usage: squeezefs job list [--json] sqmeta://<path>|<mountpoint>\n       squeezefs job rotate-enroll sqmeta://<path>\n       squeezefs job status|pause|resume|cancel sqmeta://<path>|<mountpoint> job-<16 hex>\n       squeezefs job throttle <mountpoint> job-<16 hex> <pct>\n       squeezefs job worker sqmeta://<path>\n",
         .defrag => "usage: squeezefs defrag [--data] [--pack] [--volume vol-<16 hex>] [--meta] [--fold] [--rebalance] [--report-only] [--throttle PCT] [--json] sqmeta://<path>|<mountpoint>\n       squeezefs defrag --rekey --encrypt-key <path|-> [--throttle PCT] <mountpoint>\n",
         .bench => "usage: squeezefs bench [-w] [-r] [--stat] [--del] [-t THREADS] [-n FILES] [-s SIZE] [-b BLOCK] [--rand] [--direct] [--time SECS] [-i ITERATIONS] [--abba] [--json] [--smoke] <mountpoint>\n       squeezefs bench --hash [--json]\n",
         .version, .help => all,
@@ -2502,7 +2504,7 @@ test "endpoint specs with several paths: two tcp paths of one subsystem parse in
     try testing.expect(std.mem.indexOf(u8, text(&buf, r), "'nqn.x' and 'nqn.y'") != null);
 }
 
-test "usage names every verb" {
+test "usage names every verb and keeps commands sorted alphabetically" {
     try testing.expect(std.mem.indexOf(u8, usage(null), "squeezefs format") != null);
     inline for (@typeInfo(std.meta.Tag(Verb)).@"enum".field_names) |name| {
         if (!std.mem.eql(u8, name, "version") and !std.mem.eql(u8, name, "help")) {
@@ -2512,6 +2514,37 @@ test "usage names every verb" {
     }
     try testing.expect(std.mem.indexOf(u8, usage(.mount), "--supervise") != null);
     try testing.expect(std.mem.indexOf(u8, usage(.umount), "<mountpoint>") != null);
+
+    // Every verb line in `usage(null)` (between header and trailing `--version`)
+    // is sorted alphabetically by `(verb, subverb)`.
+    var lines = std.mem.splitScalar(u8, usage(null), '\n');
+    _ = lines.next(); // header
+    var prev_verb: []const u8 = "";
+    var prev_sub: []const u8 = "";
+    var saw_version = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try testing.expect(!saw_version);
+        const prefix = "  squeezefs ";
+        try testing.expect(std.mem.startsWith(u8, line, prefix));
+        const rest = line[prefix.len..];
+        if (std.mem.eql(u8, rest, "--version")) {
+            saw_version = true;
+            continue;
+        }
+        var words = std.mem.tokenizeScalar(u8, rest, ' ');
+        const v = words.next().?;
+        const next_w = words.next() orelse "";
+        const sub = if (next_w.len > 0 and std.ascii.isAlphabetic(next_w[0]) and !std.mem.startsWith(u8, next_w, "sqmeta://")) next_w else "";
+        const cmp_v = std.mem.order(u8, prev_verb, v);
+        try testing.expect(cmp_v != .gt);
+        if (cmp_v == .eq) {
+            try testing.expect(std.mem.order(u8, prev_sub, sub) != .gt);
+        }
+        prev_verb = v;
+        prev_sub = sub;
+    }
+    try testing.expect(saw_version);
 }
 
 fn wordParsersFuzz(_: void, smith: *std.testing.Smith) !void {

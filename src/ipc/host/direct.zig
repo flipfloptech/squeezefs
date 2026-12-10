@@ -148,6 +148,14 @@ pub const REAP_STALL_LIMIT: u32 = 5000;
 pub const REAP_STALL_RETRY_NS: u64 = std.time.ns_per_ms;
 /// The DMA grain: the arena is the source only when the window sits on it.
 pub const DMA_ALIGN: usize = 4096;
+/// Sparse fixed-buffer slots per shard (`REGISTER_BUFFERS2`): one per live
+/// session arena pinned to this shard's owner (`WRITE_FIXED` / `READ_FIXED`).
+pub const MAX_FIXED_BUFS: u16 = 128;
+/// Linux `io_uring` `IO_BUF_MAX_LEN` cap per registered `iovec` (1 GiB).
+pub const MAX_FIXED_BUF_LEN: usize = 1 << 30;
+/// Spin-loop `clock.monotonicNs()` throttle mask (every 32 `pause`s ≈ 0.3–1 µs):
+/// eliminates per-iteration vDSO `clock_gettime` overhead (~17% daemon CPU).
+const SPIN_CLOCK_MASK: u32 = 31;
 /// The ring park's own SQEs (module doc): never a slab index (`>=
 /// RING_ENTRIES`), below `ring_park.reserved_ud` (this ring has no wake READ).
 pub const PARK_UD: u64 = std.math.maxInt(u64) - 2;
@@ -169,6 +177,8 @@ pub const Config = struct {
     /// `SQUEEZEFS_IPC_DD_RING_PARK` (0 = the owner parks on the doorbells
     /// alone and the reaper consumes every CQE).
     ring_park: bool,
+    /// `SQUEEZEFS_IPC_DD_FIXED_BUFS` (0 = plain WRITE / READ).
+    fixed_bufs: bool = true,
 
     pub fn fromEnv(env: *const std.process.Environ.Map, shards: u16) Config {
         return .{
@@ -177,6 +187,7 @@ pub const Config = struct {
             .lane_flush = knobs.boolKnob("SQUEEZEFS_IPC_DD_LANE_FLUSH", env),
             .inline_reap = knobs.boolKnob("SQUEEZEFS_IPC_DD_INLINE_REAP", env),
             .ring_park = knobs.boolKnob("SQUEEZEFS_IPC_DD_RING_PARK", env),
+            .fixed_bufs = knobs.boolKnob("SQUEEZEFS_IPC_DD_FIXED_BUFS", env),
         };
     }
 };
@@ -208,6 +219,8 @@ const Pending = struct {
     gen: u3 = 0,
     in_use: bool,
 };
+
+const Popped = struct { p: Pending, res: i32 };
 
 /// The sink's read handoff, for a direct read whose recheck failed: the
 /// handler owns the truth (never lossy, never fabricating).
@@ -247,9 +260,19 @@ pub const Shard = struct {
     park_armed: Atomic(bool) = .init(false),
     /// The owned-set epoch the armed waiter's words belong to.
     park_epoch: u64 = 0,
+    /// Sparse fixed-buffer table armed on this shard's ring (owner-thread exclusive).
+    fixed_bufs: bool = false,
+    buf_used: [MAX_FIXED_BUFS]bool = @splat(false),
+    /// Scratch buffers owned exclusively by the `cq_gate` holder (`drainCq`)
+    /// and the `Owner` thread (`parkInRing`): kept on the heap-allocated Shard
+    /// instead of the stack so ReleaseSafe never emits ~15 KiB of `0xAA`
+    /// `fastMemset` per op.
+    cqes: [64]uring128.Cqe32 = undefined,
+    popped: [64]Popped = undefined,
+    park_waiters: [futex.wait_many_max]linux.futex2_waitone = undefined,
     thread: ?std.Thread = null,
 
-    fn init(self: *Shard, gpa: Allocator, engine: *Engine, index: u16, coop: bool) !void {
+    fn init(self: *Shard, gpa: Allocator, engine: *Engine, index: u16, coop: bool, want_fixed_bufs: bool) !void {
         var ring: ?uring128.Ring128 = null;
         var plain = false;
         for (ring_ladder) |flags| {
@@ -267,8 +290,15 @@ pub const Shard = struct {
             stats.ipc_dd_plain_rings.inc();
             log.warn("ipc dd shard {d}: COOP_TASKRUN refused by the kernel; the plain setup delivers task-work by signal", .{index});
         }
-        const r = ring orelse return error.NotSupported;
-        self.* = .{ .index = index, .engine = engine, .ring = r, .slab = undefined, .free = undefined, .free_n = 0 };
+        var r = ring orelse return error.NotSupported;
+        const fixed_bufs = if (want_fixed_bufs) blk: {
+            r.registerBuffersSparse(MAX_FIXED_BUFS) catch |e| {
+                log.warn("ipc dd shard {d}: sparse fixed-buffer table refused ({s}); direct ops use plain WRITE/READ", .{ index, @errorName(e) });
+                break :blk false;
+            };
+            break :blk true;
+        } else false;
+        self.* = .{ .index = index, .engine = engine, .ring = r, .slab = undefined, .free = undefined, .free_n = 0, .fixed_bufs = fixed_bufs };
         errdefer self.ring.deinit();
         self.slab = try gpa.alloc(Pending, RING_ENTRIES);
         errdefer gpa.free(self.slab);
@@ -287,6 +317,51 @@ pub const Shard = struct {
         self.ring.deinit();
     }
 
+    /// Lazily pin `s.m.arena` into one sparse fixed-buffer slot on this shard
+    /// (called exclusively by this shard's owning service thread). Returns the
+    /// slot index, or null to fall back cleanly to plain `WRITE` / `READ`.
+    fn ensureSessionBuf(self: *Shard, s: *Session) ?u16 {
+        switch (s.dd_buf_state) {
+            .registered => return if (s.dd_buf_shard == self.index) s.dd_buf_index else null,
+            .failed => return null,
+            .unregistered => {},
+        }
+        if (!self.fixed_bufs) {
+            s.dd_buf_state = .failed;
+            return null;
+        }
+        const arena = s.m.arena();
+        if (arena.len == 0 or arena.len > MAX_FIXED_BUF_LEN) {
+            s.dd_buf_state = .failed;
+            return null;
+        }
+        const slot_idx: u16 = for (self.buf_used, 0..) |used, i| {
+            if (!used) break @intCast(i);
+        } else {
+            s.dd_buf_state = .failed;
+            return null;
+        };
+        self.ring.registerBuffersUpdate(slot_idx, &.{.{ .base = arena.ptr, .len = arena.len }}) catch {
+            s.dd_buf_state = .failed;
+            return null;
+        };
+        self.buf_used[slot_idx] = true;
+        s.dd_buf_index = slot_idx;
+        s.dd_buf_shard = self.index;
+        s.dd_buf_state = .registered;
+        return slot_idx;
+    }
+
+    /// Detach `s`'s fixed-buffer slot when the session leaves this owner (or at
+    /// shutdown): called before releasing the owner's `SessionMap` share.
+    fn releaseSessionBuf(self: *Shard, s: *Session) void {
+        if (s.dd_buf_state != .registered or s.dd_buf_shard != self.index) return;
+        const slot_idx = s.dd_buf_index;
+        self.ring.unregisterBufferSlot(slot_idx) catch {};
+        self.buf_used[slot_idx] = false;
+        s.dd_buf_state = .unregistered;
+    }
+
     /// The owner's sweep-end flush: claim the pending tail, ONE enter.
     fn flush(self: *Shard) void {
         if (self.pending_submits.swap(0, .acq_rel) == 0) return;
@@ -296,12 +371,18 @@ pub const Shard = struct {
         stats.ipc_dd_lane_flushes.inc();
     }
 
-    /// `ring.submit()` with 3 retries on the transient enter classes; a
-    /// failed enter is loud and the reaper's own enter carries the SQEs.
+    /// Flush + submit with 3 retries on transient enter classes. Under
+    /// `COOP_TASKRUN`, `IORING_ENTER_GETEVENTS` with `min_complete = 0` runs
+    /// pending (and inline-completed) task_work in the SAME syscall as submit,
+    /// avoiding a second enter in `inlineReap`.
     fn submitLocked(self: *Shard) void {
+        const flush_cq = self.engine.cfg.coop_taskrun;
+        const flags: u32 = if (flush_cq) linux.IORING_ENTER_GETEVENTS else 0;
         var attempt: u8 = 0;
         while (attempt < 3) : (attempt += 1) {
-            _ = self.ring.submit() catch |e| switch (e) {
+            const to_submit = self.ring.flushSq();
+            if (to_submit == 0 and (!flush_cq or !self.ring.cqNeedsFlush())) return;
+            _ = self.ring.enter(to_submit, 0, flags, null) catch |e| switch (e) {
                 error.Interrupted, error.WouldBlock, error.Busy => continue,
                 else => {
                     log.warn("ipc dd shard {d}: io_uring_enter failed ({s}); the reaper carries the SQEs", .{ self.index, @errorName(e) });
@@ -322,38 +403,44 @@ pub const Shard = struct {
     /// Under `cq_gate`: every posted CQE → its op's postlude. A pass that
     /// retires any op counts in `reaps` BEFORE its first postlude publishes
     /// (counted after, a waiter that saw its write done could read the
-    /// count one short).
+    /// count one short). Pops each CQE batch under ONE `state` lock.
     fn drainCq(self: *Shard, reaps: *counters.ShardedCounter) void {
-        var cqes: [64]uring128.Cqe32 = undefined;
         var counted = false;
         while (true) {
-            const n = self.ring.copyCqes(&cqes, 0) catch break;
+            const n = self.ring.copyCqes(&self.cqes, 0) catch break;
             if (n == 0) break;
-            for (cqes[0..n]) |cqe| {
-                // A fired waiter (its index, or -EAGAIN at arm) is spent; a
-                // cancelled one was retired at its cancel, its successor armed.
-                if (cqe.user_data == PARK_UD and cqe.res != -@as(i32, @backingInt(linux.E.CANCELED))) self.park_armed.store(false, .release);
-                if (uring128.Tag.isReserved(cqe.user_data) or cqe.user_data >= RING_ENTRIES) continue;
-                const idx: u16 = @intCast(cqe.user_data);
-                const p = blk: {
-                    self.state.lockUncancelable(self.engine.io);
-                    defer self.state.unlock(self.engine.io);
+            var batch_n: usize = 0;
+            {
+                self.state.lockUncancelable(self.engine.io);
+                defer self.state.unlock(self.engine.io);
+                for (self.cqes[0..n]) |cqe| {
+                    // A fired waiter (its index, or -EAGAIN at arm) is spent; a
+                    // cancelled one was retired at its cancel, its successor armed.
+                    if (cqe.user_data == PARK_UD and cqe.res != -@as(i32, @backingInt(linux.E.CANCELED))) self.park_armed.store(false, .release);
+                    if (uring128.Tag.isReserved(cqe.user_data) or cqe.user_data >= RING_ENTRIES) continue;
+                    const idx: u16 = @intCast(cqe.user_data);
                     const e = &self.slab[idx];
-                    if (!e.in_use) break :blk null;
+                    if (!e.in_use) {
+                        log.err("ipc dd shard {d}: a CQE for a vacant slab entry {d} (res {d}) was dropped", .{ self.index, idx, cqe.res });
+                        continue;
+                    }
                     e.in_use = false;
                     self.free[self.free_n] = idx;
                     self.free_n += 1;
-                    _ = self.inflight.fetchSub(1, .monotonic);
-                    break :blk e.*;
-                } orelse {
-                    log.err("ipc dd shard {d}: a CQE for a vacant slab entry {d} (res {d}) was dropped", .{ self.index, idx, cqe.res });
-                    continue;
-                };
-                if (!counted) reaps.inc();
+                    self.popped[batch_n] = .{ .p = e.*, .res = cqe.res };
+                    batch_n += 1;
+                }
+                if (batch_n > 0) _ = self.inflight.fetchSub(@intCast(batch_n), .monotonic);
+            }
+            if (batch_n == 0) continue;
+            if (!counted) {
+                reaps.inc();
                 counted = true;
-                switch (p.kind) {
-                    .write => self.engine.finishWrite(p, cqe.res),
-                    .read => self.engine.finishRead(p, cqe.res),
+            }
+            for (self.popped[0..batch_n]) |item| {
+                switch (item.p.kind) {
+                    .write => self.engine.finishWrite(item.p, item.res),
+                    .read => self.engine.finishRead(item.p, item.res),
                 }
             }
         }
@@ -478,7 +565,7 @@ pub const Engine = struct {
         var made: usize = 0;
         errdefer for (shards[0..made]) |*s| s.deinit(gpa);
         for (shards, 0..) |*s, i| {
-            try s.init(gpa, self, @intCast(i), d.cfg.coop_taskrun);
+            try s.init(gpa, self, @intCast(i), d.cfg.coop_taskrun, d.cfg.fixed_bufs);
             made += 1;
             if (d.vol_fds.len != 0) s.ring.registerFiles(d.vol_fds) catch {
                 self.fixed_files = false;
@@ -513,6 +600,11 @@ pub const Engine = struct {
     /// Owner `i` rides shard `i % width` (1:1 by construction).
     pub fn shardOf(self: *Engine, owner: u16) *Shard {
         return &self.shards[owner % self.shards.len];
+    }
+
+    /// Detach a leaving session's fixed-buffer slot on its owning shard.
+    pub fn releaseSessionBuf(self: *Engine, owner: u16, s: *Session) void {
+        self.shardOf(owner).releaseSessionBuf(s);
     }
 
     /// The owner's sweep-end flush + the inline reap on ITS shard alone.
@@ -560,8 +652,9 @@ pub const Engine = struct {
         // the window before sleeping; an absorbed park costs no enter at
         // all and no wake latency.
         if (spin_ns != 0) {
-            const deadline = clock.monotonicNs() + spin_ns;
-            while (clock.monotonicNs() < deadline) {
+            var deadline: u64 = 0;
+            var iter: u32 = 0;
+            while (true) {
                 if (shard.ring.cqReady() != 0 or shard.ring.cqNeedsFlush()) {
                     stats.ipc_dd_park_spins_absorbed.inc();
                     if (shard.cq_gate.tryLock()) {
@@ -570,14 +663,22 @@ pub const Engine = struct {
                     }
                     return .returned;
                 }
-                for (waiters) |w| if (w.word.load(.seq_cst) != w.expect) {
+                // Acquire pairs with the client's seq_cst fetchAdd; park.arm()
+                // already issued seq_cst on daemon_parked before the rescan.
+                for (waiters) |w| if (w.word.load(.acquire) != w.expect) {
                     stats.ipc_dd_park_spins_absorbed.inc();
                     return .returned;
                 };
+                if (iter == 0) {
+                    deadline = clock.monotonicNs() + spin_ns;
+                } else if (iter & SPIN_CLOCK_MASK == 0) {
+                    if (clock.monotonicNs() >= deadline) break;
+                }
+                iter +%= 1;
                 std.atomic.spinLoopHint();
             }
         }
-        var ones: [futex.wait_many_max]linux.futex2_waitone = undefined;
+        const ones = shard.park_waiters[0..waiters.len];
         for (waiters, 0..) |w, i| ones[i] = .{ .val = w.expect, .uaddr = @intFromPtr(&w.word.raw), .flags = .{ .size = .U32, .private = false } };
         const to_submit = blk: {
             shard.state.lockUncancelable(self.io);
@@ -595,7 +696,7 @@ pub const Engine = struct {
                     shard.submitLocked();
                     break :inner shard.ring.getSqe() orelse return null;
                 };
-                uring128.prepFutexWaitv(sqe, ones[0..waiters.len]);
+                uring128.prepFutexWaitv(sqe, ones);
                 sqe.user_data = PARK_UD;
                 shard.park_epoch = epoch;
                 shard.park_armed.store(true, .release);
@@ -674,6 +775,7 @@ pub const Engine = struct {
             src = sl[0..len];
         }
         const shard = self.shardOf(owner);
+        const buf_idx: ?u16 = if (slab == null) shard.ensureSessionBuf(c.session) else null;
         {
             shard.state.lockUncancelable(self.io);
             defer shard.state.unlock(self.io);
@@ -686,7 +788,12 @@ pub const Engine = struct {
             shard.free_n -= 1;
             const idx = shard.free[shard.free_n];
             const file: uring128.File = if (self.fixed_files) .{ .fixed = vol.ordinal } else .{ .raw = self.vol_fds[vol.ordinal] };
-            uring128.prepWrite(sqe, file, src, d.begun.dest);
+            if (buf_idx) |bi| {
+                uring128.prepWriteFixed(sqe, file, bi, d.begun.dest, len, @intFromPtr(src.ptr));
+                stats.ipc_dd_fixed_buf_ops.inc();
+            } else {
+                uring128.prepWrite(sqe, file, src, d.begun.dest);
+            }
             sqe.user_data = idx;
             shard.slab[idx] = .{ .c = c, .kind = .{ .write = .{ .direct = d, .slab = slab } }, .len = len, .nodeid = op.binding.ino, .offset = op.desc.offset, .binding = op.desc.binding, .gen = gen, .in_use = true };
             _ = shard.inflight.fetchAdd(1, .monotonic);
@@ -719,6 +826,7 @@ pub const Engine = struct {
             break :blk .{ .raw = leg.fd };
         };
         const shard = self.shardOf(owner);
+        const buf_idx: ?u16 = shard.ensureSessionBuf(s);
         {
             shard.state.lockUncancelable(self.io);
             defer shard.state.unlock(self.io);
@@ -735,7 +843,12 @@ pub const Engine = struct {
             };
             shard.free_n -= 1;
             const idx = shard.free[shard.free_n];
-            uring128.prepRead(sqe, file, op.window[0..leg.len], leg.off);
+            if (buf_idx) |bi| {
+                uring128.prepReadFixed(sqe, file, bi, leg.off, leg.len, @intFromPtr(op.window.ptr));
+                stats.ipc_dd_fixed_buf_ops.inc();
+            } else {
+                uring128.prepRead(sqe, file, op.window[0..leg.len], leg.off);
+            }
             sqe.user_data = idx;
             shard.slab[idx] = .{ .c = c, .kind = .{ .read = .{ .hook = hook, .s = s, .op = op } }, .len = leg.len, .nodeid = op.binding.ino, .offset = op.desc.offset, .in_use = true };
             _ = shard.inflight.fetchAdd(1, .monotonic);
@@ -1380,5 +1493,72 @@ test "the dd lane's RING PARK: an owner with ops in flight waits in its ring —
     try testing.expectEqual(@as(i64, 4096), slot_core.result(try s.m.slot(2)));
     try testing.expectEqual(reaper0 + 1, stats.ipc_dd_reaper_reaps.load());
     slot_core.release(try s.m.slot(2));
+    try testing.expectEqual(@as(u32, 0), engine.inflightTotal());
+}
+
+test "fixed-buffer session arena registration: WRITE_FIXED lands byte-exact, counts ipc_dd_fixed_buf_ops, and releaseSessionBuf frees the slot for the next session" {
+    const gpa = testing.allocator;
+    const lab = try Lab.init(gpa);
+    defer lab.deinit(gpa);
+    const fds = [_]linux.fd_t{lab.fd};
+    const engine = try Engine.init(gpa, .{ .io = testing.io, .wp = lab.wp, .vols = &lab.f.vols, .vol_fds = &fds, .pool = &lab.pool, .inval = &lab.inval, .opens = null, .cfg = .{ .shards = 1, .coop_taskrun = true, .lane_flush = true, .inline_reap = true, .ring_park = true, .fixed_bufs = true }, .latch = true });
+    defer engine.deinit();
+    try engine.start();
+    const b = try lab.f.publishBlock(2, 0, 0x11);
+    var img: [wt.BS]u8 = @splat(0x11);
+    try testing.expectEqual(@as(usize, wt.BS), linux.pwrite(lab.fd, &img, img.len, @intCast(b.offset)));
+
+    const fixed0 = stats.ipc_dd_fixed_buf_ops.load();
+    {
+        var ts1 = try session_mod.TestSession.init(gpa, lab_geometry);
+        defer ts1.deinit();
+        const s1 = ts1.s;
+        _ = s1.bind(.{ .ino = 2, .rights = .{ .read = true, .write = true, .odirect = true } }, false, .mount).?;
+        const w1 = try submitWrite(s1, 0, 1, 4096, 4096, 0x5A);
+        try testing.expect(engine.tryInlineWrite(0, w1.op, 2, w1.c));
+        engine.flushLane(0);
+        const deadline = clock.monotonicNs() + 5 * std.time.ns_per_s;
+        while (!slot_core.isDoneFor(try s1.m.slot(0), w1.gen) and clock.monotonicNs() < deadline) {
+            engine.flushLane(0);
+            sleepNs(std.time.ns_per_ms);
+        }
+        try testing.expectEqual(@as(i64, 4096), slot_core.result(try s1.m.slot(0)));
+        slot_core.release(try s1.m.slot(0));
+        if (engine.shards[0].fixed_bufs) {
+            try testing.expectEqual(session_mod.DdBufState.registered, s1.dd_buf_state);
+            try testing.expectEqual(@as(u16, 0), s1.dd_buf_index);
+            try testing.expectEqual(fixed0 + 1, stats.ipc_dd_fixed_buf_ops.load());
+        }
+        var back: [4096]u8 = undefined;
+        try lab.readBack(b.offset + 4096, &back);
+        for (back) |byte| try testing.expectEqual(@as(u8, 0x5A), byte);
+        engine.releaseSessionBuf(0, s1);
+        try testing.expectEqual(session_mod.DdBufState.unregistered, s1.dd_buf_state);
+        try testing.expect(!engine.shards[0].buf_used[0]);
+    }
+    // Second session reuses slot 0 cleanly.
+    var ts2 = try session_mod.TestSession.init(gpa, lab_geometry);
+    defer ts2.deinit();
+    const s2 = ts2.s;
+    _ = s2.bind(.{ .ino = 2, .rights = .{ .read = true, .write = true, .odirect = true } }, false, .mount).?;
+    const w2 = try submitWrite(s2, 1, 1, 4 * 4096, 4096, 0xA5);
+    try testing.expect(engine.tryInlineWrite(0, w2.op, 2, w2.c));
+    engine.flushLane(0);
+    const deadline2 = clock.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!slot_core.isDoneFor(try s2.m.slot(1), w2.gen) and clock.monotonicNs() < deadline2) {
+        engine.flushLane(0);
+        sleepNs(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(i64, 4096), slot_core.result(try s2.m.slot(1)));
+    slot_core.release(try s2.m.slot(1));
+    if (engine.shards[0].fixed_bufs) {
+        try testing.expectEqual(session_mod.DdBufState.registered, s2.dd_buf_state);
+        try testing.expectEqual(@as(u16, 0), s2.dd_buf_index);
+        try testing.expectEqual(fixed0 + 2, stats.ipc_dd_fixed_buf_ops.load());
+    }
+    var back2: [4096]u8 = undefined;
+    try lab.readBack(b.offset + 4 * 4096, &back2);
+    for (back2) |byte| try testing.expectEqual(@as(u8, 0xA5), byte);
+    engine.releaseSessionBuf(0, s2);
     try testing.expectEqual(@as(u32, 0), engine.inflightTotal());
 }

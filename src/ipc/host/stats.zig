@@ -190,6 +190,9 @@ pub const stats = struct {
     /// Ring parks the spin half absorbed (a CQE or a doorbell inside the
     /// window: no enter, no wake).
     pub var ipc_dd_park_spins_absorbed: counters.ShardedCounter = .{};
+    /// Direct-drive writes/reads issued as WRITE_FIXED/READ_FIXED against a
+    /// session arena registered in the shard's sparse fixed-buffer table.
+    pub var ipc_dd_fixed_buf_ops: counters.ShardedCounter = .{};
 
     // ---- the direct arm (charter §7 "The direct arm") ----
     /// Sessions granted the direct arm at HELLO (their uid can open every

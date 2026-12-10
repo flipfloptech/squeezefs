@@ -254,6 +254,15 @@ pub const SpinGovernor = struct {
     /// latency; brd through nvme-loop answers in 5–15); a longer wait is a
     /// real device's and spinning it would burn the lane's core for nothing.
     pub const RING_SPIN_RAIL_US: u64 = 50;
+    /// Short turnaround spin when `inflight == 0` and the 100 µs inter-burst
+    /// window is off (single-session `q1j1`, or host over the busy ceiling):
+    /// a `futex_waitv` sleep + scheduler wake costs ~4–6 µs of kernel CPU, so
+    /// spinning up to `TURNAROUND_SPIN_MAX_US` (when the observed park EWMA
+    /// is inside `TURNAROUND_SPIN_RAIL_US`) absorbs client turnaround gaps
+    /// (~1–3 µs) cheaper than sleeping, while returning 0 on idle or real-SSD
+    /// lanes (whose park EWMA exceeds 20 µs).
+    pub const TURNAROUND_SPIN_RAIL_US: u64 = 20;
+    pub const TURNAROUND_SPIN_MAX_US: u64 = 8;
 
     /// The ring park's window (`service.Owner.ringSpinNs`): the explicit
     /// window verbatim; else, adaptive and inside the rail, twice the lane's
@@ -268,6 +277,17 @@ pub const SpinGovernor = struct {
         const ewma_us = ewma_park_ns / std.time.ns_per_us;
         if (ewma_us > RING_SPIN_RAIL_US) return 0;
         return @min(2 * @max(ewma_us, 1), SPIN_WINDOW_US);
+    }
+
+    /// The short turnaround window when `inflight == 0` and `windowUs`
+    /// declined: explicit verbatim; else, adaptive and inside the 20 µs rail,
+    /// `min(2 × max(ewma_us, 1), 8)`.
+    pub fn turnaroundWindowUs(cfg: Config, ewma_park_ns: u64) u64 {
+        if (cfg.explicit_us) |us| return us;
+        if (!cfg.adaptive or ewma_park_ns == 0) return 0;
+        const ewma_us = ewma_park_ns / std.time.ns_per_us;
+        if (ewma_us > TURNAROUND_SPIN_RAIL_US) return 0;
+        return @min(2 * @max(ewma_us, 1), TURNAROUND_SPIN_MAX_US);
     }
 
     pub const Config = struct {
@@ -551,4 +571,16 @@ test "the ring park's window: explicit verbatim; adaptive = 2 × the park EWMA i
     try testing.expectEqual(@as(u64, 16), SpinGovernor.ringWindowUs(adaptive, 8 * std.time.ns_per_us));
     try testing.expectEqual(SpinGovernor.SPIN_WINDOW_US, SpinGovernor.ringWindowUs(adaptive, SpinGovernor.RING_SPIN_RAIL_US * std.time.ns_per_us));
     try testing.expectEqual(@as(u64, 0), SpinGovernor.ringWindowUs(adaptive, (SpinGovernor.RING_SPIN_RAIL_US + 1) * std.time.ns_per_us));
+}
+
+test "the turnaround window: explicit verbatim; adaptive = min(2 × ewma_us, 8) inside the 20 µs rail, 0 past it or unseeded or with the governor off" {
+    const adaptive: SpinGovernor.Config = .{ .explicit_us = null, .adaptive = true };
+    try testing.expectEqual(@as(u64, 5), SpinGovernor.turnaroundWindowUs(.{ .explicit_us = 5, .adaptive = true }, 100 * std.time.ns_per_us));
+    try testing.expectEqual(@as(u64, 0), SpinGovernor.turnaroundWindowUs(.{ .explicit_us = null, .adaptive = false }, 3 * std.time.ns_per_us));
+    try testing.expectEqual(@as(u64, 0), SpinGovernor.turnaroundWindowUs(adaptive, 0));
+    try testing.expectEqual(@as(u64, 2), SpinGovernor.turnaroundWindowUs(adaptive, 500));
+    try testing.expectEqual(@as(u64, 6), SpinGovernor.turnaroundWindowUs(adaptive, 3 * std.time.ns_per_us));
+    try testing.expectEqual(SpinGovernor.TURNAROUND_SPIN_MAX_US, SpinGovernor.turnaroundWindowUs(adaptive, 10 * std.time.ns_per_us));
+    try testing.expectEqual(SpinGovernor.TURNAROUND_SPIN_MAX_US, SpinGovernor.turnaroundWindowUs(adaptive, SpinGovernor.TURNAROUND_SPIN_RAIL_US * std.time.ns_per_us));
+    try testing.expectEqual(@as(u64, 0), SpinGovernor.turnaroundWindowUs(adaptive, (SpinGovernor.TURNAROUND_SPIN_RAIL_US + 1) * std.time.ns_per_us));
 }

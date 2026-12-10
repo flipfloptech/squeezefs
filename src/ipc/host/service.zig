@@ -96,6 +96,12 @@ pub const PARK_ROUND = futex.wait_many_max;
 /// A failed enter / a lost CAS re-reads `/proc/stat` this often at most:
 /// the busy sample is a governor input, never per pass.
 pub const BUSY_SAMPLE_NS: u64 = std.time.ns_per_s;
+/// Heartbeat stamp cadence: 20× faster than the 1 s watch, while keeping
+/// `SessionHeader` line 0 (which shares a cache line with `generation`)
+/// out of cross-core write/invalidate churn on every pass.
+pub const HEARTBEAT_STAMP_NS: u64 = 50 * std.time.ns_per_ms;
+/// Spin-loop `clock.monotonicNs()` throttle mask (every 32 `pause`s ≈ 0.3–1 µs).
+const SPIN_CLOCK_MASK: u32 = 31;
 
 /// A validated data op: the private descriptor copy, the binding row (by
 /// value — the row may die under the op; the serve works from this copy),
@@ -120,7 +126,10 @@ pub const Sink = struct {
     flush: *const fn (ctx: *anyopaque, owner: u16) void,
     park: *const fn (ctx: *anyopaque, owner: u16, waiters: []const futex.Waiter, epoch: u64, spin_ns: u64, bound_ns: u64) ?futex.WaitManyVerdict,
     inflight: *const fn (ctx: *anyopaque, owner: u16) u32,
+    release_session: *const fn (ctx: *anyopaque, owner: u16, s: *Session) void = &noReleaseSession,
 };
+
+fn noReleaseSession(_: *anyopaque, _: u16, _: *Session) void {}
 
 /// The session registry as the thread sees it: an epoch, a collect that
 /// RETAINS every session it hands out, the poison act.
@@ -153,8 +162,10 @@ pub const Owner = struct {
     /// The session-less park's private word (a generation; admission bumps).
     wake: futex.Word = .init(0),
     sessions: []*Session,
+    next_sessions: []*Session,
     n: usize = 0,
     epoch_seen: u64 = std.math.maxInt(u64),
+    heartbeat_stamped_ns: u64 = 0,
     headers: [PARK_ROUND]*layout.SessionHeader = undefined,
     park: doorbell.ServicePark = .{},
     park_round: usize = 0,
@@ -174,12 +185,17 @@ pub const Owner = struct {
     pub fn init(gpa: Allocator, cfg: Config, registry: Registry, sink: Sink, stop: *const Atomic(bool)) Allocator.Error!*Owner {
         const self = try gpa.create(Owner);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .cfg = cfg, .registry = registry, .sink = sink, .stop = stop, .sessions = try gpa.alloc(*Session, @max(cfg.max_sessions, 1)) };
+        const cap = @max(cfg.max_sessions, 1);
+        const sessions = try gpa.alloc(*Session, cap);
+        errdefer gpa.free(sessions);
+        const next_sessions = try gpa.alloc(*Session, cap);
+        self.* = .{ .gpa = gpa, .cfg = cfg, .registry = registry, .sink = sink, .stop = stop, .sessions = sessions, .next_sessions = next_sessions };
         return self;
     }
 
     pub fn deinit(self: *Owner) void {
         self.releaseSet();
+        self.gpa.free(self.next_sessions);
         self.gpa.free(self.sessions);
         self.gpa.destroy(self);
     }
@@ -201,18 +217,38 @@ pub const Owner = struct {
     }
 
     fn releaseSet(self: *Owner) void {
-        for (self.sessions[0..self.n]) |s| _ = s.map.releaseRef();
+        for (self.sessions[0..self.n]) |s| {
+            self.sink.release_session(self.sink.ctx, self.cfg.index, s);
+            _ = s.map.releaseRef();
+        }
         self.n = 0;
     }
 
     /// The epoch-cached owned set: re-collect only when the registry moved.
-    fn refresh(self: *Owner) void {
+    /// Detaches fixed buffers only for sessions leaving this owner.
+    fn refresh(self: *Owner, now: u64) void {
         const e = self.registry.epoch(self.registry.ctx);
         if (e == self.epoch_seen) return;
-        self.releaseSet();
-        self.n = self.registry.collect(self.registry.ctx, self.cfg.index, self.sessions);
+        const next_n = self.registry.collect(self.registry.ctx, self.cfg.index, self.next_sessions);
+        for (self.sessions[0..self.n]) |old_s| {
+            const kept = for (self.next_sessions[0..next_n]) |ns| {
+                if (ns == old_s) break true;
+            } else false;
+            if (!kept) self.sink.release_session(self.sink.ctx, self.cfg.index, old_s);
+            _ = old_s.map.releaseRef();
+        }
+        std.mem.swap([]*Session, &self.sessions, &self.next_sessions);
+        self.n = next_n;
         self.epoch_seen = e;
         self.load.store(@intCast(self.n), .monotonic);
+        for (self.sessions[0..self.n]) |s| s.stampHeartbeat(now);
+        self.heartbeat_stamped_ns = now;
+    }
+
+    fn maybeStampHeartbeat(self: *Owner, now: u64) void {
+        if (now -| self.heartbeat_stamped_ns < HEARTBEAT_STAMP_NS) return;
+        for (self.sessions[0..self.n]) |s| s.stampHeartbeat(now);
+        self.heartbeat_stamped_ns = now;
     }
 
     fn run(self: *Owner) void {
@@ -222,16 +258,17 @@ pub const Owner = struct {
         if (self.cfg.cpus) |set| pinTo(set);
         while (!self.stop.load(.acquire)) {
             const now = clock.monotonicNs();
-            for (self.sessions[0..self.n]) |s| s.stampHeartbeat(now);
-            self.refresh();
+            self.refresh(now);
+            self.maybeStampHeartbeat(now);
             const served = self.drainPass();
-            const t1 = clock.monotonicNs();
-            self.sink.flush(self.sink.ctx, self.cfg.index);
             if (served > 0) {
+                const t1 = clock.monotonicNs();
+                self.sink.flush(self.sink.ctx, self.cfg.index);
                 stats.ipc_drain_pass_ns.record(t1 -| now);
                 stats.ipc_drain_flush_ns.record(clock.monotonicNs() -| t1);
                 continue;
             }
+            self.sink.flush(self.sink.ctx, self.cfg.index);
             stats.ipc_drain_empty_passes.inc();
             if (self.n == 0) {
                 // Nothing to hear: the private word, unbounded, woken by
@@ -244,7 +281,7 @@ pub const Owner = struct {
             // Ops in flight on my shard: their CQEs are the next event, and
             // only an enter posts them under COOP_TASKRUN — never a
             // userspace spin here (it would strand my own completions).
-            if (self.sink.inflight(self.sink.ctx, self.cfg.index) == 0 and self.spinWindow(t1)) {
+            if (self.sink.inflight(self.sink.ctx, self.cfg.index) == 0 and self.spinWindow(now)) {
                 stats.ipc_spin_absorbed_parks.inc();
                 continue;
             }
@@ -262,25 +299,26 @@ pub const Owner = struct {
         linux.sched_setaffinity(0, &cpu_set) catch {};
     }
 
-    /// The governor's window for this empty pass; true when a doorbell
-    /// moved inside it (the park absorbed).
+    /// The governor's window for this empty pass; true when an op landed
+    /// inside it (the park absorbed).
     fn spinWindow(self: *Owner, now: u64) bool {
         self.sampleBusy(now);
-        const us = doorbell.SpinGovernor.windowUs(self.cfg.spin, self.ewma_park_ns, self.busy_pct, self.cfg.lanes, self.cfg.cores, @intCast(self.n));
-        stats.ipc_spin_window_us.set(us);
+        var us = doorbell.SpinGovernor.windowUs(self.cfg.spin, self.ewma_park_ns, self.busy_pct, self.cfg.lanes, self.cfg.cores, @intCast(self.n));
         if (us == 0) {
             if (self.cfg.spin.explicit_us == null and self.cfg.spin.adaptive and self.n >= 2 and self.ewma_park_ns != 0 and self.busy_pct > doorbell.SpinGovernor.busyCeilingPct(self.cfg.lanes, self.cfg.cores)) stats.ipc_spin_disengaged_busy.inc();
-            return false;
+            us = doorbell.SpinGovernor.turnaroundWindowUs(self.cfg.spin, self.ewma_park_ns);
         }
-        var snaps: [PARK_ROUND]u32 = undefined;
+        stats.ipc_spin_window_us.set(us);
+        if (us == 0) return false;
         const round = self.roundSlice();
-        for (round, 0..) |s, i| snaps[i] = s.header().doorbell.load(.seq_cst);
         const deadline = now + us * std.time.ns_per_us;
-        while (clock.monotonicNs() < deadline) {
-            for (round, 0..) |s, i| if (s.header().doorbell.load(.seq_cst) != snaps[i]) return true;
+        var iter: u32 = 0;
+        while (true) {
+            for (round) |s| if (s.consumer.hasPending(s.ring)) return true;
+            iter +%= 1;
+            if (iter & SPIN_CLOCK_MASK == 0 and clock.monotonicNs() >= deadline) return false;
             std.atomic.spinLoopHint();
         }
-        return false;
     }
 
     /// The ring park's spin window (`SpinGovernor.ringWindowUs`): a park
@@ -338,7 +376,7 @@ pub const Owner = struct {
         }
         self.park.disarm();
         const now = clock.monotonicNs();
-        for (self.sessions[0..self.n]) |s| s.stampHeartbeat(now);
+        self.maybeStampHeartbeat(now);
         self.ewma_park_ns = doorbell.SpinGovernor.foldParkNs(self.ewma_park_ns, now -| t0);
         self.park_round +%= 1;
     }
@@ -598,7 +636,12 @@ pub const DataPlaneSink = struct {
     }
 
     pub fn sink(self: *DataPlaneSink) Sink {
-        return .{ .ctx = self, .serve = &serveFn, .flush = &flushFn, .park = &parkFn, .inflight = &inflightFn };
+        return .{ .ctx = self, .serve = &serveFn, .flush = &flushFn, .park = &parkFn, .inflight = &inflightFn, .release_session = &releaseSessionFn };
+    }
+
+    fn releaseSessionFn(ctx: *anyopaque, owner: u16, s: *Session) void {
+        const self: *DataPlaneSink = @ptrCast(@alignCast(ctx));
+        if (self.dd) |dd| dd.releaseSessionBuf(owner, s);
     }
 
     fn parkFn(ctx: *anyopaque, owner: u16, waiters: []const futex.Waiter, epoch: u64, spin_ns: u64, bound_ns: u64) ?futex.WaitManyVerdict {

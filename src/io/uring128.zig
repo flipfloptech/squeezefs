@@ -471,6 +471,16 @@ pub const Ring128 = struct {
         try self.registerRaw(@backingInt(linux.IORING_REGISTER.REGISTER_BUFFERS_UPDATE), &update, @sizeOf(linux.io_uring_rsrc_update2));
     }
 
+    /// Clear one slot of a sparse fixed-buffer table (`iov_base = NULL, iov_len = 0`):
+    /// the kernel detaches the slot immediately (reusable at once) and releases its
+    /// page pins once any in-flight op referencing it completes.
+    pub fn unregisterBufferSlot(self: *Ring128, index: u32) errors.Error!void {
+        const EmptyIovec = extern struct { base: usize = 0, len: usize = 0 };
+        const empty: EmptyIovec = .{};
+        const update: linux.io_uring_rsrc_update2 = .{ .offset = index, .resv = 0, .data = @intFromPtr(&empty), .tags = 0, .nr = 1, .resv2 = 0 };
+        try self.registerRaw(@backingInt(linux.IORING_REGISTER.REGISTER_BUFFERS_UPDATE), &update, @sizeOf(linux.io_uring_rsrc_update2));
+    }
+
     pub fn unregisterBuffers(self: *Ring128) errors.Error!void {
         try self.registerRaw(@backingInt(linux.IORING_REGISTER.UNREGISTER_BUFFERS), null, 0);
     }
@@ -1103,6 +1113,27 @@ test "a sparse fixed-buffer table: an empty slot is -EFAULT, a filled slot round
     try testing.expectEqual(@as(u32, 1), try ring.submitAndWait(1));
     try reap(&ring, &cqes);
     try testing.expectEqual(@as(u64, 2), cqes[0].user_data);
+    try testing.expectEqual(@as(i32, 4096), cqes[0].res);
+    try testing.expectEqualSlices(u8, buf[0..4096], buf[4096..]);
+
+    // Clearing slot 2 makes it -EFAULT again and allows re-registering into the same slot.
+    try ring.unregisterBufferSlot(2);
+    const cleared = ring.getSqe().?;
+    prepReadFixed(cleared, .{ .raw = fd }, 2, 0, 4096, @intFromPtr(buf.ptr));
+    cleared.user_data = 4;
+    try testing.expectEqual(@as(u32, 1), try ring.submitAndWait(1));
+    try reap(&ring, &cqes);
+    try testing.expectEqual(@as(u64, 4), cqes[0].user_data);
+    try testing.expectEqual(negErrno(.FAULT), cqes[0].res);
+
+    try ring.registerBuffersUpdate(2, &.{iov});
+    @memset(buf[4096..], 0);
+    const r2 = ring.getSqe().?;
+    prepReadFixed(r2, .{ .raw = fd }, 2, 0, 4096, @intFromPtr(buf.ptr) + 4096);
+    r2.user_data = 5;
+    try testing.expectEqual(@as(u32, 1), try ring.submitAndWait(1));
+    try reap(&ring, &cqes);
+    try testing.expectEqual(@as(u64, 5), cqes[0].user_data);
     try testing.expectEqual(@as(i32, 4096), cqes[0].res);
     try testing.expectEqualSlices(u8, buf[0..4096], buf[4096..]);
     try ring.unregisterFiles();

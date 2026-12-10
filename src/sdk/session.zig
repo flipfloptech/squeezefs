@@ -1125,7 +1125,7 @@ pub const Session = struct {
             }
             if (deadline) |d| if (now >= d) return 0;
             // The adaptive spin before the first park of this wait.
-            if (spun < client.WAIT_SPINS_PARKY) {
+            if (spun < client.WAIT_SPINS_BATCH) {
                 spun += 1;
                 std.atomic.spinLoopHint();
                 continue;

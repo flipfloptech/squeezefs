@@ -50,18 +50,19 @@ pub const Durability = wire.Durability;
 pub const Rights = wire.Rights;
 pub const RefuseClass = wire.RefuseClass;
 
-/// Adaptive spin before the park: the full window, or the parky floor while
-/// the session's LAST op parked (a parked op means daemon-side async work —
-/// the full window is CPU theft: 336 k → 605 k IOPS at 64 threads, 256 the
-/// measured best floor; shorter over-parks just-completing ops). LAST op,
-/// literally: an op that completes inside its spin window puts the full
-/// window back. The port had let the flag stick for the session's life
-/// (2026-12-07, `il-lazy-binding.md`): one park — the first op of a session
-/// racing its service thread's spawn, any later stall past the window —
-/// and every op after it parked on the futex at 2–3× the latency, the
-/// service thread parking with it.
-pub const WAIT_SPINS_DEFAULT: u32 = 4096;
-pub const WAIT_SPINS_PARKY: u32 = 256;
+/// Adaptive spin before the park: the full window when ops finish inside it
+/// (uncontended / fast RAM `q1j1`), or 0 spins (`WAIT_SPINS_PARKY`) once a
+/// session parks (under multi-client contention, spinning 256 iterations
+/// burned ~2 µs and still parked: 937k vs 1,216k IOPS at 32 jobs, p99 88 vs
+/// 66 µs). Every `WAIT_SPINS_PROBE_STRIDE` parked ops probes with the full
+/// window (amortized 1/64th) — and an immediate `.ready` from `parkPrepare`
+/// restores the full window at once — so a park never sticks when contention
+/// clears. `WAIT_SPINS_BATCH` preserves the SDK's batch-wait spin floor.
+pub const WAIT_SPINS_DEFAULT: u32 = 2048;
+pub const WAIT_SPINS_PARKY: u32 = 0;
+pub const WAIT_SPINS_PROBE: u32 = 512;
+pub const WAIT_SPINS_PROBE_STRIDE: u32 = 64;
+pub const WAIT_SPINS_BATCH: u32 = 256;
 /// Flights staged under ONE doorbell per batch of a large op: 64 × the
 /// 1 MiB default window = 64 MiB per batch, the whole default arena.
 pub const MAX_FLIGHTS: usize = 64;
@@ -178,6 +179,7 @@ pub const Session = struct {
     last_refusal: ?RefuseClass = null,
     slot_hint: Atomic(u32) = .init(0),
     last_op_parked: Atomic(bool) = .init(false),
+    park_ops: Atomic(u32) = .init(0),
     /// `SQUEEZEFS_IL_SPINS` pins both regimes.
     spins_explicit: ?u32,
     op_timeout_ns: u64,
@@ -517,6 +519,13 @@ pub const Session = struct {
         return if (self.last_op_parked.load(.monotonic)) WAIT_SPINS_PARKY else WAIT_SPINS_DEFAULT;
     }
 
+    fn waitBudget(self: *Session) u32 {
+        if (self.spins_explicit) |s| return s;
+        if (!self.last_op_parked.load(.monotonic)) return WAIT_SPINS_DEFAULT;
+        const n = self.park_ops.fetchAdd(1, .monotonic);
+        return if ((n & (WAIT_SPINS_PROBE_STRIDE - 1)) == (WAIT_SPINS_PROBE_STRIDE - 1)) WAIT_SPINS_PROBE else WAIT_SPINS_PARKY;
+    }
+
     /// Fill + publish + ring push (NO doorbell: a batch rings once).
     fn publish(self: *Session, index: u32, op: layout.Op, binding: u64, offset: u64, len: u32) bool {
         const slot = &self.m.slots()[index];
@@ -543,22 +552,32 @@ pub const Session = struct {
     fn waitDone(self: *Session, index: u32, generation: u64) Wait {
         const slot = &self.m.slots()[index];
         var spin: u32 = 0;
-        const budget = self.spins();
+        const budget = self.waitBudget();
         while (spin < budget) : (spin += 1) {
             if (slot_core.isDoneFor(slot, generation)) {
                 // Done inside the window: the next op gets the full one.
                 self.last_op_parked.store(false, .monotonic);
+                self.park_ops.store(0, .monotonic);
                 return .done;
             }
             std.atomic.spinLoopHint();
         }
-        const deadline = clock.monotonicNs() + self.op_timeout_ns;
-        self.last_op_parked.store(true, .monotonic);
+        var deadline: u64 = 0;
         while (true) {
             switch (slot_core.parkPrepare(slot)) {
-                .ready => return .done,
+                .ready => {
+                    if (deadline == 0) {
+                        self.last_op_parked.store(false, .monotonic);
+                        self.park_ops.store(0, .monotonic);
+                    }
+                    return .done;
+                },
                 .park => |expected| {
                     const now = clock.monotonicNs();
+                    if (deadline == 0) {
+                        deadline = now + self.op_timeout_ns;
+                        self.last_op_parked.store(true, .monotonic);
+                    }
                     if (now >= deadline) break;
                     _ = futex.waitSharedTimeout(slot_core.word(slot), expected, @min(deadline - now, rendezvous.WAIT_SLICE_NS));
                 },

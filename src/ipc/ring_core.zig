@@ -109,6 +109,14 @@ pub const Consumer = struct {
         c.head +%= 1;
         return value;
     }
+
+    /// True when the next ring cell is published (non-destructive peek for
+    /// the spin window: sees a pushed op before its doorbell even rings).
+    pub fn hasPending(c: *const Consumer, v: View) bool {
+        const cell = &v.cells[c.head & v.mask];
+        // Acquire pairs with `push`'s Release store on `cell.seq`.
+        return cell.seq.load(.acquire) == c.head +% 1;
+    }
 };
 
 // ---------------------------------------------------------------------------

@@ -82,6 +82,8 @@ pub const PoisonReason = enum {
     }
 };
 
+pub const DdBufState = enum(u8) { unregistered, registered, failed };
+
 pub const Session = struct {
     gpa: Allocator,
     map: slot_core.SessionMap,
@@ -113,6 +115,11 @@ pub const Session = struct {
     /// Some row went dirty since the last trailing sweep (raised on a row's
     /// clean → dirty edge, after the mark; `IpcHost.sweepDirty`).
     sweep: Atomic(bool) = .init(false),
+    /// The owning service thread's direct-drive fixed-buffer slot for `m.arena`
+    /// (written and read exclusively by `owner`, never cross-thread).
+    dd_buf_state: DdBufState = .unregistered,
+    dd_buf_index: u16 = 0,
+    dd_buf_shard: u16 = 0,
     /// The handoff fibers (joined at teardown).
     group: Io.Group = .init,
 

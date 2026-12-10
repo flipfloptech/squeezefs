@@ -343,6 +343,10 @@ const SbCell = struct {
     /// write-through WRITE or a READ holds it across its request), a
     /// `PRUNE` in the eviction. Written through io-wq (`submitWrite`).
     sleeps: bool = false,
+    /// True from `submitWrite` until `completeCell` (sideband-thread owned):
+    /// `finish` completes any surviving in-flight cell with `-ENOTCONN` so an
+    /// awaited caller never hangs past teardown.
+    in_flight: bool = false,
 };
 
 /// One of the sideband's cell pools: its free list — a ring holding the
@@ -419,6 +423,9 @@ const Sideband = struct {
     read_armed: bool = false,
     stop: std.atomic.Value(bool) = .init(false),
     disconnected: bool = false,
+    /// Set by `finish` after draining every deferred, ready, and in-flight
+    /// cell; pairs with `awaitCell` / `takeCellUntilStop` / `takeNbCell`.
+    exited: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     name_buf: thread_name.CommBuf = undefined,
 
@@ -520,7 +527,34 @@ const Sideband = struct {
         c.done.reset();
         c.entry_parent = 0;
         c.sleeps = false;
+        c.in_flight = false;
         return idx;
+    }
+
+    /// Take a free shared cell, waiting until one is recycled or the sideband
+    /// stops/disconnects; null when disconnected/stopped.
+    fn takeCellUntilStop(self: *Sideband) ?u32 {
+        while (true) {
+            if (self.pool.free.tryPop()) |i| return self.fresh(i);
+            if (self.disconnected or self.stop.load(.acquire) or self.exited.load(.acquire)) return null;
+            const gen = self.pool.freed.load(.acquire);
+            if (self.pool.free.tryPop()) |i| return self.fresh(i);
+            _ = futex.waitTimeout(&self.pool.freed, gen, tick_law.tick_ns);
+        }
+    }
+
+    /// Wait for an awaited cell's CQE, returning `-ENOTCONN` if the sideband
+    /// thread has already exited `finish()`.
+    fn awaitCell(self: *Sideband, idx: u32) i32 {
+        const c = &self.cells[idx];
+        while (true) {
+            if (c.done.poll()) |res| return res;
+            // Acquire pairs with `finish`'s release store after draining all cells.
+            if (self.exited.load(.acquire)) {
+                return c.done.poll() orelse -@as(i32, @intCast(@backingInt(linux.E.NOTCONN)));
+            }
+            _ = futex.waitTimeout(&c.done.state, completion.Completion(i32).pending, tick_law.tick_ns);
+        }
     }
 
     fn recycle(self: *Sideband, idx: u32) void {
@@ -534,7 +568,7 @@ const Sideband = struct {
         var waited = false;
         while (true) {
             if (self.nb_pool.free.tryPop()) |i| return self.fresh(i);
-            if (!wait or self.disconnected or self.stop.load(.acquire)) return null;
+            if (!wait or self.disconnected or self.stop.load(.acquire) or self.exited.load(.acquire)) return null;
             if (!waited) notify_nb_waits.inc();
             waited = true;
             const gen = self.nb_pool.freed.load(.acquire);
@@ -553,33 +587,81 @@ const Sideband = struct {
         return true;
     }
 
+    const NotifyOutcome = enum { sent, enoent, failed, disconnected };
+
     /// `notifyNb` AWAITED: returns once the device write completed — the
     /// kernel has the attrs invalidated when its write returns, and a
     /// reserved cell's write never waits in the kernel (nor behind a frame
-    /// that does: `SbCell.sleeps`), so the wait is one sideband round. What
-    /// a ring write that grew a file owes before its ack (`ipc/host/
-    /// inval.zig`). False = the session ended or the write failed (counted).
-    fn notifyNbAwaited(self: *Sideband, comptime build: anytype, args: anytype) bool {
-        if (self.disconnected or self.stop.load(.acquire)) return false;
-        const idx = self.takeNbCell(true) orelse return false;
-        self.fillNotify(idx, build, args) catch return false;
+    /// that does: `SbCell.sleeps`), so the wait is one sideband round.
+    fn notifyNbAwaitedOutcome(self: *Sideband, comptime build: anytype, args: anytype) NotifyOutcome {
+        if (self.disconnected or self.stop.load(.acquire) or self.exited.load(.acquire)) return .disconnected;
+        const idx = self.takeNbCell(true) orelse return .disconnected;
+        self.fillNotify(idx, build, args) catch return .failed;
         const c = &self.cells[idx];
         // `fillNotify` marked it fire-and-forget: this one is waited on.
         c.fire_and_forget = false;
         notify_pending.sub(1);
         self.publish(idx);
-        const res = c.done.wait();
+        const res = self.awaitCell(idx);
         self.recycle(idx);
         if (res < 0) {
             const e: linux.E = @fromBackingInt(@as(u16, @intCast(-res)));
-            if (e == .NOENT) notify_enoent.inc() else {
-                notify_failed.inc();
-                log.warn("transport: an awaited attrs invalidation failed ({t})", .{e});
+            if (e == .NOENT) {
+                notify_enoent.inc();
+                return .enoent;
             }
-            return false;
+            if (e == .NOTCONN) return .disconnected;
+            notify_failed.inc();
+            log.warn("transport: an awaited attrs invalidation failed ({t})", .{e});
+            return .failed;
         }
         notify_sent.inc();
-        return true;
+        return .sent;
+    }
+
+    /// `notifyNb` AWAITED, returning true iff the kernel acknowledged the
+    /// invalidation (`sent`). What a ring write that grew a file owes before
+    /// its ack (`ipc/host/inval.zig`).
+    fn notifyNbAwaited(self: *Sideband, comptime build: anytype, args: anytype) bool {
+        return self.notifyNbAwaitedOutcome(build, args) == .sent;
+    }
+
+    /// A notify frame built into a shared cell and AWAITED until the device
+    /// write completes (`sleeps = true` runs through io-wq so the sideband
+    /// thread never blocks). Returns `error.QueueFull` only when the session
+    /// is stopped/disconnected or the frame cannot be encoded; `-ENOENT` (the
+    /// kernel does not cache the inode) counts `notify_enoent` and succeeds.
+    fn notifyAwaited(self: *Sideband, comptime build: anytype, args: anytype, sleeps: bool) error{QueueFull}!void {
+        if (self.disconnected or self.stop.load(.acquire) or self.exited.load(.acquire)) return error.QueueFull;
+        const idx = self.takeCellUntilStop() orelse {
+            notify_dropped.inc();
+            return error.QueueFull;
+        };
+        const c = &self.cells[idx];
+        const frame: codec.NotifyFrame = @call(.auto, build, .{@as([]u8, &c.buf)} ++ args) catch {
+            self.recycle(idx);
+            notify_dropped.inc();
+            return error.QueueFull;
+        };
+        c.head_len = frame.head.len;
+        c.body = frame.body;
+        c.sleeps = sleeps;
+        c.fire_and_forget = false;
+        self.publish(idx);
+        const res = self.awaitCell(idx);
+        self.recycle(idx);
+        if (res < 0) {
+            const e: linux.E = @fromBackingInt(@as(u16, @intCast(-res)));
+            if (e == .NOENT) {
+                notify_enoent.inc();
+                return;
+            }
+            if (e == .NOTCONN) return error.QueueFull;
+            notify_failed.inc();
+            log.warn("transport: an awaited notify failed ({t})", .{e});
+            return;
+        }
+        notify_sent.inc();
     }
 
     /// `INVAL_ENTRY` from the shared pool, never waiting (its write waits
@@ -704,7 +786,7 @@ const Sideband = struct {
         c.body = r.body;
         c.fire_and_forget = false;
         self.publish(idx);
-        const res = c.done.wait();
+        const res = self.awaitCell(idx);
         self.recycle(idx);
         sideband_replies.inc();
         if (res < 0) {
@@ -838,10 +920,12 @@ const Sideband = struct {
         // a worker instead; the shared pool bounds how many.
         if (c.sleeps) sqe.flags |= linux.IOSQE_ASYNC;
         sqe.user_data = write_ud_base + idx;
+        c.in_flight = true;
     }
 
     fn completeCell(self: *Sideband, idx: u32, res: i32) void {
         const c = &self.cells[idx];
+        c.in_flight = false;
         if (c.fire_and_forget) {
             notify_pending.sub(1);
             if (res < 0) {
@@ -971,9 +1055,120 @@ const Sideband = struct {
         for (self.deferred[0..self.deferred_len]) |idx| self.completeCell(idx, -@as(i32, @intCast(@backingInt(linux.E.NOTCONN))));
         self.deferred_len = 0;
         while (self.ready.tryPop()) |idx| self.completeCell(idx, -@as(i32, @intCast(@backingInt(linux.E.NOTCONN))));
+        if (!self.ring.isDead()) {
+            var cancels: usize = 0;
+            for (self.cells, 0..) |*c, idx| {
+                if (!c.in_flight) continue;
+                if (self.ring.getSqe()) |sqe| {
+                    sqe.prep_cancel(write_ud_base + idx, 0);
+                    sqe.user_data = cancel_ud;
+                    cancels += 1;
+                }
+            }
+            if (cancels != 0) _ = self.ring.ring.submit() catch {};
+        }
         self.ring.quiesce();
+        // Complete any surviving in-flight write cell with `-ENOTCONN` so an
+        // awaited caller never hangs past teardown.
+        for (self.cells, 0..) |*c, idx| {
+            if (c.in_flight) self.completeCell(@intCast(idx), -@as(i32, @intCast(@backingInt(linux.E.NOTCONN))));
+        }
+        // Release pairs with `awaitCell` / `takeCellUntilStop` / `takeNbCell` acquire.
+        self.exited.store(true, .release);
+        futex.wakeAll(&self.pool.freed);
+        futex.wakeAll(&self.nb_pool.freed);
     }
 };
+
+test "sideband notifyAwaited: returns after the kernel write completes and wakes with QueueFull when finish aborts an in-flight cell" {
+    const gpa = testing.allocator;
+    // 1. Normal completion through io-wq (`sleeps = true`): bytes land before notifyAwaited returns.
+    {
+        var fds: [2]linux.fd_t = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+        defer _ = linux.close(fds[0]);
+        defer _ = linux.close(fds[1]);
+        var sb = try Sideband.init(undefined, gpa, fds[1], 4096, 4);
+        defer sb.deinit(gpa);
+        const Caller = struct {
+            sb: *Sideband,
+            err: ?error{QueueFull} = null,
+            fn run(self: *@This()) void {
+                self.sb.notifyAwaited(codec.notifyInvalInode, .{ @as(u64, 42), @as(i64, 0), @as(i64, 0) }, true) catch |e| {
+                    self.err = e;
+                };
+            }
+        };
+        var caller: Caller = .{ .sb = &sb };
+        const t = try std.Thread.spawn(.{}, Caller.run, .{&caller});
+        var spins: u32 = 0;
+        while (spins < 1_000_000) : (spins += 1) {
+            if (sb.ready.tryPop()) |idx| {
+                sb.pushWrite(idx);
+                sb.ring.flush();
+                break;
+            }
+            std.Thread.yield() catch {};
+        }
+        try testing.expect(spins < 1_000_000);
+        // Wait for the io-wq write CQE and reap it.
+        var cq_spins: u32 = 0;
+        while (sb.ring.ring.cq_ready() == 0 and cq_spins < 1_000_000) : (cq_spins += 1) std.Thread.yield() catch {};
+        try testing.expect(sb.ring.ring.cq_ready() > 0);
+        sb.reap();
+        t.join();
+        try testing.expectEqual(@as(?error{QueueFull}, null), caller.err);
+        var buf: [256]u8 = undefined;
+        const rc = linux.read(fds[0], &buf, buf.len);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        try testing.expect(rc > codec.OUT_HEADER_LEN);
+        sb.finish();
+    }
+    // 2. Teardown abort: an `IOSQE_ASYNC` write blocked on a full pipe wakes with QueueFull (`-ENOTCONN`).
+    {
+        var fds: [2]linux.fd_t = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+        defer _ = linux.close(fds[0]);
+        defer _ = linux.close(fds[1]);
+        // Fill the pipe non-blockingly, then restore blocking so the io-wq write parks in kernel.
+        const fl = linux.fcntl(fds[1], linux.F.GETFL, 0);
+        _ = linux.fcntl(fds[1], linux.F.SETFL, fl | @as(u32, @bitCast(linux.O{ .NONBLOCK = true })));
+        const fill: [4096]u8 = @splat(0x5a);
+        while (linux.errno(linux.write(fds[1], &fill, fill.len)) == .SUCCESS) {}
+        _ = linux.fcntl(fds[1], linux.F.SETFL, fl);
+
+        var sb = try Sideband.init(undefined, gpa, fds[1], 4096, 4);
+        defer sb.deinit(gpa);
+        const Caller = struct {
+            sb: *Sideband,
+            err: ?error{QueueFull} = null,
+            fn run(self: *@This()) void {
+                self.sb.notifyAwaited(codec.notifyInvalInode, .{ @as(u64, 99), @as(i64, 0), @as(i64, 0) }, true) catch |e| {
+                    self.err = e;
+                };
+            }
+        };
+        var caller: Caller = .{ .sb = &sb };
+        const t = try std.Thread.spawn(.{}, Caller.run, .{&caller});
+        var submitted: ?u32 = null;
+        var spins: u32 = 0;
+        while (spins < 1_000_000) : (spins += 1) {
+            if (sb.ready.tryPop()) |idx| {
+                sb.pushWrite(idx);
+                sb.ring.flush();
+                submitted = idx;
+                break;
+            }
+            std.Thread.yield() catch {};
+        }
+        try testing.expect(submitted != null);
+        try testing.expect(sb.cells[submitted.?].in_flight);
+        sb.finish();
+        t.join();
+        try testing.expectEqual(@as(?error{QueueFull}, error.QueueFull), caller.err);
+        try testing.expect(sb.exited.load(.acquire));
+    }
+}
 
 // The train's red of 2026-12-02 (the re-join row, ~1 in 400 under contention):
 // at stop, `requestStop` wrote the eventfd; the wake READ's CQE landed after
@@ -1262,6 +1457,22 @@ pub const Session = struct {
         return self.sideband.notify(codec.notifyInvalInode, .{ ino, off, len }, off >= 0);
     }
 
+    /// `FUSE_NOTIFY_INVAL_INODE`, awaited until the kernel write completes:
+    /// `off < 0` rides a reserved non-sleeping cell; `off >= 0` rides a shared
+    /// cell on io-wq (`sleeps = true`) and returns once `fuse_reverse_inval_inode`
+    /// has evicted the pages. Used by the holder's `RecordShipService` (no local
+    /// inode/layout locks held; local FUSE reads never depend on it) so a peer's
+    /// served write is immediately visible to buffered reads on the holder.
+    pub fn notifyInvalInodeAwaited(self: *Session, ino: u64, off: i64, len: i64) error{QueueFull}!void {
+        if (off < 0) {
+            return switch (self.sideband.notifyNbAwaitedOutcome(codec.notifyInvalInode, .{ ino, off, len })) {
+                .disconnected => error.QueueFull,
+                .sent, .enoent, .failed => {},
+            };
+        }
+        return self.sideband.notifyAwaited(codec.notifyInvalInode, .{ ino, off, len }, true);
+    }
+
     /// `FUSE_NOTIFY_INVAL_ENTRY` (`flags`: 0 or `FUSE_EXPIRE_ONLY`).
     pub fn notifyInvalEntry(self: *Session, parent: u64, name: []const u8, flags: u32) error{QueueFull}!void {
         return self.sideband.notify(codec.notifyInvalEntry, .{ parent, name, flags }, true);
@@ -1312,6 +1523,13 @@ pub const Session = struct {
         return .{ .ctx = self, .invalInode = &notifyInvalInodeFn, .prune = &notifyPruneFn, .invalEntry = &notifyInvalEntryFn, .incEpoch = &notifyIncEpochFn };
     }
 
+    /// The holder's served-mutation kernel-invalidation face: `invalInode`
+    /// awaits completion so the holder's kernel page cache and attrs reflect
+    /// the peer's committed write before the wire reply returns.
+    pub fn servedNotifySeam(self: *Session) read_divert.NotifySeam {
+        return .{ .ctx = self, .invalInode = &notifyInvalInodeAwaitedFn, .prune = &notifyPruneFn, .invalEntry = &notifyInvalEntryFn, .incEpoch = &notifyIncEpochFn };
+    }
+
     fn notifyInvalEntryFn(ctx: *anyopaque, parent: u64, name: []const u8) void {
         const self: *Session = @ptrCast(@alignCast(ctx));
         self.notifyInvalEntryOwed(parent, name);
@@ -1324,7 +1542,24 @@ pub const Session = struct {
 
     fn notifyInvalInodeFn(ctx: *anyopaque, ino: u64, off: i64, len: i64) error{QueueFull}!void {
         const self: *Session = @ptrCast(@alignCast(ctx));
+        // Synchronously invalidate the kernel's attr cache FIRST: `off = -1`
+        // rides a reserved non-sleeping cell and takes no folio lock or
+        // `i_rwsem`, so it is deadlock-free even while a concurrent FUSE read
+        // holds a folio lock and closes the stale-stat race after a recall ack.
+        // Page eviction (`off >= 0`) still rides io-wq asynchronously to avoid
+        // an ABBA deadlock on folio locks.
+        switch (self.sideband.notifyNbAwaitedOutcome(codec.notifyInvalInode, .{ ino, @as(i64, -1), @as(i64, 0) })) {
+            .disconnected => return error.QueueFull,
+            .enoent => return,
+            .sent, .failed => {},
+        }
+        if (off < 0) return;
         return self.notifyInvalInode(ino, off, len);
+    }
+
+    fn notifyInvalInodeAwaitedFn(ctx: *anyopaque, ino: u64, off: i64, len: i64) error{QueueFull}!void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        return self.notifyInvalInodeAwaited(ino, off, len);
     }
 
     fn notifyPruneFn(ctx: *anyopaque, nodeids: []const u64) error{QueueFull}!void {

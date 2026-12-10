@@ -876,12 +876,13 @@ fn mountMain(ctx: *Ctx) u8 {
     // The kernel's id of the mount just made: `squeezefs umount` tells
     // this daemon's own mount from a bind or a move of its superblock by it.
     vs.renderer.sources.mount.mount_id = session.mount_id orelse 0;
-    // A recalled token's kernel view rides the session's notify seam; so
-    // does a served record verb's (the holder's own kernel view).
+    // A recalled token's kernel view rides the session's notify seam; a served
+    // record verb's (the holder's own kernel view) awaits invalidation so the
+    // holder's page cache and attrs are fresh before the wire reply returns.
     if (wire) |wp| {
-        const seam = session.tokenNotifySeam();
-        wp.sink.bindSession(seam);
-        wp.record_svc.sink.kernel = .{ .ctx = seam.ctx, .invalInode = seam.invalInode, .prune = seam.prune };
+        wp.sink.bindSession(session.tokenNotifySeam());
+        const served = session.servedNotifySeam();
+        wp.record_svc.sink.kernel = .{ .ctx = served.ctx, .invalInode = served.invalInode, .prune = served.prune };
     }
     if (rplane) |rp| rp.sink.bindSession(session.tokenNotifySeam());
     // The kernel view on every writer's conveyor (decision 0003 §AB.2):

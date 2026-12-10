@@ -1245,6 +1245,17 @@ test "smoke: a TWO-MEMBER metadata set through the binary — format sqmeta://a,
         try testing.expect(std.mem.indexOf(u8, r.stdout, "position 1/2") != null);
         try testing.expect(std.mem.indexOf(u8, r.stdout, "the native keyspace") != null);
     }
+    // `status` on the two-member URI reports both members and the set summary.
+    {
+        const r = try rig.squeezefs(&.{ "status", rig.set_uri });
+        defer rig.freeRun(r);
+        if (!r.term.success()) std.debug.print("\nstatus set_uri: {s}\n", .{r.stderr});
+        try testing.expect(r.term.success());
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "member 0 of 2") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "member 1 of 2") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "set config on member 0 (this is member 1 of 2)") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "set summary: 2/2 formatted metadata volume(s)") != null);
+    }
     // Mount the set, build the tree, read the gauges.
     try rig.spawnMountOf(rig.set_uri, &.{});
     _ = try rig.awaitReady(0);
@@ -1281,6 +1292,17 @@ test "smoke: a TWO-MEMBER metadata set through the binary — format sqmeta://a,
         try testing.expectEqual(@as(u64, 2 * routing_dirs), hits + reads);
         try testing.expect(reads >= 1);
         try testing.expect(reads <= 1 + evicted);
+    }
+    // `status` against the live multi-MDT mountpoint resolves through `.config`,
+    // reports both members as mounted, and adds the live `.stats` headline.
+    {
+        const r = try rig.squeezefs(&.{ "status", rig.mp });
+        defer rig.freeRun(r);
+        if (!r.term.success()) std.debug.print("\nstatus mp: {s}\n", .{r.stderr});
+        try testing.expect(r.term.success());
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "set summary: 2/2 formatted metadata volume(s)") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "2/2 mounted") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stdout, "  live       ") != null);
     }
     {
         const script = try routingFilesScript(gpa);

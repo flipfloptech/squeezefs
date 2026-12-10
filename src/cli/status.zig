@@ -1,6 +1,7 @@
-//! `squeezefs status sqmeta://<path>|<mountpoint>` (charter §8): the
+//! `squeezefs status sqmeta://<path>[,<path>…]|<mountpoint>` (charter §8): the
 //! superblock, the newest ledger record, the set config, the client
-//! registrations and a one-line summary, read
+//! registrations and a one-line summary for every metadata volume named by
+//! the URI (plus a set-level summary when the URI names more than one), read
 //! O_DIRECT through the io pool without the writer guard (a read-only
 //! snapshot beside a live daemon is legal: both superblock copies and
 //! every ledger slot are whole-sector, checksummed units; the control
@@ -403,7 +404,11 @@ pub fn writeReport(w: *Io.Writer, meta_uri: []const u8, snap: Snapshot, rec: ?le
         .formatted => {},
     }
     const sb = snap.sb.?;
-    try w.print("{s}: SqueezeFS metadata volume, format v4 (one-member forest){s}\n", .{ meta_uri, if (snap.slot == .backup) " — read from the DUR-5 tail copy: sector 0 is unreadable" else "" });
+    try w.print("{s}: SqueezeFS metadata volume, format v4 (one-member forest){s}{s}\n", .{
+        meta_uri,
+        if (sb.symmetricPlaneStamped()) " [symmetric]" else "",
+        if (snap.slot == .backup) " — read from the DUR-5 tail copy: sector 0 is unreadable" else "",
+    });
     try w.print("  volume     {d} B; node {d} B; journal {d} B at {d}; ledger {d} B at {d}; bitmap {d} B at {d}; heap {d} extents ({d} B) at {d}; features 0x{x} ro 0x{x}\n", .{ sb.volume_len, sb.node_size, sb.journal.len, sb.journal.start, sb.root_ledger.len, sb.root_ledger.start, sb.alloc_bitmap.len, sb.alloc_bitmap.start, sb.totalExtents(), sb.heap.len, sb.heap.start, sb.features_incompat, sb.features_ro });
     try w.writeAll("  identity   uuid ");
     try writeUuid(w, sb.uuid);
@@ -415,7 +420,10 @@ pub fn writeReport(w: *Io.Writer, meta_uri: []const u8, snap: Snapshot, rec: ?le
         for (r.tree_roots) |t| try w.print(" {t}@{d}/{d}", .{ t.id, t.node_addr, t.node_seq });
         try w.print("; member {d} of {d}, set epoch {d}\n", .{ r.membership_stamp.member_position, r.membership_stamp.member_count, r.membership_stamp.set_epoch });
         if (cfg) |c| switch (c) {
-            .absent => try w.writeAll("  set config NONE in the control tree — this volume is not member 0 of its set, or predates the set_config record (reformat)\n"),
+            .absent => if (r.membership_stamp.member_position != 0)
+                try w.print("  set config on member 0 (this is member {d} of {d})\n", .{ r.membership_stamp.member_position, r.membership_stamp.member_count })
+            else
+                try w.writeAll("  set config NONE in the control tree — this volume is not member 0 of its set, or predates the set_config record (reformat)\n"),
             .refused => |reason| try w.print("  set config REFUSED: {s}\n", .{reason}),
             .config => |*conf| try conf.writeSummary(w),
         };
@@ -462,6 +470,52 @@ pub fn writeMountHeadline(w: *Io.Writer, gpa: std.mem.Allocator, io: Io, mountpo
     }
 }
 
+/// Aggregated status across a multi-MDT metadata set.
+pub const SetSummary = struct {
+    members: usize = 0,
+    formatted: usize = 0,
+    mounted: usize = 0,
+    total_bytes: u64 = 0,
+    inodes_minted: u64 = 0,
+    set_uuid_mismatch: bool = false,
+    expected_members: ?u16 = null,
+};
+
+pub fn writeSetSummary(w: *Io.Writer, sum: SetSummary) Io.Writer.Error!void {
+    try w.print("set summary: {d}/{d} formatted metadata volume(s), {d} MiB total, {d} inode(s) minted, {d}/{d} mounted\n", .{
+        sum.formatted,
+        sum.members,
+        sum.total_bytes >> 20,
+        sum.inodes_minted,
+        sum.mounted,
+        sum.members,
+    });
+    if (sum.set_uuid_mismatch) {
+        try w.writeAll("  warning    set UUID mismatch across metadata volumes\n");
+    }
+    if (sum.expected_members) |want| if (want != sum.members) {
+        try w.print("  warning    URI lists {d} metadata volume(s), but the ledger records a {d}-member set\n", .{ sum.members, want });
+    };
+}
+
+const MemberProbe = struct {
+    path: []const u8,
+    reason_buf: [512]u8 = undefined,
+    cfg_reason: [512]u8 = undefined,
+    snap: Snapshot = undefined,
+    rec: ?ledger.LedgerRecord = null,
+    cfg: ?SetConfigRead = null,
+    mounted: bool = false,
+
+    fn deinit(self: *MemberProbe, gpa: std.mem.Allocator) void {
+        if (self.rec) |*r| r.deinit(gpa);
+        if (self.cfg) |*c| switch (c.*) {
+            .config => |*conf| conf.deinit(gpa),
+            else => {},
+        };
+    }
+};
+
 pub fn run(p: cli.Process, s: args.Status) u8 {
     var resolved = target_mod.resolve(p.gpa, p.io, s.target) catch |e| {
         target_mod.writeRefusal(p.stderr, "status", s.target, e) catch {};
@@ -475,65 +529,101 @@ pub fn run(p: cli.Process, s: args.Status) u8 {
         p.stderr.print("squeezefs status: {f}\n", .{udiag}) catch {};
         return cli.exit_usage;
     };
-    if (meta.paths.len != 1) {
-        p.stderr.print("squeezefs status: {s} names {d} metadata volumes; this rung reports ONE\n", .{ meta_uri, meta.paths.len }) catch {};
-        return cli.exit_failed;
-    }
-    const path = meta.first();
     const pool = uring_fs.Pool.init(p.gpa, uring_fs.Config.resolve(p.env, derive.facts())) catch |e| {
         p.stderr.print("squeezefs status: io pool init failed ({s})\n", .{@errorName(e)}) catch {};
         return cli.exit_failed;
     };
     defer pool.deinit();
-    var reason_buf: [512]u8 = undefined;
-    const snap = classify(p.gpa, p.env, pool, path, &reason_buf) catch |e| {
-        p.stderr.print("squeezefs status: cannot read {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+
+    const probes = p.gpa.alloc(MemberProbe, meta.paths.len) catch {
+        p.stderr.writeAll("squeezefs status: out of memory\n") catch {};
         return cli.exit_failed;
     };
-    var rec: ?ledger.LedgerRecord = null;
-    defer if (rec) |*r| r.deinit(p.gpa);
-    var cfg: ?SetConfigRead = null;
-    defer if (cfg) |*c| switch (c.*) {
-        .config => |*conf| conf.deinit(p.gpa),
-        else => {},
-    };
-    var cfg_reason: [512]u8 = undefined;
-    var census: std.ArrayList(VolCensus) = .empty;
-    defer census.deinit(p.gpa);
-    if (snap.sb) |sb| {
-        rec = newestLedger(p.gpa, p.env, pool, path, sb) catch |e| {
-            p.stderr.print("squeezefs status: cannot read the ledger of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+    var probed: usize = 0;
+    defer {
+        for (probes[0..probed]) |*m| m.deinit(p.gpa);
+        p.gpa.free(probes);
+    }
+
+    var sum: SetSummary = .{ .members = meta.paths.len };
+    var first_set_uuid: ?[16]u8 = null;
+    var shared_cfg: ?*const set_config.Config = null;
+
+    for (meta.paths, 0..) |path, i| {
+        const m = &probes[i];
+        m.* = .{ .path = path };
+        probed = i + 1;
+        m.snap = classify(p.gpa, p.env, pool, path, &m.reason_buf) catch |e| {
+            p.stderr.print("squeezefs status: cannot read {s}: {s}\n", .{ path, @errorName(e) }) catch {};
             return cli.exit_failed;
         };
-        if (rec) |*r| {
-            cfg = readSetConfig(p.gpa, p.io, p.env, pool, path, sb, r, &cfg_reason) catch |e| {
-                p.stderr.print("squeezefs status: cannot read the control tree of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+        m.mounted = writerGuardHeld(p.io, path);
+        if (m.mounted) sum.mounted += 1;
+        if (m.snap.sb) |sb| {
+            sum.formatted += 1;
+            sum.total_bytes +|= sb.volume_len;
+            if (first_set_uuid) |first| {
+                if (!std.mem.eql(u8, &first, &sb.set_uuid)) sum.set_uuid_mismatch = true;
+            } else {
+                first_set_uuid = sb.set_uuid;
+            }
+            m.rec = newestLedger(p.gpa, p.env, pool, path, sb) catch |e| {
+                p.stderr.print("squeezefs status: cannot read the ledger of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
                 return cli.exit_failed;
             };
-            if (cfg.? == .config and cfg.?.config.data.len > 0) {
-                readRefCensus(p.gpa, p.io, p.env, pool, path, sb, r, &cfg.?.config, &census) catch |e| {
-                    p.stderr.print("squeezefs status: cannot read the reference census of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
-                    return cli.exit_failed;
-                };
+            if (m.rec) |*r| {
+                sum.inodes_minted +|= r.next_ino -| 2;
+                if (sum.expected_members == null) sum.expected_members = r.membership_stamp.member_count;
+                if (meta.paths.len == 1 or r.membership_stamp.member_position == 0) {
+                    m.cfg = readSetConfig(p.gpa, p.io, p.env, pool, path, sb, r, &m.cfg_reason) catch |e| {
+                        p.stderr.print("squeezefs status: cannot read the control tree of {s}: {s}\n", .{ path, @errorName(e) }) catch {};
+                        return cli.exit_failed;
+                    };
+                    if (m.cfg.? == .config and shared_cfg == null) shared_cfg = &m.cfg.?.config;
+                } else {
+                    m.cfg = .absent;
+                }
             }
         }
     }
-    writeReport(p.stdout, meta_uri, snap, rec, cfg, census.items, writerGuardHeld(p.io, path)) catch return cli.exit_failed;
-    if (snap.prior == .formatted) {
-        // The registrations (the claim holder under the ONE staleness law).
-        if (guard.gate.clients(p.gpa, p.io, p.env, pool, path, null)) |rows| {
-            defer p.gpa.free(rows);
-            if (rows.len == 0) {
-                p.stdout.writeAll("  clients    none registered\n") catch {};
-            } else for (rows) |r| {
-                p.stdout.writeAll("  clients    ") catch {};
-                r.writeText(p.stdout, path) catch {};
-            }
-        } else |e| p.stdout.print("  clients    unreadable ({s})\n", .{@errorName(e)}) catch {};
-        if (resolved.via_mount) writeMountHeadline(p.stdout, p.gpa, p.io, s.target) catch {};
+
+    for (probes, 0..) |*m, i| {
+        if (i != 0) p.stdout.writeByte('\n') catch return cli.exit_failed;
+        var owned_label: ?[]u8 = null;
+        defer if (owned_label) |l| p.gpa.free(l);
+        const label = if (meta.paths.len == 1) meta_uri else blk: {
+            owned_label = std.fmt.allocPrint(p.gpa, "sqmeta://{s}", .{m.path}) catch return cli.exit_failed;
+            break :blk owned_label.?;
+        };
+        var census: std.ArrayList(VolCensus) = .empty;
+        defer census.deinit(p.gpa);
+        if (m.snap.sb) |sb| if (m.rec) |*r| if (shared_cfg) |sc| if (sc.data.len > 0) {
+            readRefCensus(p.gpa, p.io, p.env, pool, m.path, sb, r, sc, &census) catch |e| {
+                p.stderr.print("squeezefs status: cannot read the reference census of {s}: {s}\n", .{ m.path, @errorName(e) }) catch {};
+                return cli.exit_failed;
+            };
+        };
+        writeReport(p.stdout, label, m.snap, m.rec, m.cfg, census.items, m.mounted) catch return cli.exit_failed;
+        if (m.snap.prior == .formatted) {
+            // The registrations (the claim holder under the ONE staleness law).
+            if (guard.gate.clients(p.gpa, p.io, p.env, pool, m.path, null)) |rows| {
+                defer p.gpa.free(rows);
+                if (rows.len == 0) {
+                    p.stdout.writeAll("  clients    none registered\n") catch {};
+                } else for (rows) |r| {
+                    p.stdout.writeAll("  clients    ") catch {};
+                    r.writeText(p.stdout, m.path) catch {};
+                }
+            } else |e| p.stdout.print("  clients    unreadable ({s})\n", .{@errorName(e)}) catch {};
+        }
     }
+    if (meta.paths.len > 1) {
+        p.stdout.writeByte('\n') catch return cli.exit_failed;
+        writeSetSummary(p.stdout, sum) catch return cli.exit_failed;
+    }
+    if (resolved.via_mount and sum.formatted > 0) writeMountHeadline(p.stdout, p.gpa, p.io, s.target) catch {};
     p.stdout.flush() catch {};
-    return if (snap.prior == .formatted) cli.exit_ok else cli.exit_failed;
+    return if (sum.formatted == sum.members and !sum.set_uuid_mismatch) cli.exit_ok else cli.exit_failed;
 }
 
 // ---------------------------------------------------------------------------
@@ -582,4 +672,42 @@ test "the report: a blank volume is one line; a v4 volume prints the superblock,
 test "the writer-guard probe reads false on a path nobody locks and on a missing path" {
     try testing.expect(!writerGuardHeld(testing.io, "/build/tmp/does-not-exist-status"));
     try testing.expect(!writerGuardHeld(testing.io, "/proc/self/status"));
+}
+
+test "multi-MDT status formatting: non-member-0 absent set_config names member 0; set summary aggregates counts and flags mismatches" {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const sb = superblock.testFixture();
+    var roots = [_]ledger.TreeRoot{ .{ .id = .control, .node_addr = sb.heap.start, .node_seq = 7 }, .{ .id = .native_slot, .node_addr = sb.heap.start + sb.node_size, .node_seq = 8 } };
+    var rec = ledger.bootstrapRecord(&roots, 42, 9, ledger.MembershipStamp.oneMember(sb.set_uuid));
+    rec.membership_stamp.member_position = 1;
+    rec.membership_stamp.member_count = 2;
+    try writeReport(&out.writer, "sqmeta:///m1", .{ .prior = .formatted, .sb = sb, .slot = .primary, .volume_len = sb.volume_len }, rec, .absent, &.{}, true);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "set config on member 0 (this is member 1 of 2)") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "reformat") == null);
+
+    out.clearRetainingCapacity();
+    try writeSetSummary(&out.writer, .{
+        .members = 2,
+        .formatted = 2,
+        .mounted = 2,
+        .total_bytes = 512 << 20,
+        .inodes_minted = 80,
+        .set_uuid_mismatch = false,
+        .expected_members = 2,
+    });
+    try testing.expectEqualStrings("set summary: 2/2 formatted metadata volume(s), 512 MiB total, 80 inode(s) minted, 2/2 mounted\n", out.written());
+
+    out.clearRetainingCapacity();
+    try writeSetSummary(&out.writer, .{
+        .members = 2,
+        .formatted = 2,
+        .mounted = 1,
+        .total_bytes = 512 << 20,
+        .inodes_minted = 80,
+        .set_uuid_mismatch = true,
+        .expected_members = 3,
+    });
+    try testing.expect(std.mem.indexOf(u8, out.written(), "set UUID mismatch across metadata volumes") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "URI lists 2 metadata volume(s), but the ledger records a 3-member set") != null);
 }

@@ -6628,7 +6628,7 @@ test "nvmet fidelity: pr5 F8 — a set formatted without bit 4, reserved WERO by
     defer gpa.free(text);
     var needle: [160]u8 = undefined;
     const named = try std.fmt.bufPrint(&needle, "squeezefs claim convert-pr sqmeta://{s} --all-mounts-down", .{cm.dev()});
-    if (std.mem.indexOf(u8, text, named) == null) std.debug.print("\n--- the refused mount's log ---\n{s}\n", .{text});
+    if (std.mem.indexOf(u8, text, named) == null or std.mem.indexOf(u8, text, "no META_PR_ALL_REGISTRANTS") == null) std.debug.print("\n--- the refused mount's log ---\n{s}\n", .{text});
     try testing.expect(std.mem.indexOf(u8, text, named) != null);
     try testing.expect(std.mem.indexOf(u8, text, "no META_PR_ALL_REGISTRANTS") != null);
     try testing.expect(std.mem.indexOf(u8, text, "ready: ") == null);

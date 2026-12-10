@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = squeezefs.process_allocator.select(builtin.mode, init.gpa);
 
     var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buf);
+    var stderr_writer: std.Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buf);
     const stderr = &stderr_writer.interface;
 
     // ---- the knob gate ----
@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
     try stderr.flush();
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());

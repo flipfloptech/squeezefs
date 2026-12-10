@@ -460,6 +460,188 @@ pub fn writeClientsJson(w: *std.Io.Writer, rows: []const Registration, volume: [
     try w.print("],\"live\":{d},\"stale\":{d},\"dead\":{d}}}", .{ t.live, t.stale, t.dead });
 }
 
+/// One per-volume registration folded into a `UnifiedClient`.
+pub const VolumeClaim = struct {
+    mdt: usize,
+    path: []const u8,
+    id: u64,
+    state: RegistrationState,
+    age_s: u64,
+    heartbeat_ts_s: i64,
+};
+
+/// One client coalesced across every metadata volume it holds a registration
+/// on (same `kind`, `pid`, `boot_id`, and `hostname_hash` on distinct volumes).
+pub const UnifiedClient = struct {
+    reg: Registration,
+    volumes: std.ArrayList(VolumeClaim) = .empty,
+
+    pub fn deinit(self: *UnifiedClient, gpa: std.mem.Allocator) void {
+        self.volumes.deinit(gpa);
+    }
+
+    pub fn hasVolume(self: *const UnifiedClient, volume: []const u8) bool {
+        for (self.volumes.items) |v| if (std.mem.eql(u8, v.path, volume)) return true;
+        return false;
+    }
+
+    pub fn hasId(self: *const UnifiedClient, id: u64) bool {
+        if (self.reg.id == id) return true;
+        for (self.volumes.items) |v| if (v.id == id) return true;
+        return false;
+    }
+
+    pub fn matchesProcess(self: *const UnifiedClient, r: Registration) bool {
+        return self.reg.kind == r.kind and
+            self.reg.pid == r.pid and
+            self.reg.hostname_hash == r.hostname_hash and
+            std.mem.eql(u8, &self.reg.boot_id, &r.boot_id);
+    }
+};
+
+fn stateSeverity(s: RegistrationState) u8 {
+    return switch (s) {
+        .live => 0,
+        .stale => 1,
+        .dead => 2,
+    };
+}
+
+/// Merge `rows` discovered on metadata volume `mdt` (`volume`) into `out`: a
+/// process already listed from another metadata volume appends its volume
+/// claim (keeping the worst state and oldest heartbeat age across its
+/// volumes); distinct registrations on the SAME volume stay separate rows.
+pub fn coalesceClients(gpa: std.mem.Allocator, out: *std.ArrayList(UnifiedClient), rows: []const Registration, mdt: usize, volume: []const u8) std.mem.Allocator.Error!void {
+    for (rows) |r| {
+        const vc: VolumeClaim = .{
+            .mdt = mdt,
+            .path = volume,
+            .id = r.id,
+            .state = r.state,
+            .age_s = r.age_s,
+            .heartbeat_ts_s = r.heartbeat_ts_s,
+        };
+        var merged = false;
+        for (out.items) |*u| {
+            if (u.matchesProcess(r) and !u.hasVolume(volume)) {
+                try u.volumes.append(gpa, vc);
+                if (stateSeverity(r.state) > stateSeverity(u.reg.state)) u.reg.state = r.state;
+                if (r.age_s > u.reg.age_s) {
+                    u.reg.age_s = r.age_s;
+                    u.reg.heartbeat_ts_s = r.heartbeat_ts_s;
+                }
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            var u: UnifiedClient = .{ .reg = r };
+            errdefer u.deinit(gpa);
+            try u.volumes.append(gpa, vc);
+            try out.append(gpa, u);
+        }
+    }
+}
+
+/// Unified `clients` text report across a whole metadata set: one header, one
+/// compact row per client (volumes live under `clients detail`), one footer.
+pub fn writeUnifiedClientsText(w: *std.Io.Writer, clients: []const UnifiedClient, volumes: usize) std.Io.Writer.Error!void {
+    if (clients.len == 0) {
+        try w.print("No client registrations on {d} metadata volume(s) — no mount (live or crashed) holds this filesystem.\n", .{volumes});
+        return;
+    }
+    try w.print("{s:<7} {s:<16} {s:<8} {s:<6} {s}\n", .{ "KIND", "ID", "PID", "STATE", "AGE" });
+    var t: RegistrationTotals = .{};
+    for (clients) |c| {
+        switch (c.reg.state) {
+            .live => t.live += 1,
+            .stale => t.stale += 1,
+            .dead => t.dead += 1,
+        }
+        try w.print("{s:<7} {x:0>16} {d:<8} {s:<6} {d}s\n", .{
+            @tagName(c.reg.kind),
+            c.reg.id,
+            c.reg.pid,
+            c.reg.state.name(),
+            c.reg.age_s,
+        });
+    }
+    try w.print("{d} client(s): {d} live, {d} stale, {d} dead (reclaimable).\n", .{ clients.len, t.live, t.stale, t.dead });
+}
+
+/// Unified `clients --json` report across a whole metadata set.
+pub fn writeUnifiedClientsJson(w: *std.Io.Writer, clients: []const UnifiedClient, volumes: usize) std.Io.Writer.Error!void {
+    var t: RegistrationTotals = .{};
+    try w.print("{{\"volumes\":{d},\"clients\":[", .{volumes});
+    for (clients, 0..) |c, i| {
+        switch (c.reg.state) {
+            .live => t.live += 1,
+            .stale => t.stale += 1,
+            .dead => t.dead += 1,
+        }
+        if (i != 0) try w.writeByte(',');
+        try w.print("{{\"kind\":\"{s}\",\"id\":\"{x:0>16}\",\"pid\":{d},\"boot\":\"{x}\",\"host\":\"{x:0>16}\",\"heartbeat_ts\":{d},\"age_secs\":{d},\"state\":\"{s}\",\"volume_count\":{d}}}", .{
+            @tagName(c.reg.kind),
+            c.reg.id,
+            c.reg.pid,
+            &c.reg.boot_id,
+            c.reg.hostname_hash,
+            c.reg.heartbeat_ts_s,
+            c.reg.age_s,
+            c.reg.state.name(),
+            c.volumes.items.len,
+        });
+    }
+    try w.print("],\"live\":{d},\"stale\":{d},\"dead\":{d}}}\n", .{ t.live, t.stale, t.dead });
+}
+
+fn writeUuid(w: *std.Io.Writer, u: [16]u8) std.Io.Writer.Error!void {
+    try w.print("{x}-{x}-{x}-{x}-{x}", .{ u[0..4], u[4..6], u[6..8], u[8..10], u[10..16] });
+}
+
+/// Detailed text report for one client (`squeezefs clients detail <target> <id>`).
+pub fn writeClientDetailText(w: *std.Io.Writer, c: *const UnifiedClient) std.Io.Writer.Error!void {
+    try w.print("client {x:0>16} [{s}]\n", .{ c.reg.id, c.reg.state.name() });
+    try w.print("  identity   kind {s}, pid {d}, host 0x{x:0>16}, boot ", .{ @tagName(c.reg.kind), c.reg.pid, c.reg.hostname_hash });
+    try writeUuid(w, c.reg.boot_id);
+    try w.writeByte('\n');
+    try w.print("  heartbeat  ts {d}, age {d}s\n", .{ c.reg.heartbeat_ts_s, c.reg.age_s });
+    var live_vols: usize = 0;
+    for (c.volumes.items) |v| if (v.state == .live) {
+        live_vols += 1;
+    };
+    try w.print("  volumes    {d}/{d} live\n", .{ live_vols, c.volumes.items.len });
+    for (c.volumes.items) |v| {
+        try w.print("    mdt {d:<3}  {x:0>16} [{s}] age {d}s  {s}\n", .{ v.mdt, v.id, v.state.name(), v.age_s, v.path });
+    }
+}
+
+/// Detailed JSON report for one client (`squeezefs clients detail --json <target> <id>`).
+pub fn writeClientDetailJson(w: *std.Io.Writer, c: *const UnifiedClient) std.Io.Writer.Error!void {
+    try w.print("{{\"kind\":\"{s}\",\"id\":\"{x:0>16}\",\"pid\":{d},\"boot\":\"{x}\",\"host\":\"{x:0>16}\",\"heartbeat_ts\":{d},\"age_secs\":{d},\"state\":\"{s}\",\"volumes\":[", .{
+        @tagName(c.reg.kind),
+        c.reg.id,
+        c.reg.pid,
+        &c.reg.boot_id,
+        c.reg.hostname_hash,
+        c.reg.heartbeat_ts_s,
+        c.reg.age_s,
+        c.reg.state.name(),
+    });
+    for (c.volumes.items, 0..) |v, i| {
+        if (i != 0) try w.writeByte(',');
+        try w.print("{{\"mdt\":{d},\"id\":\"{x:0>16}\",\"state\":\"{s}\",\"age_secs\":{d},\"heartbeat_ts\":{d},\"path\":\"{s}\"}}", .{
+            v.mdt,
+            v.id,
+            v.state.name(),
+            v.age_s,
+            v.heartbeat_ts_s,
+            v.path,
+        });
+    }
+    try w.writeAll("]}\n");
+}
+
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -605,6 +787,70 @@ test "registrations: state ranks dead > live > stale; the text and JSON forms ca
     w = .fixed(&buf);
     try writeClientsText(&w, &.{}, "/dev/x", 2);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "No client registrations on 2 metadata volume(s)") != null);
+}
+
+test "unified clients coalesce one daemon across metadata volumes into a single compact row, keep same-volume members distinct, and expose per-volume details via clients detail" {
+    const gpa = testing.allocator;
+    const table: PidTable = .{ .rows = &.{.{ .pid = 500, .start = 123 }} };
+    const probe = table.probe();
+    var c0 = claimOf(boot_a, 500, 123, 4);
+    c0.writer_id = 0xaaaa;
+    var c1 = claimOf(boot_a, 500, 123, 9);
+    c1.writer_id = 0xbbbb;
+    const r0 = Registration.fromClaim(c0, me, now, probe);
+    const r1 = Registration.fromClaim(c1, me, now, probe);
+
+    var m0 = Registration.fromClaim(claimOf(boot_b, 900, 1, 5), me, now, probe);
+    m0.kind = .member;
+    m0.id = 0x1111;
+    var m1 = Registration.fromClaim(claimOf(boot_b, 900, 1, 5), me, now, probe);
+    m1.kind = .member;
+    m1.id = 0x2222;
+
+    var list: std.ArrayList(UnifiedClient) = .empty;
+    defer {
+        for (list.items) |*u| u.deinit(gpa);
+        list.deinit(gpa);
+    }
+    try coalesceClients(gpa, &list, &.{ r0, m0, m1 }, 0, "/dev/meta0");
+    try coalesceClients(gpa, &list, &.{r1}, 1, "/dev/meta1");
+    // Writer coalesced across meta0 + meta1; two members on meta0 stayed distinct.
+    try testing.expectEqual(@as(usize, 3), list.items.len);
+    try testing.expectEqual(@as(usize, 2), list.items[0].volumes.items.len);
+    try testing.expect(list.items[0].hasId(0xaaaa));
+    try testing.expect(list.items[0].hasId(0xbbbb));
+    try testing.expect(!list.items[0].hasId(0x1111));
+    try testing.expectEqual(@as(u64, 9), list.items[0].reg.age_s);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeUnifiedClientsText(&out.writer, list.items, 2);
+    const txt = out.written();
+    try testing.expect(std.mem.indexOf(u8, txt, "KIND    ID               PID      STATE  AGE\n") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "writer  000000000000aaaa 500      live   9s\n") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "/dev/meta0") == null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, txt, "member  "));
+    try testing.expect(std.mem.indexOf(u8, txt, "3 client(s): 3 live, 0 stale, 0 dead (reclaimable).\n") != null);
+
+    out.clearRetainingCapacity();
+    try writeUnifiedClientsJson(&out.writer, list.items, 2);
+    const js = out.written();
+    try testing.expect(std.mem.indexOf(u8, js, "\"volume_count\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, js, "\"live\":3,\"stale\":0,\"dead\":0}") != null);
+
+    out.clearRetainingCapacity();
+    try writeClientDetailText(&out.writer, &list.items[0]);
+    const det = out.written();
+    try testing.expect(std.mem.indexOf(u8, det, "client 000000000000aaaa [live]\n") != null);
+    try testing.expect(std.mem.indexOf(u8, det, "  volumes    2/2 live\n") != null);
+    try testing.expect(std.mem.indexOf(u8, det, "    mdt 0    000000000000aaaa [live] age 4s  /dev/meta0\n") != null);
+    try testing.expect(std.mem.indexOf(u8, det, "    mdt 1    000000000000bbbb [live] age 9s  /dev/meta1\n") != null);
+
+    out.clearRetainingCapacity();
+    try writeClientDetailJson(&out.writer, &list.items[0]);
+    const det_js = out.written();
+    try testing.expect(std.mem.indexOf(u8, det_js, "\"mdt\":0,\"id\":\"000000000000aaaa\"") != null);
+    try testing.expect(std.mem.indexOf(u8, det_js, "\"mdt\":1,\"id\":\"000000000000bbbb\"") != null);
 }
 
 test "refusal texts name the holder and the remedy" {

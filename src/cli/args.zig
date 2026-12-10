@@ -186,6 +186,9 @@ pub const Status = struct {
 pub const Clients = struct {
     target: Target,
     json: bool = false,
+    /// When set (`clients detail [--json] TARGET <id>`), show the detailed
+    /// view for the matching client (including per-volume registrations).
+    detail_id: ?u64 = null,
 };
 
 pub const Df = struct {
@@ -418,9 +421,10 @@ pub const Refusal = union(enum) {
     bad_uri: uri.Refusal,
     missing_positional: struct { verb: []const u8, what: []const u8 },
     extra_positional: struct { verb: []const u8, word: []const u8 },
-    /// Not `vol-<16 hex>` / `job-<16 hex>` (rung 8's verbs).
+    /// Not `vol-<16 hex>` / `job-<16 hex>` / `<16 hex>` client id.
     bad_volume_id: []const u8,
     bad_job_id: []const u8,
+    bad_client_id: []const u8,
     supervise_without_daemon,
     log_file_without_daemon,
     daemon_without_log_file,
@@ -507,6 +511,7 @@ pub const Refusal = union(enum) {
             .bad_shards => |t| try w.print("fsck: --shards '{s}' is not k/N with 0 ≤ k < N", .{t}),
             .bad_volume_id => |v| try w.print("'{s}' is not a volume id (vol-<16 hex>)", .{v}),
             .bad_job_id => |j| try w.print("'{s}' is not a job id (job-<16 hex>, never zero)", .{j}),
+            .bad_client_id => |id| try w.print("'{s}' is not a client id (<16 hex>)", .{id}),
             .bad_transport => |t| try w.print("--transport '{s}' is not one of tcp|loop", .{t}),
             .too_many_repeats => |f| try w.print("{s} given more than {d} times", .{ f, MAX_REPEAT }),
             .bad_uuid => |u| try w.print("--ns-uuid '{s}' is not a uuid (8-4-4-4-12 hex)", .{u}),
@@ -534,6 +539,7 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
         \\  squeezefs umount [--lazy|-l] [--force] <mountpoint>
         \\  squeezefs status sqmeta://<path>|<mountpoint>
         \\  squeezefs clients [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs clients detail [--json] sqmeta://<path>|<mountpoint> <id>
         \\  squeezefs df [--json] sqmeta://<path>|<mountpoint>
         \\  squeezefs clone sqmeta://<path>|<mountpoint> /src/file /dest/file
         \\  squeezefs tune [--apply]
@@ -595,7 +601,7 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
 
         .umount => "usage: squeezefs umount [--lazy|-l] [--force] <mountpoint>\n",
         .status => "usage: squeezefs status sqmeta://<path>|<mountpoint>\n",
-        .clients => "usage: squeezefs clients [--json] sqmeta://<path>|<mountpoint>\n",
+        .clients => "usage: squeezefs clients [--json] sqmeta://<path>|<mountpoint>\n       squeezefs clients detail [--json] sqmeta://<path>|<mountpoint> <id>\n",
         .df => "usage: squeezefs df [--json] sqmeta://<path>|<mountpoint>\n",
         .clone => "usage: squeezefs clone sqmeta://<path>|<mountpoint> /src/file /dest/file\n",
         .tune => "usage: squeezefs tune [--apply]\n",
@@ -729,7 +735,7 @@ pub fn parse(argv: []const []const u8, diag: *Refusal) Error!Verb {
     if (std.mem.eql(u8, verb, "mount")) return parseMount(words, diag);
     if (std.mem.eql(u8, verb, "umount")) return parseUmount(words, diag);
     if (std.mem.eql(u8, verb, "status")) return parseStatus(words, diag);
-    if (std.mem.eql(u8, verb, "clients")) return parseTargetVerb(.clients, words, diag);
+    if (std.mem.eql(u8, verb, "clients")) return parseClients(words, diag);
     if (std.mem.eql(u8, verb, "df")) return parseTargetVerb(.df, words, diag);
     if (std.mem.eql(u8, verb, "clone")) return parseClone(words, diag);
     if (std.mem.eql(u8, verb, "tune")) return parseTune(words, diag);
@@ -1170,6 +1176,29 @@ fn exactlyOne(c: *Cursor, what: []const u8) Error![]const u8 {
 }
 
 const target_what = "the sqmeta:// volume or the mountpoint";
+
+/// `clients`: `[--json] TARGET` or `detail [--json] TARGET <id>`.
+fn parseClients(words: []const []const u8, diag: *Refusal) Error!Verb {
+    if (words.len > 0 and std.mem.eql(u8, words[0], "detail")) {
+        var c: Cursor = .{ .verb = "clients detail", .words = words[1..], .diag = diag };
+        var json = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "--json")) json = true else return c.unknown(f);
+        }
+        const pos = try exactlyTwo(&c, target_what, "the client id (<16 hex>)");
+        try checkTarget(pos[0], diag);
+        if (pos[1].len == 0 or pos[1].len > 16) {
+            diag.* = .{ .bad_client_id = pos[1] };
+            return error.Refused;
+        }
+        const id = std.fmt.parseInt(u64, pos[1], 16) catch {
+            diag.* = .{ .bad_client_id = pos[1] };
+            return error.Refused;
+        };
+        return .{ .clients = .{ .target = pos[0], .json = json, .detail_id = id } };
+    }
+    return parseTargetVerb(.clients, words, diag);
+}
 
 /// `clients` / `df`: `[--json] TARGET`.
 fn parseTargetVerb(comptime tag: std.meta.Tag(Verb), words: []const []const u8, diag: *Refusal) Error!Verb {
@@ -2261,7 +2290,11 @@ test "umount and status take exactly one positional; umount's --lazy/-l is the e
 test "rung-5 verbs: clients/df/config show take [--json] TARGET (URI or mountpoint); clone TARGET SRC DEST with absolute set paths; tune [--apply]; claim clear takes a URI only; a cache-path verb and the staging verb are unknown; sub-verbs refuse by name" {
     var d: Refusal = undefined;
     const cl = try parse(av(&.{ "clients", "--json", "/mnt/sqz" }), &d);
-    try testing.expect(cl.clients.json and std.mem.eql(u8, cl.clients.target, "/mnt/sqz"));
+    try testing.expect(cl.clients.json and std.mem.eql(u8, cl.clients.target, "/mnt/sqz") and cl.clients.detail_id == null);
+    const cld = try parse(av(&.{ "clients", "detail", "--json", "/mnt/sqz", "27bf8749c73c9e91" }), &d);
+    try testing.expect(cld.clients.json and std.mem.eql(u8, cld.clients.target, "/mnt/sqz") and cld.clients.detail_id.? == 0x27bf8749c73c9e91);
+    try testing.expect((try refusal(av(&.{ "clients", "detail", "/mnt/sqz" }))) == .missing_positional);
+    try testing.expect((try refusal(av(&.{ "clients", "detail", "/mnt/sqz", "not-hex" }))) == .bad_client_id);
     const df = try parse(av(&.{ "df", "sqmeta:///dev/m" }), &d);
     try testing.expect(!df.df.json and targetIsMountpoint("/mnt") and !targetIsMountpoint(df.df.target));
     const cn = try parse(av(&.{ "clone", "sqmeta:///dev/m", "/a/b", "/a/c" }), &d);

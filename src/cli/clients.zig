@@ -81,22 +81,42 @@ pub fn run(p: cli.Process, c: args.Clients) u8 {
         return cli.exit_failed;
     };
     defer pool.deinit();
-    if (c.json) p.stdout.writeAll("[") catch {};
-    for (meta.paths, 0..) |path, i| {
+    var unified: std.ArrayList(guard.claim.UnifiedClient) = .empty;
+    defer {
+        for (unified.items) |*u| u.deinit(p.gpa);
+        unified.deinit(p.gpa);
+    }
+    for (meta.paths, 0..) |path, mdt| {
         var rows_src: MemberRows = .{ .p = p, .pool = pool, .path = path };
         const rows = guard.gate.clients(p.gpa, p.io, p.env, pool, path, rows_src.source()) catch |e| {
             p.stderr.print("squeezefs clients: cannot probe metadata volume '{s}': {s}\n", .{ path, @errorName(e) }) catch {};
             return cli.exit_failed;
         };
         defer p.gpa.free(rows);
-        if (c.json) {
-            if (i != 0) p.stdout.writeAll(",") catch {};
-            guard.claim.writeClientsJson(p.stdout, rows, path, meta.paths.len) catch return cli.exit_failed;
-        } else {
-            guard.claim.writeClientsText(p.stdout, rows, path, meta.paths.len) catch return cli.exit_failed;
-        }
+        guard.claim.coalesceClients(p.gpa, &unified, rows, mdt, path) catch {
+            p.stderr.writeAll("squeezefs clients: out of memory\n") catch {};
+            return cli.exit_failed;
+        };
     }
-    if (c.json) p.stdout.writeAll("]\n") catch {};
+    if (c.detail_id) |want_id| {
+        for (unified.items) |*u| {
+            if (!u.hasId(want_id)) continue;
+            if (c.json) {
+                guard.claim.writeClientDetailJson(p.stdout, u) catch return cli.exit_failed;
+            } else {
+                guard.claim.writeClientDetailText(p.stdout, u) catch return cli.exit_failed;
+            }
+            p.stdout.flush() catch {};
+            return cli.exit_ok;
+        }
+        p.stderr.print("squeezefs clients detail: no client with id '{x:0>16}' on {s}\n", .{ want_id, c.target }) catch {};
+        return cli.exit_failed;
+    }
+    if (c.json) {
+        guard.claim.writeUnifiedClientsJson(p.stdout, unified.items, meta.paths.len) catch return cli.exit_failed;
+    } else {
+        guard.claim.writeUnifiedClientsText(p.stdout, unified.items, meta.paths.len) catch return cli.exit_failed;
+    }
     p.stdout.flush() catch {};
     return cli.exit_ok;
 }

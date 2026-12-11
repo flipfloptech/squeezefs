@@ -461,8 +461,7 @@ pub fn legPreemptAll(p: *Pair, r: *LegResult) void {
 ///   specification's arms — PRKEY 0 under a single-holder type is Invalid
 ///   Field and nothing changes (the hold stays Write Exclusive under A).
 /// The product sends neither shape: a takeover is a non-holder's
-/// preempt-all under rtype 5 (P4) or a keyed preempt, and convert-pr
-/// re-types with its own key, which both kernels take.
+/// preempt-all under rtype 5 (P4) or a keyed preempt, which both kernels take.
 pub fn legPreemptAllSingleHolder(p: *Pair, r: *LegResult) void {
     _ = p.a.registerLadder() catch |e| return set(r, false, "a register failed: {s}", .{errName(e)});
     p.a.acquire() catch |e| return set(r, false, "a Write Exclusive acquire failed: {s}", .{errName(e)});

@@ -232,8 +232,7 @@ pub fn adoptColocated(client: *pr.Client, enrolled: []const u64) JoinError!u64 {
 /// The death fence's victim key (decision 0004 §4.8, KD8): the death
 /// record's when it carries one, else the dead appender page's host key —
 /// a member reaped at a successor's grace deadline is shipped with its
-/// page's key, but a record written before the page carried one (a layout-1
-/// page, an operator's `appender clear`) names 0.
+/// page's key, while an operator's `appender clear` names 0.
 pub const DeathKey = union(enum) {
     record: u64,
     page: u64,

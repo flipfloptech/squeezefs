@@ -32,10 +32,9 @@
 //! carries none, so a member reaped at a successor's grace is fenced.
 //! `SLOT_PAGE_BUDGET = (4088 − 304) / 35 = 108` — DERIVED from the fixed
 //! part and the entry width, never a free constant (the charter's 108 at
-//! the fixed part's natural widths, restated by a comptime assert; layout
-//! 1's 12 B of slack took the key word). Layout 1 (no key word, the entries
-//! from @296) decodes with `host_key = 0` until PR-8 retires the arm
-//! (decision 0004 §6.4; a decision 0002 row); every write is layout 2.
+//! the fixed part's natural widths, restated by a comptime assert). Layout
+//! 2 is the only accepted layout (decision 0004 PR-8 retired the read-only
+//! layout-1 arm; decision 0002 row 573).
 //!
 //! Four slots, newest-valid-wins: `pageSlotFor(generation) = generation
 //! % 4` rotates so the three predecessors stay intact and a torn newest
@@ -56,13 +55,10 @@ const assert = std.debug.assert;
 pub const PAGE_LEN: usize = 4096;
 pub const MAGIC = "KVAP";
 pub const LAYOUT_VERSION: u16 = 2;
-/// Layout 1: no host key, the slot entries from `FIXED_LEN_V1` (read only).
-pub const LAYOUT_VERSION_V1: u16 = 1;
 /// The checksum's offset: LAST, over everything before it.
 pub const CHECKSUM_OFF: usize = PAGE_LEN - 8;
 pub const HOST_KEY_OFF: usize = 296;
 pub const FIXED_LEN: usize = HOST_KEY_OFF + 8;
-const FIXED_LEN_V1: usize = HOST_KEY_OFF;
 pub const SLOT_ENTRY_LEN: usize = 35;
 /// `(page − checksum − fixed) / entry`.
 pub const SLOT_PAGE_BUDGET: u16 = @intCast((CHECKSUM_OFF - FIXED_LEN) / SLOT_ENTRY_LEN);
@@ -260,8 +256,6 @@ comptime {
     assert(SLOT_PAGE_BUDGET == 108);
     assert(FIXED_LEN == 304);
     assert(FIXED_LEN + @as(usize, SLOT_PAGE_BUDGET) * SLOT_ENTRY_LEN <= CHECKSUM_OFF);
-    // Layout 1's budget was the same 108: its decode arm reads every page it wrote.
-    assert((CHECKSUM_OFF - FIXED_LEN_V1) / SLOT_ENTRY_LEN == SLOT_PAGE_BUDGET);
     assert(APPENDER0_RESERVED_PAGES == PAGE_SLOTS);
 }
 
@@ -332,9 +326,9 @@ pub const Classified = union(enum) {
     blank,
     /// A torn or damaged image: the reader falls back to a predecessor.
     corrupt,
-    /// Magic + checksum verify but the layout version is neither 2 nor the
-    /// read-only 1: the whole four-slot read REFUSES, never a fallback (a
-    /// newer binary's page would be misread as "blank" otherwise).
+    /// Magic + checksum verify but the layout version is not 2: the whole
+    /// four-slot read REFUSES, never a fallback (a newer or retired layout's
+    /// page would be misread as "blank" otherwise).
     foreign_layout,
 };
 
@@ -343,21 +337,16 @@ pub fn classify(img: []const u8) Classified {
     if (std.mem.allEqual(u8, img, 0)) return .blank;
     if (!std.mem.eql(u8, img[0..4], MAGIC)) return .corrupt;
     if (get(img, u64, CHECKSUM_OFF) != checksum.hash64(img[0..CHECKSUM_OFF])) return .corrupt;
-    const fixed_len: usize = switch (get(img, u16, 4)) { // @4 layout_version (the module's layout table)
-        LAYOUT_VERSION => FIXED_LEN,
-        LAYOUT_VERSION_V1 => FIXED_LEN_V1,
-        else => return .foreign_layout,
-    };
-    const p = decodeVerified(img, fixed_len) catch return .corrupt;
+    if (get(img, u16, 4) != LAYOUT_VERSION) return .foreign_layout; // @4 layout_version (the module's layout table)
+    const p = decodeVerified(img) catch return .corrupt;
     return .{ .valid = p };
 }
 
-/// The field decode of a checksum-verified image whose slot entries start
-/// at `fixed_len` (layout 2's, or layout 1's with no key word: key 0):
+/// The field decode of a checksum-verified layout-2 image:
 /// every reserved word zero, every count within its bound BEFORE any
 /// element is read, unused table entries zero, slots ascending, the tail
-/// zero — decode ∘ encode = id on layout 2.
-fn decodeVerified(img: []const u8, fixed_len: usize) error{Corrupt}!Page {
+/// zero — decode ∘ encode = id.
+fn decodeVerified(img: []const u8) error{Corrupt}!Page {
     if (get(img, u16, 6) != 0 or get(img, u32, 12) != 0 or get(img, u32, 36) != 0) return error.Corrupt;
     const state = std.enums.fromInt(State, img[56]) orelse return error.Corrupt;
     if (img[57] > 1) return error.Corrupt;
@@ -378,7 +367,7 @@ fn decodeVerified(img: []const u8, fixed_len: usize) error{Corrupt}!Page {
         .ckpt_seq = get(img, u64, 80),
         .seq_offset = get(img, u64, 88),
         .recovered_by_term = get(img, u64, 96),
-        .host_key = if (fixed_len == FIXED_LEN) get(img, u64, HOST_KEY_OFF) else 0,
+        .host_key = get(img, u64, HOST_KEY_OFF),
     };
     for (0..RING_SEGMENTS_MAX) |i| {
         const e: Extent = .{ .start = get(img, u64, 104 + i * 16), .len = get(img, u64, 104 + i * 16 + 8) };
@@ -398,7 +387,7 @@ fn decodeVerified(img: []const u8, fixed_len: usize) error{Corrupt}!Page {
     }
     var i: usize = 0;
     while (i < n_slots) : (i += 1) {
-        const w = std.mem.bytesToValue(SlotEntryWire, img[fixed_len + i * SLOT_ENTRY_LEN ..][0..SLOT_ENTRY_LEN]);
+        const w = std.mem.bytesToValue(SlotEntryWire, img[FIXED_LEN + i * SLOT_ENTRY_LEN ..][0..SLOT_ENTRY_LEN]);
         const e: SlotEntry = .{
             .slot = std.mem.readInt(u16, &w.slot_le, .little),
             .state = std.enums.fromInt(SlotEntryState, w.state) orelse return error.Corrupt,
@@ -412,7 +401,7 @@ fn decodeVerified(img: []const u8, fixed_len: usize) error{Corrupt}!Page {
         p.slots[i] = e;
     }
     p.n_slots = n_slots;
-    if (!std.mem.allEqual(u8, img[fixed_len + @as(usize, n_slots) * SLOT_ENTRY_LEN .. CHECKSUM_OFF], 0)) return error.Corrupt;
+    if (!std.mem.allEqual(u8, img[FIXED_LEN + @as(usize, n_slots) * SLOT_ENTRY_LEN .. CHECKSUM_OFF], 0)) return error.Corrupt;
     return p;
 }
 
@@ -600,28 +589,18 @@ test "page layout v2 carries the host key (decision 0004 §6.1, KD8): host_key a
     try testing.expectEqual(@as(u64, 0), (try decode(&img)).host_key);
 }
 
-test "a layout-1 page decodes as host_key 0 (the v1 arm, decision 0004 §6.1/§6.4, until PR-8): its slot entries at the v1 offset 296, every word kept; re-encoded it is layout 2 with key 0 and decodes to the same page; a v1 image with a non-zero tail past its entries refuses" {
+test "a retired layout-1 page classifies as ForeignLayout (decision 0004 PR-8)" {
     const p = samplePage();
     var v2: [PAGE_LEN]u8 = undefined;
     try p.encode(&v2);
-    // The same words in layout 1: no key word, the entries 8 B lower.
     var v1: [PAGE_LEN]u8 = @splat(0);
-    @memcpy(v1[0..296], v2[0..296]);
+    @memcpy(v1[0..HOST_KEY_OFF], v2[0..HOST_KEY_OFF]);
     put(&v1, u16, 4, 1);
     const n = @as(usize, p.n_slots) * SLOT_ENTRY_LEN;
-    @memcpy(v1[296..][0..n], v2[304..][0..n]);
+    @memcpy(v1[HOST_KEY_OFF..][0..n], v2[FIXED_LEN..][0..n]);
     put(&v1, u64, CHECKSUM_OFF, checksum.hash64(v1[0..CHECKSUM_OFF]));
-    const back = try decode(&v1);
-    try testing.expectEqual(@as(u64, 0), back.host_key);
-    try expectPageEql(&p, &back);
-    var re: [PAGE_LEN]u8 = undefined;
-    try back.encode(&re);
-    try testing.expectEqual(@as(u16, 2), get(&re, u16, 4));
-    try expectPageEql(&back, &(try decode(&re)));
-    var torn = v1;
-    torn[296 + n + 1] = 1;
-    put(&torn, u64, CHECKSUM_OFF, checksum.hash64(torn[0..CHECKSUM_OFF]));
-    try testing.expectError(error.Corrupt, decode(&torn));
+    try testing.expectEqual(Classified.foreign_layout, classify(&v1));
+    try testing.expectError(error.ForeignLayout, decode(&v1));
 }
 
 test "the page round-trips at every bound (8 segments / 4 runs / 108 slots) and the encoder refuses one more of each" {
@@ -790,15 +769,11 @@ test "the four slots' device offsets: appender 0 at the fixed journal's first fo
     try testing.expect(f.state == .free and f.identity.eql(.none) and f.n_slots == 0 and f.grants.len == 0 and f.segments.eql(&t0));
 }
 
-/// A valid image re-encodes byte-identically when it is layout 2; a
-/// layout-1 image re-encodes as layout 2 decoding to the same page.
+/// A valid layout-2 image re-encodes byte-identically.
 fn expectCanonical(img: []const u8, p: *const Page) !void {
     var re: [PAGE_LEN]u8 = undefined;
     try p.encode(&re);
-    if (get(img, u16, 4) == LAYOUT_VERSION) return testing.expectEqualSlices(u8, img, &re);
-    try testing.expectEqual(LAYOUT_VERSION_V1, get(img, u16, 4));
-    try testing.expectEqual(@as(u64, 0), p.host_key);
-    try expectPageEql(p, &(try decode(&re)));
+    try testing.expectEqualSlices(u8, img, &re);
 }
 
 fn pageFuzz(_: void, smith: *std.testing.Smith) !void {
@@ -814,7 +789,7 @@ fn pageFuzz(_: void, smith: *std.testing.Smith) !void {
     if (c == .valid) try expectCanonical(buf[0..len], &c.valid);
 }
 
-test "fuzz: classify is total; a valid layout-2 page re-encodes byte-identically, a layout-1 one as layout 2 to the same page" {
+test "fuzz: classify is total; a valid layout-2 page re-encodes byte-identically" {
     var img: [PAGE_LEN]u8 = undefined;
     try samplePage().encode(&img);
     const framed = comptime blk: {

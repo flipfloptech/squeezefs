@@ -137,8 +137,8 @@ pub const Presence = enum {
     format_time,
     /// Stamped bit-before-record by the backend; never at format.
     stamped_later,
-    /// Set by format, by enable-symmetric when it builds the plane, and by
-    /// `squeezefs claim convert-pr`; never by a mount (decision 0004 §6.4).
+    /// Set by format and by enable-symmetric when it builds the plane;
+    /// never by a mount (decision 0004 §6.4 / PR-8).
     required,
 };
 
@@ -163,7 +163,7 @@ pub const block_map_tree: u64 = 1 << 2;
 /// The set has lifecycle history; stamped at the first lifecycle commit.
 pub const volume_lifecycle: u64 = 1 << 3;
 /// The metadata reservation is Write Exclusive — All Registrants. Set by
-/// format, enable-symmetric, and `claim convert-pr`; never by a mount.
+/// format and enable-symmetric; never by a mount.
 pub const meta_pr_all_registrants: u64 = 1 << 4;
 
 /// Bits 0..=4; anything above refuses.

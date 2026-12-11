@@ -398,7 +398,6 @@ pub fn formatVolume(gpa: Allocator, path: []const u8, opts: FormatOptions) Forma
         .member_count = opts.member_count,
         .stamp_override = opts.stamp_override,
         .control_records = opts.control_records,
-        .stamp_meta_pr = !knobs.boolKnob("SQUEEZEFS_TEST_FORMAT_WITHOUT_META_WEAR", opts.env),
     }, &diag) catch |e| {
         log.err("format {s}: the image plan failed ({s})", .{ path, @errorName(e) });
         return e;
@@ -411,7 +410,7 @@ pub fn formatVolume(gpa: Allocator, path: []const u8, opts: FormatOptions) Forma
 /// The writer-open refusal for a symmetric volume with no bit 4. The log
 /// seam does not keep the text; tests assert this writer.
 pub fn writeUnconvertedMetaPr(w: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
-    try w.print("meta volume {s}: this symmetric volume has no META_PR_ALL_REGISTRANTS (incompat bit 4) — refusing the writer open before registration; run `squeezefs claim convert-pr sqmeta://{s} --all-mounts-down` (decision 0004 §6.4)", .{ path, path });
+    try w.print("meta volume {s}: this symmetric volume has no META_PR_ALL_REGISTRANTS (incompat bit 4) — pre-WEAR volumes are unsupported (decision 0004 PR-8); reformat the set", .{path});
 }
 
 fn refuseUnconvertedMetaPr(path: []const u8, sb: superblock.Superblock) OpenError!void {
@@ -423,26 +422,12 @@ fn refuseUnconvertedMetaPr(path: []const u8, sb: superblock.Superblock) OpenErro
     return error.UnsupportedFormat;
 }
 
-pub fn writeConvertPrOpenRefusal(w: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
-    try w.print("meta volume {s}: refusing open in convert-pr mode before any replay — run `squeezefs claim convert-pr sqmeta://{s} --all-mounts-down` (decision 0004 §6.4)", .{ path, path });
-}
-
-fn refuseConvertPrOpen(path: []const u8) OpenError {
-    var buf: [linux.PATH_MAX * 2 + 512]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    writeConvertPrOpenRefusal(&w, path) catch {};
-    log.err("{s}", .{w.buffered()});
-    return error.UnsupportedFormat;
-}
-
-test "the unconverted META_PR refusal names claim convert-pr" {
+test "the unconverted META_PR refusal names bit 4 and reformat" {
     var buf: [linux.PATH_MAX * 2 + 512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeUnconvertedMetaPr(&w, "/dev/nvme1n1");
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "squeezefs claim convert-pr sqmeta:///dev/nvme1n1 --all-mounts-down") != null);
-    w = .fixed(&buf);
-    try writeConvertPrOpenRefusal(&w, "/dev/nvme1n1");
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "squeezefs claim convert-pr sqmeta:///dev/nvme1n1 --all-mounts-down") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "META_PR_ALL_REGISTRANTS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "reformat") != null);
 }
 
 // ---------------------------------------------------------------------------
@@ -618,7 +603,6 @@ pub const KvBackend = struct {
         const classified = try readSuperblock(gpa, &dev, path, opts.env, volume_len);
         const sb = classified.sb;
         if (opts.guard.mode == .writer) try refuseUnconvertedMetaPr(path, sb);
-        if (opts.guard.mode == .convert_pr) return refuseConvertPrOpen(path);
 
         // 3b. On an NVMe namespace, BEFORE the first write (decision 0003
         //     §DF): the claim judged off a private replay, then the host

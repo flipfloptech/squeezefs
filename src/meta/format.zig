@@ -52,9 +52,6 @@ pub const zero_chunk: usize = 1 << 20;
 pub const FormatOptions = struct {
     /// The symmetric plane by default; `--single-writer` is the opt-out.
     class: geometry.Class = .symmetric,
-    /// `META_PR_ALL_REGISTRANTS` on the symmetric class. A mount never
-    /// stamps it. The product sets this from `SQUEEZEFS_TEST_FORMAT_WITHOUT_META_WEAR`.
-    stamp_meta_pr: bool = true,
     node_size: u64 = superblock.default_node_size,
     /// `--meta-journal-mb` in bytes; null = the clamp.
     journal_len_override: ?u64 = null,
@@ -149,7 +146,7 @@ pub fn planFormatWith(gpa: Allocator, volume_len: u64, opts: FormatOptions, desc
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const sb = try geometry.plan(volume_len, opts.node_size, opts.journal_len_override, opts.uuid, opts.set, opts.class, opts.stamp_meta_pr, diag);
+    const sb = try geometry.plan(volume_len, opts.node_size, opts.journal_len_override, opts.uuid, opts.set, opts.class, diag);
     const build_plan = geometry.buildPlan(sb);
 
     // The allocator over the planned heap; the layout (frames stamped

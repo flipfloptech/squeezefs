@@ -1,0 +1,25 @@
+# Directory Page Caching (`FOPEN_CACHE_DIR`) & Packed Small-File Read Cache
+
+## Why
+Interactive browsing and large-tree scans (e.g. a `linux-next` checkout with a git-aware shell prompt) hit two repeated daemon costs:
+1. **`READDIR` on every `ls` / `git status` walk**: `opendir` always returned `open_flags = 0`, so Linux dropped directory pages on every open and sent hundreds of thousands of `READDIR`/`READDIRPLUS` entries through FUSE even on an isolated solo mount with no concurrent peers.
+2. **Cold device reads on repeated packed small files**: `ReadPath.readMappingWindow` bypassed `ReadCache` (`self.grains`) and `WarmLadder.serve` returned `error.Miss` for `.packed_`, even though every passthrough packed tenant slot is 4 KiB-aligned (`src/data/pack.zig`) and immutable until its pack block terminally frees and purges its `BlockKey`.
+
+## What changed (2 commits, 7 files, +536 / −38 lines)
+- **Directory page caching (`d9a4e943`)**:
+  - `KvFs.dirOpenFlags` (`src/fuse/handler/kv_fs.zig`): returns `FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE` on isolated read-write mounts (not `strictatime`). When a non-`O_NOATIME` `opendir` under `relatime` (without `nodiratime`) still has `atime.relatimeNeedsUpdate` due (e.g. first plain listing after creation or after an `O_NOATIME` listing populated the page cache, or after a 24 h rollover), it returns `FOPEN_CACHE_DIR` alone (omitting `FOPEN_KEEP_CACHE`) so one `READDIR` updates `atime` and re-caches the reply; every subsequent listing returns both flags. Peered, read-only, and `strictatime` mounts return `0`.
+  - `OpenTable` + `KernelCoherence.flushAll` (`src/fuse/handler/open_table.zig`, `lifecycle.zig`, `src/cli/mount.zig`): records `Entry.dir` on `OPENDIR` (`addOpenDir`), replaces dead `trackedInos` with `trackedEntries`, and on `isolated → peered` (`enterPeered`) invalidates every tracked directory's pages (`notifyInvalInode(ino, 0, 0)`) plus `FUSE_ROOT_ID` so cached directory pages drop immediately when a peer joins.
+- **Packed small-file `ReadCache` + `WarmLadder` (`ebf98140`)**:
+  - `ReadPath` (`src/data/read_path.zig`): `getGrains` / `depositWindowSpan` (chunked at `WINDOW_MAX = 64 KiB` for wider packed tenants) cache passthrough `readMappingWindow` reads in `self.grains`, verifying the inode binding before accounting (`accountWindowGrainHit`), moving `read_copy_dest_bytes` accounting past the binding recheck, and outward-aligning `verifyGrainServe` to `LBA_GRAIN` so `SQUEEZEFS_TEST_READ_CACHE_VERIFY=1` works on unaligned sub-4 KiB packed reads.
+  - `WarmLadder.serve` (`src/data/warm_ladder.zig`): `.packed_` arm serves cached passthrough packed tenants lock-free inline from `rp.getGrains` under the `op_guard` seqlock (respecting `direct_device_true and odirect`).
+
+## Verification & numbers
+- **Red-first & unit contracts**:
+  - `kv_fs.zig`: `opendir` flags across null `ttl_law`, isolated RW `relatime` (fresh dir `O_NOATIME` vs plain before/after `readdir`), `strictatime`, `ro`, `noatime`, `nodiratime`, and `enterPeered`; `open_table.zig` `trackedEntries` `dir` tracking.
+  - `read_path.zig` & `warm_ladder.zig`: cold packed DMA deposits grains, warm unaligned and >64 KiB (128 KiB) reads serve with 0 device reads, `verify_grain_serves` outward-aligned check fires 0 stale serves, `lease_epoch.bump` and `purgeBlockKey` invalidate, and `WarmLadder.probe` serves inline `.grains` then demotes after epoch bump.
+  - `smoke.zig` (`DIRECTORY PAGE CACHE (FOPEN_CACHE_DIR) AND PACKED SMALL-FILE READ CACHE`): verifies warm `ls` sends 0 new `fuse_readdir_entries`, local create/unlink invalidates immediately, warm `O_DIRECT` packed reads hit `fast_dispatch_serve_grains` with 0 extra `read_dma_window_bytes` and 0 `read_cache_stale_served`, overwrite invalidates immediately, and peer B joining invalidates both root and subdirectory pages under 60 s TTLs; `read_copy_ledger_closed: true`, `invariant_tripwires: 0`, `fsck --offline --scrub` 0 findings.
+  - Gate run 1 caught `smoke: ATIME` (LTP `open12`: `O_NOATIME` listing populating kernel dir cache before first plain `relatime` listing); fixed by omitting `FOPEN_KEEP_CACHE` when `relatimeNeedsUpdate` is due.
+- **2,000-file tree benchmark** (20 dirs × 100 × 12 KiB packed files on zram-backed solo supervised mount, ReleaseSafe `899654aa`):
+  - `os.walk`: cold **7.07 ms** (`+2,062` `fuse_readdir_entries`) → warm **0.61 ms** (`+0`) → 10-run warm avg **0.47 ms** (`+0`, **15.0× faster**).
+  - Packed `O_DIRECT` reads (2,000 × 12 KiB = 24 MiB): cold **88.05 ms** (**22,715 files/s**, `+24,576,000 B` `read_dma_window_bytes`, `+2,000` `read_cache_grain_window_puts`) → warm **30.11 ms** (**66,427 files/s**, `+0 B` DMA, `+2,000` `fast_dispatch_serve_grains`, **2.92× faster** even on RAM-backed zram).
+- **Full venue gate** (`ebf98140`, `7.4.0-rc5-1-mainline-sqz-rc` with the rebuilt `fuse.ko` abort-gap fix [`docs/evidence/k74-fuse-uring-abort-gap.md`], Zig 0.17.0): **75/75 steps succeeded; 3948/4182 tests passed (234 skipped)** in 30m54s (`pjdfstest`: 141 files, 7,968 tests, 0 failing; `smoke: ATIME` and `smoke[dir+packed-cache]` clean).

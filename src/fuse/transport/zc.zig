@@ -25,12 +25,6 @@ pub const BRIDGE_DEADLINE_NS: u64 = 30 * std.time.ns_per_s;
 pub const BRIDGE_SCAN_PERIOD_NS: u64 = BRIDGE_DEADLINE_NS / 1024;
 /// Hold alignment: the LBA grain of the direct `WRITE_FIXED(device ← slot)`.
 pub const HOLD_ALIGN: u64 = 4096;
-/// A fused frame is polled at most this many passes (one per pass) before
-/// it is handed to a handler lane: the fused poll exists to catch a warm
-/// ladder that answers within the worker's own reap window; a frame that
-/// needs more is a fill — the lane's work. 4 = the depth floor, so a full
-/// run-queue drains within one depth of passes.
-pub const FUSED_POLL_MAX: u8 = 4;
 
 comptime {
     std.debug.assert(BRIDGE_SCAN_PERIOD_NS > 0);
@@ -153,12 +147,6 @@ pub fn parseSysfsUnsigned(text: []const u8) ?u64 {
     return std.fmt.parseInt(u64, t, 10) catch null;
 }
 
-/// `fuse_candidate(len, ceiling, on) = on ∧ len > 0 ∧ len ≤ ceiling`
-/// (ceiling inclusive; zero-length never).
-pub fn fuseCandidate(len: u32, ceiling: u32, on: bool) bool {
-    return on and len > 0 and len <= ceiling;
-}
-
 // ---------------------------------------------------------------------------
 // Bridges: the deadline ledger and the cancel-CQE ladder (porting spec §7.3–7.4)
 // ---------------------------------------------------------------------------
@@ -271,47 +259,6 @@ pub fn cancelAction(res: i32, pend_live: bool) CancelAction {
 }
 
 // ---------------------------------------------------------------------------
-// The fused run-queue (charter §4 "poll ONE fused handler")
-// ---------------------------------------------------------------------------
-
-/// A bounded FIFO of frame indices, capacity = the group's ents (a fused
-/// frame exists only while its ent owes a reply, so the bound is
-/// structural). Worker-owned; refusal at capacity is the demotion signal.
-pub const FusedQueue = struct {
-    items: []u32,
-    head: u32 = 0,
-    len: u32 = 0,
-
-    pub fn init(gpa: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!FusedQueue {
-        return .{ .items = try gpa.alloc(u32, @max(capacity, 1)) };
-    }
-
-    pub fn deinit(self: *FusedQueue, gpa: std.mem.Allocator) void {
-        gpa.free(self.items);
-        self.* = undefined;
-    }
-
-    pub fn push(self: *FusedQueue, frame: u32) bool {
-        if (self.len == self.items.len) return false;
-        self.items[(self.head + self.len) % @as(u32, @intCast(self.items.len))] = frame;
-        self.len += 1;
-        return true;
-    }
-
-    pub fn pop(self: *FusedQueue) ?u32 {
-        if (self.len == 0) return null;
-        const v = self.items[self.head];
-        self.head = (self.head + 1) % @as(u32, @intCast(self.items.len));
-        self.len -= 1;
-        return v;
-    }
-
-    pub fn isEmpty(self: *const FusedQueue) bool {
-        return self.len == 0;
-    }
-};
-
-// ---------------------------------------------------------------------------
 // Tests: the laws as the spec states them (porting spec §12, portable half).
 // ---------------------------------------------------------------------------
 
@@ -389,14 +336,6 @@ test "the bridge's NOWAIT pieces: no ceiling or a fitting DMA is one piece; nvme
     try testing.expectEqual(@as(?u64, null), parseSysfsUnsigned("x"));
 }
 
-test "fuse_candidate: on ∧ 0 < len ≤ ceiling (inclusive)" {
-    try testing.expect(fuseCandidate(4096, 131072, true));
-    try testing.expect(fuseCandidate(131072, 131072, true));
-    try testing.expect(!fuseCandidate(131073, 131072, true));
-    try testing.expect(!fuseCandidate(0, 131072, true));
-    try testing.expect(!fuseCandidate(4096, 131072, false));
-}
-
 test "the deadline ledger: stamp is fresh once, re-stamp is not, clear returns the share, overdue yields each ent exactly once per pend lifetime, a fresh stamp re-arms the cancel latch" {
     var d = try Deadlines.init(testing.allocator, 4);
     defer d.deinit(testing.allocator);
@@ -433,19 +372,4 @@ test "the cancel-CQE ladder: pend gone ⇒ nothing; 0 ⇒ await the original; -E
     try testing.expectEqual(CancelAction.synthesize_lost, cancelAction(enoent, true));
     try testing.expectEqual(CancelAction.restamp, cancelAction(ealready, true));
     try testing.expectEqual(CancelAction.restamp, cancelAction(-5, true));
-}
-
-test "the fused run-queue is a bounded FIFO: refusal at capacity is the demotion signal, pops come in order, wrap-around holds" {
-    var q = try FusedQueue.init(testing.allocator, 3);
-    defer q.deinit(testing.allocator);
-    try testing.expect(q.isEmpty());
-    try testing.expect(q.push(10) and q.push(11) and q.push(12));
-    try testing.expect(!q.push(13));
-    try testing.expectEqual(@as(?u32, 10), q.pop());
-    try testing.expect(q.push(13));
-    try testing.expectEqual(@as(?u32, 11), q.pop());
-    try testing.expectEqual(@as(?u32, 12), q.pop());
-    try testing.expectEqual(@as(?u32, 13), q.pop());
-    try testing.expectEqual(@as(?u32, null), q.pop());
-    try testing.expectEqual(@as(u8, 4), FUSED_POLL_MAX);
 }

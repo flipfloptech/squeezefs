@@ -343,9 +343,6 @@ const EchoFsImpl = struct {
     /// SETATTRs carrying a size (`/scratch` truncates to it).
     size_sets: std.atomic.Value(u64) = .init(0),
     meta_probes_served: std.atomic.Value(u64) = .init(0),
-    /// The probe declines the FIRST poll of each READ and serves the next:
-    /// the fused frame's re-poll (arm (b)) is what serves it.
-    probe_declines_first: bool = false,
     /// A WRITE handler replies BEFORE releasing its lease and waits until
     /// the worker parked the commit (the gate's Parked arm, observable).
     hold_lease_across_reply: bool = false,
@@ -590,11 +587,6 @@ const EchoFsImpl = struct {
         if (ino == ino_park) return null;
         // `/big` on an fd-source session is the lane's `replyFdBody`.
         if (ino == ino_big and self.pool_fd >= 0) return null;
-        if (self.probe_declines_first) {
-            // Odd polls decline, even polls serve: the fused re-poll serves.
-            const k = self.probes_declined.fetchAdd(1, .monotonic);
-            if (k % 2 == 0) return null;
-        }
         const in = req.op.read;
         const n = self.readInto(ino, in.offset, in.size, window) orelse return null;
         _ = self.probes_served.fetchAdd(1, .monotonic);

@@ -111,12 +111,6 @@ pub const DRAIN_LEASE_BUDGET_NS: u64 = 100 * std.time.ns_per_ms;
 pub const RESIDENCY_NS: u64 = 30 * std.time.ns_per_s;
 pub const RESIDENCY_PARK_NS: u64 = 10 * std.time.ns_per_ms;
 
-/// Read fusion ceiling: `max(payload / 8, 4096)` — two wakes and two
-/// schedules ≈ 5–10 µs ≈ 50–100 KiB at ~10 GB/s of merge copy (128 KiB at
-/// a 1 MiB payload).
-pub fn fusionCeiling(payload_sz: u32) u32 {
-    return @max(payload_sz / 8, 4096);
-}
 /// The pool's and the bounce slab's alignment: page-aligned spans so the
 /// fixed-buffer registration sees whole pages (one vma).
 pub const ARENA_ALIGN: usize = 4096;
@@ -175,19 +169,10 @@ pub var meta_inline_demotes: counters.ShardedCounter = .{};
 /// deliveries` on a no-open session.
 pub var flush_inline_serves: counters.ShardedCounter = .{};
 pub var flush_inline_demotes: counters.ShardedCounter = .{};
-/// `transport_fast_dispatch_serves` / `_demotes`: the READ law's arms (a) / (c).
+/// `transport_fast_dispatch_serves` / `_demotes`: the READ inline warm-ladder
+/// serve vs lane dispatch.
 pub var fast_dispatch_serves: counters.ShardedCounter = .{};
 pub var fast_dispatch_demotes: counters.ShardedCounter = .{};
-/// `transport_fused_read_fusions` / `_demotions`: arm (b) taken / refused
-/// (fusible by the lever and the ceiling, but no fused capacity or not a
-/// zero-copy session). `transport_fused_read_late_demotions`: a fused frame
-/// the ladder never answered within its polls, handed to the lane (outside
-/// the partition: the READ was counted a fusion at delivery).
-/// `transport_fused_polls`: frames polled.
-pub var fused_read_fusions: counters.ShardedCounter = .{};
-pub var fused_read_demotions: counters.ShardedCounter = .{};
-pub var fused_read_late_demotions: counters.ShardedCounter = .{};
-pub var fused_polls: counters.ShardedCounter = .{};
 /// `transport_dispatch_fallbacks`: the chosen handler lane was at its fiber
 /// capacity and the handler ran on the worker's own lane or the rotation
 /// (`Group.spawnHandler`).
@@ -839,8 +824,6 @@ pub const Shared = struct {
     nqueues: u32,
     /// qid == CPU id (the kernel's possible-CPU count): home the handler on it.
     qid_is_cpu: bool,
-    /// `SQUEEZEFS_FUSE_READ_FUSION` ∧ a zero-copy session.
-    read_fusion_on: bool,
     /// `SQUEEZEFS_FUSE_SQPOLL`: the kernel submission poller (A/B lever).
     sqpoll: bool,
     /// The topology for lane homing (null node when unknown).
@@ -1037,15 +1020,6 @@ const StoreCell = struct {
     done_ns: u64 = 0,
 };
 
-/// A fused READ frame (arm (b)): the request re-polled through the
-/// filesystem's try-only ladder once per pass.
-const FusedFrame = struct {
-    req: fsv.Request,
-    in: abi.fuse_read_in,
-    sref: slot.SlotRef,
-    polls: u8,
-};
-
 pub const Group = struct {
     gpa: std.mem.Allocator,
     shared: *Shared,
@@ -1091,8 +1065,6 @@ pub const Group = struct {
     /// The sampler's trim request: `min_idle_ticks + 1` (0 = none); the
     /// pass consumes it (`trimIdleWindows`).
     bounce_trim_request: std.atomic.Value(u64) = .init(0),
-    fused: zc.FusedQueue,
-    frames: []FusedFrame,
     extract_cells: []ExtractCell,
     store_cells: []StoreCell,
     /// Per gent: the hook a probe's fd-source serve attached for the bridge
@@ -1216,8 +1188,6 @@ pub const Group = struct {
             .held_pool = &.{},
             .bounce_populated = &.{},
             .bounce_idle_tick = &.{},
-            .fused = undefined,
-            .frames = &.{},
             .extract_cells = &.{},
             .store_cells = &.{},
             .hooks = &.{},
@@ -1279,10 +1249,6 @@ pub const Group = struct {
         self.bounce_idle_tick = try gpa.alloc(u64, gents);
         errdefer gpa.free(self.bounce_idle_tick);
         @memset(self.bounce_idle_tick, 0);
-        self.fused = try zc.FusedQueue.init(gpa, gents);
-        errdefer self.fused.deinit(gpa);
-        self.frames = try gpa.alloc(FusedFrame, gents);
-        errdefer gpa.free(self.frames);
         self.extract_cells = try gpa.alloc(ExtractCell, gents);
         errdefer gpa.free(self.extract_cells);
         @memset(self.extract_cells, .{});
@@ -1336,8 +1302,6 @@ pub const Group = struct {
         self.gpa.free(self.store_cells);
         self.extract_inbox.deinit(self.gpa);
         self.gpa.free(self.extract_cells);
-        self.gpa.free(self.frames);
-        self.fused.deinit(self.gpa);
         for (self.bounce_populated) |b| zc_bounce_resident_bytes.sub(b);
         self.gpa.free(self.bounce_idle_tick);
         self.gpa.free(self.bounce_populated);
@@ -2709,44 +2673,6 @@ pub const Group = struct {
         }
     }
 
-    // ---- the fused handler poll (arm (b)) ----
-
-    /// Poll ONE fused frame: the filesystem's try-only ladder once more;
-    /// served ⇒ commit; else re-queue, or hand to the lane after
-    /// `FUSED_POLL_MAX` polls.
-    fn pollFused(self: *Group) void {
-        const gent = self.fused.pop() orelse return;
-        const m = self.memberOf(gent);
-        const e = self.entIdxOf(gent);
-        const f = &self.frames[gent];
-        const owed = m.slots.ent(e).owing() orelse return;
-        if (owed.commit_id != f.sref.commit_id) return;
-        fused_polls.inc();
-        f.polls += 1;
-        const win = self.window(gent);
-        if (self.shared.fs.probeRead(f.req, win)) |pr| {
-            const reply: codec.Reply = switch (pr) {
-                .reply => |r| r,
-                .fd_source => |fs| blk: {
-                    // The fused frame serves through the window: the copy arm.
-                    const n = @min(fs.body.len, win.len);
-                    @memcpy(win[0..n], fs.body[0..n]);
-                    zc_fd_source_copies.inc();
-                    if (fs.done) |h| _ = h.run(true, &.{});
-                    break :blk codec.replyData(fs.unique, win[0..n]);
-                },
-            };
-            self.commitRead(gent, f.req, f.in, reply);
-            return;
-        }
-        if (f.polls < zc.FUSED_POLL_MAX) {
-            assert(self.fused.push(gent));
-            return;
-        }
-        fused_read_late_demotions.inc();
-        self.dispatch(gent, f.req, f.sref, null);
-    }
-
     // ---- the pass ----
 
     fn runLoop(self: *Group) void {
@@ -2787,14 +2713,7 @@ pub const Group = struct {
             }
             // 4b. The idle-trim request, if the sampler left one.
             self.trimIdleWindows();
-            // 5. Mid-pass reap of finished bridges, then ONE fused frame.
-            if (self.deadlines.outstanding > 0 and !self.fused.isEmpty()) {
-                self.flushNonBlocking();
-                self.reap_origin = .busy;
-                self.reap();
-            }
-            self.pollFused();
-            // 6. Unpark scan.
+            // 5. Unpark scan.
             self.unparkScan();
             // 7. Exit if the session died under us.
             if (!self.shared.isActive()) break;
@@ -2813,10 +2732,10 @@ pub const Group = struct {
                 sq_full.fire("no SQE for the lane-wake READ");
                 armed = false;
             }
-            // 10. The backstop iff the group owes any reply (slot states), a
-            //     bridge is pending or a fused frame waits.
+            // 10. The backstop iff the group owes any reply (slot states) or a
+            //     bridge is pending.
             const owed = self.owedCount();
-            const backstop: ?u64 = if (owed > 0 or self.deadlines.outstanding > 0 or !self.fused.isEmpty() or !armed) PARK_BACKSTOP_NS else null;
+            const backstop: ?u64 = if (owed > 0 or self.deadlines.outstanding > 0 or !armed) PARK_BACKSTOP_NS else null;
             // 11. The tick ledger, commit half: the lost wake fired at the
             //     verdict; what else the pump found arrived late.
             if (after_tick and pass_msgs > 0 and !tick_wake_seen and !self.tick_commit_lost) park_tick_late_commits.add(pass_msgs);
@@ -2831,7 +2750,7 @@ pub const Group = struct {
             // A fiber runnable on the lane, or a publication a handler on
             // this thread made without a wake, is work in hand too.
             const lane_runnable = if (self.lane) |l| l.drivenRunnable() else false;
-            if (pass_msgs > 0 or !self.fused.isEmpty() or lane_runnable or self.selfPending()) {
+            if (pass_msgs > 0 or lane_runnable or self.selfPending()) {
                 self.flushNonBlocking();
                 self.reap_origin = .busy;
             } else if (self.spinForOwed()) {
@@ -3402,13 +3321,6 @@ pub const Group = struct {
                 zc_direct_leg_fallbacks.inc();
             }
         }
-        const fusible = self.shared.read_fusion_on and zc.fuseCandidate(in.size, fusionCeiling(self.shared.plan.payload_sz), true);
-        if (fusible and self.shared.zeroCopy() and self.fused.push(gent)) {
-            self.frames[gent] = .{ .req = req, .in = in, .sref = sref, .polls = 0 };
-            fused_read_fusions.inc();
-            return;
-        }
-        if (fusible) fused_read_demotions.inc();
         fast_dispatch_demotes.inc();
         self.dispatch(gent, req, sref, null);
     }
@@ -3488,9 +3400,8 @@ pub const Group = struct {
     // ---- teardown (porting spec §11.2) ----
 
     fn drain(self: *Group) void {
-        // 1. Fused frames and bridge pends die with the worker: their slots
-        //    are still owed and the row-8 pass below synthesizes them.
-        while (self.fused.pop()) |_| {}
+        // 1. Bridge pends die with the worker: their slots are still owed
+        //    and the row-8 pass below synthesizes them.
         for (self.pends, 0..) |p, g| if (p != null) {
             const pend = self.clearPend(@intCast(g)).?;
             if (pend.kind == .lazy_extract) {
@@ -3816,9 +3727,6 @@ test "tags: every op kind round-trips for ents 0, 1, 31, 255 and 16383; the wake
     try testing.expect(decodeTag(0) == null);
     try testing.expect(decodeTag((uring128.Tag{ .kind = 9, .a = 1, .b = 0, .c = 0 }).pack()) == null);
     try testing.expect(uring128.Tag.isReserved(ring_park.wake_ud));
-    try testing.expectEqual(@as(u32, 128 << 10), fusionCeiling(1 << 20));
-    try testing.expectEqual(@as(u32, 512 << 10), fusionCeiling(4 << 20));
-    try testing.expectEqual(@as(u32, 4096), fusionCeiling(8192));
     try testing.expect(isDisconnect(.NOTCONN) and isDisconnect(.NODEV) and !isDisconnect(.AGAIN));
 }
 

@@ -2033,10 +2033,11 @@ pub const DataPlane = struct {
     }
 
     /// THE read of any layout kind into `dest` (the reply window;
-    /// `registered` = the device may DMA straight into it).
-    pub fn read(self: *DataPlane, io: Io, ino: u64, offset: u64, dest: []u8, registered: bool, odirect: bool) Error!usize {
+    /// `registered` = the device may DMA straight into it; `pre_info` =
+    /// optional header already resolved by `KvFs.read` under `op_guard`).
+    pub fn read(self: *DataPlane, io: Io, ino: u64, offset: u64, dest: []u8, registered: bool, odirect: bool, pre_info: ?read_path.FileInfo) Error!usize {
         const fault0 = self.resolveFaultEpoch(ino);
-        const n = self.rp.read(io, ino, offset, dest.len, .{ .buf = dest, .registered = registered }, .{ .odirect = odirect }) catch |e| {
+        const n = self.rp.read(io, ino, offset, dest.len, .{ .buf = dest, .registered = registered }, .{ .odirect = odirect, .pre_info = pre_info }) catch |e| {
             return if (self.resolveFaultEpoch(ino) != fault0) self.faultedRead() else e;
         };
         // A binding resolved while the row moved may be a fabricated hole.
@@ -3722,6 +3723,8 @@ pub const DataPlane = struct {
         mtime: u64 = 0,
         ctime: u64 = 0,
         kind: layout.Kind,
+        file_id: layout.FileId = layout.zero_file_id,
+        durable_copy: ?layout.Mapping = null,
     };
 
     pub fn cachedReadHead(self: *DataPlane, ino: u64) ?CachedReadHead {
@@ -3733,6 +3736,8 @@ pub const DataPlane = struct {
             .mtime = v.mtime,
             .ctime = v.ctime,
             .kind = if (v.point) |p| p.kind else .inline_,
+            .file_id = if (v.point) |p| p.file_id else layout.zero_file_id,
+            .durable_copy = if (v.point) |p| p.durable_copy else null,
         };
     }
 

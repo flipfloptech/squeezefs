@@ -479,6 +479,10 @@ pub const Flags = struct {
     /// The ring feed already observed this request (the warm ladder's
     /// demote carries it); the pipeline is not touched twice.
     lane_pre_fed: bool = false,
+    /// Pre-resolved `FileInfo` from the caller's header-cache lookup (e.g.
+    /// `KvFs.read` under `op_guard` shared), skipping a redundant
+    /// `ReadView.lookupHead` + `claimedSize` round trip on the lane.
+    pre_info: ?FileInfo = null,
 };
 
 /// `SQUEEZEFS_READ_CACHE_FILL`'s arms.
@@ -1062,7 +1066,7 @@ pub const ReadPath = struct {
             pc.total(&stats.read_serve_total_ns);
         }
         if (flags.odirect) stats.read_odirect_requests.inc();
-        const info = self.meta.file(self.meta.ctx, ino) orelse return error.FileNotFound;
+        const info = flags.pre_info orelse self.meta.file(self.meta.ctx, ino) orelse return error.FileNotFound;
         if (offset >= info.size or len == 0) return 0;
         const want: usize = @intCast(@min(len, info.size - offset));
         if (dest.buf.len < want) {
@@ -1449,8 +1453,9 @@ pub const ReadPath = struct {
                 // The validated loop below overwrites the dest.
             }
         }
-        // (11) The binding-validated WHOLE-BLOCK walk.
-        const blk = try self.getBlockForIndex(io, ino, b, key, device_true, true, null);
+        // (11) The binding-validated WHOLE-BLOCK walk. Steps (5)-(6) already
+        //      probed hot and hold for `key` on attempt 0.
+        const blk = try self.getBlockForIndexImpl(io, ino, b, key, device_true, true, null, key != null and !device_true);
         if (blk) |bl| {
             defer bl.release(self);
             if (!device_true and self.cfg.read_lane) self.hold.credit(key orelse BlockKey.init(0, 0), slice_len);
@@ -1743,6 +1748,10 @@ pub const ReadPath = struct {
     /// losses the fetch goes device-direct; exhaustion ⇒ the settle. Null =
     /// a fresh-map hole.
     pub fn getBlockForIndex(self: *ReadPath, io: Io, ino: u64, b: u64, resolved: ?BlockKey, device_true: bool, escalate_contended: bool, class_override: ?FillClass) Error!?Block {
+        return self.getBlockForIndexImpl(io, ino, b, resolved, device_true, escalate_contended, class_override, false);
+    }
+
+    fn getBlockForIndexImpl(self: *ReadPath, io: Io, ino: u64, b: u64, resolved: ?BlockKey, device_true: bool, escalate_contended: bool, class_override: ?FillClass, already_probed: bool) Error!?Block {
         const ladder_cap = if (escalate_contended) SETTLE_HANDOFF else self.cfg.rebind_ladder_cap;
         const now = clock.monotonicCoarseNs();
         const class: FillClass = class_override orelse self.fillClass(ino, device_true, now);
@@ -1753,7 +1762,7 @@ pub const ReadPath = struct {
             const k = key orelse return null;
             if (attempt >= BACKOFF_AFTER) backoffSleep(io, attempt - BACKOFF_AFTER);
             const escalated = escalate_contended and losses >= CONTENDED_BEFORE_ESCALATE;
-            const fetched = (if (device_true or escalated) self.fetchBlockDeviceTrue(k) else self.getCachedOrFetch(io, k, class)) catch |e| {
+            const fetched = (if (device_true or escalated) self.fetchBlockDeviceTrue(k) else self.getCachedOrFetch(io, k, class, already_probed and attempt == 0)) catch |e| {
                 if (self.bindingIs(ino, b, k)) return e;
                 // A dead incarnation fails AEAD/LZ4 on transformed volumes — a LOSS.
                 losses += 1;
@@ -1876,8 +1885,8 @@ pub const ReadPath = struct {
     /// the hot tier already holds), and without the re-probe that was a
     /// second device fetch of a resident block (the cohort test's
     /// one-in-forty under load).
-    fn getCachedOrFetch(self: *ReadPath, io: Io, key: BlockKey, class: FillClass) Error!Block {
-        if (self.probeTiers(key)) |hit| return hit;
+    fn getCachedOrFetch(self: *ReadPath, io: Io, key: BlockKey, class: FillClass, already_probed: bool) Error!Block {
+        if (!already_probed) if (self.probeTiers(key)) |hit| return hit;
         if (self.seams.before_flight) |f| f(self.seams.before_flight_ctx, key);
         switch (self.flights.enter(io, key)) {
             .result => |r| {
@@ -2049,7 +2058,7 @@ pub const ReadPath = struct {
         const key = self.currentBinding(ino, block) orelse return;
         var env_ctx: EnvCtx = .{ .rp = self, .ino = ino };
         if (envResident(@ptrCast(&env_ctx), block)) return;
-        const blk = self.getCachedOrFetch(io, key, class) catch return;
+        const blk = self.getCachedOrFetch(io, key, class, false) catch return;
         blk.release(self);
         // No serve follows a speculative fill: a FOREIGN deposit is settled
         // by the recheck a serve would make (`loseForeign`); a local one is

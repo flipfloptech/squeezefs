@@ -130,6 +130,7 @@ const read_divert = @import("../../meta/sym/tokens/read_divert.zig");
 const sym_xv = @import("../../meta/sym/xv.zig");
 const kv_fs_stripes = @import("kv_fs_stripes.zig");
 const layout = @import("../../data/layout.zig");
+const read_path = @import("../../data/read_path.zig");
 const staging = @import("../../data/staging.zig");
 const kvmap = @import("../../data/kvmap.zig");
 const block_refs = @import("../../data/block_refs.zig");
@@ -2405,7 +2406,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     return n;
                 },
                 .staged, .packed_, .striped => {
-                    return self.data.read(self.io, src, offset, out[0..n], false, false) catch |e| return self.heldErr(src, e, &fuse_estale_data_gone);
+                    return self.data.read(self.io, src, offset, out[0..n], false, false, null) catch |e| return self.heldErr(src, e, &fuse_estale_data_gone);
                 },
             }
         }
@@ -5596,7 +5597,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     c.stage(.meta_backend_done);
                     c.stage(.read_routed);
                     defer c.stage(.read_return);
-                    const got = self.data.read(self.io, local, a.offset, c.window[0..n], c.window.len > 0, a.flags & O_DIRECT != 0) catch |e| return self.heldErr(local, e, &fuse_estale_data_gone);
+                    const pre_info: read_path.FileInfo = .{
+                        .size = v.size,
+                        .kind = h.kind,
+                        .file_id = h.file_id,
+                        .durable_copy = h.durable_copy,
+                    };
+                    const got = self.data.read(self.io, local, a.offset, c.window[0..n], c.window.len > 0, a.flags & O_DIRECT != 0, pre_info) catch |e| return self.heldErr(local, e, &fuse_estale_data_gone);
                     return .{ .len = got };
                 }
             };
@@ -5631,7 +5638,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 .staged, .packed_, .striped => {
                     c.stage(.read_routed);
                     defer c.stage(.read_return);
-                    const got = self.data.read(self.io, local, a.offset, c.window[0..n], c.window.len > 0, a.flags & O_DIRECT != 0) catch |e| return self.heldErr(local, e, &fuse_estale_data_gone);
+                    const got = self.data.read(self.io, local, a.offset, c.window[0..n], c.window.len > 0, a.flags & O_DIRECT != 0, null) catch |e| return self.heldErr(local, e, &fuse_estale_data_gone);
                     return .{ .len = got };
                 },
             }
@@ -7561,7 +7568,7 @@ pub const NoData = struct {
     pub fn zeroExtension(_: *NoData, _: Io, _: u64, _: u64, _: u64) write_admit.Error!void {
         unreachable; // every layout on this set is inline
     }
-    pub fn read(_: *NoData, _: Io, _: u64, _: u64, _: []u8, _: bool, _: bool) Error!usize {
+    pub fn read(_: *NoData, _: Io, _: u64, _: u64, _: []u8, _: bool, _: bool, _: ?read_path.FileInfo) Error!usize {
         unreachable; // every layout on this set is inline
     }
     pub fn ownBlock(_: *NoData, _: Io, _: u64, _: []const u8) Error!OwnBlock {
@@ -7621,6 +7628,8 @@ pub const NoData = struct {
         mtime: u64 = 0,
         ctime: u64 = 0,
         kind: layout.Kind,
+        file_id: layout.FileId = layout.zero_file_id,
+        durable_copy: ?layout.Mapping = null,
     };
     pub fn stagedPointCached(_: *NoData, _: u64) ?StagedPoint {
         return null;
@@ -8707,7 +8716,7 @@ const SettlingData = struct {
         if (self.write_refuse) |e| return e; // the plane's zeros go through its write
         self.extension = .{ .old_size = old_size, .new_size = new_size, .flushes_before = self.flushes };
     }
-    pub fn read(_: *SettlingData, _: Io, _: u64, _: u64, _: []u8, _: bool, _: bool) Error!usize {
+    pub fn read(_: *SettlingData, _: Io, _: u64, _: u64, _: []u8, _: bool, _: bool, _: ?read_path.FileInfo) Error!usize {
         unreachable;
     }
     /// The plane's own-block DMA: one block at most (the plane's own

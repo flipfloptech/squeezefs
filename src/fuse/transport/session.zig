@@ -1778,7 +1778,6 @@ pub const Session = struct {
             p.deinit();
             gpa.free(self.pool_added);
         };
-        const read_fusion_lever = knobs.boolKnob("SQUEEZEFS_FUSE_READ_FUSION", env);
         self.shared = .{
             .fuse_fd = self.fuse_fd,
             .plan = self.plan,
@@ -1788,9 +1787,6 @@ pub const Session = struct {
             .tx = &self.tx,
             .nqueues = self.plan.nqueues,
             .qid_is_cpu = qid_is_cpu,
-            // Arm (b) exists only on a zero-copy session; on a copying one
-            // the lever is inert.
-            .read_fusion_on = read_fusion_lever and self.zeroCopyArmed(),
             .sqpoll = knobs.boolKnob("SQUEEZEFS_FUSE_SQPOLL", env),
             .node_of = nodeOfCpu,
             .node_ctx = &self.topo,
@@ -1811,7 +1807,6 @@ pub const Session = struct {
             .budget_bytes = cfg.mem_budget_bytes,
         };
         if (self.shared.stream_lanes != .own) log.info("transport: SQUEEZEFS_FUSE_STREAM_LANES={t} — the streaming write's lane placement (the measured A/B arm; `own` is the shipped one)", .{self.shared.stream_lanes});
-        if (read_fusion_lever and !self.shared.read_fusion_on) log.info("transport: SQUEEZEFS_FUSE_READ_FUSION=1 accepted; inert on a copying session (the fused poll is the zero-copy arm's)", .{});
         if (self.shared.sqpoll) log.info("transport: SQUEEZEFS_FUSE_SQPOLL=1 — the kernel submission poller (measured not recommended: the A/B control arm)", .{});
         self.shared.register_refuse_remaining.store(knobs.intKnob("SQUEEZEFS_TEST_FUSE_REGISTER_REFUSE", u32, env), .monotonic);
         // The registry admits exactly the enum's spellings (the startup gate refused the rest).
@@ -2574,8 +2569,6 @@ pub const Session = struct {
         try field(w, "transport_zc_write_extract_bytes", slot.zc_write_extract_bytes.load());
         try field(w, "transport_zc_write_lazy_extractions", slot.zc_write_lazy_extractions.load());
         try field(w, "transport_zc_write_lazy_extract_bytes", slot.zc_write_lazy_extract_bytes.load());
-        try field(w, "transport_fused_read_late_demotions", worker.fused_read_late_demotions.load());
-        try field(w, "transport_fused_polls", worker.fused_polls.load());
         try field(w, "transport_sessions_active", sessions_active.load());
         try field(w, "transport_queues_registered", self.queuesRegistered());
         try field(w, "transport_owed", self.owedCount());
@@ -2593,8 +2586,6 @@ pub const Session = struct {
         try field(w, "transport_meta_inline_demotes", worker.meta_inline_demotes.load());
         try field(w, "transport_fast_dispatch_serves", worker.fast_dispatch_serves.load());
         try field(w, "transport_fast_dispatch_demotes", worker.fast_dispatch_demotes.load());
-        try field(w, "transport_fused_read_fusions", worker.fused_read_fusions.load());
-        try field(w, "transport_fused_read_demotions", worker.fused_read_demotions.load());
         try field(w, "transport_dispatch_fallbacks", worker.dispatch_fallbacks.load());
         try field(w, "transport_dispatch_refused", worker.dispatch_refused.load());
         try field(w, "transport_handler_dispatches_own", worker.handler_dispatches_own.load());
@@ -2848,7 +2839,6 @@ const Snapshot = struct {
     requests: u64,
     reads: u64,
     serves: u64,
-    fusions: u64,
     demotes: u64,
     parked: u64,
     unparked: u64,
@@ -2892,7 +2882,6 @@ const Snapshot = struct {
     direction_refusals: u64,
     direct_legs: u64,
     bridges: u64,
-    late_demotions: u64,
     /// The held write's three phase counts (each a sample per direct store).
     phase_to_store: u64,
     phase_store: u64,
@@ -2923,11 +2912,9 @@ const Snapshot = struct {
             .direction_refusals = slot.zc_direction_refusals.load(),
             .direct_legs = worker.zc_direct_legs.load(),
             .bridges = worker.zc_bridges.load(),
-            .late_demotions = worker.fused_read_late_demotions.load(),
             .requests = worker.ring_requests.load(),
             .reads = worker.ring_reads.load(),
             .serves = worker.fast_dispatch_serves.load(),
-            .fusions = worker.fused_read_fusions.load(),
             .demotes = worker.fast_dispatch_demotes.load(),
             .parked = slot.parked_commits.load(),
             .unparked = slot.unparked_commits.load(),
@@ -2980,7 +2967,7 @@ fn expectLaws(a: Snapshot, b: Snapshot) !void {
     try testing.expectEqual(a.on_leased, b.on_leased);
     try testing.expectEqual(a.bridge_lost, b.bridge_lost);
     try testing.expectEqual(a.bridge_orphans, b.bridge_orphans);
-    try testing.expectEqual(b.reads - a.reads, (b.serves - a.serves) + (b.fusions - a.fusions) + (b.demotes - a.demotes));
+    try testing.expectEqual(b.reads - a.reads, (b.serves - a.serves) + (b.demotes - a.demotes));
     // The bridge pool is empty at quiesce.
     try testing.expectEqual(@as(u64, 0), worker.zc_bridge_pends.load());
 }
@@ -4836,37 +4823,6 @@ test "e2e zc bridges: a bridge that never completes (the stall seam) is cancelle
     try expectLaws(before, after);
     try testing.expectEqual(@as(u64, 1), after.bridge_cancels - before.bridge_cancels);
     std.debug.print("\nbridge stall: cancelled after {d} ms (deadline 300), reader EIO, then served\n", .{waited / std.time.ns_per_ms});
-}
-
-test "e2e fused poll: SQUEEZEFS_FUSE_READ_FUSION=1 on a zero-copy session — a probe that declines its first poll is served by the fused re-poll (fusions ≥ 8, no late demotion); on a copying session (the CAP_SYS_ADMIN seam) the lever is inert" {
-    if (venueMissing()) |why| return testkit.skipWhy(@src(), why);
-    for ([_]bool{ true, false }, 0..) |zc_arm, i| {
-        const rig = try Rig.init(testing.allocator, 31 + @as(u32, @intCast(i)), &.{ .{ "SQUEEZEFS_FUSE_READ_FUSION", "1" }, .{ "SQUEEZEFS_TEST_FUSE_CAP_SYS_ADMIN_ABSENT", if (zc_arm) "0" else "1" } });
-        defer rig.deinit();
-        rig.fs.probe_declines_first = true;
-        const before = Snapshot.take();
-        const s = try rig.mountIt(.{ .mem_budget_bytes = 0 });
-        try testing.expectEqual(zc_arm, s.zeroCopyArmed());
-        var pb: [256]u8 = undefined;
-        var small: [64]u8 = undefined;
-        var k: u32 = 0;
-        while (k < 8) : (k += 1) {
-            const n = try readWhole(rig.child(&pb, "hello"), &small);
-            try testing.expectEqualSlices(u8, EchoFs.hello_text, small[0..n]);
-        }
-        const after = Snapshot.take();
-        try expectLaws(before, after);
-        if (zc_arm) {
-            try testing.expect(s.shared.read_fusion_on);
-            try testing.expect(after.fusions - before.fusions >= 8);
-            try testing.expectEqual(before.late_demotions, after.late_demotions);
-            try testing.expect(worker.fused_polls.load() >= 8);
-        } else {
-            try testing.expect(!s.shared.read_fusion_on);
-            try testing.expectEqual(before.fusions, after.fusions);
-        }
-        std.debug.print("\nfused (zero-copy {}): reads {d}, serves {d}, fusions {d}, demotes {d}, late demotions {d}\n", .{ zc_arm, after.reads - before.reads, after.serves - before.serves, after.fusions - before.fusions, after.demotes - before.demotes, after.late_demotions - before.late_demotions });
-    }
 }
 
 test "e2e measured (scoping): enters per request and daemon copies per READ on the copying and the zero-copy pool side by side — 64 × 16 KiB preads of /big" {

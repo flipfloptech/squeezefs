@@ -171,18 +171,22 @@ interception=direct` additionally lets a trusted client (one that may open the d
 and write striped files on the devices directly, under leases the daemon grants. The C SDK
 (`zig build sdk`, `include/squeezefs_sdk.h`) offers the same path to programs you can link.
 
-What each arm buys, measured on `0.3.0` (the development workstation, RAM-backed NVMe namespaces,
-fio psync; the full table is `docs/evidence/perf-v030-rows.md`):
+What each arm buys, measured on `dev` (`1d508418`, 2026-12-11 — the development workstation,
+RAM-backed NVMe namespaces, `fio` `psync`; full A/B ledger in `docs/evidence/rw-kiss-wave-3.md`):
 
 | | kernel mount | `-o interception` (ring) | `-o interception=direct` |
 |---|---|---|---|
-| 4 KiB random read, queue depth 1 | 88 k IOPS, 8.9 µs | 472 k IOPS, 1.8 µs | 184 k IOPS, 4.7 µs |
-| 4 KiB random write, depth 32 | 564 k IOPS | 915 k IOPS | 2.20 M IOPS |
-| 64 KiB random write, depth 16 × 4 jobs | 24.8 GB/s | 29.7 GB/s | 66.9 GB/s |
-| 1 MiB sequential write, depth 16 × 4 jobs | 42.1 GB/s | 44.2 GB/s | 75.8 GB/s |
+| 4 KiB random read, queue depth 1 | 104 k IOPS, 8.8 µs | 666 k IOPS, 1.4 µs | 186 k IOPS, 4.8 µs |
+| 4 KiB random read, depth 32 | 726 k IOPS (1.33 M `io_uring`) | 4.55 M IOPS | 2.45 M IOPS |
+| 4 KiB random write, queue depth 1 | 89 k IOPS, 8.8 µs | 167 k IOPS, 5.0 µs | 163 k IOPS, 5.5 µs |
+| 4 KiB random write, depth 32 | 674 k IOPS (1.24 M `io_uring`) | 1.24 M IOPS | 2.41 M IOPS |
+| 64 KiB random write, depth 16 × 4 jobs | 37.0 GiB/s | 38.6 GiB/s | 65.3 GiB/s |
+| 1 MiB sequential read, depth 16 × 4 jobs | 84.5 GiB/s | 84.0 GiB/s | 89.4 GiB/s |
+| 1 MiB sequential write, depth 16 × 4 jobs | 46.6 GiB/s | 44.2 GiB/s | 79.7 GiB/s |
 
-The ring is the small-read fast path: a resident 4 KiB read costs two wakes and no kernel round
-trip. Writes and large I/O reach device speed only on the direct arm. Operations larger than the
+The ring is the small-read fast path: a resident 4 KiB read runs lock-free in daemon RAM with no
+kernel round trip and near-zero futex wakes. Writes and large I/O reach device speed only on the
+direct arm. Operations larger than the
 kernel-lane gate (`SQUEEZEFS_IL_KERNEL_LANE_MIN`, derived from memory bandwidth; ~60 KiB here) go
 through the kernel mount even under the ring, where FUSE's zero-copy path wins over a ring copy, so
 64 KiB reads under the ring equal the plain mount's. Metadata operations (open, stat, mkdir, rename)
@@ -196,7 +200,7 @@ against 841 k/s; before, a bind at every `open` put it at a quarter).
 
 | | |
 |---|---|
-| `squeezefs status <mnt>` | the mount's state (on a multi-member set it reports one member) |
+| `squeezefs status <mnt>` | unified status of every metadata and data volume in the set |
 | `squeezefs df <mnt>` | capacity and allocation per volume |
 | `squeezefs clients <mnt>` | writer registrations: live, stale, dead |
 | `cat <mnt>/.stats` | every counter, gauge and histogram of the daemon, as JSON |

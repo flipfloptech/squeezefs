@@ -53,22 +53,24 @@ green (three consecutive full gates per code head), and the defects retired unde
 handover's hold-time waits (seven causes deep) and the full-store ENOSPC carve-accounting race —
 are fixed and recorded in `docs/gates/flakes.md`.
 
-Indicative rates of `0.3.1` on the development workstation (32 threads, RAM-backed NVMe namespaces,
-2 metadata + 2 data volumes, 2026-12-07; data rows fio psync 20 s measured on `0.3.0`,
-`docs/evidence/perf-v030-rows.md`, with ring 4 KiB reads verified at parity in `0.3.1`;
-`mdtest -n 10000 -u -i 1` 32 ranks under lazy binding, `docs/evidence/il-lazy-binding.md`), by the
-way an application reaches the daemon — the kernel FUSE mount, the `LD_PRELOAD` shim's shared-memory
-ring, and the shim's direct arm (a trusted client reading and writing the data devices itself under
-leases):
+Indicative rates on `dev` (`1d508418`, 2026-12-11 — post-`0.3.1` read/write Waves 1–3,
+`docs/evidence/rw-kiss-waves-1-2.md` and `docs/evidence/rw-kiss-wave-3.md`) on the development
+workstation (32 threads, RAM-backed NVMe namespaces, 2 metadata + 2 data volumes, Linux 7.4-rc5
+with the rebuilt FUSE module; data rows `fio` `psync` 10 s under `scripts/perf/quiet.sh`, with
+FUSE `io_uring` QD32 × 4 peaks noted in parentheses; `mdtest -n 10000 -u -i 1` 32 ranks under lazy
+binding, `docs/evidence/il-lazy-binding.md`), by the way an application reaches the daemon — the
+kernel FUSE mount, the `LD_PRELOAD` shim's shared-memory ring, and the shim's direct arm (a trusted
+client reading and writing the data devices itself under leases):
 
 | | FUSE mount | ring | direct |
 |---|---|---|---|
-| 4 KiB random read, queue depth 1 | 88 k IOPS · 8.9 µs | 472 k IOPS · 1.8 µs | 184 k IOPS · 4.7 µs |
-| 4 KiB random read, depth 32 | 714 k IOPS | 2.61 M IOPS | 2.30 M IOPS |
-| 4 KiB random write, depth 32 | 564 k IOPS | 915 k IOPS | 2.20 M IOPS |
-| 64 KiB random write, depth 16 × 4 | 24.8 GB/s | 29.7 GB/s | 66.9 GB/s |
-| 1 MiB sequential read, depth 16 × 4 | 84.0 GB/s | 84.3 GB/s | 86.5 GB/s |
-| 1 MiB sequential write, depth 16 × 4 | 42.1 GB/s | 44.2 GB/s | 75.8 GB/s |
+| 4 KiB random read, queue depth 1 | 104 k IOPS · 8.8 µs | 666 k IOPS · 1.4 µs | 186 k IOPS · 4.8 µs |
+| 4 KiB random read, depth 32 | 726 k IOPS (1.33 M `io_uring`) | 4.55 M IOPS | 2.45 M IOPS |
+| 4 KiB random write, queue depth 1 | 89 k IOPS · 8.8 µs | 167 k IOPS · 5.0 µs | 163 k IOPS · 5.5 µs |
+| 4 KiB random write, depth 32 | 674 k IOPS (1.24 M `io_uring`) | 1.24 M IOPS | 2.41 M IOPS |
+| 64 KiB random write, depth 16 × 4 | 37.0 GiB/s | 38.6 GiB/s | 65.3 GiB/s |
+| 1 MiB sequential read, depth 16 × 4 | 84.5 GiB/s | 84.0 GiB/s | 89.4 GiB/s |
+| 1 MiB sequential write, depth 16 × 4 | 46.6 GiB/s | 44.2 GiB/s | 79.7 GiB/s |
 | `mdtest` open + close, 32 ranks (`0.3.1`) | 841 k ops/s | 657 k ops/s | 723 k ops/s |
 | `mdtest` file creation, 32 ranks (`0.3.1`) | 204 k ops/s | 150 k ops/s | 179 k ops/s |
 

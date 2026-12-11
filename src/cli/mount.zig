@@ -107,6 +107,7 @@ const ro_mount = @import("../meta/sym/tokens/ro_mount.zig");
 const wire_endpoint = @import("../wire/endpoint.zig");
 const handler = @import("../fuse/handler.zig");
 const transport = @import("../fuse/transport.zig");
+const fuse_abi = @import("../fuse/abi.zig");
 const fuse_geometry = @import("../fuse/geometry.zig");
 const mount_options = @import("../fuse/mount_options.zig");
 const atime = @import("../fuse/atime.zig");
@@ -2309,12 +2310,21 @@ const KernelCoherence = struct {
         }
     }
 
-    /// Every dentry (one epoch) and every attribute the kernel holds.
+    /// Every dentry (one epoch), every attribute, and every cached directory
+    /// page (`FOPEN_CACHE_DIR` from the isolated phase, including the root
+    /// directory which `OpenTable` never pins in `lookups`) the kernel holds.
     fn flushAll(self: *KernelCoherence, s: *Session) void {
         s.notifyIncEpoch();
-        if (self.opens.trackedInos(self.gpa)) |inos| {
-            defer self.gpa.free(inos);
-            for (inos) |ino| s.notifyAttrs(ino);
+        s.notifyInvalInode(fuse_abi.FUSE_ROOT_ID, 0, 0) catch s.notifyAttrs(fuse_abi.FUSE_ROOT_ID);
+        if (self.opens.trackedEntries(self.gpa)) |entries| {
+            defer self.gpa.free(entries);
+            for (entries) |e| {
+                if (e.dir) {
+                    s.notifyInvalInode(e.ino, 0, 0) catch s.notifyAttrs(e.ino);
+                } else {
+                    s.notifyAttrs(e.ino);
+                }
+            }
         } else |_| {
             // No room to list them: owed again (the dentries went with the
             // epoch); the next round retries.

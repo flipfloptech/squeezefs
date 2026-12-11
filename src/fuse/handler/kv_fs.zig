@@ -7002,9 +7002,34 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             prof.mark(.meta_barrier);
         }
 
+        /// Directory open flags: on an isolated read-write mount (not
+        /// `strictatime`), enable kernel directory page caching
+        /// (`FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE`) so repeated walks of large
+        /// directory trees avoid daemon `READDIR` round trips. Local mutations
+        /// invalidate cached directory pages through VFS (`fuse_dir_changed`);
+        /// when a peer joins, `ttl_law.enterPeered` flips `peered = true` and
+        /// `flushAll` invalidates tracked directories so peered, read-only,
+        /// and strictatime mounts never serve stale directory entries.
+        ///
+        /// Under `relatime` (without `nodiratime`), if this non-`O_NOATIME`
+        /// open sees `relatimeNeedsUpdate` still due (e.g. first plain listing
+        /// after creation or after an `O_NOATIME` listing populated the kernel
+        /// directory page cache, or after a 24 h relatime rollover), omit
+        /// `FOPEN_KEEP_CACHE` while keeping `FOPEN_CACHE_DIR` so the kernel
+        /// issues one `READDIR` that updates `atime` and re-caches the reply.
+        fn dirOpenFlags(self: *const Self, dv: InodeValue, open_flags: u32) u32 {
+            const isolated = if (self.ttl_law) |l| !l.peered.load(.acquire) else false;
+            const at = self.atime_law.current();
+            if (!isolated or at.read_only or at.posture == .strictatime) return 0;
+            const atime_due = atime.fileAccessed(open_flags) and
+                at.posture == .relatime and !at.nodiratime and
+                atime.relatimeNeedsUpdate(.{ .atime = dv.atime, .mtime = dv.mtime, .ctime = dv.ctime }, now());
+            return if (atime_due) abi.FOPEN_CACHE_DIR else abi.FOPEN_CACHE_DIR | abi.FOPEN_KEEP_CACHE;
+        }
+
         pub fn opendir(self: *Self, _: *Ctx, a: filesystem.OpenArgs) Error!filesystem.Opened {
-            _ = try self.readDir(try localOf(a.ino));
-            return .{ .fh = self.mintFh(), .open_flags = 0 };
+            const dv = try self.readDir(try localOf(a.ino));
+            return .{ .fh = self.mintFh(), .open_flags = self.dirOpenFlags(dv, a.flags) };
         }
 
         pub fn releasedir(_: *Self, _: *Ctx, _: filesystem.ReleaseArgs) Error!void {}
@@ -8128,6 +8153,56 @@ test "an interception mount is isolated (decision 0003 §CE): under its law ever
     try testing.expectEqual(short, try s_of.attrValid(h.call(.{ .getattr = .{ .flags = 0, .fh = null } }, d)));
     try testing.expectEqual(short, s_of.entryValid(try h.entry(h.lookup(d, "f"))));
     try testing.expectEqual(short, try s_of.attrValid(h.call(.{ .getattr = .{ .flags = 0, .fh = null } }, f)));
+}
+
+test "opendir sets FOPEN_CACHE_DIR (omitting FOPEN_KEEP_CACHE while relatime update is due, keeping it once stamped or under O_NOATIME/noatime/nodiratime) and drops to 0 on strictatime, ro, or after enterPeered" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const d = try h.mkdir(1, "cached_dir");
+    const openFlags = struct {
+        fn of(c: Loopback.Captured) !u32 {
+            const o = abi.decodeExact(abi.fuse_open_out, c.outBytes()) orelse return error.TestBadReply;
+            return o.open_flags;
+        }
+    }.of;
+    // Default test harness (ttl_law null): 0.
+    try testing.expectEqual(@as(u32, 0), try openFlags(h.call(.{ .opendir = .{ .flags = 0, .open_flags = 0 } }, d)));
+    // Isolated RW relatime mount on a fresh dir (atime == mtime):
+    // - O_NOATIME keeps cache (`FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE`).
+    // - Plain opendir omits `FOPEN_KEEP_CACHE` (`FOPEN_CACHE_DIR` only) so an
+    //   earlier O_NOATIME listing cannot suppress the first plain relatime stamp.
+    // - After a plain readdir advances atime, plain opendir returns both flags.
+    var law = mount_options.TtlLaw.init(.{}, 0, 45 * std.time.ns_per_s, false);
+    h.fs.ttl_law = &law;
+    const both: u32 = abi.FOPEN_CACHE_DIR | abi.FOPEN_KEEP_CACHE;
+    try testing.expectEqual(both, try openFlags(h.call(.{ .opendir = .{ .flags = atime.O_NOATIME, .open_flags = 0 } }, d)));
+    try testing.expectEqual(@as(u32, abi.FOPEN_CACHE_DIR), try openFlags(h.call(.{ .opendir = .{ .flags = 0, .open_flags = 0 } }, d)));
+    const entries = try h.opens.trackedEntries(testing.allocator);
+    defer testing.allocator.free(entries);
+    var saw_dir = false;
+    for (entries) |e| if (e.ino == d and e.dir) {
+        saw_dir = true;
+    };
+    try testing.expect(saw_dir);
+    awaitCoarseTickAfter(@bitCast(clock.realtimeCoarseNs()));
+    _ = h.call(.{ .readdir = .{ .fh = 0, .offset = 0, .size = 4096, .read_flags = 0, .lock_owner = 0, .flags = 0, .padding = 0 } }, d);
+    try testing.expectEqual(both, try openFlags(h.call(.{ .opendir = .{ .flags = 0, .open_flags = 0 } }, d)));
+    // strictatime disables directory caching so every readdir stamps atime.
+    _ = h.fs.atime_law.set(.{ .posture = .strictatime, .read_only = false });
+    try testing.expectEqual(@as(u32, 0), try openFlags(h.call(.{ .opendir = .{ .flags = 0, .open_flags = 0 } }, d)));
+    // Read-only disables directory caching (may follow another writer).
+    _ = h.fs.atime_law.set(.{ .posture = .relatime, .read_only = true });
+    try testing.expectEqual(@as(u32, 0), try openFlags(h.call(.{ .opendir = .{ .flags = 0, .open_flags = 0 } }, d)));
+    // Back to RW noatime (and fresh dir under nodiratime): both flags.
+    _ = h.fs.atime_law.set(.{ .posture = .noatime, .read_only = false });
+    try testing.expectEqual(both, try openFlags(h.call(.{ .opendir = .{ .flags = 0, .open_flags = 0 } }, d)));
+    const d2 = try h.mkdir(1, "nodir_cached");
+    _ = h.fs.atime_law.set(.{ .posture = .relatime, .nodiratime = true, .read_only = false });
+    try testing.expectEqual(both, try openFlags(h.call(.{ .opendir = .{ .flags = 0, .open_flags = 0 } }, d2)));
+    // Joining a peer flips to 0 immediately.
+    try testing.expect(law.enterPeered());
+    try testing.expectEqual(@as(u32, 0), try openFlags(h.call(.{ .opendir = .{ .flags = 0, .open_flags = 0 } }, d)));
 }
 
 test "the drain worker's try-only LOOKUP / GETATTR (decision 0003 §AB.1) answers exactly what the lane answers — a present name's entry with its lookup reference noted, an absent name's negative entry, a GETATTR's attrs; a virtual or dot name declines to the lane" {

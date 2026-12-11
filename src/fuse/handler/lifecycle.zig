@@ -607,7 +607,7 @@ pub fn Dispatcher(comptime Transport: type) type {
                 },
                 .opendir => |a| {
                     const o = try fs.vtable.opendir(fs.impl, c, .{ .ino = ino, .flags = a.flags, .open_flags = a.open_flags });
-                    _ = try self.opens.addOpen(ino);
+                    _ = try self.opens.addOpenDir(ino);
                     return codec.replyOpen(out, u, o.fh, o.open_flags);
                 },
                 .create => |a| {

@@ -160,9 +160,18 @@ pub const Entry = struct {
     count: u32 = 0,
     lookups: u64 = 0,
     dirty: bool = false,
+    /// True once OPENDIR observed this inode as a directory (sticky until
+    /// FORGET evicts the entry): lets `KernelCoherence.flushAll` drop
+    /// `FOPEN_CACHE_DIR` pages when a mount transitions isolated → peered.
+    dir: bool = false,
     /// No-open: the monotonic stamp of the last FLUSH that drained this
     /// ino's custody (the burst coalescing's clock; 0 = never).
     drained_ns: u64 = 0,
+};
+
+pub const TrackedIno = struct {
+    ino: u64,
+    dir: bool,
 };
 
 /// 16 stripes: an inode-cache storm (FORGET sweeps, lookup storms) spreads
@@ -494,11 +503,12 @@ pub const OpenTable = struct {
         return n;
     }
 
-    /// Every ino the kernel holds a lookup reference on, copied out one
-    /// stripe at a time (the caller notifies with no stripe lock held) —
-    /// the kernel view's whole-cache invalidation (decision 0003 §AB.2).
-    pub fn trackedInos(self: *OpenTable, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u64 {
-        var out: std.ArrayList(u64) = .empty;
+    /// Every ino the kernel holds a lookup reference on (plus whether OPENDIR
+    /// observed it as a directory), copied out one stripe at a time (the
+    /// caller notifies with no stripe lock held) — the kernel view's
+    /// whole-cache invalidation (decision 0003 §AB.2).
+    pub fn trackedEntries(self: *OpenTable, gpa: std.mem.Allocator) std.mem.Allocator.Error![]TrackedIno {
+        var out: std.ArrayList(TrackedIno) = .empty;
         errdefer out.deinit(gpa);
         for (&self.stripes) |*s| {
             // The room is taken with no lock held (a spin lock never covers
@@ -508,12 +518,12 @@ pub const OpenTable = struct {
                 const n = s.map.count();
                 if (out.unusedCapacitySlice().len >= n) {
                     var it = s.map.iterator();
-                    while (it.next()) |e| out.appendAssumeCapacity(e.key);
+                    while (it.next()) |e| out.appendAssumeCapacity(.{ .ino = e.key, .dir = e.value_ptr.dir });
                     s.lock.unlock();
                     break;
                 }
                 s.lock.unlock();
-                try out.ensureUnusedCapacity(gpa, n + 16);
+                try out.ensureUnusedCapacity(gpa, n + stripe_count);
             }
         }
         return out.toOwnedSlice(gpa);
@@ -524,8 +534,18 @@ pub const OpenTable = struct {
         return &self.stripes[@intCast((ino *% 0x9E3779B97F4A7C15) >> 60)];
     }
 
-    /// OPEN / OPENDIR / CREATE. Returns the new count.
+    /// OPEN / CREATE. Returns the new count.
     pub fn addOpen(self: *OpenTable, ino: u64) std.mem.Allocator.Error!u32 {
+        return self.addOpenKind(ino, false);
+    }
+
+    /// OPENDIR: increments open count and marks the tracked inode as a
+    /// directory so `enterPeered` invalidates its cached directory pages.
+    pub fn addOpenDir(self: *OpenTable, ino: u64) std.mem.Allocator.Error!u32 {
+        return self.addOpenKind(ino, true);
+    }
+
+    fn addOpenKind(self: *OpenTable, ino: u64, is_dir: bool) std.mem.Allocator.Error!u32 {
         const s = self.stripeOf(ino);
         s.lock.lock();
         defer s.lock.unlock();
@@ -534,6 +554,7 @@ pub const OpenTable = struct {
             gop.value_ptr.* = .{};
             fuse_tracked_inodes.add(1);
         }
+        if (is_dir) gop.value_ptr.dir = true;
         if (gop.value_ptr.count == 0) {
             gop.value_ptr.dirty = false;
             fuse_open_inodes.add(1);
@@ -649,14 +670,25 @@ pub const OpenTable = struct {
 
 const testing = std.testing;
 
-test "the tracked inos (decision 0003 §AB.2's whole-view invalidation): every ino a lookup reference holds, the root never" {
+test "the tracked entries (decision 0003 §AB.2's whole-view invalidation): every ino a lookup reference holds, the root never, and dir marks OPENDIR inodes" {
     var t = try OpenTable.init(testing.allocator, 64);
     defer t.deinit();
     for ([_]u64{ 1, 2, 3, 500, 2, 77 }) |ino| try t.noteLookup(ino);
-    const got = try t.trackedInos(testing.allocator);
+    _ = try t.addOpenDir(77);
+    _ = t.removeOpen(77);
+    const got = try t.trackedEntries(testing.allocator);
     defer testing.allocator.free(got);
-    std.mem.sort(u64, got, {}, std.sort.asc(u64));
-    try testing.expectEqualSlices(u64, &.{ 2, 3, 77, 500 }, got);
+    std.mem.sort(TrackedIno, got, {}, struct {
+        fn lt(_: void, a: TrackedIno, b: TrackedIno) bool {
+            return a.ino < b.ino;
+        }
+    }.lt);
+    try testing.expectEqualSlices(TrackedIno, &.{
+        .{ .ino = 2, .dir = false },
+        .{ .ino = 3, .dir = false },
+        .{ .ino = 77, .dir = true },
+        .{ .ino = 500, .dir = false },
+    }, got);
 }
 
 test "capacity derivation: four per delivered slot, floor 4096" {

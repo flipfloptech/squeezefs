@@ -13,7 +13,9 @@ tier in between — every client talks to the devices directly. Reading and writ
 shared-disk model.
 
 - **Fast by construction.** FUSE-over-io_uring on the request path, io_uring with fixed files for
-  block I/O, zero-copy and latch-free hot paths, a per-core executor. Every sizing default is derived
+  block I/O, zero-copy and latch-free hot paths (lock-free warm-read seqlock, worker-inline held W1
+  writes, kernel directory page caching via `FOPEN_CACHE_DIR`, and a RAM read cache covering both
+  striped blocks and packed small files), and a per-core executor. Every sizing default is derived
   from the machine (cores, RAM, device geometry), never a hand-picked constant.
 - **Simple to run.** One binary (`squeezefs`), two URIs (`sqmeta://`, `sqdata://`), one block size.
   Files place themselves: tiny files live inline in their metadata record, small files pack many to a
@@ -28,9 +30,12 @@ shared-disk model.
   (every mount probes it and says so). On a supervised mount a `kill -9` of the daemon loses nothing synced
   or acknowledged: the supervisor keeps the journal tail and the write cache across the crash and the
   next daemon replays them. A power cut can lose only the unsynced work of the last commit interval.
-- **Operable.** Online `fsck`, `scrub` and `defrag`; `status`, `df`, `clients`, `config show`; volume
-  add/remove/migrate with background jobs; NVMe-oF sharing and fencing with persistent reservations;
-  optional lz4/zstd compression and AES-256-GCM or ChaCha20-Poly1305 encryption, set at format.
+- **Operable.** Online `fsck`, `scrub` and `defrag` (including live `--rekey`); unified multi-MDT/OST
+  `status`, `df`, `clients` / `clients detail`, `config show`; instant online and offline copy-on-write
+  cloning (`squeezefs clone`, `copy_file_range(2)` / `cp` across all layouts including multi-GiB
+  tree-mapped `kvmap` files); volume add/remove/migrate with background jobs; NVMe-oF sharing and
+  fencing with persistent reservations; optional lz4/zstd compression, AES-256-GCM or
+  ChaCha20-Poly1305 encryption at rest, and mutual TLS (kTLS) on the cluster wire.
 - **A bypass for the fast lane.** An `LD_PRELOAD` interposer (`libsqueezefs_il.so`) and a C SDK
   (`libsqueezefs_sdk`, `include/squeezefs_sdk.h`) move data operations over a shared-memory ring to the
   daemon, skipping the kernel FUSE round trip. FIEMAP (`filefrag`, `xfs_io fiemap`) is answered for
@@ -48,10 +53,16 @@ loudly. Treat it as pre-production software: every release runs xfstests (`-g au
 pjdfstest, mdtest and the project's own smoke and crash-consistency rows on the floor kernel (the
 few adjudicated exceptions are listed with their reasons in `docs/gates/`), and the NVMe-oF fencing
 rows once more across two guests under the kernel's default native multipath (`scripts/dev/y-rig
-cross`) — but it has not seen a production fleet yet. Since `0.3.0` the gate train has kept `dev`
-green (three consecutive full gates per code head), and the defects retired under load — a slot
-handover's hold-time waits (seven causes deep) and the full-store ENOSPC carve-accounting race —
-are fixed and recorded in `docs/gates/flakes.md`.
+cross`) — but it has not seen a production fleet yet. Since `0.3.0` the gate train has kept `dev` green (three consecutive full gates per code head).
+Since `v0.3.1`, `dev` adds cross-node shared-file sub-block coherence and `kvmap` foreign writes
+(`docs/evidence/cross-node-shared-writes.md`), online and offline CoW cloning across all layouts
+(`docs/evidence/cow-clone-online-kvmap.md`), unified multi-MDT/OST CLI reporting (`status`, `df`,
+`clients` / `clients detail`), fixes landed for all remaining rare flake rows in
+`docs/gates/flakes.md` (awaiting 3/3 gate-train retirement), Waves 1–3 of read/write path
+simplification and profile-guided lifts (`docs/evidence/rw-kiss-waves-1-2.md`,
+`docs/evidence/rw-kiss-wave-3.md`), and kernel directory page caching (`FOPEN_CACHE_DIR` with
+`relatime` and peer-join invalidation) plus packed small-file `ReadCache`/`WarmLadder` serving
+(`docs/evidence/dir-and-packed-read-cache.md`).
 
 Indicative rates on `dev` (`1d508418`, 2026-12-11 — post-`0.3.1` read/write Waves 1–3,
 `docs/evidence/rw-kiss-waves-1-2.md` and `docs/evidence/rw-kiss-wave-3.md`) on the development
@@ -77,7 +88,12 @@ client reading and writing the data devices itself under leases):
 In `0.3.1` the shim defers binding a file to its first read or write (no round trip on `open`,
 `docs/evidence/il-lazy-binding.md`), lifting preloaded `mdtest` open+close from 197 k to 657 k
 ops/s (ring) and 215 k to 723 k ops/s (direct), and file creation from 110 k to 150 k / 88 k to
-179 k ops/s, while staying at parity on the ring read rows. The 7.4 `mdtest` figures above ran
+179 k ops/s, while staying at parity on the ring read rows. For large directory trees on isolated
+read-write mounts, `FOPEN_CACHE_DIR` plus packed small-file `ReadCache`/`WarmLadder` serving
+(`e5a158bd`, `docs/evidence/dir-and-packed-read-cache.md`) cuts a 2,000-file `os.walk` from
+7.07 ms cold to 0.47 ms warm (15× faster, 0 daemon `READDIR` entries) and lifts repeated `O_DIRECT`
+reads of 2,000 × 12 KiB packed files from 22.7 k to 66.4 k files/s (2.9× faster, 0 device reads).
+The 7.4 `mdtest` figures above ran
 under the host's thermal cap; uncapped on the same class of rig (`mdtest -n 10000 -u`, 32 ranks,
 2026-10-28 on Linux 7.3) the plain mount measured ≈ 257 k file creates/s, 328 k removes/s, 284 k
 mkdir/s, 283 k rmdir/s (`docs/evidence/rung-10-perf-matrix-9811f84.md`; comparison against ext4 and
@@ -156,13 +172,17 @@ else reads under tokens the lessee grants and recalls.
 | `src/fuse/` | the FUSE-over-io_uring transport and the request handlers |
 | `src/meta/` | the metadata engine: KV trees, the commit conveyor, journals, leases, placement |
 | `src/data/` | the data plane: layouts, allocation, the write and read caches, routing |
+| `src/io/` | block device I/O (io_uring, `O_DIRECT`, NVMe PR / `nvme_dev`) |
+| `src/mem/` | memory budget authority and shared sharded LRU cache core |
+| `src/wire/` | cluster wire protocol, framing, and mutual TLS / kTLS transport |
 | `src/exec/`, `src/sync/` | the executor (an `std.Io` implementation) and its primitives |
-| `src/ipc/`, `src/sdk/` | the client bypass: the shared-memory ring, the shim, the SDK |
-| `src/ops/` | fsck, scrub, defrag, jobs, keys |
+| `src/ipc/`, `src/shim/`, `src/sdk/` | the client bypass: shared-memory ring, `LD_PRELOAD` interposer, C SDK |
+| `src/ops/` | fsck, scrub, defrag, jobs, keys, NVMe-oF target/fabric |
+| `src/stats/` | `.stats` JSON aggregator and ledger-closure checks |
 | `src/cli/` | every `squeezefs` verb, the supervisor, the smoke rows |
 | `src/model/` | the exhaustive model checker every lock-free core is proven with |
-| `src/core/` | knobs registry, counters, logging, clocks, checksums |
-| `tests/` | the test runner, the static rails, cost tables, the fuzz targets |
+| `src/core/` | knobs registry, counters, logging, clocks, checksums (`sqzhash`) |
+| `tests/` | the test runner, the static rails, cost tables, soak suites, fuzz targets |
 | `scripts/` | `venue` (run things on a Linux venue), `gate-train`, `dev/` (`provision-local-venue`, `y-rig`), `perf/`, `suites/`, `kernel/`, `release.sh` |
 | `docs/` | see below |
 

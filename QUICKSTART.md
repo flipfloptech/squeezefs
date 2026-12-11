@@ -20,21 +20,23 @@ D=/var/tmp/sqz; mkdir -p $D/mnt
 truncate -s 2G  $D/meta0 $D/meta1          # two metadata volumes
 truncate -s 16G $D/data0 $D/data1          # two data volumes (sparse)
 
-# Format the set: every metadata volume in ONE sqmeta:// URI, one sqdata:// per data volume.
+# Format the set: every metadata volume in ONE sqmeta:// URI; data volumes as one or more sqdata:// URIs.
 squeezefs format sqmeta://$D/meta0,$D/meta1 sqdata://$D/data0 sqdata://$D/data1
 
 # Mount it supervised, as a daemon, logging to a file.
 squeezefs mount --daemon --log-file $D/daemon.log --supervise sqmeta://$D/meta0,$D/meta1 $D/mnt
 
-# Use it like any filesystem.
+# Use it like any filesystem (including instant copy-on-write clones).
 mkdir -p $D/mnt/projects/alpha
 cp /etc/hostname $D/mnt/projects/alpha/
 dd if=/dev/urandom of=$D/mnt/projects/alpha/big bs=1M count=64
+squeezefs clone $D/mnt /projects/alpha/big /projects/alpha/big.clone
 
 # Look at it.
-squeezefs df $D/mnt                        # capacity per data volume, heap per metadata volume
-squeezefs clients $D/mnt                   # who holds a writer registration on each member
-squeezefs config show sqmeta://$D/meta0,$D/meta1
+squeezefs status $D/mnt                    # unified health & usage of metadata and data volumes
+squeezefs df $D/mnt                        # metadata heap first, then data volume capacity
+squeezefs clients $D/mnt                   # unified client list (`clients detail <id>` for per-volume detail)
+squeezefs config show $D/mnt
 
 # Unmount and check.
 squeezefs umount $D/mnt
@@ -73,32 +75,41 @@ Format-time choices, all optional:
 
 | Flag | Meaning |
 |---|---|
-| `--meta-node-kib 64\|128\|256\|512\|1024` | metadata tree node size (default derived) |
+| `--meta-node-kib N` | metadata tree node size in KiB (`64`–`1024`, 4 KiB multiple; default `256`) |
+| `--meta-journal-mb N` | metadata journal ring size override in MiB (default derived `clamp(volume/64, 8 MiB, 32 MiB)`) |
 | `--block-size BYTES` | the data block, default 4 MiB |
 | `--dir-spread-depth N` | how many directory levels round-robin over the metadata volumes, default 3 (section 4) |
 | `--compress none\|lz4\|zstd` | transparent compression of data blocks |
 | `--encrypt aes-256-gcm\|chacha20-poly1305 --encrypt-key PATH\|-` | encryption at rest; the key is a file of ≥ 32 bytes, mode 0600 |
 | `--single-writer` | one writer at a time; skips the multi-writer plane |
 
-## 3. Mount options and the two caches
+## 3. Mount options and the caches
 
 ```sh
 squeezefs mount [-o opt,opt…] [--daemon --log-file PATH [--supervise]] [--encrypt-key PATH|-] sqmeta://… <mountpoint>
 ```
 
-`-o` takes the usual words — `ro`, `noatime`, `nodiratime`, `relatime` — plus `interception`, which
-arms the client bypass (section 6). Without `--daemon` the daemon runs in the foreground, which is
-handy for a first look at its log.
+`-o` takes the usual words — `ro`, `noatime`, `nodiratime`, `relatime`, `strictatime` — plus
+`interception` or `interception=direct`, which arms the client bypass (section 6). Without
+`--daemon` the daemon runs in the foreground, which is handy for a first look at its log.
 
-The daemon keeps two caches, each sized as a percentage of system RAM and each defaulting to 25 %:
+The daemon keeps two RAM caches, each sized as a percentage of system RAM and each defaulting to 25 %:
 
 - `SQUEEZEFS_WRITE_CACHE_PCT` — the write cache (supervised mounts only). Small writes land here and
   are promoted to the data volumes at `fsync`, when the cache fills, or on the flush cadence — and
   at `syncfs`/`sync` where the kernel forwards them (Linux ≥ 7.4).
-- `SQUEEZEFS_READ_CACHE_PCT` — the read cache of device blocks, kept coherent by a per-file epoch.
+- `SQUEEZEFS_READ_CACHE_PCT` — the read cache of device grains, covering both striped data blocks
+  and passthrough packed small files (served lock-free inline from `WarmLadder`), kept coherent by a
+  per-file lease epoch.
 
 Set either to `0` to turn it off. Both are environment variables of the `mount` command, like every
 other `SQUEEZEFS_*` setting; a misspelt or out-of-range one refuses the mount by name.
+
+On isolated read-write mounts (not `strictatime`), `opendir` also enables the kernel's directory page
+cache (`FOPEN_CACHE_DIR`), eliminating daemon `READDIR` round trips on repeated walks of large trees
+(`ls`, `find`, `git status`) while honouring `relatime` and `O_NOATIME`. Local directory mutations
+invalidate cached pages immediately through the VFS, and when a peer joins the mount switches off
+`FOPEN_CACHE_DIR` and invalidates all cached directories (including the root).
 
 ## 4. Spreading a tree over several metadata volumes
 
@@ -139,8 +150,13 @@ squeezefs mount --daemon --log-file /var/log/squeezefs.log --supervise sqmeta://
 ```
 
 The second and later mounts find the set's manager through the set itself and join it; `--join
-host:port` is only needed when a manager moved its listener before that record landed.
-`squeezefs clients` lists every writer. Each host presents one NVMe host identity (`/etc/nvme/hostnqn`
+host:port` is only needed when a manager moved its listener before that record landed. Concurrent
+readers and writers can work on both independent and shared files across nodes under token coherence,
+sub-block delta merging, and `kvmap` foreign writes. `squeezefs clients <mnt>` shows one unified
+client list across metadata volumes (`squeezefs clients detail <mnt> <id>` for per-volume detail).
+To encrypt cluster-wire traffic with mutual TLS (kernel TLS), issue a CA and node certificates with
+`squeezefs key tls-init` / `squeezefs key tls-issue` and set `SQUEEZEFS_WIRE_CHANNEL=mutual_tls`.
+Each host presents one NVMe host identity (`/etc/nvme/hostnqn`
 and `hostid`, or `SQUEEZEFS_HOSTNQN`/`SQUEEZEFS_HOSTID`); the metadata volumes and the data volumes are
 reserved with NVMe persistent reservations (Write Exclusive – All Registrants) and every member host
 registers on them under a key derived from that identity, so a node that loses its lease loses its
@@ -168,7 +184,8 @@ LD_PRELOAD=$PWD/zig-out/lib/libsqueezefs_il.so your-application /mnt/sqz/…
 The shim finds the mount by itself and pairs only with a daemon of the same build. FIEMAP (`filefrag`,
 `xfs_io fiemap`) is answered for preloaded programs. `-o
 interception=direct` additionally lets a trusted client (one that may open the data devices) read
-and write striped files on the devices directly, under leases the daemon grants. The C SDK
+(including multi-block reads across 4 MiB boundaries) and write striped files on the devices
+directly, under leases the daemon grants. The C SDK
 (`zig build sdk`, `include/squeezefs_sdk.h`) offers the same path to programs you can link.
 
 What each arm buys, measured on `dev` (`1d508418`, 2026-12-11 — the development workstation,
@@ -198,19 +215,25 @@ against 841 k/s; before, a bind at every `open` put it at a quarter).
 
 ## 7. Looking after a set
 
+Run `squeezefs --help` for the complete alphabetically sorted verb list. The day-to-day commands:
+
 | | |
 |---|---|
-| `squeezefs status <mnt>` | unified status of every metadata and data volume in the set |
-| `squeezefs df <mnt>` | capacity and allocation per volume |
-| `squeezefs clients <mnt>` | writer registrations: live, stale, dead |
+| `squeezefs status <mnt\|sqmeta://…>` | unified status of every metadata volume, data volume, and the set |
+| `squeezefs df [--json] <mnt\|sqmeta://…>` | metadata heap first, then data volume capacity and allocation |
+| `squeezefs clients [--json] <mnt\|sqmeta://…>` | unified client list: live, stale, dead; `clients detail <mnt> <id>` for per-volume details |
+| `squeezefs clone <mnt\|sqmeta://…> /src /dest` | instant online or offline CoW clone across all layouts (inline, packed, striped, `kvmap`); `cp` / `copy_file_range(2)` also CoW-clones live on a mount |
+| `squeezefs config show <mnt\|sqmeta://…>` | set geometry, `dir spread depth`, transform, and fabric endpoints |
 | `cat <mnt>/.stats` | every counter, gauge and histogram of the daemon, as JSON |
 | `squeezefs fsck --online <mnt>` | a consistency check while mounted; `--offline` on the URIs when not; `--scrub` reads every block; `--repair --apply` fixes what it can |
 | `squeezefs scrub …` | data checksums only |
-| `squeezefs defrag --data\|--pack\|--meta <mnt>` | background compaction; `--report-only` first |
-| `squeezefs job list <mnt>` | long-running jobs (rebalance, drains); `pause`, `resume`, `cancel`, `throttle` |
-| `squeezefs volume add-data <mnt> <device>` | more capacity; `remove-data` drains a volume first |
-| `squeezefs volume add-meta --take-slots K sqmeta://… <device>` | another metadata volume |
-| `squeezefs umount [--lazy] <mnt>` | unmount; `--lazy` detaches a busy mount and lets the daemon finish |
+| `squeezefs defrag --data\|--pack\|--meta <mnt>` | background compaction (`--report-only` first); `defrag --rekey --encrypt-key … <mnt>` rekeys live |
+| `squeezefs key show\|check\|install\|tls-init\|tls-issue …` | encryption key inspection/install and mTLS CA/node certificate provisioning |
+| `squeezefs job list <mnt>` | long-running jobs (rebalance, drains); `status`, `pause`, `resume`, `cancel`, `throttle` |
+| `squeezefs volume add-data <mnt> <device>` | more capacity; `remove-data` drains a volume first, `undrain` cancels |
+| `squeezefs volume add-meta --take-slots K sqmeta://… <device>` | add/remove metadata volumes (`remove-meta`, `migrate-meta-slot`, `repair-set`) |
+| `squeezefs tune [--apply]` | check or apply host sysctl / device tuning; `squeezefs bench <mnt>` runs built-in microbenchmarks |
+| `squeezefs umount [--lazy\|-l] [--force] <mnt>` | unmount; `--lazy` detaches a busy mount and lets the daemon finish |
 
 The daemon's log (`--log-file`) is the first place to look when something refuses. Refusals name their
 cause: an unknown format bit, a knob out of range, a device another filesystem owns, a kernel feature

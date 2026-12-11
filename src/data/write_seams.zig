@@ -78,7 +78,7 @@ pub const DeviceSeam = struct {
 
     pub fn writeCapture(self: DeviceSeam, vol_tag: u64, offset: u64, data: []const u8, held_gen: *u62) DmaError!DmaProof {
         try self.vtable.write(self.ctx, vol_tag, offset, data, held_gen);
-        return .{ .vol_tag = vol_tag, .offset = offset, .len = layout.ceilGrain(data.len), .completed_ns = clock.monotonicNs() };
+        return .{ .vol_tag = vol_tag, .offset = offset, .len = layout.ceilGrain(data.len), .completed_ns = clock.monotonicCoarseNs() };
     }
 
     pub fn writeFixed(self: DeviceSeam, vol_tag: u64, offset: u64, src: HeldSource) DmaError!DmaProof {
@@ -89,7 +89,7 @@ pub const DeviceSeam = struct {
     pub fn writeFixedCapture(self: DeviceSeam, vol_tag: u64, offset: u64, src: HeldSource, held_gen: *u62) DmaError!DmaProof {
         const f = self.vtable.write_fixed orelse return error.WorkerShutdown;
         try f(self.ctx, vol_tag, offset, src, held_gen);
-        return .{ .vol_tag = vol_tag, .offset = offset, .len = layout.ceilGrain(src.len), .completed_ns = clock.monotonicNs() };
+        return .{ .vol_tag = vol_tag, .offset = offset, .len = layout.ceilGrain(src.len), .completed_ns = clock.monotonicCoarseNs() };
     }
 
     pub fn canWriteFixed(self: DeviceSeam) bool {

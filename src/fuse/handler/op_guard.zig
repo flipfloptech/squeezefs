@@ -290,7 +290,7 @@ pub const Guard = struct {
     }
 
     pub fn release(self: Guard, io: Io) void {
-        if (self.scope) |s| holdHistogram(s).record(clock.monotonicNs() -| self.since_ns);
+        if (self.scope) |s| holdHistogram(s).record(clock.phaseNs() -| self.since_ns);
         (rwlock.RwLock.Guard{ .lock = &self.table.locks[self.stripe], .mode = self.mode }).release(io);
         lock_order.released(.op_guard);
     }
@@ -344,46 +344,51 @@ pub const Table = struct {
         return @intCast(dlm.splitmix64(ino) & self.mask);
     }
 
-    /// The parking acquire: the try fast path first (zero clock reads), the
-    /// contended path classifies the census, times the park into
-    /// `write_lock_wait[_mode]`, then stamps. Uncancelable: a handler is
-    /// never cancelled (charter §9).
+    /// The parking acquire: the try fast path first (zero clock reads unless
+    /// `timed` for write hold-histogram spans), the contended path classifies
+    /// the census, times the park into `write_lock_wait[_mode]`, then stamps.
+    /// Uncancelable: a handler is never cancelled (charter §9).
     pub fn acquire(self: *Table, io: Io, ino: u64, mode: Mode) Guard {
+        return self.acquireInner(io, ino, mode, true, false);
+    }
+
+    fn acquireInner(self: *Table, io: Io, ino: u64, mode: Mode, comptime do_recall: bool, comptime timed: bool) Guard {
         // An exclusive hold is a mutation (a truncate, a setattr, an
         // extending or CoW write, an unlink): the inode's direct WRITE
         // leases are recalled BEFORE the hold, with nothing held here
         // (decision 0003 §AY).
-        if (mode == .exclusive) lease_epoch.recallWrites(if (route_table.isRoutable(ino)) route_table.effectiveIno(ino) else ino);
+        if (do_recall and mode == .exclusive) lease_epoch.recallWrites(if (route_table.isRoutable(ino)) route_table.effectiveIno(ino) else ino);
         const stripe = self.stripeOf(ino);
         const cell = &self.locks[stripe];
-        var since: u64 = undefined;
+        var since: u64 = 0;
         lock_order.acquiring(.op_guard);
         if (cell.tryAcquireGuard(io, mode) == null) {
             const holder = self.holders[stripe].load(.monotonic);
             if (holder != 0 and holder != ino) inode_guard_stripe_collisions.inc() else inode_guard_key_waits.inc();
-            const t0 = clock.monotonicNs();
+            const t0 = clock.phaseNs();
             _ = cell.acquireGuardUncancelable(io, mode);
-            since = clock.monotonicNs();
+            since = clock.phaseNs();
             const waited = since -| t0;
             write_lock_wait.record(waited);
             switch (mode) {
                 .shared => write_lock_wait_shared.record(waited),
                 .exclusive => write_lock_wait_exclusive.record(waited),
             }
-        } else {
-            since = clock.monotonicNs();
+        } else if (timed) {
+            since = clock.phaseNs();
         }
         self.holders[stripe].store(ino, .monotonic);
         return .{ .table = self, .stripe = stripe, .mode = mode, .since_ns = since };
     }
 
     /// The probe's `try_read`: a contended stripe is a Demote, never a spin.
+    /// Never classified (no hold histogram), so zero clock reads.
     pub fn tryAcquire(self: *Table, io: Io, ino: u64, mode: Mode) ?Guard {
         const stripe = self.stripeOf(ino);
         if (self.locks[stripe].tryAcquireGuard(io, mode) == null) return null;
         lock_order.acquiredTry(.op_guard);
         self.holders[stripe].store(ino, .monotonic);
-        return .{ .table = self, .stripe = stripe, .mode = mode, .since_ns = clock.monotonicNs() };
+        return .{ .table = self, .stripe = stripe, .mode = mode, .since_ns = 0 };
     }
 
     /// The canonical two-ino order: `(shard, raw ino)` ascending.
@@ -466,9 +471,9 @@ pub fn admitWrite(table: *Table, io: Io, probe: Probe, shared_enabled: bool, ino
     lease_epoch.recallWrites(if (route_table.isRoutable(ino)) route_table.effectiveIno(ino) else ino);
     const admit_shared = shared_enabled and sharedCandidate(probe, ino, offset, end) != null;
     if (!admit_shared) {
-        return .{ .guard = table.acquire(io, ino, .exclusive), .shared_snapshot = null, .upgraded = false };
+        return .{ .guard = table.acquireInner(io, ino, .exclusive, false, true), .shared_snapshot = null, .upgraded = false };
     }
-    const read_guard = table.acquire(io, ino, .shared);
+    const read_guard = table.acquireInner(io, ino, .shared, false, true);
     // Revalidate on a fresh snapshot UNDER the guard: a truncate or an
     // eviction between the probe and the grant lands here.
     if (sharedCandidate(probe, ino, offset, end)) |snap| {
@@ -476,7 +481,7 @@ pub fn admitWrite(table: *Table, io: Io, probe: Probe, shared_enabled: bool, ino
     }
     read_guard.release(io);
     write_lock_scope_shared_upgrades.inc();
-    return .{ .guard = table.acquire(io, ino, .exclusive), .shared_snapshot = null, .upgraded = true };
+    return .{ .guard = table.acquireInner(io, ino, .exclusive, false, true), .shared_snapshot = null, .upgraded = true };
 }
 
 /// The probe's answer delegated to the classifier: a snapshot iff the
@@ -620,8 +625,8 @@ test "admission: a cold cache routes exclusive with zero upgrades; a consistent 
     try testing.expectEqual(@as(u64, 1), write_lock_hold_shared.snapshot().count - hs0);
     try testing.expectEqual(@as(u64, 2), write_lock_hold_metaprep.snapshot().count - hm0);
     try testing.expectEqual(@as(u64, 1), write_lock_hold_entire.snapshot().count - he0);
-    try testing.expectEqual(@as(u64, 0), t.locks[t.stripeOf(42)].readers);
-    try testing.expect(!t.locks[t.stripeOf(42)].writer);
+    try testing.expectEqual(@as(u64, 0), t.locks[t.stripeOf(42)].readerCount());
+    try testing.expect(!t.locks[t.stripeOf(42)].hasWriter());
 }
 
 test "write preference at the table: a reader holds, a writer parks, a fresh shared try is refused; the writer is granted when the reader leaves" {
@@ -695,8 +700,8 @@ test "storm: readers run CONCURRENTLY under Shared (peak holders > 1) and SERIAL
     try testing.expect(shared.peak > 1);
     try testing.expectEqual(@as(u32, 1), exclusive.peak);
     const cell = &t.locks[t.stripeOf(1234)];
-    try testing.expectEqual(@as(u32, 0), cell.readers);
-    try testing.expect(!cell.writer);
+    try testing.expectEqual(@as(u32, 0), cell.readerCount());
+    try testing.expect(!cell.hasWriter());
     try testing.expectEqual(@as(u32, 0), cell.waiters(testing.io));
 }
 
@@ -724,8 +729,8 @@ test "no deadlock over random two-ino plans: every worker acquires random pairs 
     for (&handles, 0..) |*h, i| h.* = try std.Thread.spawn(.{}, Worker.run, .{ &t, @as(u64, i) + 1 });
     for (handles) |h| h.join();
     for (t.locks) |*l| {
-        try testing.expectEqual(@as(u32, 0), l.readers);
-        try testing.expect(!l.writer);
+        try testing.expectEqual(@as(u32, 0), l.readerCount());
+        try testing.expect(!l.hasWriter());
     }
 }
 

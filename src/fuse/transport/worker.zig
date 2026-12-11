@@ -2126,7 +2126,7 @@ pub const Group = struct {
         self.commits_pushed += 1;
         const cell = &self.store_cells[gent];
         if (cell.done_ns != 0) {
-            held_write_to_commit_ns.record(clock.monotonicNs() -| cell.done_ns);
+            held_write_to_commit_ns.record(clock.phaseNs() -| cell.done_ns);
             cell.done_ns = 0;
         }
     }
@@ -2399,7 +2399,7 @@ pub const Group = struct {
                 } else {
                     zc_write_direct_failures.inc();
                 }
-                const now = clock.monotonicNs();
+                const now = clock.phaseNs();
                 held_write_store_ns.record(now -| born);
                 cell.done_ns = now;
                 cell.res = res;

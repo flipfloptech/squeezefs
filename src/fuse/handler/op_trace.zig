@@ -470,17 +470,17 @@ pub const OpTrace = struct {
     ring: ?*Pool = null,
 
     pub fn begin(unique: u64, class: OpClass) OpTrace {
-        const t_entry = clock.monotonicNs();
+        const t_entry = clock.phaseNs();
         var t: OpTrace = .{ .unique = unique, .class = class, .profiling = armed(), .t_entry = t_entry };
         if (tracePool()) |p| if (unique != 0 and p.selected(unique)) {
             t.ring = p;
-            p.push(.{ .op_id = unique, .stage = @backingInt(Stage.handler_entry), .mono_ns = t_entry });
+            p.push(.{ .op_id = unique, .stage = @backingInt(Stage.handler_entry), .mono_ns = clock.monotonicNs() });
         };
         return t;
     }
 
     /// Stamp a stage: the station moves; under profiling the two phase
-    /// boundaries take a clock read (the FIRST backend touch wins — a
+    /// boundaries take a phase clock read (the FIRST backend touch wins — a
     /// multi-commit op's later touches extend `backend`, not the prelude);
     /// a selected op pushes one ring sample per stage.
     pub fn stamp(self: *OpTrace, s: Stage) void {
@@ -489,9 +489,9 @@ pub const OpTrace = struct {
         if (!self.profiling) return;
         switch (s) {
             .meta_backend_start => if (self.t_backend_start == 0) {
-                self.t_backend_start = clock.monotonicNs();
+                self.t_backend_start = clock.phaseNs();
             },
-            .meta_backend_done => self.t_backend_done = clock.monotonicNs(),
+            .meta_backend_done => self.t_backend_done = clock.phaseNs(),
             else => {},
         }
     }
@@ -502,10 +502,10 @@ pub const OpTrace = struct {
     pub fn finish(self: *OpTrace) void {
         std.debug.assert(!self.finished);
         self.finished = true;
-        const now = clock.monotonicNs();
+        const now = clock.phaseNs();
         const total = now -| self.t_entry;
         latencyHistogram(self.class).record(total);
-        if (self.ring) |p| p.push(.{ .op_id = self.unique, .stage = @backingInt(Stage.handler_return), .mono_ns = now });
+        if (self.ring) |p| p.push(.{ .op_id = self.unique, .stage = @backingInt(Stage.handler_return), .mono_ns = clock.monotonicNs() });
         if (!self.profiling) return;
         // An op that never touched the backend puts its whole span in
         // `backend_to_reply` (the reply-side phase), keeping Σ ≡ total.

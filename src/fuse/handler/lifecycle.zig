@@ -1171,7 +1171,7 @@ test "open count: OPEN/CREATE count before the reply, RELEASE drops even on a ha
     try testing.expectEqual(@as(?open_table.Entry, null), rig.opens.get(50));
     try testing.expectEqual(stranded0, counters.tripwireCount("open_count_stranded"));
     // The write admission ledger closed on the one write that reached the guard.
-    try testing.expectEqual(@as(u32, 0), rig.guards.locks[rig.guards.stripeOf(50)].readers);
+    try testing.expectEqual(@as(u32, 0), rig.guards.locks[rig.guards.stripeOf(50)].readerCount());
 }
 
 test "no-open (decision 0003 §AF): OPEN answers ENOSYS before the filesystem or a guard sees it (the kernel latches and opens locally); CREATE counts no open; a WRITE notes its ino owed; a FLUSH with no custody is answered by the worker's probe, one with custody declines it and the lane drains before the reply — never ENOSYS; the FLUSH covers what was noted before it; the final FORGET strands nothing; the filesystem learns the posture at INIT" {
@@ -1195,7 +1195,7 @@ test "no-open (decision 0003 §AF): OPEN answers ENOSYS before the filesystem or
     try testing.expectEqual(@as(u32, 0), rig.fsi.open_calls);
     try testing.expectEqual(en0 + 1, fuse_open_enosys.load());
     try testing.expectEqual(@as(u32, 0), rig.opens.get(50).?.count);
-    try testing.expectEqual(@as(u32, 0), rig.guards.locks[rig.guards.stripeOf(50)].readers);
+    try testing.expectEqual(@as(u32, 0), rig.guards.locks[rig.guards.stripeOf(50)].readerCount());
     // A clean close: the worker's probe answers the FLUSH, nothing drains.
     var out: codec.OutBuf = undefined;
     const fl = codec.Request{ .flush = .{ .fh = 0, .lock_owner = 7 } };
@@ -1480,7 +1480,7 @@ test "INTERRUPT of a WRITE parked mid-commit: no reply for the interrupt, the wr
     while (!parked_write.parked.load(.acquire)) std.Thread.yield() catch {};
     // The op is registered with the watchdog and holds the exclusive guard.
     try testing.expectEqual(@as(u32, 1), rig.reg.inFlight());
-    try testing.expect(rig.guards.locks[rig.guards.stripeOf(50)].writer);
+    try testing.expect(rig.guards.locks[rig.guards.stripeOf(50)].hasWriter());
     const int0 = fuse_interrupts_received.load();
     const int_slot = Loopback.slot(5);
     rig.d.dispatch(.{ .interrupt = .{ .unique = 100 } }, Rig.meta(101, 0), int_slot, null);

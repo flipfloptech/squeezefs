@@ -21,6 +21,9 @@
 //!     critical sections
 //!   4 writer_preference                 — a fresh shared attempt ignores
 //!     the queued writer
+//!   5 fast_path_racing_waiter           — the slow-path acquirer checks
+//!     `readers == 0` BEFORE setting `WAITERS_BIT`, letting a fast-path
+//!     reader drop `readers: 1 → 0` without taking `interior` to wake it
 
 const std = @import("std");
 const explorer = @import("../model/explorer.zig");
@@ -39,6 +42,8 @@ const Weakening = enum {
     split_check_set,
     /// A fresh shared attempt does not yield to a queued exclusive waiter.
     no_write_preference,
+    /// Slow-path acquirer checks `readers == 0` before setting `WAITERS_BIT`.
+    check_before_waiters_bit,
 };
 
 /// Waiter ids 1..3; `modes[id]` is the waiter's mode.
@@ -652,6 +657,242 @@ fn WriterPreference(comptime weakening: Weakening) type {
 }
 
 // ---------------------------------------------------------------------------
+// 5. fast-path reader release + fresh reader racing slow-path exclusive waiter
+// ---------------------------------------------------------------------------
+
+/// Models the single-word atomic fast path (`state = WRITER | WAITERS | readers`)
+/// paired with `interior`:
+///   - Thread 0 (r1): starts holding shared lock (`readers = 1`), executes
+///     `unlockShared` (load → CAS fast path if `waiters == 0`, else slow path
+///     under `interior`).
+///   - Thread 1 (w1): exclusive `acquire` slow path (takes `interior`, sets
+///     `WAITERS_BIT`, checks `readers == 0`, grants or enqueues+parks).
+///   - Thread 2 (r2): fresh `tryFastAcquire(.shared)` + `unlockShared` racing
+///     both (must never violate exclusion with `w1` and must never strand `w1`).
+/// Weakening `.check_before_waiters_bit`: `w1` inspects `readers == 0` before
+/// setting `WAITERS_BIT`; `r1`'s fast-path CAS drops `readers` to 0 in between
+/// without seeing `WAITERS_BIT`, stranding `w1` wakeless with the lock free.
+fn FastPathRacingWaiter(comptime weakening: Weakening) type {
+    return struct {
+        const Self = @This();
+        pub const thread_count: usize = 3;
+        const r1 = 0;
+        const w1 = 1;
+        const r2 = 2;
+        const wid: u8 = 1;
+        const modes = [max_waiters]Mode{ .shared, .exclusive, .shared, .shared };
+
+        sh: Shared = .{ .readers = 1 },
+        waiters_bit: bool = false,
+        pc: [3]u8 = .{ 0, 0, 0 },
+        r1_snap_waiters: bool = false,
+        r1_snap_readers: u8 = 0,
+        r2_snap_readers: u8 = 0,
+        r2_held: bool = false,
+        w1_saw_busy: bool = false,
+        w1_granted: bool = false,
+        stranded: bool = false,
+        ex_violated: bool = false,
+
+        pub fn init() Self {
+            return .{};
+        }
+        pub fn done(self: *const Self, t: usize) bool {
+            return switch (t) {
+                r1 => self.pc[t] == 5,
+                w1 => self.pc[t] == 10,
+                r2 => self.pc[t] == 6,
+                else => unreachable,
+            };
+        }
+        pub fn step(self: *Self, t: usize) void {
+            const sh = &self.sh;
+            switch (t) {
+                // r1: unlockShared (load -> fast CAS or slow interior path)
+                r1 => switch (self.pc[t]) {
+                    0 => {
+                        self.r1_snap_waiters = self.waiters_bit;
+                        self.r1_snap_readers = sh.readers;
+                        self.pc[t] = if (!self.r1_snap_waiters) 1 else 2;
+                    },
+                    1 => {
+                        // Fast CAS: succeeds iff word unchanged (waiters still false and readers == snap).
+                        if (!self.waiters_bit and sh.readers == self.r1_snap_readers) {
+                            sh.readers -= 1;
+                            self.pc[t] = 5;
+                        } else {
+                            self.pc[t] = 0; // CAS failed -> retry load
+                        }
+                    },
+                    2 => if (!sh.locked) {
+                        sh.locked = true;
+                        self.pc[t] = 3;
+                    },
+                    3 => {
+                        sh.readers -= 1;
+                        if (sh.readers == 0) sh.wakeFront(modes);
+                        if (sh.qn == 0) self.waiters_bit = false;
+                        self.pc[t] = 4;
+                    },
+                    4 => {
+                        sh.locked = false;
+                        self.pc[t] = 5;
+                    },
+                    else => unreachable,
+                },
+                // w1: exclusive slow-path acquire -> unlock
+                w1 => switch (self.pc[t]) {
+                    0 => if (!sh.locked) {
+                        sh.locked = true;
+                        self.pc[t] = if (weakening == .check_before_waiters_bit) 2 else 1;
+                    },
+                    1 => {
+                        // Normal: set WAITERS_BIT BEFORE checking readers/writer.
+                        self.waiters_bit = true;
+                        self.pc[t] = 2;
+                    },
+                    2 => {
+                        if (weakening == .check_before_waiters_bit) {
+                            self.w1_saw_busy = sh.writer or sh.readers != 0 or sh.qn != 0;
+                            self.pc[t] = 3;
+                        } else {
+                            if (!sh.writer and sh.readers == 0 and sh.qn == 0) {
+                                sh.writer = true;
+                                self.w1_granted = true;
+                                if (sh.qn == 0) self.waiters_bit = false;
+                            } else {
+                                sh.push(wid);
+                            }
+                            self.pc[t] = 4;
+                        }
+                    },
+                    3 => {
+                        // Weakening only: set WAITERS_BIT AFTER observing busy.
+                        self.waiters_bit = true;
+                        if (!self.w1_saw_busy) {
+                            sh.writer = true;
+                            self.w1_granted = true;
+                            if (sh.qn == 0) self.waiters_bit = false;
+                        } else {
+                            sh.push(wid);
+                        }
+                        self.pc[t] = 4;
+                    },
+                    4 => {
+                        sh.locked = false;
+                        self.pc[t] = if (self.w1_granted) 8 else 5;
+                    },
+                    5 => {
+                        // Park on token[wid]
+                        if (sh.token[wid] != 0) {
+                            self.pc[t] = 6;
+                        } else if (self.pc[r1] == 5 and (self.pc[r2] == 6 or !self.r2_held) and !sh.writer and sh.readers == 0) {
+                            self.stranded = true;
+                        }
+                    },
+                    6 => if (!sh.locked) {
+                        sh.locked = true;
+                        self.pc[t] = 7;
+                    },
+                    7 => {
+                        sh.token[wid] = 0;
+                        if (!sh.writer and sh.readers == 0) {
+                            sh.writer = true;
+                            sh.remove(wid);
+                            self.w1_granted = true;
+                            if (sh.qn == 0) self.waiters_bit = false;
+                        }
+                        sh.locked = false;
+                        self.pc[t] = if (self.w1_granted) 8 else 5;
+                    },
+                    8 => {
+                        if (sh.readers != 0) self.ex_violated = true;
+                        // Fast-path unlock (no waiters after we hold)
+                        if (!self.waiters_bit) {
+                            sh.writer = false;
+                            self.pc[t] = 10;
+                        } else if (!sh.locked) {
+                            sh.locked = true;
+                            self.pc[t] = 9;
+                        }
+                    },
+                    9 => {
+                        sh.writer = false;
+                        sh.wakeFront(modes);
+                        if (sh.qn == 0) self.waiters_bit = false;
+                        sh.locked = false;
+                        self.pc[t] = 10;
+                    },
+                    else => unreachable,
+                },
+                // r2: fresh tryFastAcquire(.shared); if acquired, unlockShared
+                r2 => switch (self.pc[t]) {
+                    0 => {
+                        if (sh.writer or self.waiters_bit) {
+                            self.pc[t] = 6; // tryFastAcquire declines
+                        } else {
+                            self.r2_snap_readers = sh.readers;
+                            self.pc[t] = 1;
+                        }
+                    },
+                    1 => {
+                        // Fast acquire CAS
+                        if (!sh.writer and !self.waiters_bit and sh.readers == self.r2_snap_readers) {
+                            sh.readers += 1;
+                            self.r2_held = true;
+                            self.pc[t] = 2;
+                        } else {
+                            self.pc[t] = 0;
+                        }
+                    },
+                    2 => {
+                        if (sh.writer) self.ex_violated = true;
+                        if (!self.waiters_bit) {
+                            self.r2_snap_readers = sh.readers;
+                            self.pc[t] = 3;
+                        } else {
+                            self.pc[t] = 4;
+                        }
+                    },
+                    3 => {
+                        if (!self.waiters_bit and sh.readers == self.r2_snap_readers) {
+                            sh.readers -= 1;
+                            self.r2_held = false;
+                            self.pc[t] = 6;
+                        } else {
+                            self.pc[t] = 2;
+                        }
+                    },
+                    4 => if (!sh.locked) {
+                        sh.locked = true;
+                        self.pc[t] = 5;
+                    },
+                    5 => {
+                        sh.readers -= 1;
+                        self.r2_held = false;
+                        if (sh.readers == 0) sh.wakeFront(modes);
+                        if (sh.qn == 0) self.waiters_bit = false;
+                        sh.locked = false;
+                        self.pc[t] = 6;
+                    },
+                    else => unreachable,
+                },
+                else => unreachable,
+            }
+        }
+        pub fn invariant(self: *const Self) !void {
+            if (self.stranded) return error.WaiterStranded;
+            if (self.ex_violated) return error.ExclusionViolated;
+            if (self.sh.writer and self.sh.readers > 0) return error.WriterBesideReader;
+        }
+        pub fn final(self: *const Self) !void {
+            if (!self.w1_granted) return error.WriterNeverGranted;
+            if (self.sh.writer or self.sh.readers != 0 or self.sh.qn != 0 or self.waiters_bit) return error.LockNotFreeAtEnd;
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -676,9 +917,14 @@ test "sqz_sync writer preference: a fresh reader never enters past a queued writ
     try explorer.expectFails(WriterPreference(.no_write_preference), .{}, error.InvariantViolated);
 }
 
+test "sqz_sync fast_path_racing_waiter: WAITERS_BIT-first holds; checking readers before WAITERS_BIT strands waiter" {
+    try explorer.expectHolds(FastPathRacingWaiter(.none), .{});
+    try explorer.expectFails(FastPathRacingWaiter(.check_before_waiters_bit), .{}, error.InvariantViolated);
+}
+
 // The state counts the evidence note records.
 test "rwlock models: exhaustive within the explorer's default limits" {
-    inline for (.{ ParkRacingRelease(.none), DeadWaiter(.none), MutualExclusion(.none), WriterPreference(.none) }) |Model| {
+    inline for (.{ ParkRacingRelease(.none), DeadWaiter(.none), MutualExclusion(.none), WriterPreference(.none), FastPathRacingWaiter(.none) }) |Model| {
         var report: explorer.Report = undefined;
         try explorer.explore(Model, testing.allocator, .{}, &report);
         try testing.expect(report.states > 1);

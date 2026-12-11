@@ -926,6 +926,7 @@ pub const DataPlaneSink = struct {
             defer adm.release(self.io);
             const candidate: op_guard.Class = if (adm.shared_snapshot) |snap| op_guard.classify(snap.classifyInput(end)) else .entire_op;
             const class = adm.finalize(candidate);
+            const shared_size: ?u64 = if (class == .shared and adm.shared_snapshot.?.striped_passthrough) adm.shared_snapshot.?.meta_size else null;
             const placed_payload: ?write_admit.PlacedPayload = switch (sev) {
                 .placed => |p| .{ .cell = p.cell, .rel = p.rel, .len = p.len, .token = p.gen, .seam = self.placedSeam() },
                 .pooled => null,
@@ -937,6 +938,7 @@ pub const DataPlaneSink = struct {
                 .data = bytes,
                 .placed = placed_payload,
                 .class = class,
+                .shared_size = shared_size,
                 .write_flags = if (op.binding.kill_priv) abi.FUSE_WRITE_KILL_SUIDGID else 0,
                 .flags = op.binding.openFlags(),
             }) catch |e| return c.fail(errors.toErrno(e));

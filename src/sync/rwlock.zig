@@ -61,10 +61,17 @@ pub const Waiter = struct {
 };
 
 pub const RwLock = struct {
+    const WRITER_BIT: u32 = 1 << 31;
+    const WAITERS_BIT: u32 = 1 << 30;
+    const READERS_MASK: u32 = (1 << 30) - 1;
+
+    /// Lock word: `[31]=writer`, `[30]=waiters_or_slowpath`, `[29:0]=readers`.
+    /// Uncontended shared and exclusive acquire/release CAS this word directly
+    /// without touching `interior`. Any slow-path thread holding `interior`
+    /// sets `WAITERS_BIT` before inspecting `state`, blocking all fast-path
+    /// CASes until `queue_len == 0` clears `WAITERS_BIT` on unlock.
+    state: std.atomic.Value(u32) = .init(0),
     interior: Io.Mutex = .init,
-    /// Readers inside (0 with `writer == false` is FREE).
-    readers: u32 = 0,
-    writer: bool = false,
     /// FIFO wait queue — wake order only, NEVER ownership.
     head: ?*Waiter = null,
     tail: ?*Waiter = null,
@@ -107,10 +114,14 @@ pub const RwLock = struct {
     }
 
     pub fn unlock(self: *RwLock, io: Io) void {
+        if (self.state.cmpxchgStrong(WRITER_BIT, 0, .release, .monotonic) == null) return;
         self.interior.lockUncancelable(io);
-        defer self.interior.unlock(io);
-        assert(self.writer);
-        self.writer = false;
+        defer {
+            self.syncWaitersBitLocked();
+            self.interior.unlock(io);
+        }
+        const prev = self.state.fetchAnd(~WRITER_BIT, .acq_rel);
+        assert((prev & WRITER_BIT) != 0);
         self.wakeFrontLocked(io);
     }
 
@@ -131,11 +142,19 @@ pub const RwLock = struct {
     }
 
     pub fn unlockShared(self: *RwLock, io: Io) void {
+        var w = self.state.load(.monotonic);
+        while ((w & WAITERS_BIT) == 0) {
+            assert((w & READERS_MASK) > 0);
+            w = self.state.cmpxchgWeak(w, w - 1, .release, .monotonic) orelse return;
+        }
         self.interior.lockUncancelable(io);
-        defer self.interior.unlock(io);
-        assert(self.readers > 0);
-        self.readers -= 1;
-        if (self.readers == 0) self.wakeFrontLocked(io);
+        defer {
+            self.syncWaitersBitLocked();
+            self.interior.unlock(io);
+        }
+        const prev = self.state.fetchSub(1, .acq_rel);
+        assert((prev & READERS_MASK) > 0);
+        if ((prev & READERS_MASK) == 1) self.wakeFrontLocked(io);
     }
 
     // ---- guard faces ----
@@ -165,12 +184,21 @@ pub const RwLock = struct {
         return self.queue_len;
     }
 
+    pub fn readerCount(self: *const RwLock) u32 {
+        return self.state.load(.acquire) & READERS_MASK;
+    }
+
+    pub fn hasWriter(self: *const RwLock) bool {
+        return (self.state.load(.acquire) & WRITER_BIT) != 0;
+    }
+
     /// Link a waiter WITHOUT an acquisition attempt — the dead-waiter
     /// harness (a registered waiter that is never parked and never
     /// re-contends: the wake its releaser delivers dies on the floor).
     pub fn register(self: *RwLock, io: Io, w: *Waiter) void {
         self.interior.lockUncancelable(io);
         defer self.interior.unlock(io);
+        _ = self.state.fetchOr(WAITERS_BIT, .acq_rel);
         self.pushLocked(w);
     }
 
@@ -179,7 +207,10 @@ pub const RwLock = struct {
     /// wake costs one re-contend; a lost one would cost a tick).
     pub fn unregister(self: *RwLock, io: Io, w: *Waiter) void {
         self.interior.lockUncancelable(io);
-        defer self.interior.unlock(io);
+        defer {
+            self.syncWaitersBitLocked();
+            self.interior.unlock(io);
+        }
         const was_front = self.head == w;
         self.unlinkLocked(w);
         if (was_front) self.wakeFrontLocked(io);
@@ -187,21 +218,47 @@ pub const RwLock = struct {
 
     // ---- the core ----
 
-    /// One acquisition attempt under the interior mutex. `queued` is the
-    /// barging switch: a queued re-contend takes any free lock; a fresh
-    /// attempt yields (exclusive to any waiter, shared to a queued writer).
+    fn tryFastAcquire(self: *RwLock, mode: Mode) bool {
+        switch (mode) {
+            .shared => {
+                var w = self.state.load(.monotonic);
+                while ((w & (WRITER_BIT | WAITERS_BIT)) == 0) {
+                    assert((w & READERS_MASK) < READERS_MASK);
+                    w = self.state.cmpxchgWeak(w, w + 1, .acquire, .monotonic) orelse return true;
+                }
+                return false;
+            },
+            .exclusive => {
+                return self.state.cmpxchgWeak(0, WRITER_BIT, .acquire, .monotonic) == null;
+            },
+        }
+    }
+
+    fn syncWaitersBitLocked(self: *RwLock) void {
+        if (self.queue_len == 0 and (self.state.load(.monotonic) & WAITERS_BIT) != 0) {
+            _ = self.state.fetchAnd(~WAITERS_BIT, .release);
+        }
+    }
+
+    /// One acquisition attempt under the interior mutex (caller already set
+    /// `WAITERS_BIT`, so no fast-path thread can mutate `state` concurrently).
+    /// `queued` is the barging switch: a queued re-contend takes any free
+    /// lock; a fresh attempt yields (exclusive to any waiter, shared to a
+    /// queued writer).
     fn grantLocked(self: *RwLock, mode: Mode, queued: bool) bool {
+        const cur = self.state.load(.acquire);
         switch (mode) {
             .shared => {
                 const blocked_by_writer_wait = !queued and self.queued_writers > 0;
-                if (!self.writer and !blocked_by_writer_wait) {
-                    self.readers += 1;
+                if ((cur & WRITER_BIT) == 0 and !blocked_by_writer_wait) {
+                    assert((cur & READERS_MASK) < READERS_MASK);
+                    _ = self.state.fetchAdd(1, .acquire);
                     return true;
                 }
             },
             .exclusive => {
-                if (!self.writer and self.readers == 0 and (queued or self.queue_len == 0)) {
-                    self.writer = true;
+                if ((cur & (WRITER_BIT | READERS_MASK)) == 0 and (queued or self.queue_len == 0)) {
+                    _ = self.state.fetchOr(WRITER_BIT, .acquire);
                     return true;
                 }
             },
@@ -210,19 +267,35 @@ pub const RwLock = struct {
     }
 
     fn tryAcquire(self: *RwLock, io: Io, mode: Mode) bool {
+        if (self.tryFastAcquire(mode)) return true;
+        const w = self.state.load(.monotonic);
+        switch (mode) {
+            .shared => if ((w & WRITER_BIT) != 0) return false,
+            .exclusive => if ((w & (WRITER_BIT | READERS_MASK)) != 0) return false,
+        }
         self.interior.lockUncancelable(io);
-        defer self.interior.unlock(io);
+        defer {
+            self.syncWaitersBitLocked();
+            self.interior.unlock(io);
+        }
+        _ = self.state.fetchOr(WAITERS_BIT, .acq_rel);
         if (!self.grantLocked(mode, false)) return false;
         if (mode == .shared) self.wakeLeadingSharedLocked(io);
         return true;
     }
 
     fn acquire(self: *RwLock, io: Io, mode: Mode, comptime cancelable: bool) Io.Cancelable!void {
+        if (self.tryFastAcquire(mode)) return;
         var w: Waiter = .{ .mode = mode };
         {
-            // Grant-or-enqueue: ONE critical section (law 4).
+            // Grant-or-enqueue: ONE critical section (law 4). Setting
+            // `WAITERS_BIT` first serializes all fast-path CASes on `state`.
             self.interior.lockUncancelable(io);
-            defer self.interior.unlock(io);
+            defer {
+                self.syncWaitersBitLocked();
+                self.interior.unlock(io);
+            }
+            _ = self.state.fetchOr(WAITERS_BIT, .acq_rel);
             if (self.grantLocked(mode, false)) {
                 if (mode == .shared) self.wakeLeadingSharedLocked(io);
                 return;
@@ -241,7 +314,10 @@ pub const RwLock = struct {
                 _ = tick.parkUncancelable(io, &w.state, &tick.lock_ticked_reregisters);
             }
             self.interior.lockUncancelable(io);
-            defer self.interior.unlock(io);
+            defer {
+                self.syncWaitersBitLocked();
+                self.interior.unlock(io);
+            }
             // Consume the token under the mutex: a release that lands after
             // this unlock stores a fresh one the next park sees at once.
             w.state.store(0, .monotonic);

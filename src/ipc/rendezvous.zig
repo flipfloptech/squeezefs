@@ -387,24 +387,26 @@ pub const HEARTBEAT_STALE_NS: u64 = 20 * WAIT_SLICE_NS;
 pub const OP_TIMEOUT_NS: u64 = 30 * std.time.ns_per_s;
 
 pub const HeartbeatWatch = struct {
-    last: u64,
-    since_ns: u64,
+    /// Atomic so concurrent client threads sharing one Session observe the
+    /// daemon's heartbeat race-free (release on move, acquire on read).
+    last: std.atomic.Value(u64),
+    since_ns: std.atomic.Value(u64),
 
     pub const Step = enum { alive, probe };
 
     pub fn init(heartbeat: u64, now_ns: u64) HeartbeatWatch {
-        return .{ .last = heartbeat, .since_ns = now_ns };
+        return .{ .last = .init(heartbeat), .since_ns = .init(now_ns) };
     }
 
     /// Feed the current word; `.probe` once it has not moved for the stale
     /// bound (the caller probes the ctl socket; EOF/ECONNRESET ⇒ poison).
     pub fn observe(self: *HeartbeatWatch, heartbeat: u64, now_ns: u64) Step {
-        if (heartbeat != self.last) {
-            self.last = heartbeat;
-            self.since_ns = now_ns;
+        if (heartbeat != self.last.load(.acquire)) {
+            self.since_ns.store(now_ns, .release);
+            self.last.store(heartbeat, .release);
             return .alive;
         }
-        return if (now_ns - self.since_ns >= HEARTBEAT_STALE_NS) .probe else .alive;
+        return if (now_ns -| self.since_ns.load(.acquire) >= HEARTBEAT_STALE_NS) .probe else .alive;
     }
 };
 

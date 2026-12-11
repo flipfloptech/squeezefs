@@ -964,7 +964,6 @@ pub const WritePath = struct {
             stats.write_shared_class_violation.fire("a Shared-classified write extends the file or is not striped");
             log.err("write ino {d} [{d}, {d}): classified Shared against a {t} file of size {d}", .{ req.ino, req.offset, end, file.kind, file.size });
         }
-        const arrived_ns = clock.monotonicNs();
         const first: u32 = @intCast(req.offset / bs);
         const last: u32 = @intCast((end - 1) / bs);
         // §8: the ENOSPC terminal law, decided for the WHOLE write: the
@@ -1004,7 +1003,7 @@ pub const WritePath = struct {
         var out: Outcome = .{ .written = 0, .size_claim = end, .size_epoch = 0, .pieces = @intCast(pieces.len) };
         for (pieces) |pc| {
             stats.write_pieces.inc();
-            const arm = self.admitPiece(io, req, file, pc, &bytes, try_patch and single, overlay_shape, stream_adjacent, arrived_ns, fault0) catch |e| {
+            const arm = self.admitPiece(io, req, file, pc, &bytes, try_patch and single, overlay_shape, stream_adjacent, fault0) catch |e| {
                 // Linux's regular-file write: bytes transferred are the
                 // count returned, the error the next call's — and the
                 // kernel's FUSE write honours a short reply
@@ -1106,7 +1105,7 @@ pub const WritePath = struct {
         return error.InputOutput;
     }
 
-    fn admitPiece(self: *WritePath, io: Io, req: Request, file: seams.FileView, pc: Piece, bytes: *?[]const u8, try_patch: bool, overlay_shape: bool, stream_adjacent: bool, arrived_ns: u64, fault0: u64) Error!Arm {
+    fn admitPiece(self: *WritePath, io: Io, req: Request, file: seams.FileView, pc: Piece, bytes: *?[]const u8, try_patch: bool, overlay_shape: bool, stream_adjacent: bool, fault0: u64) Error!Arm {
         const bs = self.cfg.block_size;
         var hint: enum { none, overlay_drain, upload, fold } = .none;
         var upload_permit: ?pipeline.Permit = null;
@@ -1114,13 +1113,13 @@ pub const WritePath = struct {
         // store it is handed to, returned if another arm takes the piece.
         var overlay_permit: ?pipeline.Permit = null;
         defer if (overlay_permit) |p| self.governor.returnUnused(io, p);
-        var prof = pipeline.Prof.start();
-        var gate: GateWall = .{ .arrived_ns = arrived_ns };
+        var prof: ?pipeline.Prof = null;
+        var gate: GateWall = .{ .arrived_ns = 0 };
         const arm: Arm = blk: while (true) {
             const g = self.locks.acquire(io, req.ino, pc.block, .write_checkout);
             var held = true;
             defer if (held) g.release(io);
-            prof.mark(.lock_wait);
+            if (prof) |*p| p.mark(.lock_wait);
             // A. W1.
             if (try_patch) {
                 const vehicle: sole_owner_patch.Vehicle = if (bytes.*) |b| .{ .bytes = b[pc.off .. pc.off + pc.len] } else .{ .slot = req.payload.slot.src };
@@ -1158,12 +1157,14 @@ pub const WritePath = struct {
                         // no lock, then restart the ladder with it.
                         held = false;
                         g.release(io);
+                        if (prof == null) prof = pipeline.Prof.start();
                         overlay_permit = self.governor.admitSegment(io, pc.len);
-                        prof.mark(.admit_wait);
+                        prof.?.mark(.admit_wait);
                         continue;
                     },
                 }
             }
+            if (prof == null) prof = pipeline.Prof.start();
             // C. The one-authority screen: a record on the block settles first.
             if (self.overlay.anyOpenFast()) {
                 if (self.overlay.registry.get(.{ .ino = req.ino, .block = pc.block })) |rec| {
@@ -1353,8 +1354,8 @@ pub const WritePath = struct {
                     .sync_inline => null,
                     else => self.governor.admitSegment(io, bs),
                 };
-                prof.mark(.admit_wait);
-                self.spawnUpload(io, req.ino, pc.block, upload_permit, prof);
+                prof.?.mark(.admit_wait);
+                self.spawnUpload(io, req.ino, pc.block, upload_permit, prof.?);
             },
             .fold => {
                 // Detached like an upload (the bytes are acked and parked;
@@ -1476,6 +1477,7 @@ pub const WritePath = struct {
     /// ones in the kernel is never held a second bound; the gate's next
     /// capacity closes it.
     fn awaitParkedCapacity(self: *WritePath, io: Io, req: Request, block: u32, gate: *GateWall) GateError!void {
+        if (gate.arrived_ns == 0) gate.arrived_ns = clock.monotonicNs();
         stats.parked_gate_waits.inc();
         if (req.park_hook) |h| h.parked(h.ctx);
         var room = self.table.capacity.notified();

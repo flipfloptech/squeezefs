@@ -311,7 +311,7 @@ pub const Session = struct {
             .op_timeout_ns = rendezvous.opTimeoutFromEnv(opts.env),
             .max_run_slots = knobs.intKnob("SQUEEZEFS_TEST_IL_MAX_RUN_SLOTS", u32, opts.env),
             .lane_gate_min = lane_gate_min,
-            .heartbeat = rendezvous.HeartbeatWatch.init(m.header().heartbeat.load(.monotonic), clock.monotonicNs()),
+            .heartbeat = rendezvous.HeartbeatWatch.init(m.header().heartbeat.load(.monotonic), clock.monotonicCoarseNs()),
         };
     }
 
@@ -584,7 +584,7 @@ pub const Session = struct {
             }
             if (slot_core.isDoneFor(slot, generation)) return .done;
             if (self.poisoned()) break;
-            if (!self.heartbeatAlive(clock.monotonicNs())) break;
+            if (!self.heartbeatAlive(clock.monotonicCoarseNs())) break;
         }
         self.poison();
         _ = self.il_abandoned_slots.fetchAdd(1, .monotonic);
@@ -753,12 +753,13 @@ pub const Session = struct {
     /// arm never pays, so a 1 MiB read within one block is one device read.
     pub fn directPread(self: *Session, binding: u64, dst: []u8, offset: u64) ?Outcome {
         const d = &(self.direct orelse return null);
+        if (dst.len == 0 or offset % direct_client.GRAIN != 0 or @intFromPtr(dst.ptr) % direct_client.GRAIN != 0) return null;
         if (self.poisoned()) return null;
         // A direct-only client never parks on a slot, so the heartbeat
         // ladder runs here: a dead daemon can no longer move the epochs its
         // leases rest on — poison, and the op falls through to the kernel
         // (loud: the mount is gone with its daemon).
-        if (!self.heartbeatAlive(clock.monotonicNs())) {
+        if (!self.heartbeatAlive(clock.monotonicCoarseNs())) {
             self.poison();
             return .fallthrough;
         }
@@ -815,8 +816,9 @@ pub const Session = struct {
     /// (the ring's op).
     pub fn directPwrite(self: *Session, binding: u64, src: []const u8, offset: u64) ?Outcome {
         const d = &(self.direct orelse return null);
+        if (!d.writable or src.len == 0 or offset % direct_client.GRAIN != 0 or src.len % direct_client.GRAIN != 0 or @intFromPtr(src.ptr) % direct_client.GRAIN != 0) return null;
         if (self.poisoned()) return null;
-        if (!self.heartbeatAlive(clock.monotonicNs())) {
+        if (!self.heartbeatAlive(clock.monotonicCoarseNs())) {
             self.poison();
             return .fallthrough;
         }

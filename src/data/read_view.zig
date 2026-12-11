@@ -368,6 +368,19 @@ pub const Table = struct {
     /// Compact per-ino shape lookup (`size`, `flags`, `kind`) off the 4,096-slot
     /// header table: 7 acquire loads, zero `Mapping` decode, witness-validated.
     pub fn lookupShape(self: *Table, ino: u64) ?ShapeSnap {
+        return self.lookupShapeInner(ino, true);
+    }
+
+    /// Advisory shape hint for `DataPlane.writeHoldEligible`: same seqlock +
+    /// slot-move check as `lookupShape`, but tolerates `ino_witness` bumps
+    /// (e.g. a 4 MiB block-map merge or times drain during a sequential write
+    /// stream, neither of which changes layout kind or shrinks size). Never
+    /// used for load-bearing admission (`sharedProbe` uses `lookupShape`).
+    pub fn lookupShapeHint(self: *Table, ino: u64) ?ShapeSnap {
+        return self.lookupShapeInner(ino, false);
+    }
+
+    fn lookupShapeInner(self: *Table, ino: u64, check_witness: bool) ?ShapeSnap {
         const set = self.headSetOf(ino);
         for (&set.ways) |*s| {
             const s0 = s.w[W_SEQ].load(.acquire);
@@ -376,7 +389,7 @@ pub const Table = struct {
                 stats.read_view_torn.inc();
                 return null;
             }
-            const gen = s.w[W_GEN].load(.acquire);
+            const gen = if (check_witness) s.w[W_GEN].load(.acquire) else 0;
             const moves = s.w[W_MOVES].load(.acquire);
             const size = s.w[W_SIZE].load(.acquire);
             const head = s.w[W_HEAD].load(.acquire);
@@ -385,7 +398,7 @@ pub const Table = struct {
                 stats.read_view_torn.inc();
                 return null;
             }
-            if (ino_witness.genOf(ino) != gen or self.movesNow() != moves) {
+            if ((check_witness and ino_witness.genOf(ino) != gen) or self.movesNow() != moves) {
                 stats.read_view_stale.inc();
                 return null;
             }
@@ -1300,10 +1313,13 @@ test "lookupShape serves (size, flags, kind) from the compact header table and i
     try testing.expectEqual(@as(u64, 8 << 20), s.size);
     try testing.expectEqual(@as(u32, 0x10), s.flags);
     try testing.expectEqual(layout.Kind.striped, s.kind);
-    // Witness bump stales it.
+    // Witness bump stales strict `lookupShape`, while advisory `lookupShapeHint`
+    // survives witness bumps (so sequential streaming writes keep holding slots
+    // across block-map merges) and still invalidates on slot moves or `forget`.
     ino_witness.touch(ino);
     try testing.expect(t.lookupShape(ino) == null);
-    // Re-fill under the new generation; slot-move bump stales it.
+    try testing.expectEqual(layout.Kind.striped, t.lookupShapeHint(ino).?.kind);
+    // Re-fill under the new generation; slot-move bump stales both.
     const g1 = ino_witness.genOf(ino);
     t.fillHead(ino, .{ .size = 4096, .flags = 0 }, null, g1, 1);
     const s2 = t.lookupShape(ino).?;
@@ -1311,4 +1327,5 @@ test "lookupShape serves (size, flags, kind) from the compact header table and i
     try testing.expectEqual(layout.Kind.inline_, s2.kind);
     _ = moves.fetchAdd(1, .release);
     try testing.expect(t.lookupShape(ino) == null);
+    try testing.expect(t.lookupShapeHint(ino) == null);
 }

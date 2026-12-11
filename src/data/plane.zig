@@ -5228,12 +5228,14 @@ pub const DataPlane = struct {
         striped_passthrough: bool,
     };
 
-    /// The hold gate: a PURE predicate over the hint and the unified
-    /// `read_view` compact header — no KV lookup, no lock (`holdVerdict`);
+    /// The hold gate: a PURE advisory predicate over the hint and the unified
+    /// `read_view` compact header (`lookupShapeHint`: tolerates witness bumps
+    /// from block-map merges during sequential streaming writes so overlay
+    /// holds never drop on every block boundary) — no KV lookup, no lock;
     /// the direct-store face must be armed for either class.
     pub fn writeHoldEligible(self: *DataPlane, hint: fsv.HoldHint) bool {
         if (self.held_store == null) return declineHold();
-        const s = self.view.lookupShape(hint.ino) orelse return declineHold();
+        const s = self.view.lookupShapeHint(hint.ino) orelse return declineHold();
         if (s.flags & record.INODE_FLAGS_ATTR != 0) return declineHold();
         const snap: HoldShape = .{ .size = self.claimedSize(hint.ino, s.size), .striped_passthrough = s.kind == .striped and self.passthrough };
         const class = holdVerdict(hint, snap, .{

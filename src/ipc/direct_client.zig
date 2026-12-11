@@ -377,15 +377,29 @@ pub const Direct = struct {
             // Whole grains only: a tail short of the grain is the ring's.
             if (want % GRAIN != 0) return .ring;
             const bs = l.block_size;
-            const b = offset / bs;
-            if ((offset + want - 1) / bs != b or b >= l.n) return .ring;
-            const e = l.entries()[b];
-            if (e.vol == wire.LeaseEntry.UNMAPPED or e.vol >= self.n_vols) return .ring;
-            const fd = self.dev_fds[e.vol];
-            if (fd < 0) return .ring;
-            const rc = linux.pread(fd, dst.ptr, want, @intCast(e.dev_off + (offset - b * bs)));
-            if (linux.errno(rc) != .SUCCESS or rc != want) return .ring;
-            // The recheck, bytes in hand.
+            const start_b = offset / bs;
+            const end_b = (offset + want - 1) / bs;
+            if (end_b >= l.n) return .ring;
+            const ents = l.entries();
+            // Pre-verify every spanned block is mapped on an open device
+            // before issuing any pread so holes fall cleanly to the ring.
+            var bi = start_b;
+            while (bi <= end_b) : (bi += 1) {
+                const e = ents[bi];
+                if (e.vol == wire.LeaseEntry.UNMAPPED or e.vol >= self.n_vols) return .ring;
+                if (self.dev_fds[e.vol] < 0) return .ring;
+            }
+            var done: usize = 0;
+            bi = start_b;
+            while (done < want) : (bi += 1) {
+                const e = ents[bi];
+                const rel: u64 = if (bi == start_b) offset - start_b * bs else 0;
+                const chunk: usize = @intCast(@min(want - done, bs - rel));
+                const rc = linux.pread(self.dev_fds[e.vol], dst.ptr + done, chunk, @intCast(e.dev_off + rel));
+                if (linux.errno(rc) != .SUCCESS or rc != chunk) return .ring;
+                done += chunk;
+            }
+            // The recheck, all bytes in hand.
             if (lease_epoch.loadFrom(self.rows, l.ino) == l.epoch) {
                 _ = stats.ops.fetchAdd(1, .monotonic);
                 _ = stats.bytes.fetchAdd(want, .monotonic);

@@ -1670,8 +1670,21 @@ pub fn publishLayout(t: *tx.KvTx, p: Publish, refs: RefsSeam, geo: Geometry) Pub
         std.mem.sort(RefId, ids, {}, RefId.lessThan);
         break :blk ids;
     } else null;
+    // Capture small diffs (every single-block append, CoW rebind, or small
+    // batch) in one merge walk so staging avoids a second full map scan;
+    // larger diffs (bulk truncates/shifts) fall back to the second walk.
+    const DIFF_INLINE_CAP: usize = 8; // stack cap for single-pass RefDiff before re-walking
+    var small_diff: [DIFF_INLINE_CAP]RefDiff.Step = undefined;
+    var n_diff: usize = 0;
+    var diff_overflow = false;
     var walk = RefDiff.init(&p.layout, old, geo.chunk);
     while (walk.next()) |d| {
+        if (n_diff < DIFF_INLINE_CAP) {
+            small_diff[n_diff] = d;
+            n_diff += 1;
+        } else {
+            diff_overflow = true;
+        }
         if (d != .added) continue;
         // An UNWRITTEN binding names no bytes: nothing to precede its flip.
         if (d.added.mapping.unwritten) continue;
@@ -1694,11 +1707,18 @@ pub fn publishLayout(t: *tx.KvTx, p: Publish, refs: RefsSeam, geo: Geometry) Pub
     const buf = try t.arena.allocator().alloc(u8, enc_len);
     const value = (XattrLayout{ .layout = p.layout }).encodeInto(buf);
     try t.stagePutArena(key.TREE_XATTRS, &xk, value);
-    walk = RefDiff.init(&p.layout, old, geo.chunk);
-    while (walk.next()) |d| switch (d) {
-        .added => |e| try refs.stage_add(refs.ctx, t, refOf(p.ino, e, geo.chunk)),
-        .released => |e| try refs.stage_release(refs.ctx, t, refOf(p.ino, e, geo.chunk)),
-    };
+    if (!diff_overflow) {
+        for (small_diff[0..n_diff]) |d| switch (d) {
+            .added => |e| try refs.stage_add(refs.ctx, t, refOf(p.ino, e, geo.chunk)),
+            .released => |e| try refs.stage_release(refs.ctx, t, refOf(p.ino, e, geo.chunk)),
+        };
+    } else {
+        walk = RefDiff.init(&p.layout, old, geo.chunk);
+        while (walk.next()) |d| switch (d) {
+            .added => |e| try refs.stage_add(refs.ctx, t, refOf(p.ino, e, geo.chunk)),
+            .released => |e| try refs.stage_release(refs.ctx, t, refOf(p.ino, e, geo.chunk)),
+        };
+    }
     switch (p.layout.kind) {
         .inline_ => stats.layout_inline_writes.inc(),
         .staged => stats.layout_staged_writes.inc(),

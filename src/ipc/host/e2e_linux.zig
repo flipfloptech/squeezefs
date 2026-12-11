@@ -941,9 +941,14 @@ test "smoke: THE DIRECT ARM — mount -o interception=direct → a root session 
     try testing.expectEqual(@as(u64, 1), page.il_direct_ops.load(.monotonic));
     try testing.expectEqual(asks0 + 1, page.il_lease_asks.load(.monotonic));
     try testing.expectEqual(granted0 + 1, try rig.stat("ipc_leases_granted"));
-    // Block 1 under the same lease, then a read past EOF.
+    // Block 1 under the same lease, a 2-block-straddling read across the 4 MiB
+    // boundary (still direct, zero ring ops), then a read past EOF.
     try testing.expectEqual(@as(usize, 4096), try served(s.pread(b.id, rbuf[0..4096], BLOCK + 8192)));
     try expectPattern(rbuf[0..4096], BLOCK + 8192);
+    try testing.expectEqual(@as(usize, 64 * 1024), try served(s.pread(b.id, rbuf, BLOCK - 32 * 1024)));
+    try expectPattern(rbuf, BLOCK - 32 * 1024);
+    try testing.expectEqual(ops0, try rig.stat("ipc_ops_read"));
+    try testing.expectEqual(@as(u64, 3), page.il_direct_ops.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), try served(s.pread(b.id, rbuf[0..4096], 2 * BLOCK)));
     try testing.expectEqual(asks0 + 1, page.il_lease_asks.load(.monotonic));
 

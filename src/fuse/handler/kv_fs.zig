@@ -2535,7 +2535,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// True = a stamp parked.
         fn touchAtime(self: *Self, local: u64, v: *InodeValue) bool {
             const law = self.atime_law.current();
-            if (law.read_only or law.posture == .noatime or (law.posture == .nodiratime and economy.isDirMode(v.mode))) return false;
+            if (law.read_only or law.posture == .noatime or (law.nodiratime and economy.isDirMode(v.mode))) return false;
             const stamp = now();
             if (!atime.needsUpdate(law, economy.isDirMode(v.mode), .{ .atime = v.atime, .mtime = v.mtime, .ctime = v.ctime }, stamp)) return false;
             switch (self.pending.parkAtime(local, stamp) catch {

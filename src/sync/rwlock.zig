@@ -61,9 +61,9 @@ pub const Waiter = struct {
 };
 
 pub const RwLock = struct {
-    const WRITER_BIT: u32 = 1 << 31;
-    const WAITERS_BIT: u32 = 1 << 30;
-    const READERS_MASK: u32 = (1 << 30) - 1;
+    const WRITER_BIT: u32 = @as(u32, 1) << (@bitSizeOf(u32) - 1);
+    const WAITERS_BIT: u32 = @as(u32, 1) << (@bitSizeOf(u32) - 2);
+    const READERS_MASK: u32 = WAITERS_BIT - 1;
 
     /// Lock word: `[31]=writer`, `[30]=waiters_or_slowpath`, `[29:0]=readers`.
     /// Uncontended shared and exclusive acquire/release CAS this word directly

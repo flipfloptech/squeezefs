@@ -539,7 +539,7 @@ pub fn assertStore(comptime T: type) void {
 /// the product; `NoData` is the volume-less set).
 pub fn assertData(comptime T: type) void {
     comptime {
-        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "inlineMapCap", "kvmapChunk", "stampBlockMapTree", "sealOpenPackForClone", "pinForClone", "unpinForClone", "invalidateMapCache", "refsSeam", "noteShape", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "conflictEpoch", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
+        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "inlineMapCap", "kvmapChunk", "stampBlockMapTree", "sealOpenPackForClone", "pinForClone", "unpinForClone", "invalidateMapCache", "refsSeam", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "conflictEpoch", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
             if (!@hasDecl(T, name)) @compileError(@typeName(T) ++ " is not a kv_fs Data face: lacks `" ++ name ++ "`");
         }
     }
@@ -1424,7 +1424,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const local = try localOf(global);
             const v = (try self.readInodeOpt(local)) orelse return error.InputOutput;
             if (economy.isDirMode(v.mode)) self.rememberParent(global, logical_parent);
-            if (v.mode & S.IFMT == S.IFREG) self.data.noteShape(local, 0, .inline_);
             return self.entryOf(global, v);
         }
 
@@ -2042,7 +2041,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             self.data.invalidateMapCache(dest);
             try self.noteSizeSet(dest, committed_size);
             _ = self.pending.retire(dest);
-            self.data.noteShape(dest, committed_size, dest_final_kind);
             self.recallIfWatched(dest);
             return out;
         }
@@ -2109,7 +2107,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     try self.commit(c, t);
                     self.data.invalidateMapCache(dest);
                     _ = self.pending.retire(dest);
-                    self.data.noteShape(dest, src_size, .inline_);
                     return .{ .dest_ino = entry.nodeid, .blocks_shared = 0, .inline_bytes = inline_bytes };
                 },
                 .packed_ => {
@@ -2142,7 +2139,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     pin_owned = false;
                     self.data.invalidateMapCache(dest);
                     _ = self.pending.retire(dest);
-                    self.data.noteShape(dest, src_size, .packed_);
                     return .{ .dest_ino = entry.nodeid, .blocks_shared = 1, .inline_bytes = 0 };
                 },
                 .striped => {
@@ -2287,7 +2283,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         self.data.invalidateMapCache(dest);
                         try self.noteSizeSet(dest, final_dest_size);
                         _ = self.pending.retire(dest);
-                        self.data.noteShape(dest, final_dest_size, .packed_);
                         self.recallIfWatched(dest);
                         fuse_copy_file_range_cow_blocks.inc();
                         try self.stripPrivsAfterFallocate(c, a.ino_out, dest);
@@ -4404,9 +4399,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (a.attr.size == null) {
                 _ = self.pending.retire(local);
             } else if (clip) |cl| _ = self.pending.retireIfStill(local, cl.after);
-            if (a.attr.size) |sz| {
+            if (a.attr.size != null) {
                 self.afterCommit(&after);
-                self.data.noteShape(local, sz, if (kind == .striped) .striped else .inline_);
             }
             return self.attrReply(a.ino, out.value, .unchecked);
         }
@@ -4786,7 +4780,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (self.foreignSlot(globalOf(local))) {
                 const stamp = now();
                 _ = try self.shipRecord(globalOf(local), .{ .setattr = .{ .mode = null, .uid = null, .gid = null, .size = new_size, .atime = null, .mtime = stamp, .ctime = stamp } });
-                self.data.noteShape(local, new_size, .striped);
                 return;
             }
             const t = try self.beginExclusive(local, @src());
@@ -4809,7 +4802,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 return e;
             };
             if (clip) |cl| _ = self.pending.retireIfStill(local, cl.after);
-            self.data.noteShape(local, new_size, .striped);
         }
 
         /// mtime/ctime of a fallocate that changed the file without moving
@@ -4918,7 +4910,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 self.rememberParent(global, logical_parent);
                 self.rememberDepth(global, rec_depth);
             }
-            if (child.mode & S.IFMT == S.IFREG) self.data.noteShape(local, 0, .inline_);
             return self.entryOf(global, out.child);
         }
 
@@ -5012,7 +5003,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 self.rememberParent(global, logical_parent);
                 self.rememberDepth(global, rec_depth);
             }
-            if (mode & S.IFMT == S.IFREG) self.data.noteShape(local, 0, .inline_);
             return self.entryOf(global, done.inode(0) orelse return error.InputOutput);
         }
 
@@ -5565,7 +5555,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 layout_lock = null;
                 if (clip) |cl| _ = self.pending.retireIfStill(local, cl.after);
                 self.afterCommit(&after);
-                self.data.noteShape(local, 0, if (kind == .striped) .striped else .inline_);
             }
             return .{ .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
         }
@@ -5710,8 +5699,17 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // declines (a growing or straddling write, a synced record, a
             // KILLPRIV write, a foreign slot, a missing resident) takes the
             // arms below with the record in hand.
-            if (self.data.hasVolumes() and self.data.stagingOn() and self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0 and !self.foreignSlot(a.ino)) {
-                if (self.data.stagedPointCached(local)) |sp| if (end <= sp.size) {
+            const is_foreign = self.foreignSlot(a.ino);
+            // One compact header lookup in `read_view.Table.heads` serves the
+            // staged fast path, the layout kind check, and `writeStriped`'s
+            // prelude (replacing 3–4 separate lookups per non-shared write).
+            const cached_head = if (self.data.hasVolumes() and !is_foreign) self.data.cachedReadHead(local) else null;
+            if (self.data.hasVolumes() and self.data.stagingOn() and self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0 and !is_foreign) {
+                const staged_pt: ?Data.StagedPoint = if (cached_head) |h|
+                    (if (h.kind == .staged and h.flags & record.INODE_FLAGS_ATTR == 0) .{ .size = @max(h.size, self.pending.claimOf(local)), .file_id = h.file_id } else null)
+                else
+                    self.data.stagedPointCached(local);
+                if (staged_pt) |sp| if (end <= sp.size) {
                     const data = try self.payloadBytes(a);
                     if (try self.data.overwriteStaged(self.io, staging.StagingKey.init(sp.file_id, local), a.offset, data)) |_| {
                         {
@@ -5720,7 +5718,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             try self.parkWriteTimes(local, 0);
                         }
                         self.dropLayoutLock(&layout_lock);
-                        self.data.noteShape(local, sp.size, .staged);
                         fuse_write_staged.inc();
                         fuse_write_staged_parked.inc();
                         fuse_write_staged_fast.inc();
@@ -5730,9 +5727,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 };
             }
             // A striped file's write needs its layout's kind alone (the
-            // plane resolves the blocks): check the compact header table
-            // first (zero KV lookup on warm local inos), else the store view.
-            const cached_kind = if (self.data.hasVolumes()) self.data.cachedLayoutKind(local) else null;
+            // plane resolves the blocks): reuse the compact header lookup
+            // above (zero KV lookup on warm local inos), else the store view.
+            const cached_kind: ?layout.Kind = if (cached_head) |h| h.kind else if (self.data.hasVolumes()) self.data.cachedLayoutKind(local) else null;
             const striped = self.data.hasVolumes() and ((cached_kind orelse try self.layoutKindView(local)) orelse .inline_) == .striped;
             const rec = if (striped) null else try self.readLayout(local);
             defer self.freeLayout(rec);
@@ -5751,9 +5748,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // merge's, the size claim — is ONE shipped verb to the holder;
             // the inline and staged arms' records would ride a tx the
             // holder's door refuses.
-            if (self.foreignSlot(a.ino)) {
+            if (is_foreign) {
                 fuse_write_foreign_striped.inc();
-                return self.writeStriped(c, local, a, rec, kind, end, &layout_lock);
+                return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, null);
             }
             // A small write takes the WRITE CACHE where the mount holds one
             // (decision 0003 §CD, the owner's ruling "small files should go
@@ -5791,9 +5788,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 var in_hand = a;
                 in_hand.data = try self.payloadBytes(a);
                 in_hand.held = null;
-                return self.writeStriped(c, local, in_hand, rec, kind, end, &layout_lock);
+                return self.writeStriped(c, local, in_hand, rec, kind, end, &layout_lock, cached_head);
             }
-            return self.writeStriped(c, local, a, rec, kind, end, &layout_lock);
+            return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, cached_head);
         }
 
         /// The (3.7) guard leaves right after its commit landed (before
@@ -5832,7 +5829,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             try self.commit(c, t);
             self.dropLayoutLock(layout_lock);
             _ = self.pending.retire(local);
-            self.data.noteShape(local, size, .inline_);
             fuse_write_inline.inc();
             write_admit.noteInlineWrite(data.len);
             return .{ .size = @intCast(data.len) };
@@ -5924,7 +5920,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     try self.parkWriteTimes(local, 0);
                 }
                 self.dropLayoutLock(layout_lock);
-                self.data.noteShape(local, size, .staged);
                 fuse_write_staged.inc();
                 fuse_write_staged_parked.inc();
                 write_admit.noteInlineWrite(data.len);
@@ -5957,7 +5952,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             self.dropLayoutLock(layout_lock);
             _ = self.pending.retire(local);
             self.afterCommit(&after);
-            self.data.noteShape(local, size, .staged);
             fuse_write_staged.inc();
             write_admit.noteInlineWrite(data.len);
             return .{ .size = @intCast(data.len) };
@@ -6000,14 +5994,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         fn shipSizeClaim(self: *Self, c: *Ctx, local: u64, wl: filesystem.MoveAttempt.WriteLanded) Error!filesystem.Written {
             if (c.move) |m| m.write_landed = null;
             const stamp = now();
-            const rep = self.shipRecord(globalOf(local), .{ .setattr = .{ .size = wl.size_claim, .size_claim = true, .claim_epoch = wl.size_epoch, .mtime = stamp, .ctime = stamp } }) catch |e| {
+            _ = self.shipRecord(globalOf(local), .{ .setattr = .{ .size = wl.size_claim, .size_claim = true, .claim_epoch = wl.size_epoch, .mtime = stamp, .ctime = stamp } }) catch |e| {
                 if (errors.isMoveClass(e)) if (c.move) |m| {
                     m.write_landed = wl;
                 };
                 return e;
             };
-            const size = if (rep.inode) |v| v.size else @max((try self.readHeld(local)).size, wl.size_claim);
-            self.data.noteShape(local, size, .striped);
             fuse_write_striped.inc();
             return .{ .size = @intCast(wl.written) };
         }
@@ -6064,7 +6056,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// payload DMA'd to its own block, the striped layout naming it
         /// published — block I/O before the type flip), then the data
         /// plane's admission per piece, then the inode's size claim.
-        fn writeStriped(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, kind: layout.Kind, end: u64, layout_lock: *?Data.LayoutGuard) Error!filesystem.Written {
+        fn writeStriped(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, kind: layout.Kind, end: u64, layout_lock: *?Data.LayoutGuard, cached_head: ?Data.CachedReadHead) Error!filesystem.Written {
             if (end > self.maxFileSize()) {
                 fuse_write_u32_index_refused.inc();
                 return error.FileTooBig;
@@ -6094,7 +6086,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // `flags` under `ino_witness` (only regular files hold a striped
             // layout), avoiding a `TREE_INODES` lookup before the data write.
             const probe: InodeValue = if (kind == .striped and !is_foreign)
-                if (self.data.cachedReadHead(local)) |h|
+                if (cached_head orelse self.data.cachedReadHead(local)) |h|
                     .{ .mode = S.IFREG, .size = h.size, .flags = h.flags }
                 else
                     try self.readHeld(local)
@@ -6144,7 +6136,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // The claim this write parked (0 = none): a foreign member's
             // grant must see it before the ack (`landIfWatched`).
             var parked_claim: u64 = 0;
-            const size = if (self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0) park: {
+            if (self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0) {
                 // §L.6: a size-neutral write's only record would be the
                 // 76 B Δ(mtime, ctime) — park the stamp (fold-visible; the
                 // drain journals it). An EXTENDING write parks its size
@@ -6163,8 +6155,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 const size = @max(self.claimedSize(local, v), self.sizeClaimOf(local, outcome));
                 parked_claim = if (size > v.size) size else 0;
                 try self.parkWriteTimes(local, parked_claim);
-                break :park size;
-            } else commit: {
+            } else {
                 const t = try self.beginExclusive(local, @src());
                 var t_owned = true;
                 errdefer if (t_owned) self.store.abandon(t);
@@ -6184,10 +6175,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     try self.parkWriteTimes(local, claim);
                     parked_claim = claim;
                 }
-                break :commit size;
-            };
+            }
             if (parked_claim != 0) try self.landIfWatched(c, local, parked_claim) else self.recallIfWatched(local);
-            self.data.noteShape(local, size, .striped);
             fuse_write_striped.inc();
             return .{ .size = @intCast(outcome.written) };
         }
@@ -7552,7 +7541,6 @@ pub const NoData = struct {
     }
     const none_ctx: u8 = 0;
     fn noRef(_: *anyopaque, _: *tx.KvTx, _: layout.RefOp) Allocator.Error!void {}
-    pub fn noteShape(_: *NoData, _: u64, _: u64, _: layout.Kind) void {}
     pub fn forgetShape(_: *NoData, _: u64) void {}
     /// No striped write lands on a volume-less set: no raise to judge.
     pub fn noteSizeSet(_: *NoData, _: u64) Allocator.Error!void {}
@@ -8687,7 +8675,6 @@ const SettlingData = struct {
         try block_refs.stageOps(t, &.{block_refs.released(refOf(op))});
         try self.releases.append(testing.allocator, op);
     }
-    pub fn noteShape(_: *SettlingData, _: u64, _: u64, _: layout.Kind) void {}
     pub fn forgetShape(self: *SettlingData, ino: u64) void {
         self.epochsOf().forget(ino);
     }
@@ -8879,10 +8866,12 @@ const SettlingData = struct {
     /// The fast path's view, off the store's records (the plane's read
     /// view stands in for both lookups there); the cached face is the same
     /// read (the double has no cache to warm).
-    pub fn stagedPointCached(self: *SettlingData, ino: u64) ?NoData.StagedPoint {
+    pub const StagedPoint = NoData.StagedPoint;
+    pub const CachedReadHead = NoData.CachedReadHead;
+    pub fn stagedPointCached(self: *SettlingData, ino: u64) ?StagedPoint {
         return self.stagedPoint(ino) catch null;
     }
-    pub fn cachedReadHead(_: *SettlingData, _: u64) ?NoData.CachedReadHead {
+    pub fn cachedReadHead(_: *SettlingData, _: u64) ?CachedReadHead {
         return null;
     }
     pub fn cachedLayoutKind(_: *SettlingData, _: u64) ?layout.Kind {

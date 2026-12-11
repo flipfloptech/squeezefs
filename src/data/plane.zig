@@ -121,7 +121,6 @@ const record_ship = @import("../meta/sym/xv/record_ship.zig");
 const seams = @import("write_seams.zig");
 const size_epoch = @import("size_epoch.zig");
 const lease_epoch = @import("lease_epoch.zig");
-const shape_table = @import("shape_table.zig");
 const write_admit = @import("write_admit.zig");
 const write_side_view = @import("write_side_view.zig");
 const writeback = @import("writeback.zig");
@@ -195,8 +194,8 @@ fn stagingOwnerMarker(be: *KvBackend, member: u64) staging.Marker {
 
 /// The manager's appender id (the format-time fixed ring's).
 const manager_appender_id: u32 = @import("../meta/journal.zig").FIXED_RING_APPENDER;
-/// The shape-snapshot table's width (one row per op-guard stripe).
-pub const SHAPE_STRIPES: usize = shape_table.STRIPES;
+/// The size-epoch stripe width (matching op-guard's width).
+pub const SHAPE_STRIPES: usize = op_guard.INODE_GUARD_STRIPES;
 
 // ---------------------------------------------------------------------------
 // Stats.
@@ -367,13 +366,6 @@ pub fn writeStatsJson(w: *Io.Writer) Io.Writer.Error!void {
 }
 
 // ---------------------------------------------------------------------------
-// The shape table (`shape_table.zig`): what a thread may know about an inode
-// without a KV lookup.
-// ---------------------------------------------------------------------------
-
-const ShapeTable = shape_table.ShapeTable;
-
-// ---------------------------------------------------------------------------
 // The plane.
 // ---------------------------------------------------------------------------
 
@@ -522,8 +514,6 @@ pub const DataPlane = struct {
     durable_marks: []u64 = &.{},
     /// Levels (3.5) and (3.7) with the promotion's order (module doc).
     locks: layout.PublishLocks = .{},
-    /// The staged fast path's per-ino cache (`stagedPoint`).
-    staged_points: StagedPointCache = .{},
     /// The promotion arms' data barrier per volume (`fsync.BarrierCoalescer`,
     /// DUR-1: the DMA'd block flushed BEFORE the layout naming it publishes;
     /// concurrent promotions on a volume ride one flush).
@@ -542,7 +532,6 @@ pub const DataPlane = struct {
     lane_group: Io.Group = .init,
     /// Promotion tasks (the pressure hook) on the meta pool.
     tasks: taskset.TaskSet = .init,
-    shape: ShapeTable,
     /// The per-ino read view (`read_view.zig`): what an op needs of an
     /// inode's metadata without a KV lookup, staled by the ino witness.
     view: read_view.Table,
@@ -962,7 +951,6 @@ pub const DataPlane = struct {
             .wp = undefined,
             .rp = undefined,
             .ladder = undefined,
-            .shape = undefined,
             .view = undefined,
             .size_epochs = undefined,
             .file_id_seq = .init(@bitCast(clock.realtimeCoarseNs())),
@@ -983,8 +971,6 @@ pub const DataPlane = struct {
         self.publish_scratch = try merge_scratch.Pool.init(gpa, io, merge_scratch.poolCap(opts.facts.cpus), merge_scratch.slabLen(@intCast(node_size)));
         errdefer self.publish_scratch.deinit();
         budget.authority.register(self.publish_scratch.component());
-        self.shape = try ShapeTable.init(gpa);
-        errdefer self.shape.deinit(gpa);
         self.view = try read_view.Table.init(gpa, record.xattrValueCap(@intCast(node_size)), self.geo);
         errdefer self.view.deinit();
         budget.authority.register(self.view.component());
@@ -1762,7 +1748,6 @@ pub const DataPlane = struct {
         self.rt.deinit();
         self.windows.deinit();
         self.sweeps.deinit(self.gpa);
-        self.shape.deinit(self.gpa);
         self.view.deinit();
         self.size_epochs.deinit();
         self.publish_scratch.deinit();
@@ -1887,13 +1872,8 @@ pub const DataPlane = struct {
         self.claims = src;
     }
 
-    pub fn noteShape(self: *DataPlane, ino: u64, size: u64, kind: layout.Kind) void {
-        self.shape.publish(ino, size, kind == .striped and self.passthrough);
-    }
-
     pub fn forgetShape(self: *DataPlane, ino: u64) void {
         lease_epoch.recallWrites(ino);
-        self.shape.forget(ino);
         self.size_epochs.forget(ino);
         self.view.forget(ino);
     }
@@ -2639,95 +2619,38 @@ pub const DataPlane = struct {
     /// construction.
     pub const StagedPoint = struct { size: u64, file_id: layout.FileId };
 
-    /// The cached point alone (no lookup on a miss): the write's first
-    /// question, asked of every write — a striped write pays two atomic
-    /// loads, never a record read (the fill through `resolveAt` on every
-    /// write cost the striped rows 6–13 % and thrashed the read view).
+    /// The cached point alone (no lookup on a miss): served directly from
+    /// `read_view.Table.heads` (4,096-slot 4-way set-associative header table,
+    /// witness-validated). A restricted inode (`IMMUTABLE`/`APPEND`) declines
+    /// so every write reads the record.
     pub fn stagedPointCached(self: *DataPlane, ino: u64) ?StagedPoint {
         if (self.stage == null) return null;
-        const hit = self.staged_points.lookup(ino, ino_witness.genOf(ino), self.view.movesNow()) orelse {
+        const v = self.view.lookupHead(ino) orelse {
             stats.staged_point_misses.inc();
             return null;
         };
+        const p = v.point orelse {
+            stats.staged_point_misses.inc();
+            return null;
+        };
+        if (p.kind != .staged or v.flags & record.INODE_FLAGS_ATTR != 0) {
+            stats.staged_point_misses.inc();
+            return null;
+        }
         stats.staged_point_hits.inc();
-        return .{ .size = self.claimedSize(ino, hit.size), .file_id = hit.file_id };
+        return .{ .size = self.claimedSize(ino, v.size), .file_id = p.file_id };
     }
 
-    /// The point through the read view and the store, cached on the way
-    /// out (the staged arm's slow path warms it for the next write).
+    /// The point through the read view and the store (`resolveAt` warms
+    /// `read_view.Table.heads` on the way out for the next write).
     pub fn stagedPoint(self: *DataPlane, ino: u64) Error!?StagedPoint {
         if (self.stage == null) return null;
-        // The witness and the move epoch BEFORE the lookups (the read
-        // view's law): a record that lands meanwhile moves the witness past
-        // what the entry carries.
-        const gen = ino_witness.genOf(ino);
-        const moves = self.view.movesNow();
         const r = (try self.resolveAt(ino, null)) orelse return null;
         const p = r.point orelse return null;
         if (p.kind != .staged) return null;
         const size = r.size orelse return null;
-        // A restricted inode gets no fast-path entry: its every write must
-        // read the record (the law's arm).
-        if (!self.backend.isReader() and r.flags & record.INODE_FLAGS_ATTR == 0) self.staged_points.fill(ino, gen, moves, size, p.file_id);
         return .{ .size = self.claimedSize(ino, size), .file_id = p.file_id };
     }
-
-    /// The staged fast path's per-ino cache: the read view's validation law
-    /// (the ino witness's generation and the slot-move epoch read before
-    /// the fill's lookups; a seqlock per entry, every word an acquire load,
-    /// the second seq load after them) over a payload of one cache line —
-    /// the view's 4 × 64 slots thrash under a thousand hot small files
-    /// (`read_view_misses` 5.3 M to 18 k hits on the 16-job row), and the
-    /// write asks for an ino's identity and size alone.
-    const StagedPointCache = struct {
-        const N: usize = 4096;
-        const W_SEQ = 0;
-        const W_INO = 1;
-        const W_GEN = 2;
-        const W_MOVES = 3;
-        const W_SIZE = 4;
-        const W_FID_LO = 5;
-        const W_FID_HI = 6;
-        const Entry = struct { w: [8]Atomic(u64) align(std.atomic.cache_line) };
-        const Hit = struct { size: u64, file_id: layout.FileId };
-
-        entries: [N]Entry = @splat(.{ .w = @splat(.init(0)) }),
-
-        fn slot(self: *StagedPointCache, ino: u64) *Entry {
-            return &self.entries[@intCast(dlm.splitmix64(ino) & (N - 1))];
-        }
-
-        fn lookup(self: *StagedPointCache, ino: u64, gen: u64, moves: u64) ?Hit {
-            const e = self.slot(ino);
-            const s0 = e.w[W_SEQ].load(.acquire);
-            if (s0 & 1 != 0 or s0 == 0) return null;
-            if (e.w[W_INO].load(.acquire) != ino or e.w[W_GEN].load(.acquire) != gen or e.w[W_MOVES].load(.acquire) != moves) return null;
-            const size = e.w[W_SIZE].load(.acquire);
-            const lo = e.w[W_FID_LO].load(.acquire);
-            const hi = e.w[W_FID_HI].load(.acquire);
-            if (e.w[W_SEQ].load(.acquire) != s0) return null;
-            var fid: layout.FileId = undefined;
-            std.mem.writeInt(u64, fid[0..8], lo, .little);
-            std.mem.writeInt(u64, fid[8..16], hi, .little);
-            return .{ .size = size, .file_id = fid };
-        }
-
-        /// A racing filler loses (the entry is a cache; the loser's words
-        /// would be as good).
-        fn fill(self: *StagedPointCache, ino: u64, gen: u64, moves: u64, size: u64, file_id: layout.FileId) void {
-            const e = self.slot(ino);
-            const s0 = e.w[W_SEQ].load(.acquire);
-            if (s0 & 1 != 0) return;
-            if (e.w[W_SEQ].cmpxchgStrong(s0, s0 + 1, .acq_rel, .monotonic) != null) return;
-            e.w[W_INO].store(ino, .release);
-            e.w[W_GEN].store(gen, .release);
-            e.w[W_MOVES].store(moves, .release);
-            e.w[W_SIZE].store(size, .release);
-            e.w[W_FID_LO].store(std.mem.readInt(u64, file_id[0..8], .little), .release);
-            e.w[W_FID_HI].store(std.mem.readInt(u64, file_id[8..16], .little), .release);
-            e.w[W_SEQ].store(s0 + 2, .release);
-        }
-    };
 
     /// The in-place overwrite inside one grain of the resident record
     /// (`staging.overwriteStaged`): the new generation, or null when the
@@ -3069,7 +2992,6 @@ pub const DataPlane = struct {
         if (out.no_space and cur.size <= self.inline_max) {
             stats.promotions_inline_fallbacks.inc();
             out = .{ .ok = self.promoteInline(ino, cur, cur_bytes.coll_seq, image, k, generation), .store_refused = true };
-            if (out.ok and !self.restricted(ino)) self.noteShape(ino, cur.size, .inline_);
             if (!out.ok) stats.promotions_failed.inc();
             return out;
         }
@@ -3130,12 +3052,7 @@ pub const DataPlane = struct {
                 break :blk p;
             },
         };
-        if (out.ok) {
-            // The promoted shape is published unless the inode is
-            // restricted (the row would admit a Shared write that reads
-            // no record).
-            if (!self.restricted(ino)) self.noteShape(ino, cur.size, if (d == .own_block) .striped else if (d == .inline_) .inline_ else .packed_);
-        } else if (out.no_space) {
+        if (out.ok) {} else if (out.no_space) {
             log.debug("promotion ino {d}: the {t} arm found no free block on vol {x:0>16} (size {d}, stored {d})", .{ ino, d, tag, cur.size, stored_len });
         } else {
             stats.promotions_failed.inc();
@@ -3830,11 +3747,6 @@ pub const DataPlane = struct {
     /// fill read the flags off their own resolve); so a restricted inode's
     /// writes always meet the filesystem's record-reading arms, which
     /// refuse (`kv_fs`). Unknown (no record) reads restricted.
-    fn restricted(self: *DataPlane, ino: u64) bool {
-        const fl = self.inodeRecordFlags(ino) orelse return true;
-        return fl & record.INODE_FLAGS_ATTR != 0;
-    }
-
     /// The mount's slot-move epoch into the view (decision 0003 §X.1): a
     /// lease transition stales every view filled before it.
     pub fn bindMoves(self: *DataPlane, m: *const sym_moves.Moves) void {
@@ -5311,12 +5223,19 @@ pub const DataPlane = struct {
 
     // ---- the queue-thread gates (handler.zig's Binding calls these) ----
 
-    /// The hold gate: a PURE predicate over the hint and the published
-    /// shape — no lookup, no lock (`holdVerdict`); the direct-store face
-    /// must be armed for either class.
+    const HoldShape = struct {
+        size: u64,
+        striped_passthrough: bool,
+    };
+
+    /// The hold gate: a PURE predicate over the hint and the unified
+    /// `read_view` compact header — no KV lookup, no lock (`holdVerdict`);
+    /// the direct-store face must be armed for either class.
     pub fn writeHoldEligible(self: *DataPlane, hint: fsv.HoldHint) bool {
         if (self.held_store == null) return declineHold();
-        const snap = self.shape.peek(hint.ino) orelse return declineHold();
+        const s = self.view.lookupShape(hint.ino) orelse return declineHold();
+        if (s.flags & record.INODE_FLAGS_ATTR != 0) return declineHold();
+        const snap: HoldShape = .{ .size = self.claimedSize(hint.ino, s.size), .striped_passthrough = s.kind == .striped and self.passthrough };
         const class = holdVerdict(hint, snap, .{
             .block_size = self.block_size,
             .patch_max = self.wp.cfg.patch_max,
@@ -5358,7 +5277,7 @@ pub const DataPlane = struct {
     /// materialize (0002 row 544). What the arm declines under its guard
     /// (RAM custody on the block, an epoch's save in flight, a full
     /// registry, no supply) costs that write one lazy extraction, counted.
-    fn holdVerdict(hint: fsv.HoldHint, snap: shape_table.Snap, f: HoldFacts) ?zc.HoldClass {
+    fn holdVerdict(hint: fsv.HoldHint, snap: HoldShape, f: HoldFacts) ?zc.HoldClass {
         if (hint.len == 0 or !snap.striped_passthrough) return null;
         const end = hint.offset + hint.len;
         if (hint.offset / f.block_size != (end - 1) / f.block_size) return null;
@@ -5368,21 +5287,19 @@ pub const DataPlane = struct {
         };
     }
 
-    /// The shared-mode admission probe (charter §6.2): a resident striped
-    /// snapshot whose size the write stays within. `nodeid` is the
+    /// The shared-mode admission probe (charter §6.2): one compact header
+    /// lookup in `read_view.Table.heads` (witness-validated, lock-free).
+    /// Restricted inodes (`IMMUTABLE`/`APPEND`) and non-striped layouts
+    /// decline so the exclusive arm reads the record. `nodeid` is the
     /// kernel's; the table is keyed by the plane's effective ino.
     pub fn sharedProbe(self: *DataPlane, nodeid: u64, offset: u64, end: u64) ?op_guard.SharedProbe {
         _ = offset;
         const ino = shapeProbeKey(nodeid) orelse return null;
-        const snap = self.shape.peek(ino) orelse return null;
-        if (!snap.striped_passthrough and self.passthrough) return null;
-        // The Shared arm reads no record: an IMMUTABLE/APPEND inode never
-        // takes it (the compact header table's row, current under the witness;
-        // a miss declines — the exclusive arm reads the record and answers).
-        if (self.view.lookupHead(ino)) |v| {
-            if (v.flags & record.INODE_FLAGS_ATTR != 0) return null;
-        } else return null;
-        return .{ .size_floor = snap.size, .meta_size = snap.size, .block_size = self.block_size, .range_fully_mapped = null, .narrow = end <= snap.size, .striped_passthrough = snap.striped_passthrough };
+        const s = self.view.lookupShape(ino) orelse return null;
+        if (s.flags & record.INODE_FLAGS_ATTR != 0) return null;
+        if (s.kind != .striped) return null;
+        const size = self.claimedSize(ino, s.size);
+        return .{ .size_floor = size, .meta_size = size, .block_size = self.block_size, .range_fully_mapped = null, .narrow = end <= size, .striped_passthrough = self.passthrough };
     }
 
     /// The shape table's key for a kernel nodeid (the lifecycle's probe):
@@ -5703,7 +5620,7 @@ const testing = std.testing;
 test "the hold gate's verdict by class (charter §6.2 items 1–2 on PATCH_MAX = block/8): the W1 class holds a non-extending, non-adjacent aligned write within one block and declines an extending or stream-adjacent one; the overlay class holds the streaming write — extending, stream-adjacent — iff the arm is on; a straddling write, an empty one and a non-striped file never hold" {
     const bs: u64 = 4 << 20;
     const facts: DataPlane.HoldFacts = .{ .block_size = bs, .patch_max = bs / 8, .prev_end = 0, .overlay_hold = true };
-    const striped: shape_table.Snap = .{ .size = 3 * bs, .striped_passthrough = true };
+    const striped: DataPlane.HoldShape = .{ .size = 3 * bs, .striped_passthrough = true };
     const hint = struct {
         fn at(offset: u64, len: u32) fsv.HoldHint {
             return .{ .ino = 7, .offset = offset, .len = len };
@@ -5750,16 +5667,22 @@ test "the bulk promotion passes' width ties to the CPUs: one promotion in flight
 }
 
 test "the shared probe keys by the plane's effective ino: a nodeid answers its own file's shape, never the file whose key merely equals that number" {
-    var t = try ShapeTable.init(testing.allocator);
-    defer t.deinit(testing.allocator);
+    var t = try read_view.Table.init(testing.allocator, 65536, .default);
+    defer t.deinit();
+    var moves: Atomic(u64) = .init(1);
+    t.bindMoves(&moves);
+    const striped = layout.Layout.stripedInline(4 << 20, &.{});
+    const rec = try striped.encodeAlloc(testing.allocator);
+    defer testing.allocator.free(rec);
     const nodeid_a: u64 = 4;
     const key_a = route_table.effectiveIno(nodeid_a);
     const nodeid_b = route_table.globalOfEffective(nodeid_a);
+    const key_b = route_table.effectiveIno(nodeid_b);
     try testing.expect(key_a != nodeid_a and nodeid_b != nodeid_a);
-    t.publish(key_a, 1 << 20, true);
-    t.publish(route_table.effectiveIno(nodeid_b), 6 << 20, true);
-    try testing.expectEqual(@as(u64, 1 << 20), t.peek(DataPlane.shapeProbeKey(nodeid_a).?).?.size);
-    try testing.expectEqual(@as(u64, 6 << 20), t.peek(DataPlane.shapeProbeKey(nodeid_b).?).?.size);
+    t.fillHead(key_a, .{ .size = 1 << 20, .flags = 0 }, rec, ino_witness.genOf(key_a), 1);
+    t.fillHead(key_b, .{ .size = 6 << 20, .flags = 0 }, rec, ino_witness.genOf(key_b), 1);
+    try testing.expectEqual(@as(u64, 1 << 20), t.lookupShape(DataPlane.shapeProbeKey(nodeid_a).?).?.size);
+    try testing.expectEqual(@as(u64, 6 << 20), t.lookupShape(DataPlane.shapeProbeKey(nodeid_b).?).?.size);
     // A nodeid outside the mint's space (a virtual control inode) probes nothing.
     try testing.expect(DataPlane.shapeProbeKey(0) == null);
     try testing.expect(DataPlane.shapeProbeKey(std.math.maxInt(u64) - 7) == null);
@@ -5818,28 +5741,27 @@ test "a packed promotion's pack opens on the volume the promotion picked: the re
     }
 }
 
-test "the staged point cache (the read view's validation law over one line): a fill is a hit under the same witness generation and move epoch and a miss under either moved; another ino in the slot is a miss; a fill in flight (seq odd) is a miss, not a torn read; a racing filler loses and the entry stays whole" {
-    const c = try testing.allocator.create(DataPlane.StagedPointCache);
-    defer testing.allocator.destroy(c);
-    c.* = .{};
+test "the unified header table serves staged points under the witness and slot-move law" {
+    var t = try read_view.Table.init(testing.allocator, 65536, .default);
+    defer t.deinit();
+    var moves: Atomic(u64) = .init(1);
+    t.bindMoves(&moves);
     const fid: layout.FileId = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
-    try testing.expect(c.lookup(7, 3, 1) == null);
-    c.fill(7, 3, 1, 16384, fid);
-    const hit = c.lookup(7, 3, 1).?;
+    const rec = try layout.Layout.staged(16384, fid, null).encodeAlloc(testing.allocator);
+    defer testing.allocator.free(rec);
+    const ino: u64 = 0x7777_0007;
+    try testing.expect(t.lookupHead(ino) == null);
+    t.fillHead(ino, .{ .size = 16384, .flags = 0 }, rec, ino_witness.genOf(ino), 1);
+    const hit = t.lookupHead(ino).?;
     try testing.expectEqual(@as(u64, 16384), hit.size);
-    try testing.expectEqualSlices(u8, &fid, &hit.file_id);
-    try testing.expect(c.lookup(7, 4, 1) == null); // the witness moved
-    try testing.expect(c.lookup(7, 3, 2) == null); // a slot move
-    try testing.expect(c.lookup(7 + DataPlane.StagedPointCache.N, 3, 1) == null); // the slot's other ino
-    // A fill in flight: the seq odd ⇒ a miss; a racing filler loses.
-    const e = c.slot(7);
-    const s = e.w[0].load(.acquire);
-    e.w[0].store(s + 1, .release);
-    try testing.expect(c.lookup(7, 3, 1) == null);
-    c.fill(7, 9, 9, 1, fid);
-    try testing.expectEqual(s + 1, e.w[0].load(.acquire));
-    e.w[0].store(s + 2, .release);
-    try testing.expectEqual(@as(u64, 16384), c.lookup(7, 3, 1).?.size);
+    try testing.expectEqual(layout.Kind.staged, hit.point.?.kind);
+    try testing.expectEqualSlices(u8, &fid, &hit.point.?.file_id);
+    ino_witness.touch(ino);
+    try testing.expect(t.lookupHead(ino) == null);
+    t.fillHead(ino, .{ .size = 16384, .flags = 0 }, rec, ino_witness.genOf(ino), 1);
+    try testing.expect(t.lookupHead(ino) != null);
+    _ = moves.fetchAdd(1, .release);
+    try testing.expect(t.lookupHead(ino) == null);
 }
 
 test "foldInserts: the inserts fold ascending whatever order the epoch fed them; a replaced binding is displaced, a same-reference re-publish is not" {

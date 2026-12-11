@@ -359,6 +359,45 @@ pub const Table = struct {
 
     // ---- the compact header & block hit paths ----
 
+    pub const ShapeSnap = struct {
+        size: u64,
+        flags: u32,
+        kind: layout.Kind,
+    };
+
+    /// Compact per-ino shape lookup (`size`, `flags`, `kind`) off the 4,096-slot
+    /// header table: 7 acquire loads, zero `Mapping` decode, witness-validated.
+    pub fn lookupShape(self: *Table, ino: u64) ?ShapeSnap {
+        const set = self.headSetOf(ino);
+        for (&set.ways) |*s| {
+            const s0 = s.w[W_SEQ].load(.acquire);
+            if (s.w[W_INO].load(.acquire) != ino) continue;
+            if (s0 & 1 != 0) {
+                stats.read_view_torn.inc();
+                return null;
+            }
+            const gen = s.w[W_GEN].load(.acquire);
+            const moves = s.w[W_MOVES].load(.acquire);
+            const size = s.w[W_SIZE].load(.acquire);
+            const head = s.w[W_HEAD].load(.acquire);
+            const flags = s.w[W_FLAGS].load(.acquire);
+            if (s.w[W_SEQ].load(.acquire) != s0) {
+                stats.read_view_torn.inc();
+                return null;
+            }
+            if (ino_witness.genOf(ino) != gen or self.movesNow() != moves) {
+                stats.read_view_stale.inc();
+                return null;
+            }
+            const kind_tag: u8 = @truncate(head & HEAD_KIND_MASK);
+            const kind: layout.Kind = if (kind_tag == 0) .inline_ else (layout.Kind.fromByte(kind_tag - 1) catch return null);
+            stats.read_view_head_hits.inc();
+            return .{ .size = size, .flags = @truncate(flags), .kind = kind };
+        }
+        stats.read_view_head_misses.inc();
+        return null;
+    }
+
     /// Compact per-ino header lookup (4,096 slots, acquire-only, zero RMW).
     /// Returns `{size, flags, point}` with `point.binding == null`.
     pub fn lookupHead(self: *Table, ino: u64) ?Found {
@@ -672,7 +711,7 @@ pub const Table = struct {
         for (enc.fid, 0..) |f, i| s.w[W_FID + i].store(f, .monotonic);
         for (enc.dc, 0..) |d, i| s.w[W_DC + i].store(d, .monotonic);
         _ = s.w[W_SEQ].fetchAdd(1, .release);
-        set.filled_ns[vi] = clock.monotonicNs();
+        set.filled_ns[vi] = clock.monotonicCoarseNs();
         stats.read_view_head_fills.inc();
     }
 
@@ -724,7 +763,7 @@ pub const Table = struct {
             for (map_words, 0..) |m, i| s.w[BW_MAP + i].store(m, .monotonic);
         }
         _ = s.w[BW_SEQ].fetchAdd(1, .release);
-        set.filled_ns[vi] = clock.monotonicNs();
+        set.filled_ns[vi] = clock.monotonicCoarseNs();
         stats.read_view_block_fills.inc();
     }
 
@@ -1243,4 +1282,33 @@ test "block table seqlock under a racing filler: readers never see a mixed mappi
     }
     try testing.expect(total > 0);
     try testing.expect(Race.fills > 0);
+}
+
+test "lookupShape serves (size, flags, kind) from the compact header table and invalidates on witness or slot-move bumps" {
+    var t = try Table.init(testing.allocator, 65536, .default);
+    defer t.deinit();
+    var moves: Atomic(u64) = .init(1);
+    t.bindMoves(&moves);
+    const ino: u64 = 0x5555_0007;
+    try testing.expect(t.lookupShape(ino) == null);
+    const striped = layout.Layout.stripedInline(4 << 20, &.{});
+    const rec = try striped.encodeAlloc(testing.allocator);
+    defer testing.allocator.free(rec);
+    const g0 = ino_witness.genOf(ino);
+    t.fillHead(ino, .{ .size = 8 << 20, .flags = 0x10 }, rec, g0, 1);
+    const s = t.lookupShape(ino).?;
+    try testing.expectEqual(@as(u64, 8 << 20), s.size);
+    try testing.expectEqual(@as(u32, 0x10), s.flags);
+    try testing.expectEqual(layout.Kind.striped, s.kind);
+    // Witness bump stales it.
+    ino_witness.touch(ino);
+    try testing.expect(t.lookupShape(ino) == null);
+    // Re-fill under the new generation; slot-move bump stales it.
+    const g1 = ino_witness.genOf(ino);
+    t.fillHead(ino, .{ .size = 4096, .flags = 0 }, null, g1, 1);
+    const s2 = t.lookupShape(ino).?;
+    try testing.expectEqual(@as(u64, 4096), s2.size);
+    try testing.expectEqual(layout.Kind.inline_, s2.kind);
+    _ = moves.fetchAdd(1, .release);
+    try testing.expect(t.lookupShape(ino) == null);
 }

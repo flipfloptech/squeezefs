@@ -312,7 +312,7 @@ pub fn laneTargetBytes(bdp: u64, bs: u64) u64 {
 }
 
 pub const Lane = struct {
-    active: Atomic(bool) = .init(false),
+    active: Atomic(bool) align(std.atomic.cache_line) = .init(false),
     ewma_lat_ns: Atomic(u64) = .init(0),
     /// The running minimum within the window; rolled upward at the window.
     lat_floor_ns: Atomic(u64) = .init(0),
@@ -324,7 +324,7 @@ pub const Lane = struct {
     /// rolls once per `WINDOW_MS` under a single-winner CAS on
     /// `win_start_ms` (the loser's bytes land in the new window).
     pub fn record(self: *Lane, bytes: u64, dur_ns: u64, now_ms: u64) void {
-        self.active.store(true, .monotonic);
+        if (!self.active.load(.monotonic)) self.active.store(true, .monotonic);
         var prev = self.ewma_lat_ns.load(.monotonic);
         while (true) {
             prev = self.ewma_lat_ns.cmpxchgWeak(prev, ewmaStep(prev, dur_ns), .monotonic, .monotonic) orelse break;
@@ -437,6 +437,18 @@ pub const Probe = struct {
 
     pub fn noteBytes(self: *Probe, n: u64) void {
         _ = self.epoch_bytes.fetchAdd(n, .monotonic);
+    }
+
+    /// Cheap pre-check before reading sharded saturation counters: arms the
+    /// first epoch start if unset and returns true only when an epoch is due
+    /// to roll.
+    pub fn dueOrArm(self: *Probe, now_ms: u64) bool {
+        const start = self.epoch_start_ms.load(.monotonic);
+        if (start == 0) {
+            _ = self.epoch_start_ms.cmpxchgStrong(0, @max(now_ms, 1), .monotonic, .monotonic);
+            return false;
+        }
+        return now_ms -| start >= PROBE_EPOCH_MS;
     }
 
     /// Roll iff an epoch elapsed; single winner by CAS on `epoch_start_ms`
@@ -580,14 +592,14 @@ pub const Governor = struct {
             .sync_inline => bs,
             .adaptive => blk: {
                 const b = self.baseTargetBytes();
-                stats.write_pipeline_depth_target_base.set(b.base);
+                if (stats.write_pipeline_depth_target_base.load() != b.base) stats.write_pipeline_depth_target_base.set(b.base);
                 var raw = @as(u64, @intCast(@min(@as(u128, b.base) * self.probe.mul() / PROBE_MUL_ONE, std.math.maxInt(u64))));
                 if (self.red()) raw = @min(raw, @max(b.raw_bdp_sum, FLOOR_BLOCKS_PER_LANE * bs));
                 break :blk raw;
             },
         };
         const capped = @max(@min(t, cap), bs);
-        stats.write_pipeline_depth_target.set(capped);
+        if (stats.write_pipeline_depth_target.load() != capped) stats.write_pipeline_depth_target.set(capped);
         return capped;
     }
 
@@ -654,6 +666,7 @@ pub const Governor = struct {
     }
 
     fn rollProbe(self: *Governor, now_ms: u64) void {
+        if (!self.probe.dueOrArm(now_ms)) return;
         const waits = stats.write_pipeline_admission_waits.load();
         const target = self.depthTargetBytes();
         const saturated = waits > self.waits_at_roll.load(.monotonic) or self.core.inflightBytes() >= target;

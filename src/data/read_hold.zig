@@ -198,7 +198,7 @@ pub const Hold = struct {
         const c = &self.cells[idx];
         assert(self.index.remove(c.key));
         self.bytes.sub(c.len);
-        _ = self.live.fetchSub(1, .monotonic);
+        _ = self.live.fetchSub(1, .release);
         c.live = false;
         self.free[self.free_len] = idx;
         self.free_len += 1;
@@ -218,7 +218,14 @@ pub const Hold = struct {
             defer self.lock.unlock();
             if (self.index.contains(key)) break :blk .kept;
             if (self.free_len == 0) break :blk .skipped;
-            if (!validate.run()) break :blk .refused;
+            // Announce live BEFORE validate (SeqCst) so a concurrent purge
+            // reading `live.load(.seq_cst)` after its retire/publish cannot
+            // skip the lock and miss an in-flight deposit (Dekker pair).
+            _ = self.live.fetchAdd(1, .seq_cst);
+            if (!validate.run()) {
+                _ = self.live.fetchSub(1, .release);
+                break :blk .refused;
+            }
             self.free_len -= 1;
             const idx = self.free[self.free_len];
             const c = &self.cells[idx];
@@ -229,7 +236,6 @@ pub const Hold = struct {
             self.index.putAssumeCapacity(key, idx);
             self.fifoPush(.{ .seq = seq, .cell = idx });
             self.bytes.add(len);
-            _ = self.live.fetchAdd(1, .monotonic);
             break :blk .inserted;
         };
         if (out == .inserted) {
@@ -245,6 +251,7 @@ pub const Hold = struct {
     /// serve — the server that crosses `len` retires the entry (exactly
     /// one observes the crossing).
     pub fn serve(self: *Hold, key: BlockKey, credit_bytes: u64) ?Served {
+        if (self.live.load(.acquire) == 0) return null;
         var retire_slot: ?u32 = null;
         const served: ?Served = blk: {
             self.lock.lock();
@@ -273,7 +280,7 @@ pub const Hold = struct {
     /// Consumption through ANOTHER path (the primary's slice, a hot/NVMe
     /// serve, the raw dest leg): the hold converges by consumption.
     pub fn credit(self: *Hold, key: BlockKey, n: u64) void {
-        if (n == 0) return;
+        if (n == 0 or self.live.load(.acquire) == 0) return;
         var retire_slot: ?u32 = null;
         {
             self.lock.lock();
@@ -293,14 +300,16 @@ pub const Hold = struct {
     }
 
     pub fn contains(self: *Hold, key: BlockKey) bool {
+        if (self.live.load(.acquire) == 0) return false;
         self.lock.lock();
         defer self.lock.unlock();
         return self.index.contains(key);
     }
 
-    /// The purge arm: one `contains` probe first (absent-key economy — W1
-    /// purges keys the write path never held, 400 k+/s).
+    /// The purge arm: lock-free when empty (SeqCst paired with `insert`'s
+    /// pre-validate `live.fetchAdd(1, .seq_cst)`), else one `contains` probe.
     pub fn purge(self: *Hold, key: BlockKey) bool {
+        if (self.live.load(.seq_cst) == 0) return false;
         var slot: ?u32 = null;
         {
             self.lock.lock();

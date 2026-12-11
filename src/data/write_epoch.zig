@@ -286,6 +286,10 @@ pub const Epochs = struct {
     /// to `bindsBlock`/`shadowOf` until the save landed or dropped (module
     /// doc). A second close of the ino parks on `close_settled`.
     closing: EpochMap = .empty,
+    /// `table.count() + closing.count()`, updated under `lock` (`.release`)
+    /// so read/write probes skip `lock` completely when 0 epochs exist
+    /// (paired with `.acquire` loads on probes).
+    active: std.atomic.Value(u32) = .init(0),
     close_settled: sync_notify.Notify = .init,
     /// The lever: `SQUEEZEFS_REWRITE_SHADOW` (off ⇒ every overwrite takes
     /// the per-block durable publish — `rewrite_shadow_fallbacks`).
@@ -336,8 +340,10 @@ pub const Epochs = struct {
     }
 
     /// Whether `ino` has an epoch open or saving — the no-open FLUSH's
-    /// try-only probe (decision 0003 §AF): one spin-locked lookup per map.
+    /// try-only probe (decision 0003 §AF): lock-free when no epochs exist,
+    /// else one spin-locked lookup per map.
     pub fn holds(self: *Epochs, ino: u64) bool {
+        if (self.active.load(.acquire) == 0) return false;
         self.lock.lock();
         defer self.lock.unlock();
         return self.table.contains(ino) or self.closing.contains(ino);
@@ -348,6 +354,7 @@ pub const Epochs = struct {
     /// is named by no durable map until its save lands, so the size claim
     /// stops below it. One walk of at most two shadows under the spin lock.
     pub fn lowestBlockOf(self: *Epochs, ino: u64) ?u32 {
+        if (self.active.load(.acquire) == 0) return null;
         self.lock.lock();
         defer self.lock.unlock();
         var low: ?u32 = null;
@@ -364,6 +371,7 @@ pub const Epochs = struct {
     /// Open epochs (a save in flight is not open: its ino's next record
     /// opens a fresh one).
     pub fn openCount(self: *Epochs) usize {
+        if (self.active.load(.acquire) == 0) return 0;
         self.lock.lock();
         defer self.lock.unlock();
         return self.table.count();
@@ -373,6 +381,7 @@ pub const Epochs = struct {
     /// shadows — open OR saving — declines (module doc: the save's
     /// visibility law).
     pub fn bindsBlock(self: *Epochs, ino: u64, block: u32) bool {
+        if (self.active.load(.acquire) == 0) return false;
         self.lock.lock();
         defer self.lock.unlock();
         return self.shadowLocked(ino, block) != null;
@@ -382,6 +391,7 @@ pub const Epochs = struct {
     /// and the base an overwrite's complement is seeded from: the open
     /// epoch's, else the saving epoch's (what the map binds once it lands).
     pub fn shadowOf(self: *Epochs, ino: u64, block: u32) ?Binding {
+        if (self.active.load(.acquire) == 0) return null;
         self.lock.lock();
         defer self.lock.unlock();
         return self.shadowLocked(ino, block);
@@ -480,6 +490,7 @@ pub const Epochs = struct {
         try e.guards.ensureUnusedCapacity(self.gpa, fold.guards + 1);
         if (open == null) {
             self.table.putAssumeCapacityNoClobber(ino, e);
+            _ = self.active.fetchAdd(1, .release);
             stats.rewrite_shadow_open_epochs.add(1);
         }
         const own_prev = e.shadowBinding(block);
@@ -518,6 +529,7 @@ pub const Epochs = struct {
     /// parked (under their guards) and the epoch's close frees them with the
     /// rest of its parked set.
     pub fn supersede(self: *Epochs, ino: u64, block: u32, published: Binding, orphans: *[8]Binding) []Binding {
+        if (self.active.load(.acquire) == 0) return orphans[0..0];
         self.lock.lock();
         defer self.lock.unlock();
         var n: usize = 0;
@@ -568,6 +580,7 @@ pub const Epochs = struct {
     /// — so the saves of one ino land in epoch order, each displacing
     /// exactly what it parked. Never under a block guard (3).
     pub fn close(self: *Epochs, io: Io, ino: u64, cs: CloseSeams) CloseOutcome {
+        if (self.active.load(.acquire) == 0) return .absent;
         const Taken = union(enum) { absent, taken: *Epoch, wait, oom };
         while (true) {
             var n = self.close_settled.notified();
@@ -608,6 +621,7 @@ pub const Epochs = struct {
     /// flight (register-then-recheck on `close_settled`; the tick is the
     /// liveness backstop underneath). Never under a block guard (3).
     pub fn awaitSaveSettled(self: *Epochs, io: Io, ino: u64) void {
+        if (self.active.load(.acquire) == 0) return;
         while (true) {
             var n = self.close_settled.notified();
             _ = n.enable(io);
@@ -657,6 +671,7 @@ pub const Epochs = struct {
                 fresh.min_size = @max(fresh.min_size, e.min_size);
                 e.deinit(self.gpa);
                 self.gpa.destroy(e);
+                _ = self.active.fetchSub(1, .release);
                 stats.rewrite_shadow_open_epochs.sub(1);
             } else {
                 gop.value_ptr.* = e;
@@ -788,6 +803,7 @@ pub const Epochs = struct {
             self.lock.lock();
             defer self.lock.unlock();
             _ = self.closing.remove(e.ino);
+            _ = self.active.fetchSub(1, .release);
         }
         stats.rewrite_shadow_parked_bytes.sub(e.parked_bytes);
         stats.rewrite_shadow_open_epochs.sub(1);

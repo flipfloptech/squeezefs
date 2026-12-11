@@ -310,6 +310,11 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
             head: u32 = NIL,
             tail: u32 = NIL,
             bytes: Atomic(u64) align(std.atomic.cache_line) = .init(0),
+            /// Live + in-flight-validating inserts in this shard. Incremented
+            /// `.seq_cst` BEFORE `validate.run()` in `insert` and decremented
+            /// `.release` on refusal or removal so `invalidateKeys` skips
+            /// empty shards lock-free (Dekker pair with retire/publish).
+            active: Atomic(u32) = .init(0),
             max_bytes: u64,
 
             fn hasRoom(s: *const Shard) bool {
@@ -388,6 +393,7 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
                 s.inoUnlink(idx);
                 s.unlink(idx);
                 _ = s.bytes.fetchSub(it.entry.bytes, .monotonic);
+                _ = s.active.fetchSub(1, .release);
                 it.state = .free;
                 it.next = s.free_head;
                 s.free_head = idx;
@@ -545,12 +551,17 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
         pub fn lookupMany(self: *Self, keys: []const Key, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *const Entry) void) usize {
             if (!self.enabled() or keys.len == 0) return 0;
             const s = self.shardOf(keys[0]);
+            if (s.active.load(.acquire) == 0) {
+                self.stats.misses.inc();
+                return 0;
+            }
+            var idxs: [64]u32 = undefined;
             var stale_idx: ?u32 = null;
             var found: usize = 0;
             {
                 s.lock.lock();
                 defer s.lock.unlock();
-                for (keys) |k| {
+                for (keys, 0..) |k, i| {
                     assert(&self.shards[self.shardIndex(k)] == s);
                     const idx = s.map.get(k) orelse break;
                     const it = &s.items[idx];
@@ -559,11 +570,12 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
                         if (it.state == .live) stale_idx = idx;
                         break;
                     }
+                    if (i < idxs.len) idxs[i] = idx;
                     found += 1;
                 }
                 if (found == keys.len) {
-                    for (keys) |k| {
-                        const idx = s.map.get(k).?;
+                    for (keys, 0..) |k, i| {
+                        const idx = if (i < idxs.len) idxs[i] else s.map.get(k).?;
                         s.touch(idx);
                         visit(ctx, &s.items[idx].entry);
                     }
@@ -584,6 +596,7 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
         pub fn contains(self: *Self, key: Key) bool {
             if (!self.enabled()) return false;
             const s = self.shardOf(key);
+            if (s.active.load(.acquire) == 0) return false;
             s.lock.lock();
             defer s.lock.unlock();
             return s.map.contains(key);
@@ -698,7 +711,12 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
                     continue;
                 }
                 defer s.lock.unlock();
+                // Announce active BEFORE validate (SeqCst) so a concurrent
+                // `invalidateKeys` reading `s.active.load(.seq_cst)` after its
+                // retire/publish cannot skip `s.lock` and miss this deposit.
+                _ = s.active.fetchAdd(1, .seq_cst);
                 if (!opts.validate.run()) {
+                    _ = s.active.fetchSub(1, .release);
                     self.stats.insert_refusals.inc();
                     return .refused;
                 }
@@ -728,6 +746,7 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
         /// Drop every key of ONE shard that is held (one lock for the
         /// under-lock sink); returns the entries released.
         pub fn invalidateKeys(self: *Self, s: *Shard, keys: []const Key) u32 {
+            if (s.active.load(.seq_cst) == 0) return 0;
             var released: u32 = 0;
             if (under_lock) {
                 s.lock.lock();

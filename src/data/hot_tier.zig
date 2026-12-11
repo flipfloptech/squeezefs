@@ -294,7 +294,7 @@ pub fn ClockCache(comptime Store: type) type {
                 };
                 assert(self.map.remove(e.key));
                 _ = self.current_bytes.fetchSub(e.len, .monotonic);
-                _ = self.live.fetchSub(1, .monotonic);
+                _ = self.live.fetchSub(1, .release);
                 self.freeEntry(idx);
                 return v;
             }
@@ -396,13 +396,14 @@ pub fn ClockCache(comptime Store: type) type {
         /// pinned under the lock. Null on a miss.
         pub fn get(self: *Self, key: BlockKey, promote: bool, served: u64) ?Hit {
             const s = self.shardOf(key);
+            if (s.live.load(.acquire) == 0) return null;
             s.lock.lock();
             defer s.lock.unlock();
             const idx = s.map.get(key) orelse return null;
             const e = &s.entries[idx];
-            e.referenced.store(true, .monotonic);
-            if (served > 0 and !e.stream_admitted) _ = e.served_bytes.fetchAdd(served, .monotonic);
-            if (promote) e.protected.store(true, .monotonic);
+            if (!e.referenced.load(.monotonic)) e.referenced.store(true, .monotonic);
+            if (served > 0 and !e.stream_admitted and e.served_bytes.load(.monotonic) < e.len) _ = e.served_bytes.fetchAdd(served, .monotonic);
+            if (promote and !e.protected.load(.monotonic)) e.protected.store(true, .monotonic);
             self.store.pin(e.slot);
             return .{ .slot = e.slot, .len = e.len };
         }
@@ -410,15 +411,17 @@ pub fn ClockCache(comptime Store: type) type {
         /// The residency probe: no pin, no promotion, `referenced` set.
         pub fn touch(self: *Self, key: BlockKey) bool {
             const s = self.shardOf(key);
+            if (s.live.load(.acquire) == 0) return false;
             s.lock.lock();
             defer s.lock.unlock();
             const idx = s.map.get(key) orelse return false;
-            s.entries[idx].referenced.store(true, .monotonic);
+            if (!s.entries[idx].referenced.load(.monotonic)) s.entries[idx].referenced.store(true, .monotonic);
             return true;
         }
 
         pub fn contains(self: *Self, key: BlockKey) bool {
             const s = self.shardOf(key);
+            if (s.live.load(.acquire) == 0) return false;
             s.lock.lock();
             defer s.lock.unlock();
             return s.map.contains(key);
@@ -473,14 +476,24 @@ pub fn ClockCache(comptime Store: type) type {
                     }
                     break :blk .replaced;
                 }
-                if (!validate.run()) break :blk .refused;
+                // Announce live BEFORE validate (SeqCst) so a concurrent purge
+                // reading `s.live.load(.seq_cst)` after its retire/publish
+                // cannot skip `s.lock` and miss this deposit (Dekker pair).
+                _ = s.live.fetchAdd(1, .seq_cst);
+                if (!validate.run()) {
+                    _ = s.live.fetchSub(1, .release);
+                    break :blk .refused;
+                }
                 if (s.free_len == 0) {
                     // The table is full of live entries (the budget admits
                     // more entries than the table holds only when every
                     // entry is far below the block size): evict one first.
                     if (self.evictOneLocked(s, false)) |v| {
                         self.report(v);
-                    } else break :blk .refused;
+                    } else {
+                        _ = s.live.fetchSub(1, .release);
+                        break :blk .refused;
+                    }
                 }
                 const idx = s.allocEntry();
                 const e = &s.entries[idx];
@@ -488,7 +501,6 @@ pub fn ClockCache(comptime Store: type) type {
                 s.map.putAssumeCapacity(key, idx);
                 s.ringPush(idx, e.gen);
                 _ = s.current_bytes.fetchAdd(len, .monotonic);
-                _ = s.live.fetchAdd(1, .monotonic);
                 break :blk .inserted;
             };
             if (outcome == .inserted or outcome == .replaced) self.evictToBudget(s);
@@ -571,9 +583,11 @@ pub fn ClockCache(comptime Store: type) type {
         }
 
         /// The purge arm: the entry is removed and its slot reference
-        /// returned to the caller (null when absent — one probe, no alloc).
+        /// returned to the caller (null when absent — lock-free when shard is
+        /// empty, SeqCst paired with `put`'s pre-validate `live.fetchAdd`).
         pub fn remove(self: *Self, key: BlockKey) ?Victim {
             const s = self.shardOf(key);
+            if (s.live.load(.seq_cst) == 0) return null;
             s.lock.lock();
             defer s.lock.unlock();
             const idx = s.map.get(key) orelse return null;

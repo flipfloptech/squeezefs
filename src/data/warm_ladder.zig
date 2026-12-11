@@ -336,13 +336,12 @@ pub const WarmLadder = struct {
                     return .{ .n = out.len, .arm = .hot };
                 }
                 if (rp.cfg.read_lane) {
-                    if (rp.hold.serve(k, 0)) |sv| {
+                    if (rp.hold.serve(k, out.len)) |sv| {
                         const view = rp.pool.bytes(sv.slot)[@intCast(rel_s)..@intCast(rel_e)];
                         read_path.stats.cache_hits.inc();
                         read_path.stats.read_lane_serves.inc();
                         read_path.stats.read_lane_serve_bytes.add(out.len);
                         stats.ipc_hold_probe_serves.inc();
-                        rp.hold.credit(k, out.len);
                         if (odirect) read_path.stats.read_odirect_tier_serves.inc();
                         // The ceremony (the deposit's tier admission) runs on a
                         // lane — never a publish from the queue thread.
@@ -360,16 +359,16 @@ pub const WarmLadder = struct {
                 // The read cache's grains (charter §6.3): a RAM window
                 // serve, one lock, before the disk tier. The binding is
                 // current structurally here (the guard, the live map).
+                // Note: `rp.hold.serve` already missed `k` above, so no
+                // redundant `hold.credit` here.
                 if (rp.grains.get(k, rel_s, rel_e, out)) |n| {
                     read_path.stats.cache_hits.inc();
-                    if (rp.cfg.read_lane) rp.hold.credit(k, out.len);
                     if (odirect) read_path.stats.read_odirect_tier_serves.inc();
                     return .{ .n = n, .arm = .grains };
                 }
                 if (rp.nvme.getRange(k, rel_s, rel_e, out)) |n| {
                     @memset(out[n..], 0);
                     read_path.stats.cache_hits.inc();
-                    if (rp.cfg.read_lane) rp.hold.credit(k, out.len);
                     if (odirect) read_path.stats.read_odirect_tier_serves.inc();
                     return .{ .n = out.len, .arm = .cache };
                 }

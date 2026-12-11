@@ -121,11 +121,12 @@ pub const Incarnation = struct {
         }
     }
 
-    /// `publish`: set the stable bit under the current generation. AcqRel:
+    /// `publish`: set the stable bit under the current generation. SeqCst:
     /// orders the caller's completed DMA (a syscall-fenced write) before the
-    /// stable bit a reader's `snapshot` acquires.
+    /// stable bit a reader's `snapshot` acquires AND pairs with a tier's
+    /// SeqCst empty-shard purge fast check (`live.load(.seq_cst)`).
     pub fn publish(word: *Atomic(u64)) void {
-        _ = word.fetchOr(1, .acq_rel);
+        _ = word.fetchOr(1, .seq_cst);
     }
 
     /// `snapshot`: the word if stable, else null. Acquire pairs with
@@ -142,12 +143,12 @@ pub const Incarnation = struct {
         return if (w & 1 == 0) null else w;
     }
 
-    /// `still`: the reader half. An acq_rel RMW on the word: the release
-    /// side orders the caller's prior payload loads before it (Boehm's
-    /// seqlock paper — an acquire LOAD only orders later accesses; x86/TSO
-    /// masks the bug, ARM/POWER do not), and it reads the word.
+    /// `still`: the reader half. A SeqCst RMW on the word: orders prior
+    /// payload loads AND a tier's pre-validate `live.fetchAdd(1, .seq_cst)`
+    /// against a writer's `retire/publish (.seq_cst)` + `live.load(.seq_cst)`
+    /// empty-shard purge check (same `lock or` on x86_64; full SC on ARM64).
     pub fn still(word: *Atomic(u64), before: u64) bool {
-        return word.fetchOr(0, .acq_rel) == before;
+        return word.fetchOr(0, .seq_cst) == before;
     }
 
     pub fn generation(word: u64) u64 {
@@ -1105,7 +1106,7 @@ pub const BlockAllocator = struct {
     /// `fill_incarnation_still`: the validation after the bytes.
     pub fn fillIncarnationStill(self: *BlockAllocator, idx: u64, before: u64) bool {
         const w = &self.cell(idx).incarnation;
-        if (before == UNKNOWN_STABLE) return w.fetchOr(0, .acq_rel) == 0;
+        if (before == UNKNOWN_STABLE) return w.fetchOr(0, .seq_cst) == 0;
         return Incarnation.still(w, before);
     }
 

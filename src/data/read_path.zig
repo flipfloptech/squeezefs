@@ -734,25 +734,42 @@ pub const ReadPath = struct {
         /// capacity was unbounded; 64 bounds the RAM at 64 × ~2 KiB).
         const slots = 64;
         lock: @import("../meta/journal_core.zig").SpinLock = .{},
-        inos: [slots]u64 = @splat(0),
+        /// Number of claimed pipeline slots (0..slots); `.release` on first
+        /// claim, `.acquire` on lock-free probes so random reads skip `lock`
+        /// and clock reads completely when no pipeline is active.
+        active: std.atomic.Value(u32) = .init(0),
+        inos: [slots]std.atomic.Value(u64) = @splat(.init(0)),
         last_ns: [slots]u64 = @splat(0),
         pipes: [slots]prefetch.Pipeline,
 
         fn get(self: *PipelineTable, ino: u64, claim: bool, now: u64, cfg: prefetch.Config) ?*prefetch.Pipeline {
+            if (!claim) {
+                if (self.active.load(.acquire) == 0) return null;
+                var present = false;
+                for (&self.inos) |*i| {
+                    if (i.load(.acquire) == ino) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (!present) return null;
+            }
             self.lock.lock();
             defer self.lock.unlock();
             var victim: usize = 0;
             for (&self.inos, 0..) |*i, idx| {
-                if (i.* == ino) {
+                if (i.load(.monotonic) == ino) {
                     self.last_ns[idx] = now;
                     return &self.pipes[idx];
                 }
                 if (self.last_ns[idx] < self.last_ns[victim]) victim = idx;
             }
             if (!claim) return null;
-            self.inos[victim] = ino;
-            self.last_ns[victim] = now;
+            const was_empty = self.inos[victim].load(.monotonic) == 0;
             self.pipes[victim] = prefetch.Pipeline.init(cfg);
+            self.last_ns[victim] = now;
+            self.inos[victim].store(ino, .release);
+            if (was_empty) _ = self.active.fetchAdd(1, .release);
             return &self.pipes[victim];
         }
     };
@@ -860,7 +877,7 @@ pub const ReadPath = struct {
     /// at the sink — silent consumption must advance the consume edge; a
     /// warm serve never mints a lane (`claim = false`).
     pub fn ringReadLaneTouch(self: *ReadPath, ino: u64, offset: u64, len: u64, size: u64) void {
-        if (len == 0) return;
+        if (len == 0 or self.pipelines.active.load(.acquire) == 0) return;
         const now = clock.monotonicCoarseNs();
         const p = self.pipelineFor(ino, false, now) orelse return;
         const bs = self.cfg.block_size;
@@ -1475,7 +1492,6 @@ pub const ReadPath = struct {
                 if (self.bindingIs(ino, b, key.?)) {
                     stats.cache_hits.inc();
                     if (flags.odirect) stats.read_odirect_tier_serves.inc();
-                    if (self.cfg.read_lane) self.hold.credit(key.?, slice_len);
                     self.verifyGrainServe(key.?, rel_s, out);
                     return;
                 }
@@ -1493,7 +1509,6 @@ pub const ReadPath = struct {
                 if (self.bindingIs(ino, b, key.?)) {
                     stats.cache_hits.inc();
                     if (flags.odirect) stats.read_odirect_tier_serves.inc();
-                    if (self.cfg.read_lane) self.hold.credit(key.?, slice_len);
                     return;
                 }
                 stats.stale_binding_rebinds.inc();
@@ -2107,7 +2122,9 @@ pub const ReadPath = struct {
     fn noteDelivered(self: *ReadPath, _: BlockKey, len: u64) void {
         // Every pipeline's governor sees total delivery; the per-ino table
         // is small, so the walk is a few loads.
-        for (&self.pipelines.pipes, &self.pipelines.inos) |*p, ino| if (ino != 0) p.probe.noteDelivered(len);
+        if (self.pipelines.active.load(.acquire) != 0) {
+            for (&self.pipelines.pipes, &self.pipelines.inos) |*p, *ino| if (ino.load(.acquire) != 0) p.probe.noteDelivered(len);
+        }
     }
 
     /// §6.5 the hold-serve ceremony: a serve of a DEMAND deposit after every

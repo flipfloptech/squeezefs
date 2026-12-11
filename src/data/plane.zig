@@ -134,7 +134,6 @@ const fsync_mod = @import("fsync.zig");
 const read_path = @import("read_path.zig");
 const read_view = @import("read_view.zig");
 const read_size_class = @import("read_size_class.zig");
-const nvme_read_cache = @import("nvme_read_cache.zig");
 const cache_mod = @import("../mem/cache.zig");
 const sym_join = @import("../meta/sym/join.zig");
 const guard_proc = @import("../meta/guard/proc.zig");
@@ -1041,7 +1040,6 @@ pub const DataPlane = struct {
 
         // 4. The write cache (or OFF, loud). A `-o ro` reader stages
         //    nothing and holds no member's claim (0003 §T.1).
-        const nvme: nvme_read_cache.Cache = nvme_read_cache.Cache.initDisabled(gpa);
         if (opened > 0 and be.isReader()) {
             log.info("data plane: a `-o ro` reader holds no write cache — staging is OFF on this mount", .{});
         } else if (opts.write_cache_bytes >= WRITE_CACHE_FLOOR and opened > 0) {
@@ -1063,7 +1061,7 @@ pub const DataPlane = struct {
         var rcfg = read_path.Config.fromEnv(opts.env, cfg.block_size, self.passthrough, opts.facts, opts.budget_bytes);
         if (opened == 0) rcfg.read_lane = false;
         const decode: ?read_path.Decode = if (self.xform != null) .{ .ctx = self, .chunk = cfg.chunk_size, .decode = &decodeImage, .frame_span = &decodeFrameSpan, .decode_range = &decodeRange } else null;
-        self.rp = read_path.ReadPath.init(gpa, rcfg, self.meta(), self.readVolumes(), self.writeSide(), decode, nvme, &budget.authority, &self.locks.stripes) catch |e| switch (e) {
+        self.rp = read_path.ReadPath.init(gpa, rcfg, self.meta(), self.readVolumes(), self.writeSide(), decode, &budget.authority, &self.locks.stripes) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Io,
         };
@@ -5178,19 +5176,7 @@ pub const DataPlane = struct {
     // ---- the read seam over the write side ----
 
     fn writeSide(self: *DataPlane) read_path.WriteSide {
-        return .{ .ctx = self, .overlay_read = &wsOverlayRead, .extent_runs = &wsExtentRuns, .staged_block = &wsStagedBlock, .staged_payload = &wsStagedPayload, .has_retained_extents = &wsHasRetainedExtents, .open_overlay = &wsOpenOverlay, .has_custody = &wsHasCustody };
-    }
-
-    /// Composed per block by `staged_block`; the whole-range face stays
-    /// silent so a multi-block read composes block by block.
-    fn wsOverlayRead(_: *anyopaque, _: u64, _: u64, _: u64, _: []u8) read_path.OverlayVerdict {
-        return .none;
-    }
-
-    /// W2 runs are composed inside the write side's own `serve` (a
-    /// partial answers its covered runs with the base named).
-    fn wsExtentRuns(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, _: []u8) read_path.ExtentCoverage {
-        return .none;
+        return .{ .ctx = self, .staged_block = &wsStagedBlock, .staged_payload = &wsStagedPayload, .has_retained_extents = &wsHasRetainedExtents, .has_custody = &wsHasCustody };
     }
 
     /// The write side's block window (charter §6.3 precedence): the
@@ -5282,12 +5268,6 @@ pub const DataPlane = struct {
     fn wsHasRetainedExtents(ctx: *anyopaque, ino: u64) bool {
         const self: *DataPlane = @ptrCast(@alignCast(ctx));
         return self.wp.table.hasExtentOf(ino);
-    }
-
-    fn wsOpenOverlay(ctx: *anyopaque, ino: u64, block: u64) bool {
-        const self: *DataPlane = @ptrCast(@alignCast(ctx));
-        if (block > std.math.maxInt(u32)) return false;
-        return self.wp.overlay.hasCustody(ino, @intCast(block));
     }
 
     /// Any write-side custody of the block (the view's composed answer:
@@ -5693,8 +5673,6 @@ pub const DataPlane = struct {
         try purge.writeStatsJson(w);
         try w.writeAll(",\"hot_tier\":");
         try hot_tier.writeStatsJson(w);
-        try w.writeAll(",\"nvme_read_cache\":");
-        try nvme_read_cache.writeStatsJson(w);
         try w.writeAll(",\"read_cache\":");
         try self.rp.grains.writeStatsJson(w);
         try w.writeAll(",\"prefetch\":");

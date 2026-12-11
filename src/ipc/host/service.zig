@@ -728,14 +728,8 @@ pub const DataPlaneSink = struct {
             stats.ipc_fast_path_serves.inc();
             return c.complete(0);
         }
-        switch (self.plane.ladder.probe(key_ino, op.desc.offset, op.desc.len, op.binding.rights.odirect, op.window)) {
+        switch (self.plane.ladder.probeCopy(key_ino, op.desc.offset, op.desc.len, op.binding.rights.odirect, op.window)) {
             .served => |sv| {
-                if (sv.view) |view| {
-                    // A memfd-pool view (the zc session's fd-source arm): the
-                    // ring has no bridge — the one copy lands here.
-                    @memcpy(op.window[0..sv.n], view);
-                    self.plane.ladder.unpinServed(sv.pinned.?);
-                }
                 stats.ipc_fast_path_serves.inc();
                 stats.ipc_read_arena_copy_bytes.add(sv.n);
                 stats.ipc_ops_read.inc();

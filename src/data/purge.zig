@@ -32,31 +32,27 @@ const std = @import("std");
 const counters = @import("../core/counters.zig");
 const rsc = @import("read_size_class.zig");
 const hot_tier = @import("hot_tier.zig");
-const read_lru = @import("read_lru.zig");
 const read_hold = @import("read_hold.zig");
 const read_cache = @import("read_cache.zig");
 const lease_epoch = @import("lease_epoch.zig");
-const nvme_read_cache = @import("nvme_read_cache.zig");
 
 pub const BlockKey = rsc.BlockKey;
 
-/// The charter's five tiers, by field name. The census below fails to
-/// compile if `Tiers` gains or loses a field relative to this list.
-pub const tier_names = [_][]const u8{ "hot", "lru", "hold", "grains", "nvme" };
+/// The live read tiers, by field name. The census below fails to compile if
+/// `Tiers` gains or loses a field relative to this list.
+pub const tier_names = [_][]const u8{ "hot", "hold", "grains" };
 
 /// Every block-key-addressed byte store.
 pub const Tiers = struct {
     hot: *hot_tier.HotTier,
-    lru: *read_lru.ReadLru,
     hold: *read_hold.Hold,
     grains: *read_cache.ReadCache,
-    nvme: *nvme_read_cache.Cache,
 };
 
 const tiers_info = @typeInfo(Tiers).@"struct";
 
 comptime {
-    if (tiers_info.field_names.len != tier_names.len) @compileError("purge.Tiers must name exactly the charter's five tiers");
+    if (tiers_info.field_names.len != tier_names.len) @compileError("purge.Tiers must name every live read tier");
     for (tiers_info.field_names, tiers_info.field_types, 0..) |name, FT, i| {
         if (!std.mem.eql(u8, name, tier_names[i])) @compileError("purge.Tiers field order/name diverged from tier_names: " ++ name);
         const T = @typeInfo(FT).pointer.child;
@@ -170,16 +166,12 @@ test "the ONE purge drops a key from every tier that holds it and counts the hit
     defer pool.deinit();
     const hot = try hot_tier.HotTier.init(testing.allocator, pool, bs, 4 * bs, 1);
     defer hot.deinit();
-    const lru = try read_lru.ReadLru.init(testing.allocator, 2 * rsc.SMALL_FILL_MAX, 1);
-    defer lru.deinit();
     const hold = try read_hold.Hold.init(testing.allocator, pool, 4);
     defer hold.deinit();
     hold.setBudget(4 * bs);
-    var nvme = try nvme_read_cache.Cache.initRam(testing.allocator, 1, 8 * nvme_read_cache.GRAIN);
-    defer nvme.deinit();
     const grains = try read_cache.ReadCache.init(testing.allocator, bs, read_cache.DEFAULT_PCT, 8 * read_cache.GRAIN, 8 * read_cache.GRAIN, 1);
     defer grains.deinit();
-    var tiers: Tiers = .{ .hot = hot, .lru = lru, .hold = hold, .grains = grains, .nvme = &nvme };
+    var tiers: Tiers = .{ .hot = hot, .hold = hold, .grains = grains };
 
     const k = BlockKey.init(1, 0);
     const s = pool.acquire().?;
@@ -187,21 +179,19 @@ test "the ONE purge drops a key from every tier that holds it and counts the hit
     try testing.expectEqual(hot_tier.PutOutcome.inserted, hot.putClassValidated(k, s, @intCast(bs), .protected, .always, false));
     try testing.expectEqual(read_hold.InsertOutcome.inserted, hold.insert(k, s, @intCast(bs), true, .always));
     _ = pool.unpin(s);
-    try testing.expectEqual(hot_tier.PutOutcome.inserted, lru.putValidated(k, pool.bytes(s)[0..bs], .always, false));
-    try testing.expectEqual(nvme_read_cache.PutOutcome.published, nvme.putValidated(k, pool.bytes(s)[0..bs], 1, .always, false));
     try testing.expectEqual(read_cache.ReadCache.PutOutcome.inserted, grains.putValidated(k, 0, pool.bytes(s)[0..bs], 7, lease_epoch.load(7), .always, false));
-    try testing.expect(hot.contains(k) and lru.contains(k) and hold.contains(k) and nvme.has(k) and grains.contains(k, 0, bs));
+    try testing.expect(hot.contains(k) and hold.contains(k) and grains.contains(k, 0, bs));
 
     const calls_before = stats.read_tier_purges.load();
     const hits_before = stats.read_tier_purge_hits.load();
-    try testing.expectEqual(@as(u32, 5), purgeBlockKey(tiers, k));
-    try testing.expect(!hot.contains(k) and !lru.contains(k) and !hold.contains(k) and !nvme.has(k) and !grains.contains(k, 0, bs));
+    try testing.expectEqual(@as(u32, 3), purgeBlockKey(tiers, k));
+    try testing.expect(!hot.contains(k) and !hold.contains(k) and !grains.contains(k, 0, bs));
     try testing.expectEqual(@as(u32, 0), pool.refCount(s));
     try testing.expectEqual(calls_before + 1, stats.read_tier_purges.load());
-    try testing.expectEqual(hits_before + 5, stats.read_tier_purge_hits.load());
+    try testing.expectEqual(hits_before + 3, stats.read_tier_purge_hits.load());
     // An absent key: one probe per tier, zero hits.
     try testing.expectEqual(@as(u32, 0), purgeBlockKey(tiers, k));
-    try testing.expectEqual(hits_before + 5, stats.read_tier_purge_hits.load());
+    try testing.expectEqual(hits_before + 3, stats.read_tier_purge_hits.load());
     // The seam.
     const s2 = pool.acquire().?;
     try testing.expectEqual(hot_tier.PutOutcome.inserted, hot.putClassValidated(k, s2, @intCast(bs), .protected, .always, false));
@@ -216,16 +206,12 @@ test "the ranged purge drops the whole block from the whole-block tiers and exac
     defer pool.deinit();
     const hot = try hot_tier.HotTier.init(testing.allocator, pool, bs, 4 * bs, 1);
     defer hot.deinit();
-    const lru = try read_lru.ReadLru.init(testing.allocator, 2 * rsc.SMALL_FILL_MAX, 1);
-    defer lru.deinit();
     const hold = try read_hold.Hold.init(testing.allocator, pool, 4);
     defer hold.deinit();
     hold.setBudget(4 * bs);
-    var nvme = try nvme_read_cache.Cache.initRam(testing.allocator, 1, 8 * nvme_read_cache.GRAIN);
-    defer nvme.deinit();
     const grains = try read_cache.ReadCache.init(testing.allocator, bs, read_cache.DEFAULT_PCT, 64 * read_cache.GRAIN, 64 * read_cache.GRAIN, 1);
     defer grains.deinit();
-    var tiers: Tiers = .{ .hot = hot, .lru = lru, .hold = hold, .grains = grains, .nvme = &nvme };
+    var tiers: Tiers = .{ .hot = hot, .hold = hold, .grains = grains };
     const k = BlockKey.init(4, 2 * bs);
     const s = pool.acquire().?;
     @memset(pool.bytes(s), 7);
@@ -253,7 +239,7 @@ test "the census is structural: every tier type's purge arm and census face have
         try testing.expect(@TypeOf(@field(T, "purge")) == fn (*T, BlockKey) bool);
         try testing.expect(@TypeOf(@field(T, "nextKey")) == fn (*T, *u64, rsc.KeySelect) ?BlockKey);
     }
-    try testing.expectEqual(@as(usize, 5), tier_names.len);
+    try testing.expectEqual(@as(usize, 3), tier_names.len);
 }
 
 test "the census purge drops exactly the keys its selector picks, from every tier, through the ONE purge; the rest keep their entries" {
@@ -262,16 +248,12 @@ test "the census purge drops exactly the keys its selector picks, from every tie
     defer pool.deinit();
     const hot = try hot_tier.HotTier.init(testing.allocator, pool, bs, 8 * bs, 2);
     defer hot.deinit();
-    const lru = try read_lru.ReadLru.init(testing.allocator, 4 * rsc.SMALL_FILL_MAX, 2);
-    defer lru.deinit();
     const hold = try read_hold.Hold.init(testing.allocator, pool, 8);
     defer hold.deinit();
     hold.setBudget(8 * bs);
-    var nvme = try nvme_read_cache.Cache.initRam(testing.allocator, 2, 16 * nvme_read_cache.GRAIN);
-    defer nvme.deinit();
     const grains = try read_cache.ReadCache.init(testing.allocator, bs, read_cache.DEFAULT_PCT, 16 * read_cache.GRAIN, 16 * read_cache.GRAIN, 1);
     defer grains.deinit();
-    const tiers: Tiers = .{ .hot = hot, .lru = lru, .hold = hold, .grains = grains, .nvme = &nvme };
+    const tiers: Tiers = .{ .hot = hot, .hold = hold, .grains = grains };
     // Volume 1 is "foreign" (picked), volume 2 is not; each key in a
     // different mix of tiers.
     const Pick = struct {
@@ -288,16 +270,14 @@ test "the census purge drops exactly the keys its selector picks, from every tie
         if (i != 1) try testing.expectEqual(hot_tier.PutOutcome.inserted, hot.putClassValidated(k, s, @intCast(bs), .protected, .always, false));
         if (i != 0) try testing.expectEqual(read_hold.InsertOutcome.inserted, hold.insert(k, s, @intCast(bs), true, .always));
         _ = pool.unpin(s);
-        try testing.expectEqual(hot_tier.PutOutcome.inserted, lru.putValidated(k, pool.bytes(s)[0..bs], .always, false));
-        try testing.expectEqual(nvme_read_cache.PutOutcome.published, nvme.putValidated(k, pool.bytes(s)[0..bs], 1, .always, false));
         if (i != 2) try testing.expectEqual(read_cache.ReadCache.PutOutcome.inserted, grains.putValidated(k, 0, pool.bytes(s)[0..bs], 7, lease_epoch.load(7), .always, false));
     }
     const calls0 = stats.read_tier_purges.load();
     try testing.expectEqual(@as(u32, 2), purgeCensus(tiers, select));
     try testing.expectEqual(calls0 + 2, stats.read_tier_purges.load());
-    for (keys[0..2]) |k| try testing.expect(!hot.contains(k) and !lru.contains(k) and !hold.contains(k) and !nvme.has(k) and !grains.contains(k, 0, bs));
-    try testing.expect(hot.contains(keys[2]) and lru.contains(keys[2]) and nvme.has(keys[2]));
-    try testing.expect(hot.contains(keys[3]) and hold.contains(keys[3]) and lru.contains(keys[3]) and nvme.has(keys[3]) and grains.contains(keys[3], 0, bs));
+    for (keys[0..2]) |k| try testing.expect(!hot.contains(k) and !hold.contains(k) and !grains.contains(k, 0, bs));
+    try testing.expect(hot.contains(keys[2]));
+    try testing.expect(hot.contains(keys[3]) and hold.contains(keys[3]) and grains.contains(keys[3], 0, bs));
     // A second census finds nothing left to drop.
     try testing.expectEqual(@as(u32, 0), purgeCensus(tiers, select));
 }

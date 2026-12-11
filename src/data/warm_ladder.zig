@@ -122,7 +122,7 @@ pub const Demote = enum(u8) {
 };
 
 /// Which rung served (the ledger's warm split).
-pub const Arm = enum(u8) { inline_, staged, hot, hold, grains, cache };
+pub const Arm = enum(u8) { inline_, staged, hot, hold, grains };
 
 pub const Verdict = union(enum) {
     served: struct { n: usize, arm: Arm, view: ?[]const u8 = null, pinned: ?Pinned = null },
@@ -183,8 +183,19 @@ pub const WarmLadder = struct {
         spawn: *const fn (ctx: ?*anyopaque, key: BlockKey, class: read_path.FillClass) void,
     };
 
-    /// The probe: serve `[offset, offset + size)` of `ino` INTO `window`.
+    /// The probe: serve `[offset, offset + size)` of `ino` INTO `window` (or
+    /// as a pinned memfd `fd_source` when `self.fd_source_armed`).
     pub fn probe(self: *WarmLadder, ino: u64, offset: u64, size: u32, odirect: bool, window: []u8) Verdict {
+        return self.probeWith(ino, offset, size, odirect, window, self.fd_source_armed);
+    }
+
+    /// Copy-only probe (IPC ring fast path: copies straight into the arena
+    /// window without probing `fdSource` or returning a pinned view to undo).
+    pub fn probeCopy(self: *WarmLadder, ino: u64, offset: u64, size: u32, odirect: bool, window: []u8) Verdict {
+        return self.probeWith(ino, offset, size, odirect, window, false);
+    }
+
+    fn probeWith(self: *WarmLadder, ino: u64, offset: u64, size: u32, odirect: bool, window: []u8, fd_source_allowed: bool) Verdict {
         resolved = null;
         const rp = self.rp;
         // 0. Pre-screen.
@@ -209,35 +220,35 @@ pub const WarmLadder = struct {
         }
         const want: usize = @intCast(@min(size, info.size - offset));
         const out = window[0..want];
-        const v = self.serve(ino, info, pre, offset, out, odirect) catch |e| return self.demote(switch (e) {
+        const v = self.serve(ino, info, pre, offset, out, odirect, fd_source_allowed) catch |e| return self.demote(switch (e) {
             error.Miss => .miss,
             error.WriteSide => .write_side,
         });
         stats.fast_dispatch_serves.inc();
-        read_path.stats.read_copy_dest_bytes.add(v.n);
         read_path.stats.read_user_bytes.add(v.n);
+        const copied = v.view == null;
+        if (copied) read_path.stats.read_copy_dest_bytes.add(v.n);
         switch (v.arm) {
             .inline_ => stats.fast_dispatch_serve_inline.inc(),
             .staged => stats.fast_dispatch_serve_staged.inc(),
             .hot => {
                 stats.fast_dispatch_serve_hot.inc();
-                read_path.stats.read_copy_warm_serve_bytes.add(v.n);
-                read_path.stats.read_copy_hot_serve_bytes.add(v.n);
+                if (copied) {
+                    read_path.stats.read_copy_warm_serve_bytes.add(v.n);
+                    read_path.stats.read_copy_hot_serve_bytes.add(v.n);
+                }
             },
             .hold => {
                 stats.fast_dispatch_serve_hold.inc();
-                read_path.stats.read_copy_warm_serve_bytes.add(v.n);
-                read_path.stats.read_copy_hold_serve_bytes.add(v.n);
+                if (copied) {
+                    read_path.stats.read_copy_warm_serve_bytes.add(v.n);
+                    read_path.stats.read_copy_hold_serve_bytes.add(v.n);
+                }
             },
             .grains => {
                 stats.fast_dispatch_serve_grains.inc();
                 read_path.stats.read_copy_warm_serve_bytes.add(v.n);
                 read_path.stats.read_copy_grain_serve_bytes.add(v.n);
-            },
-            .cache => {
-                stats.fast_dispatch_serve_cache.inc();
-                read_path.stats.read_copy_warm_serve_bytes.add(v.n);
-                read_path.stats.read_copy_cache_serve_bytes.add(v.n);
             },
         }
         if (odirect) read_path.stats.read_odirect_requests.inc();
@@ -279,7 +290,7 @@ pub const WarmLadder = struct {
     /// write side holds custody the probe may not wait for.
     /// `pre` = the first block's binding the probe resolved with the file
     /// facts (null = not resolved: read it here).
-    fn serve(self: *WarmLadder, ino: u64, info: read_path.FileInfo, pre: ??layout.Mapping, offset: u64, out: []u8, odirect: bool) error{ Miss, WriteSide }!Served {
+    fn serve(self: *WarmLadder, ino: u64, info: read_path.FileInfo, pre: ??layout.Mapping, offset: u64, out: []u8, odirect: bool, fd_source_allowed: bool) error{ Miss, WriteSide }!Served {
         const rp = self.rp;
         const bs = rp.cfg.block_size;
         switch (info.kind) {
@@ -306,11 +317,10 @@ pub const WarmLadder = struct {
                 const rel_s = offset - b * bs;
                 const rel_e = end - b * bs;
                 const ws = rp.write_side;
-                if (ws.open_overlay(ws.ctx, ino, b)) return error.Miss;
-                if (ws.extent_runs(ws.ctx, ino, b, rel_s, rel_e, &.{}) != .none) return error.Miss;
-                // The write side's custody station, TRY-ONLY: a held block
-                // lock or an overlay mid-store is a Demote (the lane asks
-                // again blocking) — never a park on the reap thread.
+                // The write side's custody station (unifies accumulation, W2
+                // extents, open device overlays, and rewrite epochs), TRY-ONLY:
+                // a held block lock or an overlay mid-store is a Demote (the
+                // lane asks again blocking) — never a park on the reap thread.
                 switch (ws.staged_block(ws.ctx, ino, b, rel_s, rel_e, out, true)) {
                     .served => |n| {
                         @memset(out[n..], 0);
@@ -330,7 +340,7 @@ pub const WarmLadder = struct {
                     read_path.stats.cache_hits.inc();
                     if (rp.cfg.read_lane) rp.hold.credit(k, out.len);
                     if (odirect) read_path.stats.read_odirect_tier_serves.inc();
-                    if (self.fd_source_armed and rp.fdSource(view) != null) return .{ .n = out.len, .arm = .hot, .view = view, .pinned = .{ .hot = hit } };
+                    if (fd_source_allowed and rp.fdSource(view) != null) return .{ .n = out.len, .arm = .hot, .view = view, .pinned = .{ .hot = hit } };
                     defer rp.hot.unpin(hit);
                     @memcpy(out, view);
                     return .{ .n = out.len, .arm = .hot };
@@ -349,7 +359,7 @@ pub const WarmLadder = struct {
                             stats.fast_dispatch_hold_ceremonies.inc();
                             c.spawn(c.ctx, k, if (odirect) .demand else .demand_stream);
                         };
-                        if (self.fd_source_armed and rp.fdSource(view) != null) return .{ .n = out.len, .arm = .hold, .view = view, .pinned = .{ .hold = sv } };
+                        if (fd_source_allowed and rp.fdSource(view) != null) return .{ .n = out.len, .arm = .hold, .view = view, .pinned = .{ .hold = sv } };
                         defer rp.hold.unpin(sv);
                         @memcpy(out, view);
                         return .{ .n = out.len, .arm = .hold };
@@ -357,20 +367,13 @@ pub const WarmLadder = struct {
                     stats.ipc_hold_probe_misses.inc();
                 }
                 // The read cache's grains (charter §6.3): a RAM window
-                // serve, one lock, before the disk tier. The binding is
-                // current structurally here (the guard, the live map).
-                // Note: `rp.hold.serve` already missed `k` above, so no
-                // redundant `hold.credit` here.
+                // serve, one lock. The binding is current structurally here
+                // (the guard, the live map). `rp.hold.serve` already missed `k`
+                // above, so no redundant `hold.credit` here.
                 if (rp.grains.get(k, rel_s, rel_e, out)) |n| {
                     read_path.stats.cache_hits.inc();
                     if (odirect) read_path.stats.read_odirect_tier_serves.inc();
                     return .{ .n = n, .arm = .grains };
-                }
-                if (rp.nvme.getRange(k, rel_s, rel_e, out)) |n| {
-                    @memset(out[n..], 0);
-                    read_path.stats.cache_hits.inc();
-                    if (odirect) read_path.stats.read_odirect_tier_serves.inc();
-                    return .{ .n = out.len, .arm = .cache };
                 }
                 if (out.len <= std.math.maxInt(u32)) resolved = .{ .ladder = self, .ino = ino, .offset = offset, .size = @intCast(out.len), .info = info, .binding = key };
                 return error.Miss;
@@ -420,7 +423,10 @@ pub const WarmLadder = struct {
         }
         const m = if (memo) |r| r.binding else rp.meta.binding(rp.meta.ctx, ino, b) orelse return null;
         const k = BlockKey.fromMapping(m);
-        if (rp.hot.contains(k) or rp.hold.contains(k) or rp.nvme.has(k) or rp.flights.inFlight(self.io, k)) return null;
+        if (memo == null) {
+            if (rp.hot.contains(k) or rp.hold.contains(k)) return null;
+        }
+        if (rp.flights.inFlight(self.io, k)) return null;
         const fd = rp.vols.device_fd(rp.vols.ctx, k.vol_tag) orelse return null;
         // The incarnation snapshot BEFORE the DMA; the hook re-reads it and
         // the binding AFTER (a dead-lifetime key never DMAs at all).
@@ -555,12 +561,6 @@ test "the warm ladder asks the write side TRY-ONLY: a `busy` custody station is 
     const WS = struct {
         var mode: read_path.StagedBlock = .none;
         var try_only_seen: ?bool = null;
-        fn overlay(_: *anyopaque, _: u64, _: u64, _: u64, _: []u8) read_path.OverlayVerdict {
-            return .none;
-        }
-        fn runs(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, _: []u8) read_path.ExtentCoverage {
-            return .none;
-        }
         fn stagedBlock(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, dest: []u8, try_only: bool) read_path.StagedBlock {
             try_only_seen = try_only;
             if (mode == .served) @memset(dest[0..mode.served], 0x5A);
@@ -572,16 +572,13 @@ test "the warm ladder asks the write side TRY-ONLY: a `busy` custody station is 
         fn retained(_: *anyopaque, _: u64) bool {
             return false;
         }
-        fn openOverlay(_: *anyopaque, _: u64, _: u64) bool {
-            return false;
-        }
         var custody: bool = false;
         fn hasCustody(_: *anyopaque, _: u64, _: u64) bool {
             return custody;
         }
     };
     var dummy: u8 = 0;
-    f.rp.write_side = .{ .ctx = &dummy, .overlay_read = &WS.overlay, .extent_runs = &WS.runs, .staged_block = &WS.stagedBlock, .staged_payload = &WS.stagedPayload, .has_retained_extents = &WS.retained, .open_overlay = &WS.openOverlay, .has_custody = &WS.hasCustody };
+    f.rp.write_side = .{ .ctx = &dummy, .staged_block = &WS.stagedBlock, .staged_payload = &WS.stagedPayload, .has_retained_extents = &WS.retained, .has_custody = &WS.hasCustody };
     const ws0 = stats.fast_dispatch_demote_write_side.load();
     // Busy: the demote names the write side; the probe asked try-only.
     WS.mode = .busy;

@@ -73,10 +73,8 @@ const staging = @import("staging.zig");
 const rsc = @import("read_size_class.zig");
 const fill_pool = @import("read_fill_pool.zig");
 const hot_tier = @import("hot_tier.zig");
-const read_lru = @import("read_lru.zig");
 const read_hold = @import("read_hold.zig");
 const read_cache = @import("read_cache.zig");
-const nvme_read_cache = @import("nvme_read_cache.zig");
 const purge = @import("purge.zig");
 const single_flight = @import("single_flight_fill.zig");
 const admission = @import("admission.zig");
@@ -282,12 +280,8 @@ pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try fill_pool.writeStatsJson(w);
     try w.writeAll(",\"hot_tier\":");
     try hot_tier.writeStatsJson(w);
-    try w.writeAll(",\"read_lru\":");
-    try read_lru.writeStatsJson(w);
     try w.writeAll(",\"read_hold\":");
     try read_hold.writeStatsJson(w);
-    try w.writeAll(",\"nvme_read_cache\":");
-    try nvme_read_cache.writeStatsJson(w);
     try w.writeAll(",\"purge\":");
     try purge.writeStatsJson(w);
     try w.writeAll(",\"single_flight\":");
@@ -405,17 +399,6 @@ pub const FrameSpan = transform.FrameSpan;
 /// The header page every framed image starts with (`transform.HEADER_PAGE_LEN`).
 pub const HEADER_PAGE_LEN: u64 = transform.HEADER_PAGE_LEN;
 
-pub const OverlayVerdict = union(enum) {
-    /// No write-side authority covers the window.
-    none,
-    /// Composed into `dest`: this many bytes.
-    served: usize,
-    /// An overlay read failed terminally.
-    failed: Error,
-};
-
-pub const ExtentCoverage = enum { none, partial, full };
-
 /// The write side's view the read path consults FIRST; the data plane
 /// adapts `write_side_view.Composite` to it (module doc).
 /// `WriteSide.staged_block`'s answer: `served` n bytes (the rest of the
@@ -425,16 +408,8 @@ pub const StagedBlock = union(enum) { served: usize, none, busy };
 
 pub const WriteSide = struct {
     ctx: *anyopaque,
-    /// The accumulation buffer's coverage-aware snapshot and any open
-    /// device-overlay record over `[offset, offset + len)`: composed into
-    /// `dest` when the window is covered (gaps from the base or zeros are
-    /// the write side's), else `.none`.
-    overlay_read: *const fn (ctx: *anyopaque, ino: u64, offset: u64, len: u64, dest: []u8) OverlayVerdict,
-    /// W2 extent-record runs over `(ino, block)[rel_s, rel_e)`: the
-    /// coverage class, and the runs copied into `dest` (NEWER than every
-    /// base: applied after the base bytes).
-    extent_runs: *const fn (ctx: *anyopaque, ino: u64, block: u64, rel_s: u64, rel_e: u64, dest: []u8) ExtentCoverage,
-    /// The write side's block window (the write side's custody station):
+    /// The write side's block window (the write side's custody station:
+    /// accumulation, W2 extents, open device overlays, rewrite epochs):
     /// `[rel_s, rel_e)` composed into `dest`. `try_only` is the uring
     /// worker's warm-ladder probe: the write side answers `busy` instead
     /// of parking on its block lock, awaiting an overlay's pages or
@@ -444,10 +419,6 @@ pub const WriteSide = struct {
     staged_payload: *const fn (ctx: *anyopaque, ino: u64, file_id: layout.FileId, offset: u64, len: u64, dest: []u8) StagedVerdict,
     /// Retained extents on the ino (the warm ladder demotes).
     has_retained_extents: *const fn (ctx: *anyopaque, ino: u64) bool,
-    /// An OPEN/FROZEN device-overlay record on `(ino, block)` — ONE relaxed
-    /// probe (the warm ladder demotes: the OVERWRITE population's old key
-    /// has stale tier entries, R1).
-    open_overlay: *const fn (ctx: *anyopaque, ino: u64, block: u64) bool,
     /// ANY write-side custody of `(ino, block)`: an accumulation or extent
     /// entry, an overlay record, an epoch shadow. The direct device leg
     /// declines on it — the device holds only what landed, never the
@@ -457,21 +428,12 @@ pub const WriteSide = struct {
     /// No write-side state at all (a read-only mount's view).
     pub const none: WriteSide = .{
         .ctx = @ptrCast(@constCast(&none_ctx)),
-        .overlay_read = &noneOverlay,
-        .extent_runs = &noneExtent,
         .staged_block = &noneStaged,
         .staged_payload = &noneStagedPayload,
         .has_retained_extents = &noneRetained,
-        .open_overlay = &noneOpenOverlay,
         .has_custody = &noneCustody,
     };
     const none_ctx: u8 = 0;
-    fn noneOverlay(_: *anyopaque, _: u64, _: u64, _: u64, _: []u8) OverlayVerdict {
-        return .none;
-    }
-    fn noneExtent(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, _: []u8) ExtentCoverage {
-        return .none;
-    }
     fn noneStaged(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, _: []u8, _: bool) StagedBlock {
         return .none;
     }
@@ -482,9 +444,6 @@ pub const WriteSide = struct {
         return false;
     }
     fn noneCustody(_: *anyopaque, _: u64, _: u64) bool {
-        return false;
-    }
-    fn noneOpenOverlay(_: *anyopaque, _: u64, _: u64) bool {
         return false;
     }
 };
@@ -548,7 +507,6 @@ pub const Config = struct {
     staged_read_hold: ?[]const u8 = null,
     cores: u32,
     hot_budget: u64,
-    read_mem_limit: u64,
     mem_budget: u64,
     /// `SQUEEZEFS_READ_CACHE_PCT` resolved (`read_cache.resolveReadCacheBytes`;
     /// 0 = the tier off). The fixture's default is off: its rows pin the
@@ -589,7 +547,6 @@ pub const Config = struct {
             .staged_read_hold = knobs.parseStr(env.get("SQUEEZEFS_TEST_STAGED_READ_HOLD")),
             .cores = facts.cpus,
             .hot_budget = hot,
-            .read_mem_limit = read_mem,
             .mem_budget = mem_budget,
             .read_cache_bytes = read_cache.resolveReadCacheBytes(read_cache_pct, facts, mem_budget),
             .read_cache_pct = read_cache_pct,
@@ -650,7 +607,7 @@ pub const Window = struct {
 
 /// A whole block in hand: where its bytes live and whether they may serve.
 pub const Block = struct {
-    const Where = enum(u8) { pool, lru, bounce };
+    const Where = enum(u8) { pool, bounce };
     where: Where,
     slot: u32 = 0,
     len: u32,
@@ -662,7 +619,6 @@ pub const Block = struct {
     fn bytes(self: Block, rp: *ReadPath) []const u8 {
         return switch (self.where) {
             .pool => rp.pool.bytes(self.slot)[0..self.len],
-            .lru => rp.lru.bytes(.{ .slot = self.slot, .len = self.len }),
             .bounce => self.bounce[0..self.len],
         };
     }
@@ -670,7 +626,6 @@ pub const Block = struct {
     fn release(self: Block, rp: *ReadPath) void {
         switch (self.where) {
             .pool => _ = rp.pool.unpin(self.slot),
-            .lru => rp.lru.unpin(.{ .slot = self.slot, .len = self.len }),
             .bounce => rp.gpa.free(self.bounce),
         }
     }
@@ -710,11 +665,9 @@ pub const ReadPath = struct {
     pool: *fill_pool.Pool,
     ranged_bounce: *fill_pool.Pool,
     hot: *hot_tier.HotTier,
-    lru: *read_lru.ReadLru,
     hold: *read_hold.Hold,
     /// The read cache of device grains (charter §6.3; `read_cache.zig`).
     grains: *read_cache.ReadCache,
-    nvme: nvme_read_cache.Cache,
     tiers: purge.Tiers,
     flights: *single_flight.FlightTable(MAX_FLIGHTS),
     adm: admission.Admission,
@@ -776,9 +729,8 @@ pub const ReadPath = struct {
 
     pub const InitError = Allocator.Error || fill_pool.InitError;
 
-    /// `nvme` is adopted (the caller built it: the RAM double, the Linux
-    /// `Ring.open`, or `initDisabled`). `decode` null = passthrough.
-    pub fn init(gpa: Allocator, cfg: Config, meta: Meta, vols: Volumes, write_side: WriteSide, decode: ?Decode, nvme: nvme_read_cache.Cache, mem: ?*const budget.MemBudget, settle: *Settle) InitError!*ReadPath {
+    /// `decode` null = passthrough.
+    pub fn init(gpa: Allocator, cfg: Config, meta: Meta, vols: Volumes, write_side: WriteSide, decode: ?Decode, mem: ?*const budget.MemBudget, settle: *Settle) InitError!*ReadPath {
         assert(cfg.block_size > 0 and derive.isAligned(cfg.block_size, rsc.LBA_GRAIN));
         const self = try gpa.create(ReadPath);
         errdefer gpa.destroy(self);
@@ -803,8 +755,6 @@ pub const ReadPath = struct {
         errdefer ranged_bounce.deinit();
         const hot = try hot_tier.HotTier.init(gpa, pool, cfg.block_size, cfg.hot_budget, cfg.cores);
         errdefer hot.deinit();
-        const lru = try read_lru.ReadLru.init(gpa, cfg.read_mem_limit, cfg.cores);
-        errdefer lru.deinit();
         const hold = try read_hold.Hold.init(gpa, pool, hold_blocks);
         errdefer hold.deinit();
         // The grain cache lives on passthrough volumes alone: a ranged
@@ -828,19 +778,16 @@ pub const ReadPath = struct {
             .pool = pool,
             .ranged_bounce = ranged_bounce,
             .hot = hot,
-            .lru = lru,
             .hold = hold,
             .grains = grains,
-            .nvme = nvme,
             .tiers = undefined,
             .flights = flights,
             .adm = adm,
             .pipelines = .{ .pipes = undefined },
             .settle = settle,
         };
-        self.tiers = .{ .hot = hot, .lru = lru, .hold = hold, .grains = grains, .nvme = &self.nvme };
+        self.tiers = .{ .hot = hot, .hold = hold, .grains = grains };
         hot.sink = .{ .ctx = self, .on_evict = &hotVictim };
-        lru.sink = .{ .ctx = self, .on_evict = &lruVictim };
         if (cfg.read_lane) hold.setBudget(read_hold.holdBudgetBytes(cfg.mem_budget, cfg.block_size, 1, 0));
         stats.direct_device_true.set(@intFromBool(cfg.direct_device_true));
         prefetch.stats.read_lane_armed.set(@intFromBool(cfg.read_lane));
@@ -849,10 +796,8 @@ pub const ReadPath = struct {
 
     pub fn deinit(self: *ReadPath) void {
         self.hot.deinit();
-        self.lru.deinit();
         self.hold.deinit();
         self.grains.deinit();
-        self.nvme.deinit();
         self.adm.deinit();
         self.gpa.destroy(self.flights);
         self.ranged_bounce.deinit();
@@ -900,22 +845,15 @@ pub const ReadPath = struct {
     /// idle-resident bytes and carry the idle trim (`read_fill_pool`).
     pub fn registerComponents(self: *ReadPath, mem: *budget.MemBudget) void {
         mem.register(self.hot.component());
-        mem.register(self.lru.component());
         mem.register(self.hold.component());
         if (self.grains.enabled()) mem.register(self.grains.component());
         mem.register(self.pool.component());
-        mem.register(self.nvme.component());
         mem.register(self.ranged_bounce.componentNamed("ranged_buf_pool", RANGED_POOL_FLOOR, 2));
     }
 
     fn level(self: *const ReadPath) budget.Level {
         const m = self.mem orelse return .green;
         return m.level();
-    }
-
-    fn publishPaused(self: *const ReadPath) bool {
-        const m = self.mem orelse return false;
-        return m.tierPublishPaused();
     }
 
     // ---- incarnation helpers (§7.1) ----
@@ -1132,16 +1070,6 @@ pub const ReadPath = struct {
             return error.BufferTooSmall;
         }
         const out = dest.buf[0..want];
-        // 1. Write-side overlays FIRST.
-        switch (self.write_side.overlay_read(self.write_side.ctx, ino, offset, want, out)) {
-            .served => |n| {
-                stats.read_copy_dest_bytes.add(n);
-                stats.read_user_bytes.add(n);
-                return n;
-            },
-            .failed => |e| return e,
-            .none => {},
-        }
         const n = switch (info.kind) {
             .inline_ => self.readInline(ino, offset, out),
             .staged => try self.readStaged(io, ino, info, offset, out),
@@ -1391,22 +1319,9 @@ pub const ReadPath = struct {
         const bs = self.cfg.block_size;
         const slice_len = rel_e - rel_s;
         const now = clock.monotonicCoarseNs();
-        // (1) W2 extent runs — NEWER than every base.
-        var scratch_cov: ExtentCoverage = .none;
-        {
-            // Probe coverage without copying yet: the runs are applied after the base.
-            scratch_cov = self.write_side.extent_runs(self.write_side.ctx, ino, b, rel_s, rel_e, &.{});
-            if (scratch_cov == .full) {
-                _ = self.write_side.extent_runs(self.write_side.ctx, ino, b, rel_s, rel_e, out);
-                stats.read_copy_dest_bytes.add(out.len);
-                return;
-            }
-        }
-        defer if (scratch_cov == .partial) {
-            _ = self.write_side.extent_runs(self.write_side.ctx, ino, b, rel_s, rel_e, out);
-        };
-        // (2) The write side's custody station (a lane: blocking, so `busy`
-        //     is never answered here).
+        // (1) The write side's custody station (accumulation, W2 extents,
+        //     open device overlays, rewrite epochs; blocking, so `busy` is
+        //     never answered here).
         switch (self.write_side.staged_block(self.write_side.ctx, ino, b, rel_s, rel_e, out, false)) {
             .served => |n| {
                 @memset(out[n..], 0);
@@ -1499,22 +1414,7 @@ pub const ReadPath = struct {
                 stats.stale_binding_rebinds.inc();
             }
         }
-        // (7) NVMe read cache — copied out before anything else.
-        if (key != null and !device_true) {
-            if (self.nvme.getRange(key.?, rel_s, rel_e, out)) |n| {
-                @memset(out[n..], 0);
-                stats.read_copy_dest_bytes.add(out.len);
-                stats.read_copy_warm_serve_bytes.add(out.len);
-                stats.read_copy_cache_serve_bytes.add(out.len);
-                if (self.bindingIs(ino, b, key.?)) {
-                    stats.cache_hits.inc();
-                    if (flags.odirect) stats.read_odirect_tier_serves.inc();
-                    return;
-                }
-                stats.stale_binding_rebinds.inc();
-            }
-        }
-        // (8f) The FRAMED sub-block read on a transformed volume (decision
+        // (7f) The FRAMED sub-block read on a transformed volume (decision
         //      0003 §K7): the header page + the frames the window needs,
         //      decoded alone — never the whole image; ghost-escalated and
         //      never published like a ranged window.
@@ -1932,7 +1832,6 @@ pub const ReadPath = struct {
         const target: []align(fill_pool.SLOT_ALIGN) u8 = switch (blk.where) {
             .pool => self.pool.bytes(blk.slot),
             .bounce => blk.bounce,
-            .lru => unreachable,
         };
         if (self.decode) |d| {
             // The stored image into a second slot, decoded into the target.
@@ -1969,14 +1868,14 @@ pub const ReadPath = struct {
         return blk;
     }
 
-    /// §4 `get_cached_or_fetch_block`: the tier probes (no RAM re-promote
-    /// of an NVMe hit), then the result-carrying single-flight fill. The
-    /// PRIMARY re-probes after claiming its flight: a whole sibling flight
-    /// fits in the probe→enter window (probe miss → preempted → the
-    /// sibling fills, deposits, publishes, closes → this caller claims a
-    /// fresh flight for a block the hot tier already holds), and without
-    /// the re-probe that was a second device fetch of a resident block
-    /// (the cohort test's one-in-forty under load).
+    /// §4 `get_cached_or_fetch_block`: the tier probes, then the
+    /// result-carrying single-flight fill. The PRIMARY re-probes after
+    /// claiming its flight: a whole sibling flight fits in the probe→enter
+    /// window (probe miss → preempted → the sibling fills, deposits,
+    /// publishes, closes → this caller claims a fresh flight for a block
+    /// the hot tier already holds), and without the re-probe that was a
+    /// second device fetch of a resident block (the cohort test's
+    /// one-in-forty under load).
     fn getCachedOrFetch(self: *ReadPath, io: Io, key: BlockKey, class: FillClass) Error!Block {
         if (self.probeTiers(key)) |hit| return hit;
         if (self.seams.before_flight) |f| f(self.seams.before_flight_ctx, key);
@@ -1990,15 +1889,8 @@ pub const ReadPath = struct {
             .primary => |g| {
                 if (self.probeTiers(key)) |hit| {
                     stats.read_fill_reprobe_hits.inc();
-                    // A pool-backed hit carries to the cohort like a fill's
-                    // result; an LRU hit (its own slab) dissolves the flight
-                    // — the elected front waiter re-probes and hits it too.
-                    if (hit.where == .pool) {
-                        g.publish(io, .{ .slot = hit.slot, .len = hit.len, .serve_valid = true, .verdict_word = null });
-                        g.release(io);
-                    } else {
-                        g.fail(io);
-                    }
+                    g.publish(io, .{ .slot = hit.slot, .len = hit.len, .serve_valid = true, .verdict_word = null });
+                    g.release(io);
                     return hit;
                 }
                 return self.fillAsPrimary(io, g, key, class);
@@ -2006,18 +1898,13 @@ pub const ReadPath = struct {
         }
     }
 
-    /// The tier probes in ladder order: hot (no promote) → read LRU →
-    /// the read-lane hold → the NVMe tier (bounced into a serve slot). A
-    /// hit carries one reference for the caller.
+    /// The tier probes in ladder order: hot (no promote) → the read-lane
+    /// hold. A hit carries one pool reference for the caller.
     fn probeTiers(self: *ReadPath, key: BlockKey) ?Block {
         if (self.hot.getNoPromote(key)) |hit| {
             stats.cache_hits.inc();
             hot_tier.stats.hot_block_hits.inc();
             return .{ .where = .pool, .slot = hit.slot, .len = hit.len, .serve_valid = true };
-        }
-        if (self.lru.get(key)) |v| {
-            stats.cache_hits.inc();
-            return .{ .where = .lru, .slot = v.slot, .len = v.len, .serve_valid = true };
         }
         if (self.cfg.read_lane) {
             if (self.hold.serve(key, 0)) |sv| {
@@ -2026,26 +1913,11 @@ pub const ReadPath = struct {
                 return .{ .where = .pool, .slot = sv.slot, .len = sv.len, .serve_valid = true, .hold_ledger_visible = sv.ledger_visible };
             }
         }
-        if (self.nvme.has(key)) {
-            // Copied into a serve buffer, NEVER into a RAM tier (the no-RAM-
-            // repromote rule: the incarnation word cannot prove ENTRY
-            // provenance of a tier entry from a dying incarnation).
-            if (self.pool.acquire()) |slot| {
-                const dst = self.pool.bytes(slot);
-                if (self.nvme.getRange(key, 0, self.cfg.block_size, dst)) |n| {
-                    stats.cache_hits.inc();
-                    stats.read_copy_bounce_bytes.add(n);
-                    return .{ .where = .pool, .slot = slot, .len = @intCast(n), .serve_valid = true };
-                }
-                _ = self.pool.unpin(slot);
-            }
-        }
         return null;
     }
 
     /// The primary's fill: validated before/during/after, deposited by
-    /// class, published to the cohort, the deferred NVMe publish riding
-    /// the guard.
+    /// class, published to the cohort.
     fn fillAsPrimary(self: *ReadPath, io: Io, g: single_flight.FlightTable(MAX_FLIGHTS).Guard, key: BlockKey, class: FillClass) Error!Block {
         stats.cache_misses.inc();
         var pc = PhaseClock.start();
@@ -2067,7 +1939,6 @@ pub const ReadPath = struct {
         if (before) |bf| if (self.still(key, bf)) {
             if (self.depositable(key)) publishable = bf else undeposited = bf;
         };
-        var publish_to_nvme = false;
         var still_ctx: StillCtx = .{ .rp = self, .key = key, .before = publishable orelse 0 };
         const validate: Validate = .{ .ctx = &still_ctx, .call = &stillValidate };
         const now = clock.monotonicCoarseNs();
@@ -2084,17 +1955,11 @@ pub const ReadPath = struct {
             if (self.cfg.read_lane and class != .prefetch and !rsc.isSmallFill(len) and lvl != .red) {
                 _ = self.hold.insert(key, blk.slot, blk.len, class != .lane, validate);
             }
-            if (rsc.isSmallFill(len)) {
-                _ = self.lru.putValidated(key, blk.bytes(self), validate, freeze);
-            } else {
-                hot_tier.stats.hot_block_misses.inc();
-                _ = self.hot.putClassValidated(key, blk.slot, blk.len, decision.hot_class, validate, freeze);
-            }
+            hot_tier.stats.hot_block_misses.inc();
+            _ = self.hot.putClassValidated(key, blk.slot, blk.len, decision.hot_class, validate, freeze);
             serve_valid = self.still(key, publishable.?);
             if (!serve_valid) {
                 _ = purge.purgeBlockKey(self.tiers, key);
-            } else {
-                publish_to_nvme = decision.publish;
             }
             pc.mark(&stats.read_fill_deposit_ns);
         } else {
@@ -2104,16 +1969,8 @@ pub const ReadPath = struct {
         if (undeposited != null) serve_valid = true;
         blk.serve_valid = serve_valid;
         const verdict: ?u64 = if (serve_valid) publishable orelse undeposited else null;
-        // The cohort is served from the carried result; the publish rides.
-        if (publish_to_nvme) g.hold(io);
         g.publish(io, .{ .slot = if (blk.where == .pool) blk.slot else null, .len = blk.len, .serve_valid = serve_valid, .verdict_word = verdict });
         g.release(io);
-        if (publish_to_nvme) {
-            defer g.release(io);
-            if (self.still(key, publishable.?)) {
-                _ = self.nvme.putValidated(key, blk.bytes(self), publishable.?, validate, self.publishPaused());
-            }
-        }
         pc.total(&stats.read_fill_total_ns);
         self.noteDelivered(key, blk.len);
         return blk;
@@ -2138,44 +1995,16 @@ pub const ReadPath = struct {
         const decision = self.adm.decideFill(key, len, class, now);
         var still_ctx: StillCtx = .{ .rp = self, .key = key, .before = before };
         const validate: Validate = .{ .ctx = &still_ctx, .call = &stillValidate };
-        if (decision.publish) _ = self.nvme.putValidated(key, self.pool.bytes(slot)[0..len], before, validate, self.publishPaused());
         hot_tier.stats.hot_block_misses.inc();
         _ = self.hot.putClassValidated(key, slot, len, decision.hot_class, validate, self.level() != .green);
         if (!self.still(key, before)) _ = purge.purgeBlockKey(self.tiers, key);
     }
 
-    // ---- the dehydration sinks ----
+    // ---- the eviction sink ----
 
     fn hotVictim(ctx: ?*anyopaque, v: hot_tier.Victim) void {
         const self: *ReadPath = @ptrCast(@alignCast(ctx.?));
         self.adm.onHotVictim(v);
-        if (v.class != .protected) return;
-        if (self.level() != .green) {
-            stats.mem_budget_dehydrate_paused.inc();
-            return;
-        }
-        if (self.nvme.has(v.key)) {
-            hot_tier.stats.hot_block_dehydrate_skips.inc();
-            return;
-        }
-        self.dehydrate(v.key, self.pool.bytes(v.slot)[0..v.len]);
-    }
-
-    fn lruVictim(ctx: ?*anyopaque, v: hot_tier.Victim) void {
-        const self: *ReadPath = @ptrCast(@alignCast(ctx.?));
-        if (self.level() != .green) {
-            stats.mem_budget_dehydrate_paused.inc();
-            return;
-        }
-        self.dehydrate(v.key, self.lru.slab.bytes(v.slot)[0..v.len]);
-    }
-
-    /// A validated publish of a victim: the CURRENT stable word is the
-    /// fill's (a retire would have purged the entry through the ONE purge).
-    fn dehydrate(self: *ReadPath, key: BlockKey, data: []const u8) void {
-        const before = self.depositIncarnation(key) orelse return;
-        var still_ctx: StillCtx = .{ .rp = self, .key = key, .before = before };
-        _ = self.nvme.putValidated(key, data, before, .{ .ctx = &still_ctx, .call = &stillValidate }, self.publishPaused());
     }
 
     // ---- the prefetch Env ----
@@ -2195,7 +2024,7 @@ pub const ReadPath = struct {
     fn envResident(ctx: *anyopaque, block: u64) bool {
         const c: *EnvCtx = @ptrCast(@alignCast(ctx));
         const key = c.rp.currentBinding(c.ino, block) orelse return true;
-        return c.rp.hot.touchNoPromote(key) or c.rp.lru.touchNoPromote(key) or c.rp.nvme.has(key) or (c.rp.cfg.read_lane and c.rp.hold.contains(key));
+        return c.rp.hot.touchNoPromote(key) or (c.rp.cfg.read_lane and c.rp.hold.contains(key));
     }
 
     /// Speculative fills are issued through the `Issuer` the mount installs
@@ -2335,7 +2164,6 @@ const Fixture = struct {
             .rebind_ladder_cap = cfg_over.rebind_cap,
             .cores = 1,
             .hot_budget = cfg_over.hot_budget,
-            .read_mem_limit = 4 * rsc.SMALL_FILL_MAX,
             .mem_budget = 64 * bs,
             .read_cache_bytes = cfg_over.read_cache_bytes,
             .read_cache_capacity = cfg_over.read_cache_bytes,
@@ -2343,9 +2171,8 @@ const Fixture = struct {
             .fill_pct = 5,
             .prefetch = .{ .window_cap = 8, .share_pct = 50, .hot_budget = cfg_over.hot_budget, .lane_armed = cfg_over.read_lane, .depth_pin = null, .lane_budget_cap = 8 * bs },
         };
-        const nvme = try nvme_read_cache.Cache.initRam(gpa, 1, 8 * bs);
         const decode: ?Decode = if (self.xform != null) .{ .ctx = self, .chunk = chunk, .decode = &xDecode, .frame_span = &xFrameSpan, .decode_range = &xDecodeRange } else null;
-        self.rp = try ReadPath.init(gpa, cfg, self.meta(), self.vols(), WriteSide.none, decode, nvme, null, &self.stripes);
+        self.rp = try ReadPath.init(gpa, cfg, self.meta(), self.vols(), WriteSide.none, decode, null, &self.stripes);
         return self;
     }
 
@@ -2473,7 +2300,6 @@ test "cold whole-block read fills ONCE (hot probation, publish skipped), the sec
     const warm0 = stats.read_copy_warm_serve_bytes.load();
     const hot0 = stats.read_copy_hot_serve_bytes.load();
     const hold0 = stats.read_copy_hold_serve_bytes.load();
-    const cache0 = stats.read_copy_cache_serve_bytes.load();
     const skipped0 = admission.stats.read_fill_publishes_skipped.load();
     // Cold: the whole block (1 MiB > 256 KiB) — a single-flight fill.
     const n = try f.rp.read(io, 7, 0, 1 << 20, .{ .buf = buf }, .{});
@@ -2482,7 +2308,6 @@ test "cold whole-block read fills ONCE (hot probation, publish skipped), the sec
     try testing.expectEqual(@as(u64, 1), f.device_reads.load(.monotonic));
     try testing.expect(f.rp.hot.contains(.init(Fixture.vol_tag, 2 * Fixture.bs)));
     try testing.expectEqual(skipped0 + 1, admission.stats.read_fill_publishes_skipped.load());
-    try testing.expect(!f.rp.nvme.has(.init(Fixture.vol_tag, 2 * Fixture.bs)));
     // Warm: a sub-read is a hot hit, no device read.
     const n2 = try f.rp.read(io, 7, 4096, 8192, .{ .buf = buf }, .{});
     try testing.expectEqual(@as(usize, 8192), n2);
@@ -2490,22 +2315,12 @@ test "cold whole-block read fills ONCE (hot probation, publish skipped), the sec
     try testing.expectEqual(@as(u64, 1), f.device_reads.load(.monotonic));
     try testing.expectEqual(hot0 + 8192, stats.read_copy_hot_serve_bytes.load());
     // Purge: every tier drops it; the next read is cold again (ghost SECOND
-    // touch ⇒ protected + published to the NVMe tier).
+    // touch ⇒ protected).
     try testing.expect(purge.purgeBlockKey(f.rp.tiers, .init(Fixture.vol_tag, 2 * Fixture.bs)) >= 1);
     try testing.expect(!f.rp.hot.contains(.init(Fixture.vol_tag, 2 * Fixture.bs)));
     _ = try f.rp.read(io, 7, 0, 1 << 20, .{ .buf = buf }, .{});
     try testing.expectEqual(@as(u64, 2), f.device_reads.load(.monotonic));
-    try testing.expect(f.rp.nvme.has(.init(Fixture.vol_tag, 2 * Fixture.bs)));
     try testing.expect(f.rp.hot.cache.bitsOf(.init(Fixture.vol_tag, 2 * Fixture.bs)).?.protected);
-    // Purge the RAM tiers only: the NVMe tier serves the sub-read (no RAM re-promote).
-    try testing.expect(f.rp.hot.purge(.init(Fixture.vol_tag, 2 * Fixture.bs)));
-    _ = f.rp.hold.purge(.init(Fixture.vol_tag, 2 * Fixture.bs));
-    const n3 = try f.rp.read(io, 7, 12288, 4096, .{ .buf = buf }, .{});
-    try testing.expectEqual(@as(usize, 4096), n3);
-    try Fixture.expected(2 * Fixture.bs + 12288, buf[0..4096]);
-    try testing.expectEqual(@as(u64, 2), f.device_reads.load(.monotonic));
-    try testing.expectEqual(cache0 + 4096, stats.read_copy_cache_serve_bytes.load());
-    try testing.expect(!f.rp.hot.contains(.init(Fixture.vol_tag, 2 * Fixture.bs)));
     // A multi-block read assembles across blocks; EOF clamps.
     const n4 = try f.rp.read(io, 7, Fixture.bs - 4096, 1 << 20, .{ .buf = buf }, .{});
     try testing.expectEqual(@as(usize, 1 << 20), n4);
@@ -2513,14 +2328,14 @@ test "cold whole-block read fills ONCE (hot probation, publish skipped), the sec
     try Fixture.expected(5 * Fixture.bs, buf[4096..]);
     try testing.expectEqual(@as(usize, 0), try f.rp.read(io, 7, 3 * Fixture.bs, 10, .{ .buf = buf }, .{}));
     try testing.expectEqual(@as(usize, 4096), try f.rp.read(io, 7, 3 * Fixture.bs - 4096, 1 << 20, .{ .buf = buf }, .{}));
-    // The ledger closes: dest + bounce + dest_dma + zc ≡ user bytes; warm ≡ hot + hold + cache.
+    // The ledger closes: dest + bounce + dest_dma + zc ≡ user bytes; warm ≡ hot + hold.
     const user = stats.read_user_bytes.load() - user0;
     const dest = stats.read_copy_dest_bytes.load() - dest0;
     const dma = stats.read_dest_dma_bytes.load() - dma0;
     try testing.expectEqual(user, dest + dma);
     try testing.expectEqual(bounce0, stats.read_copy_bounce_bytes.load());
     const warm = stats.read_copy_warm_serve_bytes.load() - warm0;
-    try testing.expectEqual(warm, (stats.read_copy_hot_serve_bytes.load() - hot0) + (stats.read_copy_hold_serve_bytes.load() - hold0) + (stats.read_copy_cache_serve_bytes.load() - cache0));
+    try testing.expectEqual(warm, (stats.read_copy_hot_serve_bytes.load() - hot0) + (stats.read_copy_hold_serve_bytes.load() - hold0));
     // Every serve pin released: the pool holds only tier entries (a slot
     // may sit in the hot tier AND the hold), and emptying the tiers frees
     // every slot.
@@ -2556,7 +2371,7 @@ test "the ranged-vs-whole decision table: a random 4 KiB cold read on a passthro
         try testing.expectEqual(dma0 + 4096, stats.read_dest_dma_bytes.load());
         try testing.expectEqual(ranged0 + 1, stats.ranged_reads.load());
         const key = BlockKey.init(Fixture.vol_tag, 3 * Fixture.bs);
-        try testing.expect(!f.rp.hot.contains(key) and !f.rp.nvme.has(key) and !f.rp.hold.contains(key));
+        try testing.expect(!f.rp.hot.contains(key) and !f.rp.hold.contains(key));
         // An unaligned request (odd offset) into an unregistered dest: the
         // window is 4 KiB-outward and bounced; the request bytes are copied.
         const bounces0 = stats.ranged_read_unaligned_bounces.load();
@@ -2572,7 +2387,6 @@ test "the ranged-vs-whole decision table: a random 4 KiB cold read on a passthro
         try Fixture.expected(3 * Fixture.bs + 16384, buf[0..4096]);
         try testing.expectEqual(esc0 + 1, f.rp.adm.escalations.load());
         try testing.expect(f.rp.hot.contains(key));
-        try testing.expect(f.rp.nvme.has(key));
         try testing.expectEqual(@as(u64, 8192 + Fixture.bs), f.device_read_bytes.load(.monotonic));
     }
     {
@@ -2655,7 +2469,7 @@ test "the ranged ceiling is derived from the block (every strictly sub-block req
     try testing.expectEqual(l0.demand, l.demand);
     try testing.expectEqual(@as(u64, 512 * derive.KiB), f.device_read_bytes.load(.monotonic));
     const key = BlockKey.init(Fixture.vol_tag, 3 * Fixture.bs);
-    try testing.expect(!f.rp.hot.contains(key) and !f.rp.nvme.has(key) and !f.rp.hold.contains(key));
+    try testing.expect(!f.rp.hot.contains(key) and !f.rp.hold.contains(key));
 }
 
 test "a transformed volume's random 4 KiB read costs the table grain + ONE frame window of device bytes (≤ 4 KiB + 64 KiB + 8 KiB), never the whole image; a frame-0 read reuses the grain in hand; the bytes are exact across frame boundaries; a stride-crossing block validates its own incarnation cell; the second touch escalates to one whole image; a whole-block read is one image; the image arm carries every byte" {
@@ -2681,7 +2495,7 @@ test "a transformed volume's random 4 KiB read costs the table grain + ONE frame
     try testing.expectEqual(dma1, l.image - l0.image);
     try testing.expectEqual(l0.demand, l.demand);
     const key1 = BlockKey.init(Fixture.vol_tag, 4 * f.chunk);
-    try testing.expect(!f.rp.hot.contains(key1) and !f.rp.nvme.has(key1));
+    try testing.expect(!f.rp.hot.contains(key1));
     // A read straddling two frames of block 2 is exact and costs ≤ two frames.
     const dev1 = f.device_read_bytes.load(.monotonic);
     const straddle = transform.FRAME_GRAIN - 100;
@@ -3149,7 +2963,6 @@ test "direct_device_true: an O_DIRECT read is device-true (no tier serve, no pub
     _ = try f.rp.read(io, 7, 0, 1 << 20, .{ .buf = buf }, .{ .odirect = true });
     try testing.expectEqual(misses0, stats.cache_misses.load());
     try testing.expect(!f.rp.hot.contains(.init(Fixture.vol_tag, 7 * Fixture.bs)));
-    try testing.expect(!f.rp.nvme.has(.init(Fixture.vol_tag, 7 * Fixture.bs)));
     // Hybrid I/O without the ruler: O_DIRECT serves from the tier (counted).
     const g = try Fixture.init(testing.allocator, .{});
     defer g.deinit();
@@ -3267,7 +3080,7 @@ test "a framed image SHORTER than its block (a promoted sub-block image, a tail 
     _ = try f.rp.read(io, 7, 2 * Fixture.bs + 8192, 4096, .{ .buf = buf[0..4096] }, .{});
     for (buf[0..4096], 8192..) |b, j| try testing.expectEqual(@as(u8, @truncate((j / 4096) * 31 + j)), b);
     const key2 = BlockKey.init(Fixture.vol_tag, 7 * f.chunk);
-    try testing.expect(f.rp.hot.contains(key2) or f.rp.lru.contains(key2));
+    try testing.expect(f.rp.hot.contains(key2));
     for ([_]u64{ 3 * transform.FRAME_GRAIN + 8192, Fixture.bs - 4096 }) |rel| {
         @memset(buf[0..4096], 0xEE);
         _ = try f.rp.read(io, 7, 2 * Fixture.bs + rel, 4096, .{ .buf = buf[0..4096] }, .{});
@@ -3356,7 +3169,7 @@ test "two members over one volume: blocks THIS member freed and ANOTHER member r
     try testing.expectEqual(@as(usize, 4096), try f.rp.read(io, 7, 64 * 4096, 4096, .{ .buf = buf[0..4096] }, .{}));
     try Fixture.expected(6 * Fixture.bs + 64 * 4096, buf[0..4096]);
     // Never deposited: the next whole read fetches again.
-    try testing.expect(!f.rp.hot.contains(key6) and !f.rp.hold.contains(key6) and !f.rp.nvme.has(key6));
+    try testing.expect(!f.rp.hot.contains(key6) and !f.rp.hold.contains(key6));
     const reads0 = f.device_reads.load(.monotonic);
     try testing.expectEqual(@as(usize, 1 << 20), try f.rp.read(io, 7, 0, 1 << 20, .{ .buf = buf }, .{}));
     try Fixture.expected(6 * Fixture.bs, buf);
@@ -3411,7 +3224,7 @@ test "two members over one volume: B caches A's block (a cell B never touched), 
     const f_layout = layout.Layout.stripedInline(Fixture.bs, &f_entries);
     f.bindings[0] = null;
     try testing.expectEqual(@as(?u32, 1), f.rp.purgeRecalledLayout(&f_layout));
-    try testing.expect(!f.rp.hot.contains(key9) and !f.rp.hold.contains(key9) and !f.rp.nvme.has(key9) and !f.rp.lru.contains(key9));
+    try testing.expect(!f.rp.hot.contains(key9) and !f.rp.hold.contains(key9));
     try testing.expectEqual(block_alloc.BeginFree.terminal, try a.alloc.freeBlock(9));
     f.bindings[0] = try a.mintAndWrite(f, 9, 0xC3);
     // B reads F2: the new bytes.
@@ -3453,7 +3266,7 @@ test "two members over one volume: a fill of A's block whose DMA lands BEFORE th
     try testing.expectEqual(@as(usize, 1 << 20), try f.rp.read(io, 7, 0, 1 << 20, .{ .buf = buf }, .{}));
     try testing.expectEqual(@as(?u32, 1), Recall.purged);
     try testing.expectEqual(rebinds0 + 1, stats.stale_binding_rebinds.load());
-    try testing.expect(!f.rp.hot.contains(key9) and !f.rp.hold.contains(key9) and !f.rp.nvme.has(key9) and !f.rp.lru.contains(key9));
+    try testing.expect(!f.rp.hot.contains(key9) and !f.rp.hold.contains(key9));
     // A frees block 9 and re-mints it for F2: B reads the new bytes.
     try testing.expectEqual(block_alloc.BeginFree.terminal, try a.alloc.freeBlock(9));
     f.bindings[0] = try a.mintAndWrite(f, 9, 0x5A);
@@ -3481,7 +3294,7 @@ test "the read cache: a cold ranged 4 KiB read deposits its window and the secon
         try Fixture.expected(3 * Fixture.bs + 8192, buf[0..4096]);
         try testing.expectEqual(@as(u64, 1), f.device_reads.load(.monotonic));
         try testing.expect(f.rp.grains.contains(key, 8192, 8192 + g));
-        try testing.expect(!f.rp.hot.contains(key) and !f.rp.nvme.has(key) and !f.rp.hold.contains(key));
+        try testing.expect(!f.rp.hot.contains(key) and !f.rp.hold.contains(key));
         // Warm: the grain serves, the device untouched; O_DIRECT rides it.
         const odirect0 = stats.read_odirect_tier_serves.load();
         @memset(buf[0..4096], 0);
@@ -3666,32 +3479,14 @@ test "a packed tenant whose binding moves between its window DMA and the recheck
     try testing.expectEqual(rebinds0 + 1, stats.stale_binding_rebinds.load());
 }
 
-test "the write side outranks every tier: an overlay serve returns its bytes; full extent runs serve without a base; partial runs compose over the fetched base; a staged custody block serves from the ring" {
+test "the write side outranks every tier: a staged custody block serves from the write-side view without a device read" {
     const io = testing.io;
     const f = try Fixture.init(testing.allocator, .{});
     defer f.deinit();
     f.size = Fixture.bs;
     f.bind(0, 2);
     const WS = struct {
-        var mode: enum { overlay, full_runs, partial_runs, staged } = .overlay;
-        fn overlay(_: *anyopaque, _: u64, _: u64, len: u64, dest: []u8) OverlayVerdict {
-            if (mode != .overlay) return .none;
-            @memset(dest[0..@intCast(len)], 0xEE);
-            return .{ .served = @intCast(len) };
-        }
-        fn runs(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, dest: []u8) ExtentCoverage {
-            switch (mode) {
-                .full_runs => {
-                    if (dest.len > 0) @memset(dest, 0xFF);
-                    return .full;
-                },
-                .partial_runs => {
-                    if (dest.len > 0) @memset(dest[0..16], 0xAA);
-                    return .partial;
-                },
-                else => return .none,
-            }
-        }
+        var mode: enum { staged, none } = .staged;
         fn stagedBlock(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, dest: []u8, _: bool) StagedBlock {
             if (mode != .staged) return .none;
             @memset(dest[0..100], 0x55);
@@ -3703,35 +3498,23 @@ test "the write side outranks every tier: an overlay serve returns its bytes; fu
         fn retained(_: *anyopaque, _: u64) bool {
             return false;
         }
-        fn openOverlay(_: *anyopaque, _: u64, _: u64) bool {
-            return false;
-        }
         fn custody(_: *anyopaque, _: u64, _: u64) bool {
             return false;
         }
     };
     var dummy: u8 = 0;
-    f.rp.write_side = .{ .ctx = &dummy, .overlay_read = &WS.overlay, .extent_runs = &WS.runs, .staged_block = &WS.stagedBlock, .staged_payload = &WS.stagedPayload, .has_retained_extents = &WS.retained, .open_overlay = &WS.openOverlay, .has_custody = &WS.custody };
+    f.rp.write_side = .{ .ctx = &dummy, .staged_block = &WS.stagedBlock, .staged_payload = &WS.stagedPayload, .has_retained_extents = &WS.retained, .has_custody = &WS.custody };
     const buf = try alignedBuf(testing.allocator, 1 << 20);
     defer testing.allocator.free(buf);
-    WS.mode = .overlay;
-    _ = try f.rp.read(io, 7, 0, 4096, .{ .buf = buf[0..4096] }, .{});
-    try testing.expectEqualSlices(u8, &@as([4096]u8, @splat(0xEE)), buf[0..4096]);
-    try testing.expectEqual(@as(u64, 0), f.device_reads.load(.monotonic));
-    WS.mode = .full_runs;
-    _ = try f.rp.read(io, 7, 0, 4096, .{ .buf = buf[0..4096] }, .{});
-    try testing.expectEqualSlices(u8, &@as([4096]u8, @splat(0xFF)), buf[0..4096]);
-    try testing.expectEqual(@as(u64, 0), f.device_reads.load(.monotonic));
     WS.mode = .staged;
     const n = try f.rp.read(io, 7, 0, 4096, .{ .buf = buf[0..4096] }, .{});
     try testing.expectEqual(@as(usize, 4096), n);
     try testing.expectEqualSlices(u8, &@as([100]u8, @splat(0x55)), buf[0..100]);
     try testing.expectEqualSlices(u8, &@as([3996]u8, @splat(0)), buf[100..4096]);
     try testing.expectEqual(@as(u64, 0), f.device_reads.load(.monotonic));
-    WS.mode = .partial_runs;
+    WS.mode = .none;
     _ = try f.rp.read(io, 7, 0, 4096, .{ .buf = buf[0..4096] }, .{});
-    try testing.expectEqualSlices(u8, &@as([16]u8, @splat(0xAA)), buf[0..16]);
-    try Fixture.expected(2 * Fixture.bs + 16, buf[16..4096]);
+    try Fixture.expected(2 * Fixture.bs, buf[0..4096]);
     try testing.expectEqual(@as(u64, 1), f.device_reads.load(.monotonic));
 }
 
@@ -3768,12 +3551,6 @@ const StagedRing = struct {
         }
         return .{ .absent = .{} };
     }
-    fn none(_: *anyopaque, _: u64, _: u64, _: u64, _: []u8) OverlayVerdict {
-        return .none;
-    }
-    fn runs(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, _: []u8) ExtentCoverage {
-        return .none;
-    }
     fn block(_: *anyopaque, _: u64, _: u64, _: u64, _: u64, _: []u8, _: bool) StagedBlock {
         return .none;
     }
@@ -3784,7 +3561,7 @@ const StagedRing = struct {
         return false;
     }
     fn bind(fx: *Fixture) void {
-        fx.rp.write_side = .{ .ctx = fx, .overlay_read = &none, .extent_runs = &runs, .staged_block = &block, .staged_payload = &stagedPayload, .has_retained_extents = &no, .open_overlay = &no2, .has_custody = &no2 };
+        fx.rp.write_side = .{ .ctx = fx, .staged_block = &block, .staged_payload = &stagedPayload, .has_retained_extents = &no, .has_custody = &no2 };
     }
 };
 
@@ -3875,7 +3652,7 @@ test "writeStatsJson emits one object naming every family" {
     try writeStatsJson(&w);
     const s = w.buffered();
     try testing.expect(s[0] == '{' and s[s.len - 1] == '}');
-    for ([_][]const u8{ "cache_hits", "ranged_reads", "stale_binding_escalations", "read_copy_dest_bytes", "read_dest_lease_bytes", "read_fill_phase_ns", "hot_block_hits", "read_lane_holds", "read_cache_hits", "fill_cohort_joins", "read_tier_admission_ghost_hits", "prefetch_issued", "read_tier_purges" }) |k| {
+    for ([_][]const u8{ "cache_hits", "ranged_reads", "stale_binding_escalations", "read_copy_dest_bytes", "read_dest_lease_bytes", "read_fill_phase_ns", "hot_block_hits", "read_lane_holds", "fill_cohort_joins", "read_tier_admission_ghost_hits", "prefetch_issued", "read_tier_purges" }) |k| {
         try testing.expect(std.mem.indexOf(u8, s, k) != null);
     }
 }
@@ -3937,14 +3714,12 @@ const DeviceFixture = if (builtin.os.tag == .linux) struct {
             .zc_serve = true,
             .cores = 1,
             .hot_budget = 4 * bs,
-            .read_mem_limit = 4 * rsc.SMALL_FILL_MAX,
             .mem_budget = 64 * bs,
             .admission_policy = .second_touch,
             .fill_pct = 5,
             .prefetch = .{ .window_cap = 8, .share_pct = 50, .hot_budget = 4 * bs, .lane_armed = true, .depth_pin = null, .lane_budget_cap = 8 * bs },
         };
-        const nvme = try nvme_read_cache.Cache.initRam(self.gpa, 1, 8 * bs);
-        self.rp = try ReadPath.init(self.gpa, cfg, .{ .ctx = self, .file = &metaFile, .binding = &metaBinding, .inline_data = &metaInline }, .{ .ctx = self, .allocator_of = &volAlloc, .read_range = &volRead, .device_fd = &volFd }, WriteSide.none, null, nvme, null, &self.stripes);
+        self.rp = try ReadPath.init(self.gpa, cfg, .{ .ctx = self, .file = &metaFile, .binding = &metaBinding, .inline_data = &metaInline }, .{ .ctx = self, .allocator_of = &volAlloc, .read_range = &volRead, .device_fd = &volFd }, WriteSide.none, null, null, &self.stripes);
     }
 
     fn destroy(self: *DeviceFixture) void {
@@ -4030,7 +3805,7 @@ test "e2e (Linux, nvme_dev.Device): cold whole-block fill → hot hit → purge 
     try testing.expectEqual(get_obj0 + 2, nvme_dev.stats.get_obj.load());
     try testing.expectEqual(lease0 + 4096, stats.read_dest_lease_bytes.load());
     try testing.expectEqual(ranged0 + 1, stats.ranged_reads.load());
-    try testing.expect(!f.rp.hot.contains(key0) and !f.rp.nvme.has(key0));
+    try testing.expect(!f.rp.hot.contains(key0));
     // Streaming: 4 contiguous whole-block requests classify the lane.
     const classified0 = prefetch.stats.read_streams_classified.load();
     for (1..5) |i| {

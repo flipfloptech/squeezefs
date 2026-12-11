@@ -626,6 +626,21 @@ pub const Engine = struct {
         return self.shardOf(owner).inflight.load(.monotonic);
     }
 
+    /// Pre-arm CQ poll for the owner thread: when any CQE or pending
+    /// COOP_TASKRUN completion is ready on `owner`'s shard, reap it inline
+    /// while `daemon_parked == 0` so the completed client never fires a
+    /// spurious futex_wake syscall on its next submit.
+    pub fn pollReady(self: *Engine, owner: u16) bool {
+        if (!self.ownerParksInRing() or self.stop.load(.acquire)) return false;
+        const shard = self.shardOf(owner);
+        if (shard.ring.cqReady() == 0 and !shard.ring.cqNeedsFlush()) return false;
+        if (shard.cq_gate.tryLock()) {
+            defer shard.cq_gate.unlock(self.io);
+            shard.drainCq(&stats.ipc_dd_park_reaps);
+        }
+        return true;
+    }
+
     /// THE RING PARK (module doc): the owner with ops in flight waits for
     /// their CQEs AND its doorbells in ONE `io_uring_enter` — a `FUTEX_WAITV`
     /// SQE over the doorbell words (the park ladder's snapshot, the same

@@ -454,6 +454,22 @@ pub const Session = struct {
     // ---------------------------------------------------------------------
 
     threadlocal var tls_slot_cursor: u32 = 0;
+    /// Sample `ingress_stamp_ns` 1-in-64 ops per thread (starting at op 0):
+    /// `layout.ingressDeltaNs` skips stamp == 0, cutting per-op client
+    /// `clock.monotonicNs()` overhead (1.1% whole-host CPU at 4.2M IOPS)
+    /// while keeping live ingress latency histograms.
+    const INGRESS_SAMPLE_MASK: u32 = 63;
+    threadlocal var tls_ingress_seq: u32 = 0;
+
+    fn stampIngressSampled(slot: *layout.IpcSlot) void {
+        const seq = tls_ingress_seq;
+        tls_ingress_seq +%= 1;
+        if (seq & INGRESS_SAMPLE_MASK == 0) {
+            slot_core.stampIngress(slot, clock.monotonicNs());
+        } else {
+            slot.ingress_stamp_ns.store(0, .monotonic);
+        }
+    }
 
     /// One FREE slot from a thread-local rotating cursor (seeded once from
     /// `slot_hint` so concurrent threads start on distinct slots without
@@ -536,7 +552,7 @@ pub const Session = struct {
     fn publish(self: *Session, index: u32, op: layout.Op, binding: u64, offset: u64, len: u32) bool {
         const slot = &self.m.slots()[index];
         slot_core.publishDescriptor(slot, .{ .op = op, .binding = binding, .offset = offset, .len = len, .arena_off = @as(u64, index) * self.layout.slab });
-        slot_core.stampIngress(slot, clock.monotonicNs());
+        stampIngressSampled(slot);
         slot_core.publishSubmitted(slot);
         if (!self.ring.push(index)) {
             _ = self.il_ring_full_impossible.fetchAdd(1, .monotonic);
@@ -934,7 +950,7 @@ pub const Session = struct {
         const c = self.claimSlot() orelse return null;
         const slot = &self.m.slots()[c.index];
         slot_core.publishDescriptor(slot, .{ .op = op, .flags = flags, .binding = binding, .offset = offset, .len = len, .arena_off = arena_off });
-        slot_core.stampIngress(slot, clock.monotonicNs());
+        stampIngressSampled(slot);
         slot_core.publishSubmitted(slot);
         if (!self.ring.push(c.index)) {
             _ = self.il_ring_full_impossible.fetchAdd(1, .monotonic);

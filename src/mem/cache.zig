@@ -293,7 +293,7 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
             state: State = .free,
         };
 
-        const Shard = struct {
+        pub const Shard = struct {
             lock: jc.SpinLock = .{},
             map: KeyMap = .empty,
             inos: InoMap = .empty,
@@ -539,9 +539,42 @@ pub fn Cache(comptime Entry: type, comptime Sink: type) type {
         /// Find `key`: the visitor runs UNDER the shard lock with the entry
         /// (the instance pins its bytes there); the entry is touched to the
         /// head. A stale entry (its inode's epoch moved) is refused and
-        /// evicted; absent ⇒ false.
+        /// evicted; absent ⇒ false. Dedicated single-key path avoids the
+        /// 256 B `idxs` stack array on every 4 KiB grain hit.
         pub fn lookup(self: *Self, key: Key, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *const Entry) void) bool {
-            return self.lookupMany(&.{key}, ctx, visit) == 1;
+            if (!self.enabled()) return false;
+            const s = self.shardOf(key);
+            if (s.active.load(.acquire) == 0) {
+                self.stats.misses.inc();
+                return false;
+            }
+            var stale_idx: ?u32 = null;
+            {
+                s.lock.lock();
+                defer s.lock.unlock();
+                if (s.map.get(key)) |idx| {
+                    const it = &s.items[idx];
+                    if (self.stale(&it.entry)) {
+                        self.stats.stale_refusals.inc();
+                        if (it.state == .live) {
+                            if (under_lock) self.releaseLocked(s, idx, .stale) else {
+                                it.state = .evicting;
+                                stale_idx = idx;
+                            }
+                        }
+                    } else {
+                        s.touch(idx);
+                        visit(ctx, &it.entry);
+                        self.stats.hits.inc();
+                        return true;
+                    }
+                }
+            }
+            if (!under_lock) if (stale_idx) |idx| {
+                _ = self.finishOutside(s, idx, .stale);
+            };
+            self.stats.misses.inc();
+            return false;
         }
 
         /// `lookup` for keys of ONE shard under one lock: every key found

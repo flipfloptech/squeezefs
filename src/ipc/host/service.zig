@@ -102,6 +102,10 @@ pub const BUSY_SAMPLE_NS: u64 = std.time.ns_per_s;
 pub const HEARTBEAT_STAMP_NS: u64 = 50 * std.time.ns_per_ms;
 /// Spin-loop `clock.monotonicNs()` throttle mask (every 32 `pause`s ≈ 0.3–1 µs).
 const SPIN_CLOCK_MASK: u32 = 31;
+/// Sweep-timing sample mask (1-in-64 non-empty sweeps, starting at sweep 0):
+/// cuts per-sweep `clock.monotonicNs()` vDSO overhead (~4% host CPU at 4.2M
+/// IOPS) while keeping live `ipc_drain_pass_ns` / `ipc_drain_flush_ns` rows.
+const PASS_SAMPLE_MASK: u32 = 63;
 
 /// A validated data op: the private descriptor copy, the binding row (by
 /// value — the row may die under the op; the serve works from this copy),
@@ -126,9 +130,13 @@ pub const Sink = struct {
     flush: *const fn (ctx: *anyopaque, owner: u16) void,
     park: *const fn (ctx: *anyopaque, owner: u16, waiters: []const futex.Waiter, epoch: u64, spin_ns: u64, bound_ns: u64) ?futex.WaitManyVerdict,
     inflight: *const fn (ctx: *anyopaque, owner: u16) u32,
+    poll_ready: *const fn (ctx: *anyopaque, owner: u16) bool = &noPollReady,
     release_session: *const fn (ctx: *anyopaque, owner: u16, s: *Session) void = &noReleaseSession,
 };
 
+fn noPollReady(_: *anyopaque, _: u16) bool {
+    return false;
+}
 fn noReleaseSession(_: *anyopaque, _: u16, _: *Session) void {}
 
 /// The session registry as the thread sees it: an epoch, a collect that
@@ -170,6 +178,7 @@ pub const Owner = struct {
     park: doorbell.ServicePark = .{},
     park_round: usize = 0,
     rr: usize = 0,
+    pass_seq: u32 = 0,
     ewma_park_ns: u64 = 0,
     busy_pct: u32 = 0,
     busy_sampled_ns: u64 = 0,
@@ -257,15 +266,22 @@ pub const Owner = struct {
         _ = thread_name.nameCurrentThread(&name_buf, std.fmt.bufPrint(&base_buf, "sqz-ipc-svc{d}", .{self.cfg.index}) catch "sqz-ipc-svc");
         if (self.cfg.cpus) |set| pinTo(set);
         while (!self.stop.load(.acquire)) {
-            const now = clock.monotonicNs();
-            self.refresh(now);
-            self.maybeStampHeartbeat(now);
-            const served = self.drainPass();
+            const now_coarse = clock.monotonicCoarseNs();
+            self.refresh(now_coarse);
+            self.maybeStampHeartbeat(now_coarse);
+            const sample = (self.pass_seq & PASS_SAMPLE_MASK) == 0;
+            const t0 = if (sample) clock.monotonicNs() else 0;
+            const served = self.drainPass(now_coarse);
             if (served > 0) {
-                const t1 = clock.monotonicNs();
-                self.sink.flush(self.sink.ctx, self.cfg.index);
-                stats.ipc_drain_pass_ns.record(t1 -| now);
-                stats.ipc_drain_flush_ns.record(clock.monotonicNs() -| t1);
+                self.pass_seq +%= 1;
+                if (sample) {
+                    const t1 = clock.monotonicNs();
+                    self.sink.flush(self.sink.ctx, self.cfg.index);
+                    stats.ipc_drain_pass_ns.record(t1 -| t0);
+                    stats.ipc_drain_flush_ns.record(clock.monotonicNs() -| t1);
+                } else {
+                    self.sink.flush(self.sink.ctx, self.cfg.index);
+                }
                 continue;
             }
             self.sink.flush(self.sink.ctx, self.cfg.index);
@@ -278,14 +294,20 @@ pub const Owner = struct {
                 futex.wait(&self.wake, w);
                 continue;
             }
-            // Ops in flight on my shard: their CQEs are the next event, and
-            // only an enter posts them under COOP_TASKRUN — never a
-            // userspace spin here (it would strand my own completions).
-            if (self.sink.inflight(self.sink.ctx, self.cfg.index) == 0 and self.spinWindow(now)) {
+            // Spin BEFORE arming `daemon_parked = 1` so completions and
+            // fast-turnaround submits absorbed in the spin window never cause
+            // the client to issue a spurious futex_wake syscall on its next op.
+            const inflight = self.sink.inflight(self.sink.ctx, self.cfg.index);
+            if (inflight != 0) {
+                if (self.spinInflight()) continue;
+                self.parkOnce(false);
+                continue;
+            }
+            if (self.spinWindow(now_coarse)) {
                 stats.ipc_spin_absorbed_parks.inc();
                 continue;
             }
-            self.parkOnce();
+            self.parkOnce(true);
         }
         self.releaseSet();
     }
@@ -299,10 +321,38 @@ pub const Owner = struct {
         linux.sched_setaffinity(0, &cpu_set) catch {};
     }
 
+    /// Pre-arm spin while ops are in flight on my shard: poll BOTH the shard's
+    /// CQ (`poll_ready`, which reaps CQEs inline while `daemon_parked == 0`)
+    /// and the owned rings' pending heads before setting `daemon_parked = 1`.
+    fn spinInflight(self: *Owner) bool {
+        const spin_ns = self.ringSpinNs();
+        if (spin_ns == 0) return false;
+        const round = self.roundSlice();
+        var deadline: u64 = 0;
+        var iter: u32 = 0;
+        while (true) {
+            if (self.sink.poll_ready(self.sink.ctx, self.cfg.index)) {
+                stats.ipc_dd_park_spins_absorbed.inc();
+                return true;
+            }
+            for (round) |s| if (s.consumer.hasPending(s.ring)) {
+                stats.ipc_spin_absorbed_parks.inc();
+                return true;
+            };
+            if (iter == 0) {
+                deadline = clock.monotonicNs() + spin_ns;
+            } else if (iter & SPIN_CLOCK_MASK == 0) {
+                if (clock.monotonicNs() >= deadline) return false;
+            }
+            iter +%= 1;
+            std.atomic.spinLoopHint();
+        }
+    }
+
     /// The governor's window for this empty pass; true when an op landed
     /// inside it (the park absorbed).
-    fn spinWindow(self: *Owner, now: u64) bool {
-        self.sampleBusy(now);
+    fn spinWindow(self: *Owner, now_coarse: u64) bool {
+        self.sampleBusy(now_coarse);
         var us = doorbell.SpinGovernor.windowUs(self.cfg.spin, self.ewma_park_ns, self.busy_pct, self.cfg.lanes, self.cfg.cores, @intCast(self.n));
         if (us == 0) {
             if (self.cfg.spin.explicit_us == null and self.cfg.spin.adaptive and self.n >= 2 and self.ewma_park_ns != 0 and self.busy_pct > doorbell.SpinGovernor.busyCeilingPct(self.cfg.lanes, self.cfg.cores)) stats.ipc_spin_disengaged_busy.inc();
@@ -311,12 +361,16 @@ pub const Owner = struct {
         stats.ipc_spin_window_us.set(us);
         if (us == 0) return false;
         const round = self.roundSlice();
-        const deadline = now + us * std.time.ns_per_us;
+        var deadline: u64 = 0;
         var iter: u32 = 0;
         while (true) {
             for (round) |s| if (s.consumer.hasPending(s.ring)) return true;
+            if (iter == 0) {
+                deadline = clock.monotonicNs() + us * std.time.ns_per_us;
+            } else if (iter & SPIN_CLOCK_MASK == 0) {
+                if (clock.monotonicNs() >= deadline) return false;
+            }
             iter +%= 1;
-            if (iter & SPIN_CLOCK_MASK == 0 and clock.monotonicNs() >= deadline) return false;
             std.atomic.spinLoopHint();
         }
     }
@@ -356,16 +410,18 @@ pub const Owner = struct {
     }
 
     /// The park ladder's parked half: arm → rescan → wait → disarm.
-    fn parkOnce(self: *Owner) void {
+    /// `allow_ring_spin`: false when `spinInflight` already spun before arming.
+    fn parkOnce(self: *Owner, allow_ring_spin: bool) void {
         const round = self.roundSlice();
         for (round, 0..) |s, i| self.headers[i] = s.header();
         self.park.arm(self.headers[0..round.len]);
         const t0 = clock.monotonicNs();
-        const served = self.drainPass();
+        const served = self.drainPass(clock.monotonicCoarseNs());
         self.sink.flush(self.sink.ctx, self.cfg.index);
         if (served == 0) {
             // The ring park when my ops are in flight, else the futex park.
-            const verdict = self.sink.park(self.sink.ctx, self.cfg.index, self.park.entries[0..self.park.n], self.epoch_seen, self.ringSpinNs(), doorbell.SERVICE_PARK_MAX_NS) orelse self.park.wait();
+            const rspin = if (allow_ring_spin) self.ringSpinNs() else 0;
+            const verdict = self.sink.park(self.sink.ctx, self.cfg.index, self.park.entries[0..self.park.n], self.epoch_seen, rspin, doorbell.SERVICE_PARK_MAX_NS) orelse self.park.wait();
             switch (verdict) {
                 .returned => stats.ipc_service_wakes.inc(),
                 .timed_out => stats.ipc_service_park_timeouts.inc(),
@@ -376,13 +432,13 @@ pub const Owner = struct {
         }
         self.park.disarm();
         const now = clock.monotonicNs();
-        self.maybeStampHeartbeat(now);
+        self.maybeStampHeartbeat(clock.monotonicCoarseNs());
         self.ewma_park_ns = doorbell.SpinGovernor.foldParkNs(self.ewma_park_ns, now -| t0);
         self.park_round +%= 1;
     }
 
     /// One pass over the owned set from a rotating start.
-    fn drainPass(self: *Owner) u32 {
+    fn drainPass(self: *Owner, now_coarse: u64) u32 {
         if (self.n == 0) return 0;
         var served: u32 = 0;
         const start = self.rr % self.n;
@@ -391,7 +447,7 @@ pub const Owner = struct {
         while (i < self.n) : (i += 1) {
             const s = self.sessions[(start + i) % self.n];
             if (s.torn_down.load(.acquire) or s.poisoned.load(.acquire)) continue;
-            served += self.drain(s) orelse {
+            served += self.drain(s, now_coarse) orelse {
                 self.registry.poison(self.registry.ctx, s, self.last_poison);
                 continue;
             };
@@ -400,7 +456,7 @@ pub const Owner = struct {
     }
 
     /// Drain one session up to its budget; null = poison (`last_poison`).
-    fn drain(self: *Owner, s: *Session) ?u32 {
+    fn drain(self: *Owner, s: *Session, now_coarse: u64) ?u32 {
         const budget: u32 = s.layout.geometry.slots;
         var served: u32 = 0;
         while (served < budget) {
@@ -417,16 +473,21 @@ pub const Owner = struct {
                 self.last_poison = .over_admission;
                 return null;
             }
-            // THE one linearization read, then the one clock read.
+            // THE one linearization read; read the fine clock ONLY when the
+            // client sampled `ingress_stamp_ns` (non-zero).
             const desc = slot_core.snapshot(slot);
-            const t0 = clock.monotonicNs();
-            if (layout.ingressDeltaNs(slot.ingress_stamp_ns.load(.monotonic), @truncate(t0))) |d| stats.ipc_ingress_ns.record(d);
+            const stamp = slot.ingress_stamp_ns.load(.monotonic);
+            const t0 = if (stamp != 0) blk: {
+                const now = clock.monotonicNs();
+                if (layout.ingressDeltaNs(stamp, @truncate(now))) |d| stats.ipc_ingress_ns.record(d);
+                break :blk now;
+            } else now_coarse;
             s.map.retain();
             const c: Completion = .{ .session = s, .slot_index = idx, .latch = self.latch };
             self.serveValidated(s, desc, t0, c);
-            s.touch(t0);
             served += 1;
         }
+        if (served > 0) s.touch(now_coarse);
         return served;
     }
 
@@ -636,7 +697,13 @@ pub const DataPlaneSink = struct {
     }
 
     pub fn sink(self: *DataPlaneSink) Sink {
-        return .{ .ctx = self, .serve = &serveFn, .flush = &flushFn, .park = &parkFn, .inflight = &inflightFn, .release_session = &releaseSessionFn };
+        return .{ .ctx = self, .serve = &serveFn, .flush = &flushFn, .park = &parkFn, .inflight = &inflightFn, .poll_ready = &pollReadyFn, .release_session = &releaseSessionFn };
+    }
+
+    fn pollReadyFn(ctx: *anyopaque, owner: u16) bool {
+        const self: *DataPlaneSink = @ptrCast(@alignCast(ctx));
+        const dd = self.dd orelse return false;
+        return dd.pollReady(owner);
     }
 
     fn releaseSessionFn(ctx: *anyopaque, owner: u16, s: *Session) void {
@@ -1224,7 +1291,7 @@ test "poison: a published slot index past the table, a non-SUBMITTED slot, and a
         _ = s.bind(.{ .ino = 7, .rights = .{ .read = true, .write = true } }, false, .mount).?;
         // Out of range.
         try testing.expect(s.ring.push(999));
-        try testing.expect(o.drain(s) == null);
+        try testing.expect(o.drain(s, clock.monotonicCoarseNs()) == null);
         try testing.expectEqual(session_mod.PoisonReason.slot_out_of_range, o.last_poison);
         stats.ipc_sessions_poisoned.resetLogBudgetForTest();
         s.poison(o.last_poison);
@@ -1237,7 +1304,7 @@ test "poison: a published slot index past the table, a non-SUBMITTED slot, and a
         const s = ts.s;
         // Not SUBMITTED (a FREE slot's index published).
         try testing.expect(s.ring.push(3));
-        try testing.expect(o.drain(s) == null);
+        try testing.expect(o.drain(s, clock.monotonicCoarseNs()) == null);
         try testing.expectEqual(session_mod.PoisonReason.slot_not_submitted, o.last_poison);
         stats.ipc_sessions_poisoned.resetLogBudgetForTest();
         s.poison(o.last_poison);
@@ -1255,7 +1322,7 @@ test "poison: a published slot index past the table, a non-SUBMITTED slot, and a
         _ = slot_core.tryClaim(slot).?;
         slot_core.publishSubmitted(slot);
         try testing.expect(s.ring.push(0));
-        try testing.expect(o.drain(s) == null);
+        try testing.expect(o.drain(s, clock.monotonicCoarseNs()) == null);
         try testing.expectEqual(session_mod.PoisonReason.over_admission, o.last_poison);
         stats.ipc_sessions_poisoned.resetLogBudgetForTest();
         s.poison(o.last_poison);

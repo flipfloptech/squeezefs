@@ -477,6 +477,16 @@ pub const ReadCache = struct {
 
     // ---- the tier face ----
 
+    const PinOne = struct {
+        slot: u32 = 0,
+        slab: *GrainSlab,
+
+        fn visit(self: *PinOne, g: *const Grain) void {
+            self.slab.pin(g.slot);
+            self.slot = g.slot;
+        }
+    };
+
     const Pins = struct {
         slots: [WINDOW_MAX_GRAINS]u32 = undefined,
         n: usize = 0,
@@ -502,6 +512,22 @@ pub const ReadCache = struct {
         const lo = rel_s - rel_s % GRAIN;
         const hi = derive.alignUp(rel_e, GRAIN);
         if (!self.windowEligible(lo, hi)) return null;
+        // Single-grain fast path (every 4 KiB read): skips the ~2 KiB of
+        // `= undefined` stack arrays (`keys`, `slots`, `idxs`) that
+        // ReleaseSafe fills with 0xAA on every call.
+        if (hi - lo == GRAIN) {
+            var pin_one: PinOne = .{ .slab = self.slab };
+            if (!self.core.lookup(grainKey(block, lo), &pin_one, PinOne.visit)) return null;
+            const from: usize = @intCast(rel_s - lo);
+            const to: usize = @intCast(rel_e - lo);
+            @memcpy(out, self.slab.bytes(pin_one.slot)[from..to]);
+            _ = self.slab.unpin(pin_one.slot);
+            return out.len;
+        }
+        return self.getMulti(block, lo, hi, rel_s, rel_e, out);
+    }
+
+    fn getMulti(self: *ReadCache, block: BlockKey, lo: u64, hi: u64, rel_s: u64, rel_e: u64, out: []u8) ?usize {
         var keys: [WINDOW_MAX_GRAINS]GrainKey = undefined;
         const n: usize = @intCast((hi - lo) / GRAIN);
         for (0..n) |i| keys[i] = grainKey(block, lo + @as(u64, i) * GRAIN);
@@ -591,7 +617,18 @@ pub const ReadCache = struct {
         const block = self.blockOf(key);
         const lo = rel_s - rel_s % GRAIN;
         const hi = @min(derive.alignUp(rel_s + len, GRAIN), self.block_size);
+        if (lo >= hi) return 0;
         const shard = self.core.shardFor(grainKey(block, 0));
+        if (shard.active.load(.seq_cst) == 0) return 0;
+        const dropped: u32 = if (hi - lo == GRAIN)
+            self.core.invalidateKeys(shard, &.{grainKey(block, lo)})
+        else
+            self.purgeRangeMulti(shard, block, lo, hi);
+        if (dropped > 0) stats.read_cache_grain_purges.add(dropped);
+        return dropped;
+    }
+
+    fn purgeRangeMulti(self: *ReadCache, shard: *Core.Shard, block: BlockKey, lo: u64, hi: u64) u32 {
         var dropped: u32 = 0;
         var keys: [64]GrainKey = undefined;
         var off = lo;
@@ -603,7 +640,6 @@ pub const ReadCache = struct {
             }
             dropped += self.core.invalidateKeys(shard, keys[0..n]);
         }
-        if (dropped > 0) stats.read_cache_grain_purges.add(dropped);
         return dropped;
     }
 

@@ -689,8 +689,10 @@ pub const Table = struct {
         return self.index.contains(.{ .ino = ino, .block = block });
     }
 
-    /// The entry under the caller's level-3 guard (null = none).
+    /// The entry under the caller's level-3 guard (null = none). One acquire
+    /// load when the ino's presence stripe is clear (no spinlock).
     pub fn get(self: *Table, ino: u64, block: u32) ?*Entry {
+        if (!self.mayHoldIno(ino)) return null;
         self.lock.lock();
         defer self.lock.unlock();
         return self.index.get(.{ .ino = ino, .block = block });
@@ -762,20 +764,30 @@ pub const Table = struct {
 
     /// `given`: the caller's cell (an adoption's share, a seeded image) —
     /// on a refusal it stays the caller's; `slot`: a reserved entry slot
-    /// (the adoption's: no refusal past it).
+    /// (the adoption's: no refusal past it). `pool.acquire` / `pool.release`
+    /// run OUTSIDE `self.lock` so `Pool.lock` never nests under `Table.lock`.
     fn checkoutWith(self: *Table, ino: u64, block: u32, has_existing_bytes: bool, old_binding: ?Binding, given: ?*Pool.Cell, slot: ?EntrySlot) ?*Entry {
+        const key: Key = .{ .ino = ino, .block = block };
+        if (given == null) {
+            if (self.get(ino, block)) |e| {
+                stats.write_block_revisits.inc();
+                return e;
+            }
+        }
+        const cell = given orelse (self.pool.acquire() orelse return null);
+        var release_cell = false;
+        defer if (release_cell) self.pool.release(cell);
         self.lock.lock();
         defer self.lock.unlock();
-        const key: Key = .{ .ino = ino, .block = block };
         if (self.index.get(key)) |e| {
             assert(given == null);
+            release_cell = true;
             stats.write_block_revisits.inc();
             return e;
         }
-        const cell = given orelse (self.pool.acquire() orelse return null);
         const idx = if (slot) |sl| sl.idx else self.free.pop() orelse {
             stats.active_block_table_full.fire("entry table full below the pool cap");
-            if (given == null) self.pool.release(cell);
+            if (given == null) release_cell = true;
             return null;
         };
         const e = &self.entries[idx];
@@ -991,32 +1003,45 @@ pub const Table = struct {
         return .{ .cell = e.repr.full.share(), .coverage = e.coverage, .write_epoch = e.write_epoch, .len = self.block_size };
     }
 
-    fn releaseRepr(self: *Table, e: *Entry) void {
-        switch (e.repr) {
-            .full => |c| {
-                self.pool.release(c);
-                stats.parked_full_buffer_bytes.sub(self.block_size);
-            },
-            .extent => |*x| {
-                x.deinit(self.gpa); // credits the pages' charge
-                _ = self.extents.fetchSub(1, .monotonic);
-            },
+    fn releaseReprBacking(self: *Table, repr: @FieldType(Entry, "repr")) void {
+        var r = repr;
+        switch (r) {
+            .full => |c| self.pool.release(c),
+            .extent => |*x| x.deinit(self.gpa), // credits the pages' charge
         }
     }
 
+    fn releaseRepr(self: *Table, e: *Entry) void {
+        switch (e.repr) {
+            .full => stats.parked_full_buffer_bytes.sub(self.block_size),
+            .extent => _ = self.extents.fetchSub(1, .monotonic),
+        }
+        self.releaseReprBacking(e.repr);
+    }
+
     /// Retire the entry (uploaded, truncated, spilled). Under the guard.
+    /// Detaches under `self.lock` and frees the cell/extent pages OUTSIDE
+    /// `self.lock` (zero nested `Pool.lock` or `gpa.free` under `Table.lock`).
     pub fn retire(self: *Table, e: *Entry) void {
-        self.lock.lock();
-        defer self.lock.unlock();
-        _ = self.index.remove(e.key);
-        const was_extent = e.repr == .extent;
-        self.releaseRepr(e);
-        self.lowerPresence(e.key.ino, true, was_extent);
-        e.in_use = false;
-        const idx: u32 = @intCast((@intFromPtr(e) - @intFromPtr(self.entries.ptr)) / @sizeOf(Entry));
-        self.free.appendAssumeCapacity(idx);
-        _ = self.count.fetchSub(1, .monotonic);
-        stats.parked_buffers.sub(1);
+        const repr = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            _ = self.index.remove(e.key);
+            const r = e.repr;
+            const was_extent = r == .extent;
+            switch (r) {
+                .full => stats.parked_full_buffer_bytes.sub(self.block_size),
+                .extent => _ = self.extents.fetchSub(1, .monotonic),
+            }
+            self.lowerPresence(e.key.ino, true, was_extent);
+            e.in_use = false;
+            const idx: u32 = @intCast((@intFromPtr(e) - @intFromPtr(self.entries.ptr)) / @sizeOf(Entry));
+            self.free.appendAssumeCapacity(idx);
+            _ = self.count.fetchSub(1, .monotonic);
+            stats.parked_buffers.sub(1);
+            break :blk r;
+        };
+        self.releaseReprBacking(repr);
     }
 
     /// Whether any block of `ino` is parked (or uploading) — the no-open
@@ -1978,58 +2003,94 @@ const InPlaceBase = struct {
     }
 };
 
-fn foldInPlaceLocked(table: *Table, deps: UploadDeps, e: *Entry) ?Disposition {
-    const x = &e.repr.extent;
-    if (!x.base_deferred) return null;
+const InPlaceArm = struct {
+    pdeps: sole_owner_patch.Deps,
+    begun: sole_owner_patch.Begun,
+};
+
+fn beginInPlaceFor(deps: UploadDeps, key: Key, declines: *counters.ShardedCounter) ?InPlaceArm {
     const probe = deps.custody orelse return null;
     const pdeps: sole_owner_patch.Deps = .{ .device = deps.device, .map = deps.map, .vols = deps.vols, .purge = deps.purge, .custody = probe, .touched = if (deps.touched) |t| .{ .ctx = deps.touched_ctx, .stamp = t } else null };
-    const begun = switch (sole_owner_patch.beginInPlace(pdeps, e.key.ino, e.key.block, 0) catch {
-        extent.stats.fold_inplace_declines.inc();
+    const begun = switch (sole_owner_patch.beginInPlace(pdeps, key.ino, key.block, 0) catch {
+        declines.inc();
         return null;
     }) {
         .begun => |b| b,
         .declined => {
-            extent.stats.fold_inplace_declines.inc();
+            declines.inc();
             return null;
         },
     };
+    return .{ .pdeps = pdeps, .begun = begun };
+}
+
+fn finishInPlaceDma(
+    table: *Table,
+    arm: InPlaceArm,
+    written: u64,
+    dma: seams.DmaError!void,
+    write_bytes_counter: *counters.ShardedCounter,
+    dma_errors_counter: *counters.ShardedCounter,
+    label: []const u8,
+) ?u64 {
+    write_bytes_counter.add(written);
+    sole_owner_patch.finishInPlace(arm.pdeps, arm.begun, table.block_size, dma, label) catch {
+        table.noteDmaRefusal(dma);
+        dma_errors_counter.inc();
+        return null;
+    };
+    return written;
+}
+
+fn landInPlaceRuns(
+    table: *Table,
+    deps: UploadDeps,
+    arm: InPlaceArm,
+    src: []const u8,
+    runs: anytype,
+    dmas_counter: *counters.ShardedCounter,
+    write_bytes_counter: *counters.ShardedCounter,
+    dma_errors_counter: *counters.ShardedCounter,
+    label: []const u8,
+) ?u64 {
+    var written: u64 = 0;
+    var dma: seams.DmaError!void = {};
+    for (runs) |r| {
+        dma = if (deps.device.writeWaiting(arm.begun.vol_tag, arm.begun.dest + r.start, src[r.start..r.end])) |_| {} else |err| err;
+        if (dma) |_| {
+            written += r.end - r.start;
+            dmas_counter.inc();
+        } else |_| break;
+    }
+    return finishInPlaceDma(table, arm, written, dma, write_bytes_counter, dma_errors_counter, label);
+}
+
+fn foldInPlaceLocked(table: *Table, deps: UploadDeps, e: *Entry) ?Disposition {
+    const x = &e.repr.extent;
+    if (!x.base_deferred) return null;
+    const arm = beginInPlaceFor(deps, e.key, &extent.stats.fold_inplace_declines) orelse return null;
     const bs: u64 = table.block_size;
     // The page runs assembled into a page-aligned scratch (the pages are
     // separate allocations; a run is ONE DMA).
     const scratch = table.gpa.alignedAlloc(u8, .fromByteUnits(PAGE), @intCast(bs)) catch {
-        sole_owner_patch.abandonInPlace(pdeps, begun);
+        sole_owner_patch.abandonInPlace(arm.pdeps, arm.begun);
         return null;
     };
     defer table.gpa.free(scratch);
     // The seed: the base's bytes under the unseeded pages, ONE ranged read
     // per contiguous run, from the mapping itself (the block is the base).
-    const base_ctx: InPlaceBase = .{ .device = deps.device, .vol_tag = begun.vol_tag, .dest = begun.dest };
+    const base_ctx: InPlaceBase = .{ .device = deps.device, .vol_tag = arm.begun.vol_tag, .dest = arm.begun.dest };
     x.seedRuns(table.gpa, .{ .ctx = @constCast(&base_ctx), .read = &InPlaceBase.read }, scratch) catch {
-        sole_owner_patch.abandonInPlace(pdeps, begun);
+        sole_owner_patch.abandonInPlace(arm.pdeps, arm.begun);
         stats.write_through_fallbacks.inc();
         return .stay_parked;
     };
     var runs_buf: [extent.MAX_PAGES]extent.Run = undefined;
     const runs = x.pageRuns(&runs_buf);
     x.layInto(scratch);
-    var written: u64 = 0;
-    var dma: seams.DmaError!void = {};
-    for (runs) |r| {
-        dma = if (deps.device.writeWaiting(begun.vol_tag, begun.dest + r.start, scratch[r.start..r.end])) |_| {} else |err| err;
-        if (dma) |_| {
-            written += r.end - r.start;
-            extent.stats.fold_inplace_dmas.inc();
-        } else |_| break;
-    }
-    sole_owner_patch.finishInPlace(pdeps, begun, bs, dma, "W2 in-place fold") catch {
-        table.noteDmaRefusal(dma);
-        extent.stats.fold_inplace_dma_errors.inc();
-        extent.stats.fold_inplace_write_bytes.add(written);
-        return .stay_parked;
-    };
+    _ = landInPlaceRuns(table, deps, arm, scratch, runs, &extent.stats.fold_inplace_dmas, &extent.stats.fold_inplace_write_bytes, &extent.stats.fold_inplace_dma_errors, "W2 in-place fold") orelse return .stay_parked;
     extent.stats.fold_inplace_passes.inc();
     extent.stats.fold_inplace_pages.add(x.pageCount());
-    extent.stats.fold_inplace_write_bytes.add(written);
     extent.noteFold(x.count());
     table.retire(e);
     return .published;
@@ -2055,22 +2116,11 @@ fn foldInPlaceLocked(table: *Table, deps: UploadDeps, e: *Entry) ?Disposition {
 fn drainInPlaceLocked(table: *Table, deps: UploadDeps, e: *Entry) ?Disposition {
     assert(e.repr == .full);
     if (e.content_valid or e.seed != .deferred) return null;
-    const probe = deps.custody orelse return null;
-    const pdeps: sole_owner_patch.Deps = .{ .device = deps.device, .map = deps.map, .vols = deps.vols, .purge = deps.purge, .custody = probe, .touched = if (deps.touched) |t| .{ .ctx = deps.touched_ctx, .stamp = t } else null };
-    const begun = switch (sole_owner_patch.beginInPlace(pdeps, e.key.ino, e.key.block, 0) catch {
-        stats.drain_inplace_declines.inc();
-        return null;
-    }) {
-        .begun => |b| b,
-        .declined => {
-            stats.drain_inplace_declines.inc();
-            return null;
-        },
-    };
+    const arm = beginInPlaceFor(deps, e.key, &stats.drain_inplace_declines) orelse return null;
     // The edge seed writes into the cell's gaps: the cell must be ours alone
     // (a reader's snapshot keeps its own; it never reads a gap).
     const cell = table.pool.uniqueOrCopy(e.repr.full, &e.coverage) orelse {
-        sole_owner_patch.abandonInPlace(pdeps, begun);
+        sole_owner_patch.abandonInPlace(arm.pdeps, arm.begun);
         return .stay_parked;
     };
     e.repr = .{ .full = cell };
@@ -2090,11 +2140,11 @@ fn drainInPlaceLocked(table: *Table, deps: UploadDeps, e: *Entry) ?Disposition {
             if (last_edge != null and last_edge.? >= pg) continue;
             last_edge = pg;
             if (e.coverage.contains(pg, pg + PAGE)) continue;
-            deps.device.read(begun.vol_tag, begun.dest + pg, &page) catch |err| {
-                sole_owner_patch.abandonInPlace(pdeps, begun);
+            deps.device.read(arm.begun.vol_tag, arm.begun.dest + pg, &page) catch |err| {
+                sole_owner_patch.abandonInPlace(arm.pdeps, arm.begun);
                 stats.drain_inplace_dma_errors.inc();
                 stats.drain_inplace_seed_read_errors.inc();
-                if (pdeps.vols.admitsLine(.edge_seed_read)) log.err("in-place drain ino {d} block {d}: the edge seed read of page {d} failed ({s}) — the block stays parked", .{ e.key.ino, e.key.block, pg / PAGE, @errorName(err) });
+                if (arm.pdeps.vols.admitsLine(.edge_seed_read)) log.err("in-place drain ino {d} block {d}: the edge seed read of page {d} failed ({s}) — the block stays parked", .{ e.key.ino, e.key.block, pg / PAGE, @errorName(err) });
                 return .stay_parked;
             };
             var covered_buf: [CoverageUnion.max_runs]cov.Run = undefined;
@@ -2114,21 +2164,7 @@ fn drainInPlaceLocked(table: *Table, deps: UploadDeps, e: *Entry) ?Disposition {
         }
     }
     stats.drain_inplace_seed_bytes.add(seeded);
-    var written: u64 = 0;
-    var dma: seams.DmaError!void = {};
-    for (page_runs[0..n_runs]) |pr| {
-        dma = if (deps.device.writeWaiting(begun.vol_tag, begun.dest + pr.start, cell.data[pr.start..pr.end])) |_| {} else |err| err;
-        if (dma) |_| {
-            written += pr.len();
-            stats.drain_inplace_dmas.inc();
-        } else |_| break;
-    }
-    stats.drain_inplace_write_bytes.add(written);
-    sole_owner_patch.finishInPlace(pdeps, begun, table.block_size, dma, "in-place drain") catch {
-        table.noteDmaRefusal(dma);
-        stats.drain_inplace_dma_errors.inc();
-        return .stay_parked;
-    };
+    const written = landInPlaceRuns(table, deps, arm, cell.data, page_runs[0..n_runs], &stats.drain_inplace_dmas, &stats.drain_inplace_write_bytes, &stats.drain_inplace_dma_errors, "in-place drain") orelse return .stay_parked;
     stats.drain_inplace_drains.inc();
     stats.drain_inplace_pages.add(written / PAGE);
     table.retire(e);
@@ -2152,22 +2188,11 @@ fn drainDirtyInPlaceLocked(table: *Table, deps: UploadDeps, e: *Entry) ?Disposit
     assert(e.repr == .full and e.content_valid);
     const base = e.clean_base orelse return null;
     if (e.upload_inflight) return null;
-    const probe = deps.custody orelse return null;
-    const pdeps: sole_owner_patch.Deps = .{ .device = deps.device, .map = deps.map, .vols = deps.vols, .purge = deps.purge, .custody = probe, .touched = if (deps.touched) |t| .{ .ctx = deps.touched_ctx, .stamp = t } else null };
-    const begun = switch (sole_owner_patch.beginInPlace(pdeps, e.key.ino, e.key.block, 0) catch {
-        stats.drain_inplace_declines.inc();
-        return null;
-    }) {
-        .begun => |b| b,
-        .declined => {
-            stats.drain_inplace_declines.inc();
-            return null;
-        },
-    };
+    const arm = beginInPlaceFor(deps, e.key, &stats.drain_inplace_declines) orelse return null;
     // The clean pages are `base`'s bytes: only that mapping may take the
     // dirty ones alone.
-    if (!begun.mapping.eql(base)) {
-        sole_owner_patch.abandonInPlace(pdeps, begun);
+    if (!arm.begun.mapping.eql(base)) {
+        sole_owner_patch.abandonInPlace(arm.pdeps, arm.begun);
         stats.drain_inplace_declines.inc();
         return null;
     }
@@ -2185,19 +2210,14 @@ fn drainDirtyInPlaceLocked(table: *Table, deps: UploadDeps, e: *Entry) ?Disposit
         while (q < pages and e.dirty.isSet(q)) q += 1;
         const s: u32 = @intCast(p * PAGE);
         const t: u32 = @intCast(q * PAGE);
-        dma = if (deps.device.writeWaiting(begun.vol_tag, begun.dest + s, cell.data[s..t])) |_| {} else |err| err;
+        dma = if (deps.device.writeWaiting(arm.begun.vol_tag, arm.begun.dest + s, cell.data[s..t])) |_| {} else |err| err;
         if (dma) |_| {
             written += t - s;
             stats.drain_inplace_dmas.inc();
         } else |_| break;
         p = q;
     }
-    stats.drain_inplace_write_bytes.add(written);
-    sole_owner_patch.finishInPlace(pdeps, begun, table.block_size, dma, "in-place dirty drain") catch {
-        table.noteDmaRefusal(dma);
-        stats.drain_inplace_dma_errors.inc();
-        return .stay_parked;
-    };
+    _ = finishInPlaceDma(table, arm, written, dma, &stats.drain_inplace_write_bytes, &stats.drain_inplace_dma_errors, "in-place dirty drain") orelse return .stay_parked;
     stats.drain_inplace_drains.inc();
     stats.drain_inplace_dirty_drains.inc();
     stats.drain_inplace_pages.add(written / PAGE);

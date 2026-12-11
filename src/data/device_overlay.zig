@@ -77,9 +77,11 @@ const clock = @import("../core/clock.zig");
 const log = @import("../core/log.zig");
 const derive = @import("../core/derive.zig");
 const jc = @import("../meta/journal_core.zig");
+const dlm = @import("../meta/dlm.zig");
 const sync_notify = @import("../sync/notify.zig");
 const taskset = @import("../sync/taskset.zig");
 const layout = @import("layout.zig");
+const accumulate = @import("accumulate.zig");
 const block_alloc = @import("block_alloc.zig");
 const enospc = @import("enospc.zig");
 const cov = @import("write_coverage.zig");
@@ -542,6 +544,11 @@ pub const Registry = struct {
     records: []Record,
     free: std.ArrayList(u32) = .empty,
     index: std.AutoHashMapUnmanaged(Key, *Record) = .empty,
+    /// Per-ino presence stripes (`accumulate.presenceStripes(capacity)`):
+    /// lock-free filter so queries for other inos skip `lock` while an overlay
+    /// is open on another file. Paired `.release` in `install`/`retire` with
+    /// `.acquire` in `mayHoldIno`.
+    presence: []Atomic(u32),
     lock: jc.SpinLock = .{},
     open_count: Atomic(u32) = .init(0),
     births: Atomic(u64) = .init(0),
@@ -563,7 +570,11 @@ pub const Registry = struct {
         errdefer free.deinit(gpa);
         var i: u32 = @intCast(capacity);
         while (i > 0) : (i -= 1) free.appendAssumeCapacity(i - 1);
-        var self: Registry = .{ .gpa = gpa, .records = recs, .free = free };
+        const stripes: usize = @intCast(accumulate.presenceStripes(capacity));
+        const presence = try gpa.alloc(Atomic(u32), stripes);
+        errdefer gpa.free(presence);
+        @memset(presence, .init(0));
+        var self: Registry = .{ .gpa = gpa, .records = recs, .free = free, .presence = presence };
         try self.index.ensureTotalCapacity(gpa, @intCast(capacity));
         return self;
     }
@@ -571,15 +582,25 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         self.index.deinit(self.gpa);
         self.free.deinit(self.gpa);
+        self.gpa.free(self.presence);
         self.gpa.free(self.records);
         self.* = undefined;
     }
 
+    fn stripeOf(self: *const Registry, ino: u64) usize {
+        return @intCast(dlm.splitmix64(ino) & (self.presence.len - 1));
+    }
+
     pub fn anyOpenFast(self: *const Registry) bool {
-        return self.open_count.load(.monotonic) != 0;
+        return self.open_count.load(.acquire) != 0;
+    }
+
+    pub fn mayHoldIno(self: *const Registry, ino: u64) bool {
+        return self.open_count.load(.acquire) != 0 and self.presence[self.stripeOf(ino)].load(.acquire) != 0;
     }
 
     pub fn get(self: *Registry, k: Key) ?*Record {
+        if (!self.mayHoldIno(k.ino)) return null;
         self.lock.lock();
         defer self.lock.unlock();
         return self.index.get(k);
@@ -588,6 +609,7 @@ pub const Registry = struct {
     /// `get` with a reader's hold on the record (`Record.readers`): its
     /// slot is not re-filled until `release`.
     pub fn acquire(self: *Registry, k: Key) ?*Record {
+        if (!self.mayHoldIno(k.ino)) return null;
         self.lock.lock();
         defer self.lock.unlock();
         const r = self.index.get(k) orelse return null;
@@ -646,7 +668,10 @@ pub const Registry = struct {
         r.inflight_change = .init;
         r.opened_ns = clock.monotonicNs();
         self.index.putAssumeCapacity(k, r);
-        _ = self.open_count.fetchAdd(1, .monotonic);
+        // Raise presence BEFORE open_count (both `.release`): a lock-free
+        // `mayHoldIno` reader that sees `open_count != 0` sees `presence != 0`.
+        _ = self.presence[self.stripeOf(k.ino)].fetchAdd(1, .release);
+        _ = self.open_count.fetchAdd(1, .release);
         stats.overlay_open.add(1);
         return r;
     }
@@ -656,7 +681,8 @@ pub const Registry = struct {
         defer self.lock.unlock();
         _ = self.index.remove(r.key);
         r.in_use = false;
-        _ = self.open_count.fetchSub(1, .monotonic);
+        _ = self.open_count.fetchSub(1, .release);
+        _ = self.presence[self.stripeOf(r.key.ino)].fetchSub(1, .release);
         stats.overlay_open.sub(1);
         if (r.readers != 0) {
             // A serve still reads it: the last reader's release frees it.
@@ -681,7 +707,7 @@ pub const Registry = struct {
     /// The lowest block `ino` holds an open record on (the ordered law's
     /// floor, `WritePath.custodyFloor`).
     pub fn lowestBlockOf(self: *Registry, ino: u64) ?u32 {
-        if (!self.anyOpenFast()) return null;
+        if (!self.mayHoldIno(ino)) return null;
         self.lock.lock();
         defer self.lock.unlock();
         var low: ?u32 = null;
@@ -693,11 +719,9 @@ pub const Registry = struct {
     }
 
     /// Whether `ino` holds a live record — the no-open FLUSH's try-only
-    /// probe (decision 0003 §AF); O(1) with nothing open (the install's
-    /// increment precedes its ACK, the probe follows that ACK through the
-    /// open table's stripe lock), else one scan under the spin lock.
+    /// probe (decision 0003 §AF); O(1) when the ino's presence stripe is clear.
     pub fn holdsIno(self: *Registry, ino: u64) bool {
-        if (!self.anyOpenFast()) return false;
+        if (!self.mayHoldIno(ino)) return false;
         self.lock.lock();
         defer self.lock.unlock();
         var it = self.index.keyIterator();
@@ -707,6 +731,7 @@ pub const Registry = struct {
 
     /// Every live record of `ino` (for fsync / release / truncate drains).
     pub fn blocksOf(self: *Registry, ino: u64, out: []u32) []u32 {
+        if (!self.mayHoldIno(ino)) return out[0..0];
         self.lock.lock();
         defer self.lock.unlock();
         var n: usize = 0;

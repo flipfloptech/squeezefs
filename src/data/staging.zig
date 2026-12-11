@@ -1009,7 +1009,7 @@ pub const Segment = struct {
     /// cost of one hash of its image.
     pub fn overwriteInPlace(self: *Segment, io: Io, key: StagingKey, at: u64, data: []const u8, expect_generation: u64, generation: u64, fencing: u64) OverwriteError!void {
         assert(data.len != 0);
-        const cell: *Cell, const ext: Extent = blk: {
+        const cell: *Cell, const ext: Extent, const need_hash: bool = blk: {
             self.lock.lock();
             defer self.lock.unlock();
             const c = self.index.get(key.bytes().*) orelse return error.NotResident;
@@ -1021,41 +1021,48 @@ pub const Segment = struct {
             _ = self.inplace_in_flight.fetchAdd(1, .seq_cst);
             _ = c.refs.fetchAdd(1, .monotonic);
             self.bumpSeqLocked(c); // odd: a grain is moving
-            break :blk .{ c, e };
+            break :blk .{ c, e, c.hash == null };
         };
-        errdefer {
+        var phase2_done = false;
+        errdefer if (!phase2_done) {
             self.lock.lock();
             self.bumpSeqLocked(cell);
             self.inplaceDoneLocked(io);
             if (cell.refs.fetchSub(1, .acq_rel) == 1 and cell.retired.load(.acquire)) self.reclaimCellLocked(cell);
             self.lock.unlock();
-        }
+        };
         const voff: usize = @intCast(ext.valOff());
         const value = self.image[voff .. voff + ext.val_len];
-        // The new value's hash from the parts that stay and the part that
-        // comes (the record's writers are serialized by the caller).
-        const state = try self.createState();
-        errdefer self.destroyState(state);
-        state.* = .init();
-        state.update(value[0..@intCast(at)]);
-        state.update(data);
-        state.update(value[@intCast(at + data.len)..]);
+        // Compute the new value hash on the stack and reuse `cell.hash` in
+        // place (zero heap alloc/free on steady-state overwrites; allocates
+        // once only for a recovered cell whose `hash == null`).
+        var new_hash: ValueHash = .init();
+        new_hash.update(value[0..@intCast(at)]);
+        new_hash.update(data);
+        new_hash.update(value[@intCast(at + data.len)..]);
+        const fresh_state: ?*ValueHash = if (need_hash) try self.createState() else null;
+        errdefer if (fresh_state) |s| self.destroyState(s);
         const slot = ext.slot.other();
-        writeHeader(self.image, ext.rec_off, slot, key.bytes(), ext.val_len, generation, fencing, state);
+        writeHeader(self.image, ext.rec_off, slot, key.bytes(), ext.val_len, generation, fencing, &new_hash);
         @memcpy(self.image[@intCast(ext.valOff() + at)..][0..data.len], data);
         self.lock.lock();
         defer self.lock.unlock();
+        phase2_done = true;
         self.bumpSeqLocked(cell); // even: the grain is whole
         self.inplaceDoneLocked(io);
         if (cell.retired.load(.acquire)) {
             // Gone meanwhile (the key left): the bytes belong to a record
-            // nothing names.
-            self.destroyState(state);
+            // nothing names (`errdefer` frees `fresh_state`, if any).
             if (cell.refs.fetchSub(1, .acq_rel) == 1) self.reclaimCellLocked(cell);
             return error.Stale;
         }
-        if (cell.hash) |h| self.destroyState(h);
-        cell.hash = state;
+        if (fresh_state) |s| {
+            s.* = new_hash;
+            if (cell.hash) |h| self.destroyState(h);
+            cell.hash = s;
+        } else {
+            cell.hash.?.* = new_hash;
+        }
         cell.extent.slot = slot;
         cell.extent.generation = generation;
         _ = cell.refs.fetchSub(1, .acq_rel);

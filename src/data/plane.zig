@@ -3245,6 +3245,12 @@ pub const DataPlane = struct {
         return self.devs[v.ordinal];
     }
 
+    /// Raw O_DIRECT fd for `vol_tag` (used by worker-inline FUSE W1 direct writes).
+    pub fn directFdOf(self: *DataPlane, vol_tag: u64) ?linux.fd_t {
+        const dev = self.deviceOf(vol_tag) orelse return null;
+        return dev.directFd();
+    }
+
     pub fn deviceSeam(self: *DataPlane) seams.DeviceSeam {
         return .{ .ctx = self, .vtable = &device_vtable };
     }

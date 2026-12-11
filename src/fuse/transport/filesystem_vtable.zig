@@ -164,6 +164,44 @@ pub const CompletionHook = struct {
 /// AFTER the bytes are in hand) — a leg without one is never armed.
 pub const DirectLeg = struct { fd: linux.fd_t, off: u64, len: u32, hook: ?CompletionHook = null };
 
+/// Inputs for a worker-inline W1 direct WRITE (try-only, zero fiber spawn).
+pub const DirectWriteReq = struct {
+    ino: u64,
+    offset: u64,
+    len: u32,
+    write_flags: u32,
+    flags: u32,
+};
+
+/// Verdict passed to `DirectWriteFinish.run` when the bridge finishes or aborts.
+pub const DirectWriteOutcome = enum(u8) { ok, io_error, aborted };
+
+/// Postlude of a worker-inline W1 direct WRITE: releases the held `(3)` block
+/// lock and `(1)` op guard, re-stabilizes the incarnation word, purges read
+/// tiers, parks mtime/ctime and notes durable write on `.ok`. Returns
+/// `.SUCCESS` to commit `fuse_write_out{ .size = len }`, or a non-success
+/// errno to fail the ent.
+pub const DirectWriteFinish = struct {
+    ctx: ?*anyopaque,
+    token: [10]u64 = @splat(0),
+    call: *const fn (ctx: ?*anyopaque, token: *const [10]u64, outcome: DirectWriteOutcome) linux.E,
+
+    pub fn run(self: DirectWriteFinish, outcome: DirectWriteOutcome) linux.E {
+        return self.call(self.ctx, &self.token, outcome);
+    }
+};
+
+/// A worker-inline W1 direct WRITE begun at delivery: the worker bridges
+/// `WRITE_FIXED` directly from the held zc slot or registered pool buffer
+/// onto its own ring without spawning a handler fiber, and runs `finish`
+/// at the bridge CQE (or on abort/shutdown).
+pub const DirectWrite = struct {
+    fd: linux.fd_t,
+    off: u64,
+    len: u32,
+    finish: DirectWriteFinish,
+};
+
 /// A probe's fd-source answer (`SQUEEZEFS_READ_ZC_SERVE`): the served
 /// bytes sit on the fill pool's MAP_SHARED memfd slab at `(fd, off)`; the
 /// worker bridges `READ_FIXED(fd → slot)` with zero daemon passes. `body`
@@ -242,6 +280,11 @@ pub const Filesystem = struct {
         /// posture (charter §4 "Access time": the law is the file's, not
         /// the path's). Non-blocking; null = nothing to note.
         note_read: ?*const fn (ctx: *anyopaque, req: Request) void = null,
+        /// A HELD W1-shaped WRITE on the worker thread at delivery: SYNC,
+        /// try-only, non-blocking. Returns `{fd, off, len, finish}` to
+        /// bridge `WRITE_FIXED` directly without spawning a handler fiber,
+        /// or null to fall through to `dispatch`.
+        direct_write: ?*const fn (ctx: *anyopaque, req: DirectWriteReq) ?DirectWrite = null,
     };
 
     pub fn init(self: Filesystem, caps: InitCaps) void {
@@ -272,6 +315,10 @@ pub const Filesystem = struct {
     pub fn noteRead(self: Filesystem, req: Request) void {
         const f = self.vtable.note_read orelse return;
         f(self.ctx, req);
+    }
+    pub fn directWrite(self: Filesystem, req: DirectWriteReq) ?DirectWrite {
+        const f = self.vtable.direct_write orelse return null;
+        return f(self.ctx, req);
     }
 };
 

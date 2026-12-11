@@ -5663,6 +5663,38 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         const SYNC_FLAGS: u32 = @bitCast(linux.O{ .DSYNC = true, .SYNC = true });
         const O_SYNC_BIT: u32 = @bitCast(linux.O{ .SYNC = true });
 
+        /// Non-blocking pre-screen for worker-inline FUSE W1 direct writes
+        /// (mirrors `write` + `writeArm`'s `writeStripedShared` guards).
+        pub fn canDirectWrite(self: *Self, global_ino: u64, local: u64, flags: u32, write_flags: u32) bool {
+            if (self.atime_law.current().read_only) return false;
+            if (!self.times_park or self.landing_hold != null or self.write_hold or self.write_hold_pre_guard) return false;
+            if (flags & SYNC_FLAGS != 0) return false;
+            if (write_flags & abi.FUSE_WRITE_KILL_SUIDGID != 0) return false;
+            if (self.foreignSlot(global_ino)) return false;
+            if (self.foreign_watch) |w| if (w.may_hold(w.ctx, local)) return false;
+            return true;
+        }
+
+        /// Non-blocking postlude for a completed worker-inline FUSE W1 direct
+        /// write (parks mtime/ctime under a try-locked shared `I{ino}` guard,
+        /// falling back to `PendingTimes`'s non-blocking SpinLock if 4a is
+        /// momentarily contended, and updates the write counters).
+        pub fn finishDirectWritePostlude(self: *Self, local: u64) void {
+            if (self.locks.tryLockMany(self.io, &.{.{ .ino = local, .mode = .shared }}, &.{})) |maybe_g| {
+                if (maybe_g) |g| {
+                    var guard = g;
+                    defer guard.release(self.io);
+                    self.parkWriteTimes(local, 0) catch {};
+                } else {
+                    self.parkWriteTimes(local, 0) catch {};
+                }
+            } else |_| {
+                self.parkWriteTimes(local, 0) catch {};
+            }
+            fuse_write_striped.inc();
+            fuse_write_shared_snapshot.inc();
+        }
+
         fn writeArm(self: *Self, c: *Ctx, a: filesystem.WriteArgs) Error!filesystem.Written {
             // A virtual inode is read-only: under no-open (decision 0003 §AF)
             // no OPEN refuses a write-intent open, so the mutation is

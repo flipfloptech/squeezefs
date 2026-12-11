@@ -46,10 +46,11 @@ pub const LoopbackDispatcher = lifecycle.Dispatcher(transport_seam.Loopback);
 /// The product filesystem: the Linux KV backend + the data plane.
 pub const BackendFs = if (builtin.os.tag == .linux) kv_fs.KvFs(@import("../meta/meta_set.zig").MetaSet, @import("../data/plane.zig").DataPlane) else struct {};
 /// The data plane's queue-thread arms (the probe, the direct leg, the W1
-/// hold gate), bound into `ring.Binding` by the mount; null = rung 3's
-/// declines (the loopback tests, a plane-less binding).
+/// hold gate, worker-inline W1 direct writes), bound into `ring.Binding` by
+/// the mount; null = rung 3's declines (the loopback tests, a plane-less binding).
 pub const DataArms = if (builtin.os.tag == .linux) struct {
     plane: *@import("../data/plane.zig").DataPlane,
+    fs: ?*BackendFs = null,
 } else struct {};
 /// The device-path end-to-end suite (Linux).
 pub const backend_e2e = if (builtin.os.tag == .linux) @import("handler/backend_e2e.zig") else struct {};
@@ -113,6 +114,7 @@ pub const ring = struct {
             .direct_leg = fsDirectLeg,
             .probe_meta = fsProbeMeta,
             .note_read = fsNoteRead,
+            .direct_write = fsDirectWrite,
         };
 
         /// The metadata reads' arm (a) (decision 0003 §AB.1): the
@@ -204,6 +206,135 @@ pub const ring = struct {
             if (builtin.os.tag != .linux) return null;
             const arms = of(ctx).arms orelse return null;
             return arms.plane.ladder.directLegFor(keyIno(req.nodeid()) orelse return null, req);
+        }
+
+        /// Worker-inline W1 direct WRITE (try-only, zero fiber spawn):
+        /// takes `(1)` op_guard `.shared` + `(3)` block lock + `beginPatch`
+        /// directly on the worker thread so the transport bridges `WRITE_FIXED`
+        /// straight from the held slot or pool buffer onto its own ring.
+        fn fsDirectWrite(ctx: *anyopaque, req: fsv.DirectWriteReq) ?fsv.DirectWrite {
+            if (builtin.os.tag != .linux) return null;
+            const b = of(ctx);
+            const arms = b.arms orelse return null;
+            const fs = arms.fs orelse return null;
+            const plane = arms.plane;
+            if (req.len == 0 or !b.d.shared_enabled or !plane.hasVolumes() or !plane.canStoreHeld()) return null;
+            const end = std.math.add(u64, req.offset, req.len) catch return null;
+            if (end > lifecycle.MAX_FILE_SIZE) return null;
+            const local = keyIno(req.ino) orelse return null;
+            if (!fs.canDirectWrite(req.ino, local, req.flags, req.write_flags)) return null;
+            const lease_epoch = @import("../data/lease_epoch.zig");
+            if (lease_epoch.inoWriteLeased(local)) return null;
+            const guard = b.d.guards.tryAcquire(b.d.io, req.ino, .shared) orelse return null;
+            const snap = b.d.probe.probe(req.ino, req.offset, end) orelse {
+                guard.release(b.d.io);
+                return null;
+            };
+            if (!snap.striped_passthrough or op_guard.classify(snap.classifyInput(end)) != .shared) {
+                guard.release(b.d.io);
+                return null;
+            }
+            const verdict = plane.wp.beginDirectWrite(b.d.io, local, req.offset, req.len) catch {
+                guard.release(b.d.io);
+                return null;
+            };
+            const d = switch (verdict) {
+                .begun => |bg| bg,
+                .declined => {
+                    guard.release(b.d.io);
+                    return null;
+                },
+            };
+            const fd = plane.directFdOf(d.begun.vol_tag) orelse {
+                plane.wp.abortDirectWrite(b.d.io, d);
+                guard.release(b.d.io);
+                return null;
+            };
+            const lock_order = @import("../sync/lock_order.zig");
+            // Both `(3)` (handed off inside `beginDirectWrite`) and `(1)` now
+            // belong to the in-flight bridge SQE until `fsDirectWriteFinish`.
+            lock_order.handedOff(.op_guard);
+            const HALF_WORD_BITS = @bitSizeOf(u32);
+            return .{
+                .fd = fd,
+                .off = d.begun.dest,
+                .len = req.len,
+                .finish = .{
+                    .ctx = ctx,
+                    .token = .{
+                        req.ino,
+                        local,
+                        d.begun.vol_tag,
+                        d.begun.mapping.offset,
+                        d.begun.mapping.incarnation,
+                        d.begun.idx,
+                        (@as(u64, d.begun.block) << HALF_WORD_BITS) | d.begun.rel,
+                        (@as(u64, d.begun.ordinal) << HALF_WORD_BITS) | req.len,
+                        @intFromPtr(d.guard.lock),
+                        guard.stripe,
+                    },
+                    .call = fsDirectWriteFinish,
+                },
+            };
+        }
+
+        fn fsDirectWriteFinish(ctx: ?*anyopaque, token: *const [10]u64, outcome: fsv.DirectWriteOutcome) linux.E {
+            if (builtin.os.tag != .linux) return .IO;
+            const b = of(ctx.?);
+            const arms = b.arms.?;
+            const fs = arms.fs.?;
+            const plane = arms.plane;
+            const io = b.d.io;
+            const sync_mutex = @import("../sync/mutex.zig");
+            const write_admit = @import("../data/write_admit.zig");
+            const seams = @import("../data/write_seams.zig");
+            const plane_mod = @import("../data/plane.zig");
+            const errors = @import("../core/errors.zig");
+
+            const nodeid = token[0];
+            const local = token[1];
+            const vol_tag = token[2];
+            const map_off = token[3];
+            const map_inc = token[4];
+            const idx = token[5];
+            const HALF_WORD_BITS = @bitSizeOf(u32);
+            const block: u32 = @intCast(token[6] >> HALF_WORD_BITS);
+            const rel: u32 = @truncate(token[6]);
+            const ordinal: u32 = @intCast(token[7] >> HALF_WORD_BITS);
+            const len: u32 = @truncate(token[7]);
+            const block_lock: *sync_mutex.Mutex = @ptrFromInt(token[8]);
+            const guard: op_guard.Guard = .{ .table = b.d.guards, .stripe = @intCast(token[9]), .mode = .shared, .since_ns = 0, .scope = null };
+            defer guard.release(io);
+
+            const d: write_admit.WritePath.DirectBegun = .{
+                .guard = .{ .lock = block_lock },
+                .begun = .{
+                    .mapping = seams.Binding.wholeBlock(vol_tag, map_off, map_inc),
+                    .vol_tag = vol_tag,
+                    .idx = idx,
+                    .dest = map_off + rel,
+                    .ordinal = ordinal,
+                    .ino = local,
+                    .block = block,
+                    .rel = rel,
+                },
+                .len = len,
+            };
+            if (outcome == .aborted) {
+                plane.wp.abortDirectWrite(io, d);
+                return .SUCCESS;
+            }
+            const dma: seams.DmaError!void = if (outcome == .ok) {} else error.InputOutput;
+            if (plane.wp.finishDirectWrite(io, d, dma)) {
+                plane_mod.stats.held_stores.inc();
+                plane_mod.stats.held_store_bytes.add(len);
+                fs.finishDirectWritePostlude(local);
+                b.d.opens.noteDurableWrite(nodeid);
+                return .SUCCESS;
+            } else |e| {
+                plane_mod.stats.held_store_failures.inc();
+                return errors.toErrno(e);
+            }
         }
     };
 };

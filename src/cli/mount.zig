@@ -810,7 +810,7 @@ fn mountMain(ctx: *Ctx) u8 {
         .drain_coalesce_ns = RECLAIM_CADENCE_NS,
         .writeback = writeback,
     });
-    binding.bindData(.{ .plane = plane });
+    binding.bindData(.{ .plane = plane, .fs = &fs });
 
     // 3. The FUSE fd (root: inside the session; else fusermount3) and the
     //    session's ordered bring-up.

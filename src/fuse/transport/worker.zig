@@ -970,6 +970,8 @@ const Pend = struct {
     /// The filesystem's completion hook (the direct leg's post-DMA recheck,
     /// an fd-source serve's pin release), run at the CQE.
     hook: ?fsv.CompletionHook = null,
+    /// Postlude of a worker-inline W1 direct WRITE (`.direct_write`).
+    write_finish: ?fsv.DirectWriteFinish = null,
 
     fn replyLen(self: Pend) u32 {
         return if (self.reply_len != 0) self.reply_len else self.len;
@@ -990,6 +992,9 @@ const Pend = struct {
         /// the sole-owner patch class lands straight from the app's pages;
         /// the store cell answers.
         direct_store,
+        /// `WRITE_FIXED(slot|pool → device fd @ off)` inline on the worker
+        /// thread at delivery (zero fiber spawn); commits `fuse_write_out` at CQE.
+        direct_write,
     };
 };
 
@@ -2182,7 +2187,7 @@ pub const Group = struct {
         // The slot's index in THIS ring's table (the pool shifts it by one);
         // a pooled hold's store reads the POOL buffer by its user address.
         const e = zcSlotOf(self.entIdxOf(gent));
-        const pool_src: ?[*]u8 = if (!fetch and pend.kind == .direct_store and self.held_pool[gent]) self.poolWindow(gent).ptr else null;
+        const pool_src: ?[*]u8 = if (!fetch and (pend.kind == .direct_store or pend.kind == .direct_write) and self.held_pool[gent]) self.poolWindow(gent).ptr else null;
         var done: u32 = 0;
         var i: u32 = 0;
         while (i < pieces) : (i += 1) {
@@ -2380,6 +2385,26 @@ pub const Group = struct {
                 cell.done_ns = now;
                 cell.res = res;
                 cell.event.set(self.shared.io);
+            },
+            .direct_write => {
+                const outcome: fsv.DirectWriteOutcome = if (ok) .ok else .io_error;
+                const err = if (pend.write_finish) |wf| wf.run(outcome) else .IO;
+                const owing = m.slots.ent(e).owing() orelse return;
+                if (ok and err == .SUCCESS) {
+                    zc_write_directs.inc();
+                    zc_write_direct_bytes.add(pend.len);
+                    const hdr = self.headerOf(gent);
+                    const unique = std.mem.readInt(u64, hdr.in_out[8..16], .little);
+                    const win = self.poolWindow(gent);
+                    const write_out = abi.encode(abi.fuse_write_out{ .size = pend.len, .padding = 0 });
+                    hdr.in_out[0..codec.OUT_HEADER_LEN].* = abi.encode(codec.okHeader(unique, write_out.len));
+                    @memcpy(win[0..write_out.len], &write_out);
+                    hdr.ring_ent_in_out.payload_sz = write_out.len;
+                    self.pushCommit(gent, owing.commit_id);
+                } else {
+                    if (!ok) zc_write_direct_failures.inc();
+                    self.failEnt(gent, if (err != .SUCCESS) err else .IO);
+                }
             },
         }
     }
@@ -2632,7 +2657,7 @@ pub const Group = struct {
             self.cells.recycle(gent);
             return;
         }
-        if (self.pends[gent] != null and self.pends[gent].?.kind == .direct_leg) {
+        if (self.pends[gent] != null and (self.pends[gent].?.kind == .direct_leg or self.pends[gent].?.kind == .direct_write)) {
             // The lane answered while a direct leg was still in flight (it
             // cannot: the leg is resolved before any dispatch) — refuse.
             slot.replies_refused_stale.inc();
@@ -3078,6 +3103,7 @@ pub const Group = struct {
             zc.holdShape(win.offset, win.size, self.shared.block_size) and
             self.shared.fs.writeHoldEligible(hint);
         if (hold) {
+            if (self.tryDirectWrite(gent, hint.ino, win, false)) return;
             ent.held = true;
             self.held_len[gent] = win.size;
             const lease = slot.PayloadLease.acquireHeld(&ent.lease, self.waker(), win.size, m.qid, self.slotIdx(ent_idx), gent, self.heldFace());
@@ -3110,11 +3136,43 @@ pub const Group = struct {
         if (win.size > pool_win.len) return false;
         const hint: fsv.HoldHint = .{ .ino = std.mem.readInt(u64, hdr.in_out[16..24], .little), .offset = win.offset, .len = win.size };
         if (!zc.holdShape(win.offset, win.size, self.shared.block_size) or !self.shared.fs.writeHoldEligible(hint)) return false;
+        if (self.tryDirectWrite(gent, hint.ino, win, true)) return true;
         ent.held = true;
         self.held_len[gent] = win.size;
         self.held_pool[gent] = true;
         const lease = slot.PayloadLease.acquireHeldPooled(&ent.lease, self.waker(), pool_win[0..win.size], m.qid, self.slotIdx(ent_idx), gent, self.heldFace());
         self.deliverParsed(gent, pool_win[0..announced], announced, lease);
+        return true;
+    }
+
+    /// Worker-inline W1 direct WRITE: try-only `directWrite` on the filesystem,
+    /// then ONE `WRITE_FIXED` bridge straight from the zc slot (`!pooled`) or
+    /// registered pool buffer (`pooled`) onto this ring — zero fiber spawn,
+    /// zero stack switch, zero commit-queue round trip.
+    fn tryDirectWrite(self: *Group, gent: u32, ino: u64, win: abi.fuse_write_in, pooled: bool) bool {
+        if (self.ring.ring.sqSpaceLeft() < zc.BRIDGE_PIECES_MAX) return false;
+        const dw = self.shared.fs.directWrite(.{
+            .ino = ino,
+            .offset = win.offset,
+            .len = win.size,
+            .write_flags = win.write_flags,
+            .flags = win.flags,
+        }) orelse return false;
+        const m = self.memberOf(gent);
+        const ent_idx = self.entIdxOf(gent);
+        const ent = m.slots.ent(ent_idx);
+        ent.held = true;
+        self.held_len[gent] = win.size;
+        self.held_pool[gent] = pooled;
+        if (!self.pushBridge(gent, .{ .kind = .direct_write, .len = dw.len, .write_finish = dw.finish }, dw.fd, dw.off, false)) {
+            _ = dw.finish.run(.aborted);
+            ent.held = false;
+            self.held_pool[gent] = false;
+            return false;
+        }
+        slot.zc_write_holds.inc();
+        slot.zc_write_hold_bytes.add(win.size);
+        if (!self.shared.zeroCopy()) write_window_bytes.add(win.size);
         return true;
     }
 
@@ -3413,6 +3471,7 @@ pub const Group = struct {
                 self.store_cells[g].event.set(self.shared.io);
             }
             if (pend.hook) |h| _ = h.run(false, &.{});
+            if (pend.write_finish) |wf| _ = wf.run(.io_error);
         };
         while (self.extract_inbox.tryPop()) |g| {
             self.extract_cells[g].res = -@as(i32, @intCast(@backingInt(linux.E.NOTCONN)));

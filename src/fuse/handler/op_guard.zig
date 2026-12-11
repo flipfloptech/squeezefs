@@ -291,6 +291,14 @@ pub const Guard = struct {
 
     pub fn release(self: Guard, io: Io) void {
         if (self.scope) |s| holdHistogram(s).record(clock.phaseNs() -| self.since_ns);
+        if (self.mode == .exclusive) {
+            // Turn `excl_seq` even BEFORE unlocking `locks[stripe]` so no next
+            // exclusive holder can overlap, and with `.release` ordering so all
+            // mutations under this guard happen-before an optimistic reader's
+            // `.acquire` load of the even sequence.
+            const cur = self.table.excl_seq[self.stripe].load(.monotonic);
+            self.table.excl_seq[self.stripe].store(cur + 1, .release);
+        }
         (rwlock.RwLock.Guard{ .lock = &self.table.locks[self.stripe], .mode = self.mode }).release(io);
         lock_order.released(.op_guard);
     }
@@ -318,19 +326,29 @@ pub const Table = struct {
     /// wait, never a correctness event). 0 = never acquired, so ino 0
     /// (never a FUSE nodeid) is the sentinel.
     holders: []std.atomic.Value(u64),
+    /// Per-stripe seqlock over `.exclusive` transitions (odd while an
+    /// exclusive guard holds the stripe, even otherwise). Allocated apart
+    /// from `locks` and `holders` and never written by `.shared` guards, so
+    /// optimistic readers (`tryBeginOptimistic` / `validateOptimistic`) pay
+    /// zero atomic RMWs and share zero cache lines with concurrent W1 writers.
+    excl_seq: []std.atomic.Value(u64),
 
     pub fn init(gpa: std.mem.Allocator, stripes: usize) std.mem.Allocator.Error!Table {
         assert(std.math.isPowerOfTwo(stripes));
         const locks = try gpa.alloc(rwlock.RwLock, stripes);
         errdefer gpa.free(locks);
         const holders = try gpa.alloc(std.atomic.Value(u64), stripes);
+        errdefer gpa.free(holders);
+        const excl_seq = try gpa.alloc(std.atomic.Value(u64), stripes);
         @memset(locks, .init);
         @memset(holders, .init(0));
+        @memset(excl_seq, .init(0));
         inode_guard_stripes.set(stripes);
-        return .{ .gpa = gpa, .mask = stripes - 1, .locks = locks, .holders = holders };
+        return .{ .gpa = gpa, .mask = stripes - 1, .locks = locks, .holders = holders, .excl_seq = excl_seq };
     }
 
     pub fn deinit(self: *Table) void {
+        self.gpa.free(self.excl_seq);
         self.gpa.free(self.locks);
         self.gpa.free(self.holders);
         self.* = undefined;
@@ -377,6 +395,13 @@ pub const Table = struct {
         } else if (timed) {
             since = clock.phaseNs();
         }
+        if (mode == .exclusive) {
+            // Turn `excl_seq` odd with `.seq_cst` BEFORE any mutation under the
+            // exclusive guard — pairs with `validateOptimistic`'s `.seq_cst`
+            // load so no optimistic reader can pair pre-mutation metadata with
+            // post-mutation bytes (model-checked in `OptimisticReadModel`).
+            _ = self.excl_seq[stripe].fetchAdd(1, .seq_cst);
+        }
         self.holders[stripe].store(ino, .monotonic);
         return .{ .table = self, .stripe = stripe, .mode = mode, .since_ns = since };
     }
@@ -387,8 +412,28 @@ pub const Table = struct {
         const stripe = self.stripeOf(ino);
         if (self.locks[stripe].tryAcquireGuard(io, mode) == null) return null;
         lock_order.acquiredTry(.op_guard);
+        if (mode == .exclusive) {
+            // Paired with `validateOptimistic`'s `.seq_cst` load.
+            _ = self.excl_seq[stripe].fetchAdd(1, .seq_cst);
+        }
         self.holders[stripe].store(ino, .monotonic);
         return .{ .table = self, .stripe = stripe, .mode = mode, .since_ns = 0 };
+    }
+
+    /// Lock-free optimistic read begin on `ino`'s stripe: returns the current
+    /// even `excl_seq` when no exclusive guard holds the stripe, or `null`
+    /// while an exclusive guard is active. Zero RMWs.
+    pub fn tryBeginOptimistic(self: *const Table, ino: u64) ?u64 {
+        // Acquire pairs with `Guard.release`'s `.release` store of the even seq.
+        const seq = self.excl_seq[self.stripeOf(ino)].load(.acquire);
+        return if ((seq & 1) != 0) null else seq;
+    }
+
+    /// Validate an optimistic read begun with `seq`: true iff no `.exclusive`
+    /// guard acquired or released `ino`'s stripe in the meantime.
+    pub fn validateOptimistic(self: *const Table, ino: u64, seq: u64) bool {
+        // SeqCst load pairs with exclusive acquire's `.seq_cst` RMW.
+        return self.excl_seq[self.stripeOf(ino)].load(.seq_cst) == seq;
     }
 
     /// The canonical two-ino order: `(shard, raw ino)` ascending.
@@ -751,4 +796,133 @@ test "a shared stripe pair collapses to ONE exclusive guard; distinct stripes ta
     const o = t2.pairOrder(a, 2);
     try testing.expectEqual(t2.stripeOf(o.first), pg2.first.stripe);
     pg2.release(io);
+}
+
+test "optimistic read seqlock: exclusive blocks begin and invalidates in-flight readers; shared never disturbs excl_seq" {
+    const io = testing.io;
+    var t = try Table.init(testing.allocator, 64);
+    defer t.deinit();
+    const s0 = t.tryBeginOptimistic(42) orelse return error.TestExpectedEqual;
+    try testing.expect(t.validateOptimistic(42, s0));
+    // Concurrent `.shared` acquirers never bump `excl_seq`.
+    const sh = t.acquire(io, 42, .shared);
+    try testing.expectEqual(@as(?u64, s0), t.tryBeginOptimistic(42));
+    try testing.expect(t.validateOptimistic(42, s0));
+    sh.release(io);
+    try testing.expect(t.validateOptimistic(42, s0));
+    // An `.exclusive` guard makes `tryBeginOptimistic` return null while held
+    // and invalidates `s0` both during and after its release.
+    const ex = t.acquire(io, 42, .exclusive);
+    try testing.expect(t.tryBeginOptimistic(42) == null);
+    try testing.expect(!t.validateOptimistic(42, s0));
+    ex.release(io);
+    try testing.expect(!t.validateOptimistic(42, s0));
+    const s1 = t.tryBeginOptimistic(42) orelse return error.TestExpectedEqual;
+    try testing.expect(s1 > s0 and (s1 & 1) == 0);
+    try testing.expect(t.validateOptimistic(42, s1));
+    // `tryAcquire(.exclusive)` follows the same protocol.
+    const tex = t.tryAcquire(io, 42, .exclusive) orelse return error.TestExpectedEqual;
+    try testing.expect(t.tryBeginOptimistic(42) == null);
+    try testing.expect(!t.validateOptimistic(42, s1));
+    tex.release(io);
+    const s2 = t.tryBeginOptimistic(42) orelse return error.TestExpectedEqual;
+    try testing.expect(s2 > s1);
+}
+
+test "optimistic read model: seqlock with odd-transition fence holds under store buffering; each weakening fails" {
+    const explorer = @import("../../model/explorer.zig");
+    const Weakening = enum { none, no_odd_check, no_odd_fence, no_post_validate };
+    const Model = struct {
+        fn Type(comptime weak: Weakening) type {
+            return struct {
+                const Self = @This();
+                pub const thread_count: usize = 2;
+                const E = 0; // Exclusive mutator
+                const R = 1; // Optimistic reader
+
+                // Shared visible state.
+                excl_seq: u8 = 0,
+                size: u8 = 0,
+                data: u8 = 0,
+                // Store buffer for E's odd-seq write when `no_odd_fence` is active.
+                e_buf_odd: bool = false,
+                pc: [2]u8 = @splat(0),
+                r_s0: u8 = 0,
+                r_size: u8 = 0,
+                r_data: u8 = 0,
+                served: bool = false,
+
+                pub fn init() Self {
+                    return .{};
+                }
+
+                const E_END: u8 = 5;
+                const R_END: u8 = 5;
+
+                pub fn done(self: *const Self, t: usize) bool {
+                    return self.pc[t] >= if (t == E) E_END else R_END;
+                }
+
+                pub fn step(self: *Self, t: usize) void {
+                    if (t == E) {
+                        switch (self.pc[E]) {
+                            0 => {
+                                if (weak == .no_odd_fence) {
+                                    // Store sits in E's store buffer until later drain.
+                                    self.e_buf_odd = true;
+                                } else {
+                                    self.excl_seq += 1;
+                                }
+                            },
+                            1 => self.size = 1,
+                            2 => self.data = 1,
+                            3 => {
+                                if (self.e_buf_odd) {
+                                    self.excl_seq += 1;
+                                    self.e_buf_odd = false;
+                                }
+                            },
+                            4 => self.excl_seq += 1,
+                            else => unreachable,
+                        }
+                        self.pc[E] += 1;
+                    } else {
+                        switch (self.pc[R]) {
+                            0 => {
+                                self.r_s0 = self.excl_seq;
+                                if (weak != .no_odd_check and (self.r_s0 & 1) != 0) {
+                                    self.pc[R] = R_END;
+                                    return;
+                                }
+                            },
+                            1 => self.r_size = self.size,
+                            2 => self.r_data = self.data,
+                            3 => {
+                                if (weak != .no_post_validate and self.excl_seq != self.r_s0) {
+                                    self.pc[R] = R_END;
+                                    return;
+                                }
+                            },
+                            4 => self.served = true,
+                            else => unreachable,
+                        }
+                        self.pc[R] += 1;
+                    }
+                }
+
+                pub fn invariant(self: *const Self) !void {
+                    if (self.served and self.r_size != self.r_data) return error.TornOptimisticRead;
+                }
+
+                pub fn final(self: *const Self) !void {
+                    try self.invariant();
+                    if ((self.excl_seq & 1) != 0) return error.SeqLeftOdd;
+                }
+            };
+        }
+    };
+    try explorer.expectHolds(Model.Type(.none), .{});
+    try explorer.expectFails(Model.Type(.no_odd_check), .{}, error.InvariantViolated);
+    try explorer.expectFails(Model.Type(.no_odd_fence), .{}, error.InvariantViolated);
+    try explorer.expectFails(Model.Type(.no_post_validate), .{}, error.InvariantViolated);
 }

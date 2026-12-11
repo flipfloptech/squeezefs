@@ -203,11 +203,13 @@ pub const WarmLadder = struct {
         if (odirect and rp.cfg.direct_device_true) return self.demote(.pre_screen);
         if (rp.write_side.has_retained_extents(rp.write_side.ctx, ino)) return self.demote(.pre_screen);
         if (size > window.len) return self.demote(.pre_screen);
-        // 1. The per-inode TRY-lock: a contended stripe is a Demote.
-        const guard = self.guards.tryAcquire(self.io, ino, .shared) orelse return self.demote(.contended);
-        defer guard.release(self.io);
+        // 1. Optimistic seqlock over exclusive `op_guard` transitions:
+        //    zero atomic RMWs across concurrent readers and `.shared` W1
+        //    writers; an active exclusive guard demotes `.contended` at once,
+        //    and any exclusive transition during the probe withdraws `.miss`.
+        const seq0 = self.guards.tryBeginOptimistic(ino) orelse return self.demote(.contended);
         // 2. Size authority (and, from the same layout read, the binding of
-        //    the request's first block — under the guard writers take).
+        //    the request's first block — validated by `seq0` before serve).
         var pre: ??layout.Mapping = null;
         const info = if (rp.meta.file_at) |fa| blk: {
             const at = fa(rp.meta.ctx, ino, offset / rp.cfg.block_size) orelse return self.demote(.miss);
@@ -215,15 +217,23 @@ pub const WarmLadder = struct {
             break :blk at.info;
         } else rp.meta.file(rp.meta.ctx, ino) orelse return self.demote(.miss);
         if (offset >= info.size) {
+            if (!self.guards.validateOptimistic(ino, seq0)) return self.demote(.miss);
             stats.fast_dispatch_eof.inc();
             return .eof;
         }
         const want: usize = @intCast(@min(size, info.size - offset));
         const out = window[0..want];
-        const v = self.serve(ino, info, pre, offset, out, odirect, fd_source_allowed) catch |e| return self.demote(switch (e) {
-            error.Miss => .miss,
-            error.WriteSide => .write_side,
-        });
+        const v = self.serve(ino, info, pre, offset, out, odirect, fd_source_allowed) catch |e| {
+            if (!self.guards.validateOptimistic(ino, seq0)) resolved = null;
+            return self.demote(switch (e) {
+                error.Miss => .miss,
+                error.WriteSide => .write_side,
+            });
+        };
+        if (!self.guards.validateOptimistic(ino, seq0)) {
+            if (v.pinned) |p| self.unpinServed(p);
+            return self.demote(.miss);
+        }
         stats.fast_dispatch_serves.inc();
         read_path.stats.read_user_bytes.add(v.n);
         const copied = v.view == null;
@@ -790,4 +800,52 @@ test "the warm ladder never blocks: a cold block demotes (miss), a held guard de
     // The fixture resolves no device fd: still null; the predicate itself passed.
     try testing.expect(ladder2.directLeg(7, 0, 4096, false) == null);
     try testing.expect(ladder.fdSource(window) == null);
+}
+
+test "warm ladder optimistic seqlock: shared guard never blocks probe; exclusive transition mid-probe withdraws serve with zero pin leak" {
+    const F = read_path.TestFixture;
+    const f = try F.init(testing.allocator, .{});
+    defer f.deinit();
+    f.size = F.bs;
+    f.bind(0, 2);
+    var guards = try op_guard.Table.init(testing.allocator, 64);
+    defer guards.deinit();
+    var ladder: WarmLadder = .{ .rp = f.rp, .guards = &guards, .io = testing.io };
+    const window = try testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), 1 << 20);
+    defer testing.allocator.free(window);
+    // Warm block 0 into the hot tier.
+    _ = try f.rp.read(testing.io, 7, 0, 1 << 20, .{ .buf = window }, .{});
+    // Concurrent `.shared` guard does not disturb the optimistic probe.
+    const sh = guards.acquire(testing.io, 7, .shared);
+    const v_sh = ladder.probe(7, 4096, 4096, false, window);
+    sh.release(testing.io);
+    try testing.expectEqual(Verdict{ .served = .{ .n = 4096, .arm = .hot } }, v_sh);
+    // Wrap `meta.file_at` to pulse an `.exclusive` acquire+release mid-probe:
+    // the probe must withdraw (`.demote = .miss`) instead of serving.
+    const Hook = struct {
+        orig_ctx: *anyopaque,
+        orig_file_at: *const fn (*anyopaque, u64, u64) ?read_path.FileAt,
+        guards: *op_guard.Table,
+        pulse: bool = true,
+        fn fileAt(ctx: *anyopaque, ino: u64, block: u64) ?read_path.FileAt {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const res = self.orig_file_at(self.orig_ctx, ino, block);
+            if (self.pulse) {
+                self.pulse = false;
+                const ex = self.guards.acquire(testing.io, ino, .exclusive);
+                ex.release(testing.io);
+            }
+            return res;
+        }
+    };
+    const saved_meta = f.rp.meta;
+    defer f.rp.meta = saved_meta;
+    var hook: Hook = .{ .orig_ctx = saved_meta.ctx, .orig_file_at = saved_meta.file_at.?, .guards = &guards };
+    f.rp.meta.ctx = &hook;
+    f.rp.meta.file_at = &Hook.fileAt;
+    const serves0 = stats.fast_dispatch_serves.load();
+    try testing.expectEqual(Verdict{ .demote = .miss }, ladder.probe(7, 4096, 4096, false, window));
+    try testing.expectEqual(serves0, stats.fast_dispatch_serves.load());
+    // Next probe (no pulse) serves normally again.
+    try testing.expectEqual(Verdict{ .served = .{ .n = 4096, .arm = .hot } }, ladder.probe(7, 4096, 4096, false, window));
 }

@@ -138,7 +138,7 @@ pub const Invalidator = struct {
     /// the ring changed nothing yet.
     pub fn onBind(self: *const Invalidator, ino: u64, size: u64, now_s: u64) void {
         const cell = self.table.word(ino);
-        var cur = cell.load(.seq_cst);
+        var cur = cell.load(.acquire);
         while (true) {
             var w: Word = @bitCast(cur);
             w.hwm = @intCast(@min(size, std.math.maxInt(u48)));
@@ -165,7 +165,7 @@ pub const Invalidator = struct {
         const end48: u48 = @intCast(@min(end, std.math.maxInt(u48)));
         const now13: u13 = @truncate(now_s);
         const cell = self.table.word(ino);
-        var cur = cell.load(.seq_cst);
+        var cur = cell.load(.acquire);
         var due = false;
         var grew = false;
         while (true) {

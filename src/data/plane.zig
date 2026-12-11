@@ -3126,7 +3126,7 @@ pub const DataPlane = struct {
                 // until `promoteStaged` releases it (decision 0003 §AH.1).
                 const copy = cur.durableCopy();
                 if (copy) |m| self.releaseHolds().hold(&.{m});
-                const p = self.promotePacked(io, ino, coll_seq, tag, stored.bytes, k, generation);
+                const p = self.promotePacked(io, ino, cur, coll_seq, tag, stored.bytes, k, generation);
                 if (copy) |m| if (p.displaced == null) self.releaseHolds().drop(&.{m});
                 break :blk p;
             },
@@ -3183,13 +3183,14 @@ pub const DataPlane = struct {
         return .{ .ok = true };
     }
 
-    /// The packed arm under the caller's (3.5) + (3.7): `pack.commitLocked`
-    /// re-checks the identity and commits; its displaced copy rides back
-    /// for the release after the locks drop.
-    fn promotePacked(self: *DataPlane, io: Io, ino: u64, coll_seq: u8, tag: u64, stored: []const u8, k: staging.StagingKey, generation: u64) Promoted {
+    /// The packed arm under the caller's (3.5) + (3.7): `cur` was just
+    /// decoded under the same locks and cannot move while they are held, so
+    /// pass it directly to `pack.commitLocked` instead of re-reading and
+    /// re-decoding the layout record a second time.
+    fn promotePacked(self: *DataPlane, io: Io, ino: u64, cur: layout.Layout, coll_seq: u8, tag: u64, stored: []const u8, k: staging.StagingKey, generation: u64) Promoted {
         const p = &(self.packer orelse return .{ .ok = false });
         const st = &self.stage.?;
-        const prepared = (p.prepare(io, .{ .vol_tag = tag, .scope = self.scope }, stored, clock.monotonicNs()) catch |e| {
+        const prepared = (p.prepare(io, .{ .vol_tag = tag, .scope = self.scope }, stored, clock.monotonicCoarseNs()) catch |e| {
             log.debug("promotion ino {d}: pack prepare refused ({t})", .{ ino, e });
             return .{ .ok = false, .no_space = e == error.StorageFull };
         }) orelse {
@@ -3209,13 +3210,21 @@ pub const DataPlane = struct {
             p.abandonPrepared(prepared);
             return .{ .ok = false };
         };
+        const CurrentCtx = struct {
+            cur: layout.Layout,
+            fn lookup(ctx: *anyopaque, _: u64) ?layout.Layout {
+                const c: *const @This() = @ptrCast(@alignCast(ctx));
+                return c.cur;
+            }
+        };
+        var lctx: CurrentCtx = .{ .cur = cur };
         const outcome = p.commitLocked(prepared, .{
             .ino = ino,
             .name_key = self.name_key,
             .coll_seq = coll_seq,
             .file_id = k.file_id,
             .generation = generation,
-            .lookup = .{ .ctx = self, .current = &packLookupCurrent },
+            .lookup = .{ .ctx = &lctx, .current = &CurrentCtx.lookup },
             .refs = self.refsSeam(),
             .commit = .{ .ctx = self, .commit = &packCommit },
             .pool = &st.pool,
@@ -3238,24 +3247,6 @@ pub const DataPlane = struct {
                 break :blk .{ .ok = false };
             },
         };
-    }
-
-    /// The packer's "current layout" (borrowed until the next call on this
-    /// thread — the record bytes live in a per-thread buffer sized to the
-    /// record cap).
-    const PackLookupBuf = @import("../mem/lazy.zig").PerThread(record.RECORD_VALUE_CAP_CEILING);
-
-    fn packLookupCurrent(ctx: *anyopaque, ino: u64) ?layout.Layout {
-        const self: *DataPlane = @ptrCast(@alignCast(ctx));
-        // The decoded layout borrows the bytes until this thread's next
-        // call: a per-thread buffer mapped at first use, never a
-        // `threadlocal` array every thread's spawn would zero-fill.
-        const buf = PackLookupBuf.get() catch return null;
-        const rec = (self.layoutRecord(ino) catch return null) orelse return null;
-        defer self.gpa.free(rec.value);
-        if (rec.value.len > buf.len) return null;
-        @memcpy(buf[0..rec.value.len], rec.value);
-        return layout.XattrLayout.decode(buf[0..rec.value.len], self.geo) catch null;
     }
 
     fn packCommit(ctx: *anyopaque, t: *tx_mod.KvTx) pack.CommitError!void {

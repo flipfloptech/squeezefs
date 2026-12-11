@@ -1636,22 +1636,36 @@ pub const Overlay = struct {
             try self.deps.device.read(old.?.vol_tag, old.?.offset, w);
             stats.overlay_gap_seed_read_bytes.add(bs);
         }
+        // When `whole != null`, every gap slice `whole[g.start..g.end]` is
+        // already `OVERLAY_PAGE`-aligned: DMA straight from it with zero
+        // second allocation or memcpy. Otherwise allocate ONE scratch sized to
+        // the widest gap and reuse it across gaps.
+        var scratch: ?[]align(OVERLAY_PAGE) u8 = null;
+        defer if (scratch) |s| self.gpa.free(s);
+        if (whole == null) {
+            var max_gap: usize = 0;
+            for (gaps) |g| max_gap = @max(max_gap, g.len());
+            if (max_gap > 0) {
+                const s = self.gpa.alignedAlloc(u8, .fromByteUnits(OVERLAY_PAGE), max_gap) catch return error.OutOfMemory;
+                if (old == null) @memset(s, 0);
+                scratch = s;
+            }
+        }
         for (gaps) |g| {
             const n: usize = g.len();
-            const buf = self.gpa.alignedAlloc(u8, .fromByteUnits(OVERLAY_PAGE), n) catch return error.OutOfMemory;
-            defer self.gpa.free(buf);
-            if (old) |o| {
-                if (ranged) {
+            const src: []const u8 = if (whole) |w| blk: {
+                stats.overlay_gap_seed_old_bytes.add(n);
+                break :blk w[g.start..g.end];
+            } else blk: {
+                const buf = scratch.?[0..n];
+                if (old) |o| {
                     try self.deps.device.read(o.vol_tag, o.offset + g.start, buf);
                     stats.overlay_gap_seed_ranged_bytes.add(n);
-                } else {
-                    @memcpy(buf, whole.?[g.start..g.end]);
+                    stats.overlay_gap_seed_old_bytes.add(n);
                 }
-                stats.overlay_gap_seed_old_bytes.add(n);
-            } else {
-                @memset(buf, 0);
-            }
-            _ = try self.deps.device.writeWaiting(rec.dest.vol_tag, rec.dest.offset + g.start, buf);
+                break :blk buf;
+            };
+            _ = try self.deps.device.writeWaiting(rec.dest.vol_tag, rec.dest.offset + g.start, src);
             stats.overlay_gap_seeds.inc();
             stats.overlay_gap_seed_bytes.add(n);
         }

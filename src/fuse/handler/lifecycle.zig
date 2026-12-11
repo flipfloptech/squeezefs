@@ -649,13 +649,17 @@ pub fn Dispatcher(comptime Transport: type) type {
                     const shared_size: ?u64 = if (class == .shared and adm.shared_snapshot.?.striped_passthrough) adm.shared_snapshot.?.meta_size else null;
                     c.stage(.write_locked);
                     const wr = try fs.vtable.write(fs.impl, c, .{ .ino = ino, .fh = w.in.fh, .offset = w.in.offset, .data = w.data, .held = heldPayload(&lease), .class = class, .shared_size = shared_size, .write_flags = w.in.write_flags, .flags = w.in.flags });
-                    self.opens.noteWrite(ino, clock.monotonicNs()) catch {
-                        // The owed set could not grow: drain now, under the
-                        // write's guard ((1) → (3), the truncate's own settle
-                        // order) — custody no FLUSH may cover is never unowed.
-                        fuse_owed_note_overflows.inc();
-                        try fs.vtable.flush(fs.impl, c, .{ .ino = ino, .fh = w.in.fh, .lock_owner = 0, .drain = true });
-                    };
+                    if (wr.durable) {
+                        self.opens.noteDurableWrite(ino);
+                    } else {
+                        self.opens.noteWrite(ino, clock.monotonicNs()) catch {
+                            // The owed set could not grow: drain now, under the
+                            // write's guard ((1) → (3), the truncate's own settle
+                            // order) — custody no FLUSH may cover is never unowed.
+                            fuse_owed_note_overflows.inc();
+                            try fs.vtable.flush(fs.impl, c, .{ .ino = ino, .fh = w.in.fh, .lock_owner = 0, .drain = true });
+                        };
+                    }
                     return codec.replyWrite(out, u, wr.size);
                 },
                 .flush => |a| {

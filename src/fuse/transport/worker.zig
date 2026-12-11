@@ -395,7 +395,19 @@ pub var zc_fallbacks: counters.ShardedCounter = .{};
 /// `transport_zc_bridges`: bridge SQEs pushed; `transport_zc_bridge_pends`:
 /// live pends (0 at quiesce).
 pub var zc_bridges: counters.ShardedCounter = .{};
-pub var zc_bridge_pends: counters.Gauge = .{};
+pub const zc_bridge_pends = struct {
+    var opened: counters.ShardedCounter = .{};
+    var closed: counters.ShardedCounter = .{};
+    pub fn add(n: u64) void {
+        opened.add(n);
+    }
+    pub fn sub(n: u64) void {
+        closed.add(n);
+    }
+    pub fn load() u64 {
+        return opened.load() -| closed.load();
+    }
+};
 /// `transport_zc_bridge_cancels` (must-stay-0): a bridge the ring never
 /// completed inside the deadline.
 pub var bridge_cancels: counters.Tripwire = .init("transport_zc_bridge_cancels");

@@ -453,11 +453,17 @@ pub const Session = struct {
     // Slots: claim, runs.
     // ---------------------------------------------------------------------
 
-    /// One FREE slot from a rotating hint, or null (counted
-    /// `il_slot_reroutes`: the consumer runs the op on the real fd).
+    threadlocal var tls_slot_cursor: u32 = 0;
+
+    /// One FREE slot from a thread-local rotating cursor (seeded once from
+    /// `slot_hint` so concurrent threads start on distinct slots without
+    /// bouncing `slot_hint` on every op), or null (counted `il_slot_reroutes`:
+    /// the consumer runs the op on the real fd).
     fn claimSlot(self: *Session) ?struct { index: u32, generation: u64 } {
         const n = self.layout.geometry.slots;
-        const start = self.slot_hint.fetchAdd(1, .monotonic) % n;
+        if (tls_slot_cursor == 0) tls_slot_cursor = self.slot_hint.fetchAdd(7, .monotonic) +% 1;
+        const start = tls_slot_cursor % n;
+        tls_slot_cursor +%= 1;
         var i: u32 = 0;
         while (i < n) : (i += 1) {
             const idx = (start + i) % n;
@@ -555,9 +561,13 @@ pub const Session = struct {
         const budget = self.waitBudget();
         while (spin < budget) : (spin += 1) {
             if (slot_core.isDoneFor(slot, generation)) {
-                // Done inside the window: the next op gets the full one.
-                self.last_op_parked.store(false, .monotonic);
-                self.park_ops.store(0, .monotonic);
+                // Done inside the window: reset only on the parked -> spinning
+                // edge so hot spinning threads do not dirty the shared Session
+                // cache line on every completion.
+                if (self.last_op_parked.load(.monotonic)) {
+                    self.last_op_parked.store(false, .monotonic);
+                    self.park_ops.store(0, .monotonic);
+                }
                 return .done;
             }
             std.atomic.spinLoopHint();
@@ -566,7 +576,7 @@ pub const Session = struct {
         while (true) {
             switch (slot_core.parkPrepare(slot)) {
                 .ready => {
-                    if (deadline == 0) {
+                    if (deadline == 0 and self.last_op_parked.load(.monotonic)) {
                         self.last_op_parked.store(false, .monotonic);
                         self.park_ops.store(0, .monotonic);
                     }

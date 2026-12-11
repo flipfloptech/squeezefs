@@ -289,11 +289,16 @@ pub const OpenTable = struct {
     /// the ino last held nothing is the custody's birth (the heap's key).
     /// `error.OutOfMemory`: the owed set could not grow; the caller drains.
     pub fn noteWrite(self: *OpenTable, ino: u64, now_ns: u64) std.mem.Allocator.Error!void {
-        if (!self.no_open) self.markDirty(ino);
-        if (!self.tracksOwed()) return;
+        const mark_dirty = !self.no_open;
+        const track_owed = self.tracksOwed();
+        if (!mark_dirty and !track_owed) return;
         const s = self.stripeOf(ino);
         s.lock.lock();
         defer s.lock.unlock();
+        if (mark_dirty) if (s.map.getPtr(ino)) |e| {
+            e.dirty = true;
+        };
+        if (!track_owed) return;
         const gop = try s.owed.getOrPut(self.gpa, ino);
         const deferred = gop.found_existing and gop.value_ptr.deferred;
         const born_ns = if (gop.found_existing) gop.value_ptr.born_ns else now_ns;

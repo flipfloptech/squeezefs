@@ -921,7 +921,7 @@ pub const DataPlaneSink = struct {
         // write's end (`ring_inodes.Table.sizeSet`).
         const gen = self.inval.table.genOf(nodeid);
         const bytes = sev.bytes();
-        const written = blk: {
+        const wr_out = blk: {
             var adm = op_guard.admitWrite(self.guards, self.io, self.probe, self.shared_enabled, nodeid, op.desc.offset, end);
             defer adm.release(self.io);
             const candidate: op_guard.Class = if (adm.shared_snapshot) |snap| op_guard.classify(snap.classifyInput(end)) else .entire_op;
@@ -942,16 +942,21 @@ pub const DataPlaneSink = struct {
                 .write_flags = if (op.binding.kill_priv) abi.FUSE_WRITE_KILL_SUIDGID else 0,
                 .flags = op.binding.openFlags(),
             }) catch |e| return c.fail(errors.toErrno(e));
-            break :blk wr.size;
+            break :blk wr;
         };
+        const written = wr_out.size;
         if (op.binding.durability == .sync) {
             self.fs.vtable.fsync(self.fs.impl, &ctx, .{ .ino = nodeid, .fh = 0, .datasync = false }) catch |e| return c.fail(errors.toErrno(e));
         }
-        self.opens.noteWrite(nodeid, clock.monotonicNs()) catch {
-            // The owed set could not grow (decision 0003 §AF): the drain
-            // no close may cover runs before the DONE.
-            self.fs.vtable.flush(self.fs.impl, &ctx, .{ .ino = nodeid, .fh = 0, .lock_owner = 0, .drain = true }) catch |e| return c.fail(errors.toErrno(e));
-        };
+        if (wr_out.durable) {
+            self.opens.noteDurableWrite(nodeid);
+        } else {
+            self.opens.noteWrite(nodeid, clock.monotonicNs()) catch {
+                // The owed set could not grow (decision 0003 §AF): the drain
+                // no close may cover runs before the DONE.
+                self.fs.vtable.flush(self.fs.impl, &ctx, .{ .ino = nodeid, .fh = 0, .lock_owner = 0, .drain = true }) catch |e| return c.fail(errors.toErrno(e));
+            };
+        }
         stats.ipc_ops_write.inc();
         stats.ipc_bytes_in.add(written);
         // A grow announces its size to the kernel BEFORE the ack (POSIX-8).

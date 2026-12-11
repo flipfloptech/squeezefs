@@ -2535,6 +2535,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// True = a stamp parked.
         fn touchAtime(self: *Self, local: u64, v: *InodeValue) bool {
             const law = self.atime_law.current();
+            if (law.read_only or law.posture == .noatime or (law.posture == .nodiratime and economy.isDirMode(v.mode))) return false;
             const stamp = now();
             if (!atime.needsUpdate(law, economy.isDirMode(v.mode), .{ .atime = v.atime, .mtime = v.mtime, .ctime = v.ctime }, stamp)) return false;
             switch (self.pending.parkAtime(local, stamp) catch {
@@ -2574,6 +2575,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const law = self.atime_law.current();
             if (law.read_only or law.posture == .noatime) return false;
             const local = localOf(a.ino) catch return false;
+            if (self.pending.hasAtimeHint(local)) return false;
             const rule: economy.AtimeRule = if (law.posture == .strictatime) .judged else .relatime;
             const parked = self.pending.parkAtimeIfAbsent(local, now(), rule) catch {
                 fuse_atime_touches_dropped.inc();
@@ -6048,7 +6050,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             self.recallIfWatched(local);
             fuse_write_striped.inc();
             fuse_write_shared_snapshot.inc();
-            return .{ .size = @intCast(outcome.written) };
+            return .{ .size = @intCast(outcome.written), .durable = outcome.pieces > 0 and outcome.count(.patch) == outcome.pieces };
         }
 
         /// The striped arm: a non-striped file promotes first (its resident

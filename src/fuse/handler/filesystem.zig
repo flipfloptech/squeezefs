@@ -133,7 +133,7 @@ pub const Opened = struct { fh: u64, open_flags: u32 };
 pub const Created = struct { entry: Entry, fh: u64, open_flags: u32 };
 /// `len` bytes written into `Ctx.window[0..len]`.
 pub const Data = struct { len: usize };
-pub const Written = struct { size: u32 };
+pub const Written = struct { size: u32, durable: bool = false };
 pub const Xattr = union(enum) {
     /// The size probe (`size == 0` in the request): a SUCCESS reply with
     /// `fuse_getxattr_out{size}`.

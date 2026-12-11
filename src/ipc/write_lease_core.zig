@@ -50,10 +50,13 @@ pub const Words = extern struct {
     tag: Atomic(u64) = .init(0),
     inflight: Atomic(u32) = .init(0),
     recall: Atomic(u32) = .init(LIVE),
+    /// Cache-line pad so concurrent direct-write threads on distinct lease
+    /// slots in `ClientStatsPage.lease_ledger` never false-share `inflight`.
+    _pad: [48]u8 = @splat(0),
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Words) == 16);
+    std.debug.assert(@sizeOf(Words) == 64);
 }
 
 /// The writer's entry: count the write in, then read the recall (and the
@@ -85,11 +88,25 @@ pub fn retire(w: *Words) void {
     w.tag.store(0, .seq_cst);
 }
 
+pub const ExitVerdict = enum(u8) { live, recalled, forced };
+
+/// Single-load exit verdict after a device write: `recalled` or `forced`
+/// means a recaller may be waiting on `inflight` (caller wakes it); `forced`
+/// additionally means the write landed past the recall bound (caller returns
+/// EIO without a second SeqCst load of `recall`).
+pub fn exitWriteVerdict(w: *Words) ExitVerdict {
+    _ = w.inflight.fetchSub(1, .seq_cst);
+    return switch (w.recall.load(.seq_cst)) {
+        LIVE => .live,
+        FORCED => .forced,
+        else => .recalled,
+    };
+}
+
 /// The writer's exit after its device write: true = a recaller may be
 /// waiting on the count (the caller wakes the word).
 pub fn exitWrite(w: *Words) bool {
-    _ = w.inflight.fetchSub(1, .seq_cst);
-    return w.recall.load(.seq_cst) != LIVE;
+    return exitWriteVerdict(w) != .live;
 }
 
 /// The write's verdict once landed: `recall == FORCED` means the daemon

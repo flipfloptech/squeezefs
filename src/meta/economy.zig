@@ -1086,6 +1086,14 @@ pub const PendingTimes = struct {
     /// of its reads one lock and one lookup. TRY-ONLY: a contended stripe
     /// parks nothing (those threads never spin; the next read tries
     /// again). Null = a stamp stands or the stripe was busy; nothing done.
+    /// Lock-free hint check before taking `now()` on the hot read path:
+    /// true means an atime stamp is already parked for `ino` (so
+    /// `parkAtimeIfAbsent` would immediately return `null`).
+    pub fn hasAtimeHint(self: *const PendingTimes, ino: u64) bool {
+        const s = &self.stripes[@intCast((ino *% 0x9E3779B97F4A7C15) >> 60)];
+        return s.atime_hint.load(.monotonic) & hintBit(ino) != 0;
+    }
+
     pub fn parkAtimeIfAbsent(self: *PendingTimes, ino: u64, now: u64, rule: AtimeRule) Allocator.Error!?Park {
         const s = self.stripeOf(ino);
         const bit = hintBit(ino);

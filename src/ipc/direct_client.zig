@@ -221,7 +221,12 @@ pub const Direct = struct {
     }
 
     fn rowOf(self: *Direct, binding: u64) ?*Row {
-        for (&self.table) |*row| if (row.binding.load(.acquire) == binding) return row;
+        comptime std.debug.assert(std.math.isPowerOfTwo(MAX_LEASES));
+        const start: usize = @intCast(binding & (MAX_LEASES - 1));
+        for (0..MAX_LEASES) |k| {
+            const row = &self.table[(start + k) & (MAX_LEASES - 1)];
+            if (row.binding.load(.acquire) == binding) return row;
+        }
         return null;
     }
 
@@ -236,9 +241,11 @@ pub const Direct = struct {
     /// the previous lease's share drops. False = no row free (the lease
     /// is dropped; the ring serves this binding).
     fn install(self: *Direct, binding: u64, l: *Lease) bool {
+        const start: usize = @intCast(binding & (MAX_LEASES - 1));
         const row = self.rowOf(binding) orelse blk: {
-            for (&self.table) |*row| {
-                if (row.binding.cmpxchgStrong(0, binding, .acq_rel, .acquire) == null) break :blk row;
+            for (0..MAX_LEASES) |k| {
+                const r = &self.table[(start + k) & (MAX_LEASES - 1)];
+                if (r.binding.cmpxchgStrong(0, binding, .acq_rel, .acquire) == null) break :blk r;
             }
             l.drop();
             return false;
@@ -434,16 +441,17 @@ pub const Direct = struct {
                 continue;
             }
             const rc = linux.pwrite(fd, src.ptr, src.len, @intCast(e.dev_off + (offset - b * bs)));
-            if (write_lease_core.exitWrite(words)) futex.wakeSharedAll(&words.inflight);
+            const exit_v = write_lease_core.exitWriteVerdict(words);
+            if (exit_v != .live) futex.wakeSharedAll(&words.inflight);
             if (linux.errno(rc) != .SUCCESS or rc != src.len) return .ring;
-            if (write_lease_core.landedUnderForce(words)) {
+            if (exit_v == .forced) {
                 self.invalidate(binding, l);
                 return .eio;
             }
             _ = stats.writes.fetchAdd(1, .monotonic);
             _ = stats.write_bytes.fetchAdd(src.len, .monotonic);
             // The postlude note accumulates; the batch or its age sends it.
-            const now = clock.monotonicNs();
+            const now = clock.monotonicCoarseNs();
             const prev_count = l.note_count.fetchAdd(1, .acq_rel);
             if (prev_count == 0) l.note_first_ns.store(now, .release);
             _ = l.note_max_end.fetchMax(offset + src.len, .acq_rel);

@@ -64,40 +64,40 @@ simplification and profile-guided lifts (`docs/evidence/rw-kiss-waves-1-2.md`,
 `relatime` and peer-join invalidation) plus packed small-file `ReadCache`/`WarmLadder` serving
 (`docs/evidence/dir-and-packed-read-cache.md`).
 
-Indicative rates on `dev` (`1d508418`, 2026-12-11 — post-`0.3.1` read/write Waves 1–3,
-`docs/evidence/rw-kiss-waves-1-2.md` and `docs/evidence/rw-kiss-wave-3.md`) on the development
-workstation (32 threads, RAM-backed NVMe namespaces, 2 metadata + 2 data volumes, Linux 7.4-rc5
-with the rebuilt FUSE module; data rows `fio` `psync` 10 s under `scripts/perf/quiet.sh`, with
-FUSE `io_uring` QD32 × 4 peaks noted in parentheses; `mdtest -n 10000 -u -i 1` 32 ranks under lazy
-binding, `docs/evidence/il-lazy-binding.md`), by the way an application reaches the daemon — the
-kernel FUSE mount, the `LD_PRELOAD` shim's shared-memory ring, and the shim's direct arm (a trusted
-client reading and writing the data devices itself under leases):
+Indicative rates on `dev` (`e798897e`, code head `ebf98140`, 2026-12-11 — single clean
+`-Dprofile=dist` build covering Waves 1–3, `FOPEN_CACHE_DIR`, and packed small-file `ReadCache`,
+`docs/evidence/perf-dev-2026-12-11.md`) on the development workstation (32 threads, RAM-backed NVMe
+namespaces, 2 metadata + 2 data volumes, Linux 7.4-rc5 with the rebuilt FUSE module; data rows `fio`
+`psync` 10 s under `scripts/perf/quiet.sh`, p50 latency on QD1, FUSE `io_uring` shown in
+parentheses; `mdtest -n 10000 -u -i 1` 32 ranks; GiB/s = 1024 MiB/s), by the way an application
+reaches the daemon — the kernel FUSE mount, the `LD_PRELOAD` shim's shared-memory ring, and the
+shim's direct arm (a trusted client reading and writing the data devices itself under leases):
 
 | | FUSE mount | ring | direct |
 |---|---|---|---|
-| 4 KiB random read, queue depth 1 | 104 k IOPS · 8.8 µs | 666 k IOPS · 1.4 µs | 186 k IOPS · 4.8 µs |
-| 4 KiB random read, depth 32 | 726 k IOPS (1.33 M `io_uring`) | 4.55 M IOPS | 2.45 M IOPS |
-| 4 KiB random write, queue depth 1 | 89 k IOPS · 8.8 µs | 167 k IOPS · 5.0 µs | 163 k IOPS · 5.5 µs |
-| 4 KiB random write, depth 32 | 674 k IOPS (1.24 M `io_uring`) | 1.24 M IOPS | 2.41 M IOPS |
-| 64 KiB random write, depth 16 × 4 | 37.0 GiB/s | 38.6 GiB/s | 65.3 GiB/s |
-| 1 MiB sequential read, depth 16 × 4 | 84.5 GiB/s | 84.0 GiB/s | 89.4 GiB/s |
-| 1 MiB sequential write, depth 16 × 4 | 46.6 GiB/s | 44.2 GiB/s | 79.7 GiB/s |
-| `mdtest` open + close, 32 ranks (`0.3.1`) | 841 k ops/s | 657 k ops/s | 723 k ops/s |
-| `mdtest` file creation, 32 ranks (`0.3.1`) | 204 k ops/s | 150 k ops/s | 179 k ops/s |
+| 4 KiB random read, queue depth 1 | 105 k IOPS · 7.9 µs | 659 k IOPS · 1.4 µs | 190 k IOPS · 4.8 µs |
+| 4 KiB random read, depth 32 | 688 k IOPS (883 k `io_uring`; 1.32 M QD32×4) | 4.79 M IOPS | 2.46 M IOPS |
+| 4 KiB random write, queue depth 1 | 95 k IOPS · 8.9 µs | 176 k IOPS · 4.9 µs | 179 k IOPS · 5.2 µs |
+| 4 KiB random write, depth 32 | 665 k IOPS (759 k `io_uring`; 1.25 M QD32×4) | 1.25 M IOPS | 2.44 M IOPS |
+| 64 KiB random write, depth 16 × 4 | 28.6 GiB/s (43.0 GiB/s `io_uring`) | 37.6 GiB/s | 70.1 GiB/s |
+| 1 MiB sequential read, depth 16 × 4 | 84.7 GiB/s | 85.7 GiB/s | 91.3 GiB/s |
+| 1 MiB sequential write, depth 16 × 4 | 49.9 GiB/s | 50.6 GiB/s | 80.5 GiB/s |
+| `mdtest` open + close, 32 ranks | 862 k ops/s | 854 k ops/s | 831 k ops/s |
+| `mdtest` file creation, 32 ranks | 233 k ops/s | 206 k ops/s | 211 k ops/s |
+| `mdtest` file stat, 32 ranks | 8.97 M ops/s | 8.71 M ops/s | 9.22 M ops/s |
+| `mdtest` file removal, 32 ranks | 307 k ops/s | 274 k ops/s | 274 k ops/s |
 
-In `0.3.1` the shim defers binding a file to its first read or write (no round trip on `open`,
-`docs/evidence/il-lazy-binding.md`), lifting preloaded `mdtest` open+close from 197 k to 657 k
-ops/s (ring) and 215 k to 723 k ops/s (direct), and file creation from 110 k to 150 k / 88 k to
-179 k ops/s, while staying at parity on the ring read rows. For large directory trees on isolated
-read-write mounts, `FOPEN_CACHE_DIR` plus packed small-file `ReadCache`/`WarmLadder` serving
-(`e5a158bd`, `docs/evidence/dir-and-packed-read-cache.md`) cuts a 2,000-file `os.walk` from
-7.07 ms cold to 0.47 ms warm (15× faster, 0 daemon `READDIR` entries) and lifts repeated `O_DIRECT`
-reads of 2,000 × 12 KiB packed files from 22.7 k to 66.4 k files/s (2.9× faster, 0 device reads).
-The 7.4 `mdtest` figures above ran
-under the host's thermal cap; uncapped on the same class of rig (`mdtest -n 10000 -u`, 32 ranks,
-2026-10-28 on Linux 7.3) the plain mount measured ≈ 257 k file creates/s, 328 k removes/s, 284 k
-mkdir/s, 283 k rmdir/s (`docs/evidence/rung-10-perf-matrix-9811f84.md`; comparison against ext4 and
-xfs on the same substrate in `docs/evidence/rung-10-localfs-comparison.md`). Those are RAM figures:
+With lazy binding (`docs/evidence/il-lazy-binding.md`) and the Waves 1–3 hot-path cuts
+(`docs/evidence/rw-kiss-waves-1-2.md`, `docs/evidence/rw-kiss-wave-3.md`), preloaded `mdtest`
+open+close runs within 1–4 % of plain FUSE (854 k ring / 831 k direct against 862 k plain; up from
+197 k / 215 k before lazy binding) and file creation reaches 206–211 k ops/s against 233 k plain
+(273 k mkdir/s, 277 k rmdir/s, 251 k dir rename/s, 10.6 M dir stat/s on plain FUSE). For large
+directory trees on isolated read-write mounts, `FOPEN_CACHE_DIR` plus packed small-file
+`ReadCache`/`WarmLadder` serving (`docs/evidence/dir-and-packed-read-cache.md`) cuts a 2,000-file
+`os.walk` from 7.07 ms cold to 0.47 ms warm (15× faster, 0 daemon `READDIR` entries) and lifts
+repeated `O_DIRECT` reads of 2,000 × 12 KiB packed files from 22.7 k to 66.4 k files/s (2.9× faster,
+0 device reads). Comparison against ext4 and xfs on the same substrate lives in
+`docs/evidence/rung-10-localfs-comparison.md`. Those are RAM figures:
 a mount on image files over one consumer SSD runs at the device's own latency — 4 KiB random reads
 at queue depth 1 measured 16.1 k IOPS through SqueezeFS against 16.3 k for a plain file on the same
 SSD (2026-12-06) — so judge the filesystem at depth, or through the bypass, and put image files on

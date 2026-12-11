@@ -188,30 +188,32 @@ interception=direct` additionally lets a trusted client (one that may open the d
 directly, under leases the daemon grants. The C SDK
 (`zig build sdk`, `include/squeezefs_sdk.h`) offers the same path to programs you can link.
 
-What each arm buys, measured on `dev` (`1d508418`, 2026-12-11 — the development workstation,
-RAM-backed NVMe namespaces, `fio` `psync`; full A/B ledger in `docs/evidence/rw-kiss-wave-3.md`):
+What each arm buys, measured on `dev` (`e798897e`, code head `ebf98140`, 2026-12-11 — the
+development workstation, RAM-backed NVMe namespaces, `fio` `psync`, p50 latency on QD1, GiB/s =
+1024 MiB/s; full snapshot in `docs/evidence/perf-dev-2026-12-11.md`):
 
 | | kernel mount | `-o interception` (ring) | `-o interception=direct` |
 |---|---|---|---|
-| 4 KiB random read, queue depth 1 | 104 k IOPS, 8.8 µs | 666 k IOPS, 1.4 µs | 186 k IOPS, 4.8 µs |
-| 4 KiB random read, depth 32 | 726 k IOPS (1.33 M `io_uring`) | 4.55 M IOPS | 2.45 M IOPS |
-| 4 KiB random write, queue depth 1 | 89 k IOPS, 8.8 µs | 167 k IOPS, 5.0 µs | 163 k IOPS, 5.5 µs |
-| 4 KiB random write, depth 32 | 674 k IOPS (1.24 M `io_uring`) | 1.24 M IOPS | 2.41 M IOPS |
-| 64 KiB random write, depth 16 × 4 jobs | 37.0 GiB/s | 38.6 GiB/s | 65.3 GiB/s |
-| 1 MiB sequential read, depth 16 × 4 jobs | 84.5 GiB/s | 84.0 GiB/s | 89.4 GiB/s |
-| 1 MiB sequential write, depth 16 × 4 jobs | 46.6 GiB/s | 44.2 GiB/s | 79.7 GiB/s |
+| 4 KiB random read, queue depth 1 | 105 k IOPS, 7.9 µs | 659 k IOPS, 1.4 µs | 190 k IOPS, 4.8 µs |
+| 4 KiB random read, depth 32 | 688 k IOPS (883 k `io_uring`; 1.32 M QD32×4) | 4.79 M IOPS | 2.46 M IOPS |
+| 4 KiB random write, queue depth 1 | 95 k IOPS, 8.9 µs | 176 k IOPS, 4.9 µs | 179 k IOPS, 5.2 µs |
+| 4 KiB random write, depth 32 | 665 k IOPS (759 k `io_uring`; 1.25 M QD32×4) | 1.25 M IOPS | 2.44 M IOPS |
+| 64 KiB random write, depth 16 × 4 jobs | 28.6 GiB/s (43.0 GiB/s `io_uring`) | 37.6 GiB/s | 70.1 GiB/s |
+| 1 MiB sequential read, depth 16 × 4 jobs | 84.7 GiB/s | 85.7 GiB/s | 91.3 GiB/s |
+| 1 MiB sequential write, depth 16 × 4 jobs | 49.9 GiB/s | 50.6 GiB/s | 80.5 GiB/s |
 
 The ring is the small-read fast path: a resident 4 KiB read runs lock-free in daemon RAM with no
 kernel round trip and near-zero futex wakes. Writes and large I/O reach device speed only on the
 direct arm. Operations larger than the
 kernel-lane gate (`SQUEEZEFS_IL_KERNEL_LANE_MIN`, derived from memory bandwidth; ~60 KiB here) go
 through the kernel mount even under the ring, where FUSE's zero-copy path wins over a ring copy, so
-64 KiB reads under the ring equal the plain mount's. Metadata operations (open, stat, mkdir, rename)
-take the kernel path in every arm, so a metadata-heavy workload gains nothing from the shim. An
-`open` under the preload costs no round trip: the shim binds a file to the daemon at its first read
-or write (lazy binding, `docs/evidence/il-lazy-binding.md`), so a program that opens, stats and
-closes without moving data runs within ~15 % of the plain mount (mdtest open+close 657–723 k/s
-against 841 k/s; before, a bind at every `open` put it at a quarter).
+64 KiB and 1 MiB reads/writes under the ring match the plain mount's. Metadata operations (open,
+stat, mkdir, rename) take the kernel path in every arm, so a metadata-heavy workload gains nothing
+from the shim. An `open` under the preload costs no round trip: the shim binds a file to the daemon
+at its first read or write (lazy binding, `docs/evidence/il-lazy-binding.md`), so a program that
+opens, stats and closes without moving data runs within 1–4 % of the plain mount (`mdtest`
+open+close 854 k ring / 831 k direct against 862 k/s plain; before, a bind at every `open` put it
+at a quarter).
 
 ## 7. Looking after a set
 

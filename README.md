@@ -60,9 +60,11 @@ Since `v0.3.1`, `dev` adds cross-node shared-file sub-block coherence and `kvmap
 `clients` / `clients detail`), fixes landed for all remaining rare flake rows in
 `docs/gates/flakes.md` (awaiting 3/3 gate-train retirement), Waves 1–3 of read/write path
 simplification and profile-guided lifts (`docs/evidence/rw-kiss-waves-1-2.md`,
-`docs/evidence/rw-kiss-wave-3.md`), and kernel directory page caching (`FOPEN_CACHE_DIR` with
+`docs/evidence/rw-kiss-wave-3.md`), kernel directory page caching (`FOPEN_CACHE_DIR` with
 `relatime` and peer-join invalidation) plus packed small-file `ReadCache`/`WarmLadder` serving
-(`docs/evidence/dir-and-packed-read-cache.md`).
+(`docs/evidence/dir-and-packed-read-cache.md`), and PR-8 retirement of the pre-WEAR migration-only
+paths (`error.FencerNode`, `claim convert-pr`, and appender-page layout-1;
+`docs/evidence/pr8-retire-migration-code.md`).
 
 Indicative rates on `dev` (`e798897e`, code head `ebf98140`, 2026-12-11 — single clean
 `-Dprofile=dist` build covering Waves 1–3, `FOPEN_CACHE_DIR`, and packed small-file `ReadCache`,
@@ -125,9 +127,6 @@ a `chattr +C` (nodatacow) directory on btrfs.
 - **Zig 0.17.0** to build. No other build dependency; zstd is vendored.
 - Optional: `nvme-cli` and the `nvmet` modules for NVMe-oF; OpenMPI + `mdtest`/`ior` for the metadata
   and bandwidth rows; `fio` for the bandwidth rows.
-- **NVMe-oF.** A metadata mount on a node whose controller hostnqn starts with
-  `nqn.2026-10.io.squeezefs:fencer:` is refused (`error.FencerNode`, until PR-8): that prefix is
-  residue from a mount that stood a fencing registrant. Use the host's own node of the namespace.
 
 ## Build
 

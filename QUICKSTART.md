@@ -75,7 +75,7 @@ Format-time choices, all optional:
 
 | Flag | Meaning |
 |---|---|
-| `--meta-node-kib N` | metadata tree node size in KiB (`64`–`1024`, 4 KiB multiple; default `256`) |
+| `--meta-node-kib 64\|128\|256\|512\|1024` | metadata tree node size in KiB (default `256`) |
 | `--meta-journal-mb N` | metadata journal ring size override in MiB (default derived `clamp(volume/64, 8 MiB, 32 MiB)`) |
 | `--block-size BYTES` | the data block, default 4 MiB |
 | `--dir-spread-depth N` | how many directory levels round-robin over the metadata volumes, default 3 (section 4) |
@@ -165,9 +165,7 @@ default native multipath (`nvme_core.multipath=Y`) one identity per host is the 
 identity on a subsystem the host already serves is refused.
 
 The manager's own client fences a dead member (Write Exclusive – All Registrants, a preempt-and-abort
-of that member's key). A mount, `fsck` or `appender clear` on a node whose controller hostnqn starts
-with `nqn.2026-10.io.squeezefs:fencer:` is refused by name: that prefix is residue from a mount that
-stood a fencing registrant.
+of that member's key).
 
 ## 6. The bypass: skipping the kernel round trip
 

@@ -4,7 +4,7 @@ Supersedes `docs/handoff/2026-12-09-workstation.md` for next action. Evidence an
 
 ## Current state
 
-**`dev` = `origin/dev` (tree clean, no scratch branches).** Code head `ebf98140` passed a full clean local venue gate (`75/75` steps, `3,948/4,182` tests passed, `234` skipped, `pjdfstest` `7,968/7,968` pass, 30m54s). Installed workspace binary `./zig-out/bin/squeezefs` is rebuilt on the current head (`squeezefs 0.3.1 (gate profile, zig 0.17.0)`).
+**`dev` = `origin/dev` (tree clean, no scratch branches).** Code head `09a9cf80` passed a full clean local venue gate (`75/75` steps, `3,936/4,168` tests passed, `232` skipped, `pjdfstest` `7,968/7,968` pass, 31m14s). Installed workspace binary `./zig-out/bin/squeezefs` is rebuilt on the current head (`squeezefs 0.3.1 (gate profile, zig 0.17.0)`).
 
 **Kernel.** The host boots `7.4.0-rc5-1-mainline-sqz-rc` (floor: Linux ≥ 7.4, decision 0003 §DB.7), `fuse.enable_uring=Y`, `nvme_core.multipath=N`. The live `fuse.ko` carries the abort-gap fix (`docs/evidence/k74-fuse-uring-abort-gap.md`, stock saved as `fuse.ko.zst.stock`) until upstream merges Bernd Schubert's `fuse-fixes-for-7-5` series. The repo carries no kernel patch.
 
@@ -37,9 +37,12 @@ Supersedes `docs/handoff/2026-12-09-workstation.md` for next action. Evidence an
    - `FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE` on isolated RW non-`strictatime` mounts (omitting `FOPEN_KEEP_CACHE` when `relatimeNeedsUpdate` is due on a non-`O_NOATIME` open, preserving LTP `open12`), with `OpenTable` `Entry.dir` tracking and `flushAll` invalidating tracked dirs + `FUSE_ROOT_ID` on `enterPeered`.
    - Passthrough packed small-file caching in `ReadCache` (`self.grains`) + lock-free inline `WarmLadder.serve` `.packed_` arm.
    - 2,000-file tree benchmark: warm `os.walk` 15.0× faster (`7.07 ms` → `0.47 ms`, 0 daemon `READDIR` entries); warm `O_DIRECT` 12 KiB packed reads 2.92× faster (`22.7 k` → `66.4 k` files/s, 0 device reads).
+6. **Decision 0004 PR-8 retirement of WERO → WEAR migration-only paths** (`09a9cf80`, `docs/evidence/pr8-retire-migration-code.md`, decision 0002 row 573):
+   - Retired `error.FencerNode` / `fencerNodeHostnqn` / `FENCER_HOSTNQN_PREFIX`, `squeezefs claim convert-pr --all-mounts-down` (`src/meta/guard/convert_pr.zig`, `Mode.convert_pr`, `SQUEEZEFS_TEST_FORMAT_WITHOUT_META_WEAR`, nvmet `F8`), and the read-only appender-page layout-1 decode arm (`+63 / -1,473` lines).
+   - Refreshed `README.md`, `QUICKSTART.md`, and `docs/charter.md` accordingly.
 
 ## Open items (next)
 
-1. **Run `scripts/gate-train` for 3/3 on `ebf98140`** and retire all 8 `FIX LANDED` rows from `docs/gates/flakes.md` (reducing the flake table to empty).
+1. **Run `scripts/gate-train` for 3/3 on `09a9cf80`** and retire all 8 `FIX LANDED` rows from `docs/gates/flakes.md` (reducing the flake table to empty).
 2. **Release cut (`v0.4.0` or next train)** when ready: `zig build -Drelease-gate=true gate-release` (xfstests `-g auto`, LTP, pjdfstest, mdtest, tar-x 3/3) + `scripts/dev/y-rig cross` green on the release kernel + install new dist binary to `/usr/local/bin/squeezefs` for `/mnt/sqz`.
 3. **Upstream kernel abort-gap watch**: swap back to stock `fuse.ko` once mainline carries Bernd Schubert's `fuse-fixes-for-7-5` series.

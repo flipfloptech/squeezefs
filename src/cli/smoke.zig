@@ -22765,3 +22765,187 @@ test "smoke: ONLINE AND OFFLINE COW CLONE (EMPTY, INLINE, LIVE STAGED, OPEN PACK
     }
     std.debug.print("smoke[cow-clone]: 2-MDT+2-OST online+offline CoW clone (empty/inline/staged/open-pack/striped/192MiB-kvmap + cp + partial/unaligned/overlap copy_file_range + W1 CoW + full reclaim + fsck online & offline scrub) — ALL CLEAN\n", .{});
 }
+
+test "smoke: DIRECTORY PAGE CACHE (FOPEN_CACHE_DIR) AND PACKED SMALL-FILE READ CACHE — isolated solo mount caches readdir in the kernel (second ls sends 0 new fuse_readdir_entries) and invalidates locally on create/unlink; packed 12 KiB small files populate ReadCache on cold O_DIRECT read and serve inline from WarmLadder on warm O_DIRECT re-read with 0 extra device reads and 0 stale serves under SQUEEZEFS_TEST_READ_CACHE_VERIFY=1; overwriting a packed file is immediately visible; joining peer B flips A to peered and invalidates A's cached directory so B's creates/unlinks show on A at once" {
+    if (venueMissing(testing.io)) |why| return testkit.skipWhy(@src(), why);
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    try rig.env.put("SQUEEZEFS_TEST_READ_CACHE_VERIFY", "1");
+    // Long TTLs so step 3's cross-peer directory visibility MUST come from
+    // `enterPeered` (`FOPEN_CACHE_DIR` drop + `flushAll` invalidation) and
+    // served-step invalidation, never from a 1 s TTL expiring.
+    for ([_][]const u8{ "SQUEEZEFS_FUSE_ATTR_TTL_MS", "SQUEEZEFS_FUSE_ENTRY_TTL_MS", "SQUEEZEFS_FUSE_DIR_ENTRY_TTL_MS", "SQUEEZEFS_FUSE_NEGATIVE_TTL_MS" }) |k| try rig.env.put(k, "60000");
+    var t_owner_text: [8]u8 = undefined;
+    try rig.env.put("SQUEEZEFS_TEST_MEMBERSHIP_T_OWNER_MS", try std.fmt.bufPrint(&t_owner_text, "{d}", .{smoke_t_owner_ms}));
+    try rig.formatSet(true);
+    // Supervised mount with write cache ON so 12 KiB files pack into pack blocks on dismount/fsync.
+    try rig.mountAsSet(&.{});
+    _ = try rig.awaitReady(0);
+
+    // Create 120 × 12 KiB files in `d/`, fsync each so they promote into packed blocks,
+    // then umount + remount so the kernel page cache and daemon ReadCache start cold.
+    {
+        const out = try rig.onMount(
+            \\set -e
+            \\mkdir d
+            \\python3 -c '
+            \\import os
+            \\for i in range(120):
+            \\    p = f"d/f{i:03d}"
+            \\    data = (f"packed-file-{i:03d}-".encode() * 800)[:12288]
+            \\    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            \\    os.write(fd, data)
+            \\    os.fsync(fd)
+            \\    os.close(fd)
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+
+    const mark = try rig.logLen();
+    try rig.mountAsSet(&.{});
+    _ = try rig.awaitReady(mark);
+
+    // 1. FOPEN_CACHE_DIR on isolated RW mount: first `ls d` populates kernel dir
+    //    page cache (`fuse_readdir_entries` grows); second `ls d` serves 100% from
+    //    kernel page cache with ZERO new `fuse_readdir_entries`.
+    {
+        const s0 = try rig.stats();
+        defer gpa.free(s0);
+        const re0 = numberAfter(s0, "\"fuse_readdir_entries\":") orelse 0;
+        const c1 = try rig.onMount("ls -1 d | wc -l");
+        defer gpa.free(c1);
+        try testing.expectEqualStrings("120\n", c1);
+        const s1 = try rig.stats();
+        defer gpa.free(s1);
+        const re1 = numberAfter(s1, "\"fuse_readdir_entries\":") orelse 0;
+        try testing.expect(re1 >= re0 + 120);
+
+        const c2 = try rig.onMount("ls -1 d | wc -l");
+        defer gpa.free(c2);
+        try testing.expectEqualStrings("120\n", c2);
+        const s2 = try rig.stats();
+        defer gpa.free(s2);
+        const re2 = numberAfter(s2, "\"fuse_readdir_entries\":") orelse 0;
+        try testing.expectEqual(re1, re2);
+
+        // Local create + unlink invalidates kernel dir cache immediately.
+        const c3 = try rig.onMount("touch d/local_new && rm d/f000 && ls -1 d | grep -c '^local_new$' && ! ls -1 d | grep -q '^f000$' && ls -1 d | wc -l");
+        defer gpa.free(c3);
+        try testing.expectEqualStrings("1\n120\n", c3);
+    }
+
+    // 2. Packed small-file ReadCache + WarmLadder: cold O_DIRECT reads of 24 packed
+    //    12 KiB files populate ReadCache (`read_cache_grain_window_puts` grows);
+    //    second O_DIRECT pass serves inline via `fast_dispatch_serve_grains` with
+    //    ZERO extra `read_dma_window_bytes` and 0 `read_cache_stale_served`.
+    {
+        const s0 = try rig.stats();
+        defer gpa.free(s0);
+        const puts0 = numberAfter(s0, "\"read_cache_grain_window_puts\":") orelse 0;
+        const read_script =
+            \\set -e
+            \\python3 -c '
+            \\import os, mmap
+            \\buf = mmap.mmap(-1, 12288)
+            \\for i in range(1, 25):
+            \\    p = f"d/f{i:03d}"
+            \\    exp = (f"packed-file-{i:03d}-".encode() * 800)[:12288]
+            \\    fd = os.open(p, os.O_RDONLY | os.O_DIRECT)
+            \\    n = os.preadv(fd, [buf], 0)
+            \\    os.close(fd)
+            \\    assert n == 12288 and buf[:] == exp, f"mismatch on {p} (n={n})"
+            \\'
+            \\echo ok
+        ;
+        const p1 = try rig.onMount(read_script);
+        defer gpa.free(p1);
+        try testing.expectEqualStrings("ok\n", p1);
+        const s1 = try rig.stats();
+        defer gpa.free(s1);
+        const puts1 = numberAfter(s1, "\"read_cache_grain_window_puts\":") orelse 0;
+        const dma1 = numberAfter(s1, "\"read_dma_window_bytes\":") orelse 0;
+        const grains1 = numberAfter(s1, "\"fast_dispatch_serve_grains\":") orelse 0;
+        try testing.expect(puts1 >= puts0 + 24);
+        try testing.expect(dma1 >= 24 * 12288);
+
+        const p2 = try rig.onMount(read_script);
+        defer gpa.free(p2);
+        try testing.expectEqualStrings("ok\n", p2);
+        const s2 = try rig.stats();
+        defer gpa.free(s2);
+        const dma2 = numberAfter(s2, "\"read_dma_window_bytes\":") orelse 0;
+        const grains2 = numberAfter(s2, "\"fast_dispatch_serve_grains\":") orelse 0;
+        try testing.expectEqual(dma1, dma2);
+        try testing.expect(grains2 >= grains1 + 24);
+        try testing.expectEqual(@as(?u64, 0), numberAfter(s2, "\"read_cache_stale_served\":"));
+
+        // Overwrite a cached packed file and re-read O_DIRECT: must see new bytes immediately.
+        const ov = try rig.onMount(
+            \\set -e
+            \\python3 -c '
+            \\import os, mmap
+            \\new_data = (b"UPDATED-PACKED-BYTES!" * 200)[:4096]
+            \\fd = os.open("d/f001", os.O_WRONLY | os.O_TRUNC)
+            \\os.write(fd, new_data)
+            \\os.fsync(fd)
+            \\os.close(fd)
+            \\buf = mmap.mmap(-1, 4096)
+            \\rfd = os.open("d/f001", os.O_RDONLY | os.O_DIRECT)
+            \\n = os.preadv(rfd, [buf], 0)
+            \\os.close(rfd)
+            \\assert n == 4096 and buf[:] == new_data, f"stale packed read after overwrite! (n={n})"
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(ov);
+        try testing.expectEqualStrings("ok\n", ov);
+    }
+
+    // 3. Peer B joins: re-warm A's `d/` dir page cache while isolated, then join B;
+    //    A flips isolated -> peered (`dirOpenFlags` drops `FOPEN_CACHE_DIR|FOPEN_KEEP_CACHE`
+    //    and `flushAll` invalidates open dir pages); B creates `d/from_b` and unlinks
+    //    `d/f002`, and A's `ls d` sees both (far inside the 60 s TTL).
+    {
+        const warm = try rig.onMount("ls -1 . >/dev/null && ls -1 d | wc -l");
+        defer gpa.free(warm);
+        try testing.expectEqualStrings("120\n", warm);
+    }
+    const b = try Peer.init(rig, "b");
+    defer b.deinit();
+    try b.spawnAsSet(&.{});
+    _ = try b.awaitReady();
+    {
+        const text = try rig.readLog();
+        defer gpa.free(text);
+        try testing.expect(std.mem.indexOf(u8, text[mark..], "a member joined — the kernel's TTLs take the peered classes") != null);
+    }
+    {
+        const w = try b.onMount("touch from_b_root d/from_b && rm d/f002 && echo ok");
+        defer gpa.free(w);
+        try testing.expectEqualStrings("ok\n", w);
+        const seen = try rig.onMount("for i in $(seq 500); do r=$(ls -1 .); out=$(ls -1 d); echo \"$r\" | grep -q '^from_b_root$' && echo \"$out\" | grep -q '^from_b$' && ! echo \"$out\" | grep -q '^f002$' && { echo ok; exit 0; }; sleep 0.02; done; echo stale");
+        defer gpa.free(seen);
+        try testing.expectEqualStrings("ok\n", seen);
+    }
+    {
+        const sa = try rig.stats();
+        defer gpa.free(sa);
+        try testing.expect(std.mem.indexOf(u8, sa, "\"read_copy_ledger_closed\":true") != null);
+        try testing.expectEqual(@as(?u64, 0), numberAfter(sa, "\"invariant_tripwires\":"));
+        try testing.expectEqual(@as(?u64, 0), numberAfter(sa, "\"read_cache_stale_served\":"));
+    }
+    try b.umount();
+    try b.expectCleanExit("B's unmount after peered dir invalidation");
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    _ = try fsckClean(rig, "directory page cache and packed small-file ReadCache");
+    std.debug.print("\nsmoke[dir+packed-cache]: FOPEN_CACHE_DIR (0 readdir entries on warm ls + local/peer invalidation) + packed ReadCache/WarmLadder (0 extra DMA on warm O_DIRECT re-reads, 0 stale serves) — CLEAN\n", .{});
+}

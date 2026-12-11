@@ -318,8 +318,31 @@ pub const WarmLadder = struct {
                     else => return error.Miss,
                 }
             },
-            // A packed tenant is a device window: the lane's.
-            .packed_ => return error.Miss,
+            // A packed tenant on a passthrough volume: every tenant slot is
+            // 4 KiB-aligned and immutable until its pack block frees and
+            // purges its key, so cached grains serve inline here lock-free
+            // under the `op_guard` seqlock (cold reads demote to `readPacked`
+            // which DMAs once and deposits).
+            .packed_ => {
+                if (!rp.cfg.passthrough or !rp.grains.enabled()) return error.Miss;
+                if (rp.cfg.direct_device_true and odirect) return error.Miss;
+                const m = info.durable_copy orelse return error.Miss;
+                const w = m.readWindow(rp.stride(), .{ .start = offset, .end = offset + out.len }) catch return error.Miss;
+                const got = w.hi - w.lo;
+                if (got == 0) {
+                    @memset(out, 0);
+                    return .{ .n = out.len, .arm = .grains };
+                }
+                const k = BlockKey.fromMapping(m);
+                const block_rel = w.device_off - m.offset;
+                if (rp.getGrains(k, block_rel + w.lo, block_rel + w.hi, out[0..got])) |_| {
+                    @memset(out[got..], 0);
+                    read_path.stats.cache_hits.inc();
+                    if (odirect) read_path.stats.read_odirect_tier_serves.inc();
+                    return .{ .n = out.len, .arm = .grains };
+                }
+                return error.Miss;
+            },
             .striped => {
                 const b = offset / bs;
                 const end = offset + out.len;
@@ -848,4 +871,40 @@ test "warm ladder optimistic seqlock: shared guard never blocks probe; exclusive
     try testing.expectEqual(serves0, stats.fast_dispatch_serves.load());
     // Next probe (no pulse) serves normally again.
     try testing.expectEqual(Verdict{ .served = .{ .n = 4096, .arm = .hot } }, ladder.probe(7, 4096, 4096, false, window));
+}
+
+test "warm ladder serves cached packed small files inline from ReadCache and demotes after lease_epoch bump" {
+    const F = read_path.TestFixture;
+    const f = try F.init(testing.allocator, .{ .read_cache_bytes = 2 * derive.MiB });
+    defer f.deinit();
+    const pack_off: u64 = 2 * F.bs;
+    if (f.alloc.stateOf(2) != .allocated) _ = try f.alloc.allocateSpecificBlock(2);
+    f.alloc.publishBlock(2);
+    f.kind = .packed_;
+    f.size = 12 * derive.KiB;
+    f.bindings[0] = layout.Mapping.tenant(F.vol_tag, pack_off, 1, 16 * derive.KiB, 12 * derive.KiB);
+    var guards = try op_guard.Table.init(testing.allocator, 64);
+    defer guards.deinit();
+    var ladder: WarmLadder = .{ .rp = f.rp, .guards = &guards, .io = testing.io };
+    const window = try testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), 64 * derive.KiB);
+    defer testing.allocator.free(window);
+
+    // Cold packed file: probe demotes `.miss` with 0 device reads.
+    try testing.expectEqual(Verdict{ .demote = .miss }, ladder.probe(88, 0, 12 * derive.KiB, false, window));
+    try testing.expectEqual(@as(u64, 0), f.device_reads.load(.monotonic));
+    // Lane read DMAs once and populates `rp.grains`.
+    try testing.expectEqual(@as(usize, 12 * derive.KiB), try f.rp.read(testing.io, 88, 0, 12 * derive.KiB, .{ .buf = window[0 .. 12 * derive.KiB] }, .{}));
+    try testing.expectEqual(@as(u64, 1), f.device_reads.load(.monotonic));
+    // Warm inline serve (full + unaligned sub-grain): `.grains`, 0 device reads.
+    @memset(window[0 .. 12 * derive.KiB], 0);
+    const v1 = ladder.probe(88, 0, 12 * derive.KiB, false, window);
+    try testing.expectEqual(Verdict{ .served = .{ .n = 12 * derive.KiB, .arm = .grains } }, v1);
+    try F.expected(pack_off + 16 * derive.KiB, window[0 .. 12 * derive.KiB]);
+    const v2 = ladder.probe(88, 123, 500, true, window);
+    try testing.expectEqual(Verdict{ .served = .{ .n = 500, .arm = .grains } }, v2);
+    try F.expected(pack_off + 16 * derive.KiB + 123, window[0..500]);
+    try testing.expectEqual(@as(u64, 1), f.device_reads.load(.monotonic));
+    // Epoch bump invalidates the cached grains -> probe demotes `.miss`.
+    lease_epoch.bump(88);
+    try testing.expectEqual(Verdict{ .demote = .miss }, ladder.probe(88, 0, 4096, false, window));
 }

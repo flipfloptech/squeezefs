@@ -871,7 +871,7 @@ pub const ReadPath = struct {
     /// — dividing by the block instead named a neighbour's incarnation
     /// word from the 1,025th block of a transformed volume on (the
     /// validation lattice defeated: a stale-serve class).
-    fn stride(self: *const ReadPath) u64 {
+    pub fn stride(self: *const ReadPath) u64 {
         return if (self.decode) |d| d.chunk else self.cfg.block_size;
     }
 
@@ -1076,8 +1076,8 @@ pub const ReadPath = struct {
         const out = dest.buf[0..want];
         const n = switch (info.kind) {
             .inline_ => self.readInline(ino, offset, out),
-            .staged => try self.readStaged(io, ino, info, offset, out),
-            .packed_ => try self.readPacked(io, ino, info, offset, out),
+            .staged => try self.readStaged(io, ino, info, offset, out, flags),
+            .packed_ => try self.readPacked(io, ino, info, offset, out, flags),
             .striped => try self.readStriped(io, ino, info, offset, out, dest, flags),
         };
         stats.read_user_bytes.add(n);
@@ -1102,7 +1102,8 @@ pub const ReadPath = struct {
     /// it (fstests generic/127 under the promote-at-fsync lever: a host-wide
     /// sync's promotion of fsx's file landed in the window of a one-page
     /// read, which served 4 KiB of zeros for bytes the writer had acked).
-    fn readStaged(self: *ReadPath, io: Io, ino: u64, info: FileInfo, offset: u64, out: []u8) Error!usize {
+    fn readStaged(self: *ReadPath, io: Io, ino: u64, info: FileInfo, offset: u64, out: []u8, flags: Flags) Error!usize {
+        const device_true = self.cfg.direct_device_true and flags.odirect;
         var attempt: u32 = 0;
         var cur = info;
         var volume_failed = false;
@@ -1118,7 +1119,7 @@ pub const ReadPath = struct {
                     stats.staged_identity_retries.inc();
                     if (attempt < 4) std.Thread.yield() catch {} else io.sleep(.fromMilliseconds(2), .awake) catch {};
                     cur = self.meta.file(self.meta.ctx, ino) orelse return error.FileNotFound;
-                    if (cur.kind != .staged) return self.read(io, ino, offset, out.len, .{ .buf = out }, .{});
+                    if (cur.kind != .staged) return self.read(io, ino, offset, out.len, .{ .buf = out }, .{ .odirect = flags.odirect });
                     continue;
                 },
                 .absent => |a| {
@@ -1126,7 +1127,7 @@ pub const ReadPath = struct {
                     const fresh = self.meta.file(self.meta.ctx, ino) orelse return error.FileNotFound;
                     if (fresh.kind != .staged) {
                         stats.staged_identity_retries.inc();
-                        return self.read(io, ino, offset, out.len, .{ .buf = out }, .{});
+                        return self.read(io, ino, offset, out.len, .{ .buf = out }, .{ .odirect = flags.odirect });
                     }
                     if (!std.mem.eql(u8, &fresh.file_id, &cur.file_id) or !sameDurableCopy(fresh.durable_copy, cur.durable_copy)) {
                         stats.staged_identity_retries.inc();
@@ -1137,18 +1138,33 @@ pub const ReadPath = struct {
                 },
             }
             if (cur.durable_copy) |m| {
-                // ONE ranged routed window on the mapping's own volume.
-                const got = try self.readMappingWindow(m, offset, out);
+                // ONE ranged routed window on the mapping's own volume (or
+                // cached passthrough grains validated by the binding recheck).
+                const got = try self.readMappingWindow(ino, m, offset, out, device_true);
                 // Still bound to this identity after the bytes are in hand?
                 const fresh = self.meta.file(self.meta.ctx, ino) orelse return error.FileNotFound;
                 if (fresh.kind == .staged and std.mem.eql(u8, &fresh.file_id, &cur.file_id) and fresh.durable_copy != null and fresh.durable_copy.?.eql(m)) switch (got) {
-                    .served => |n| return n,
+                    .served => |n| {
+                        stats.read_copy_dest_bytes.add(n);
+                        return n;
+                    },
+                    .cached => |c| {
+                        self.accountWindowGrainHit(c, out[0..c.got], flags.odirect);
+                        return c.len;
+                    },
                     .corrupt => return error.InputOutput,
                     .moved => {},
-                };
+                } else switch (got) {
+                    .cached => |c| {
+                        read_cache.stats.read_cache_grain_binding_refusals.inc();
+                        self.loseForeign(c.key);
+                    },
+                    .served => self.loseForeign(BlockKey.fromMapping(m)),
+                    .moved, .corrupt => {},
+                }
                 stats.staged_identity_retries.inc();
                 cur = fresh;
-                if (cur.kind != .staged) return self.read(io, ino, offset, out.len, .{ .buf = out }, .{});
+                if (cur.kind != .staged) return self.read(io, ino, offset, out.len, .{ .buf = out }, .{ .odirect = flags.odirect });
                 continue;
             }
             // STABLE lost identity on a FAILED volume: the bytes are not
@@ -1193,24 +1209,85 @@ pub const ReadPath = struct {
     /// claim or free: the mapping was stale); `corrupt` — the frame did
     /// not decode (a stale mapping's foreign bytes, or a real corruption
     /// when the binding stands).
-    const WindowRead = union(enum) { served: usize, moved, corrupt };
+    const WindowCached = struct {
+        len: usize,
+        got: usize,
+        key: BlockKey,
+        rel_s: u64,
+    };
+
+    const WindowRead = union(enum) { served: usize, cached: WindowCached, moved, corrupt };
+
+    /// Read `[rel_s, rel_e)` of `key` from `ReadCache` (`self.grains`):
+    /// single call for the common `≤ WINDOW_MAX` (64 KiB) span, or aligned
+    /// `WINDOW_MAX` slices for wider packed files (returning null on the
+    /// first missing slice).
+    pub fn getGrains(self: *ReadPath, key: BlockKey, rel_s: u64, rel_e: u64, out: []u8) ?usize {
+        if (!self.grains.enabled()) return null;
+        assert(out.len == rel_e - rel_s);
+        const lo = rel_s - rel_s % read_cache.GRAIN;
+        const hi = derive.alignUp(rel_e, read_cache.GRAIN);
+        if (hi - lo <= read_cache.WINDOW_MAX) return self.grains.get(key, rel_s, rel_e, out);
+        var cur = rel_s;
+        var pos: usize = 0;
+        while (cur < rel_e) {
+            const cur_lo = cur - cur % read_cache.GRAIN;
+            const step_end = @min(rel_e, cur_lo + read_cache.WINDOW_MAX);
+            const take: usize = @intCast(step_end - cur);
+            _ = self.grains.get(key, cur, step_end, out[pos..][0..take]) orelse return null;
+            cur = step_end;
+            pos += take;
+        }
+        return out.len;
+    }
+
+    fn depositWindowSpan(self: *ReadPath, key: BlockKey, rel_s: u64, data: []const u8, ino: u64, epoch: u64, before: u64) void {
+        if (!self.grains.enabled() or data.len == 0) return;
+        var off: usize = 0;
+        while (off < data.len) {
+            const take: usize = @intCast(@min(read_cache.WINDOW_MAX, data.len - off));
+            self.depositWindow(key, rel_s + off, data[off..][0..take], ino, epoch, before);
+            off += take;
+        }
+    }
+
+    fn accountWindowGrainHit(self: *ReadPath, c: WindowCached, served: []const u8, odirect: bool) void {
+        stats.read_copy_dest_bytes.add(c.len);
+        stats.read_copy_warm_serve_bytes.add(c.got);
+        stats.read_copy_grain_serve_bytes.add(c.got);
+        stats.cache_hits.inc();
+        if (odirect) stats.read_odirect_tier_serves.inc();
+        self.verifyGrainServe(c.key, c.rel_s, served);
+    }
 
     /// A packed tenant / durable copy: the window on the mapping's OWN
-    /// volume through the ONE choke point. The window law runs under the
-    /// volume's stride (`chunk` on a transformed volume: a tenant's block
-    /// offset is a chunk multiple, and `block_size` refused every block
-    /// past index 0 as a window-law breach); a transformed tenant is ONE
-    /// frame, decoded whole on this lane's codec before the slice.
-    fn readMappingWindow(self: *ReadPath, m: Mapping, rel_start: u64, out: []u8) Error!WindowRead {
+    /// volume through the ONE choke point (cached in `self.grains` on
+    /// passthrough volumes because every packed tenant slot is 4 KiB-aligned
+    /// and immutable until its pack block frees and purges `key`). The window
+    /// law runs under the volume's stride (`chunk` on a transformed volume: a
+    /// tenant's block offset is a chunk multiple, and `block_size` refused
+    /// every block past index 0 as a window-law breach); a transformed tenant
+    /// is ONE frame, decoded whole on this lane's codec before the slice.
+    fn readMappingWindow(self: *ReadPath, ino: u64, m: Mapping, rel_start: u64, out: []u8, device_true: bool) Error!WindowRead {
         const key = BlockKey.fromMapping(m);
         if (self.decode) |d| return self.readMappingFramed(d, m, key, rel_start, out);
         const w = m.readWindow(self.stride(), .{ .start = rel_start, .end = rel_start + out.len }) catch return error.InputOutput;
-        const before = self.fillIncarnation(key) orelse return .moved;
         const got = w.hi - w.lo;
         if (got == 0) {
             @memset(out, 0);
             return .{ .served = out.len };
         }
+        const block_rel = w.device_off - m.offset;
+        const block_rel_s = block_rel + w.lo;
+        const block_rel_e = block_rel + w.hi;
+        if (!device_true and self.grains.enabled()) {
+            if (self.getGrains(key, block_rel_s, block_rel_e, out[0..got])) |_| {
+                @memset(out[got..], 0);
+                return .{ .cached = .{ .len = out.len, .got = got, .key = key, .rel_s = block_rel_s } };
+            }
+        }
+        const epoch = lease_epoch.load(ino);
+        const before = self.fillIncarnation(key) orelse return .moved;
         // The window into a bounce (≤ 64 KiB slab, else the fill pool), then the slice.
         const b = try self.acquireBounce(w.len);
         defer self.releaseBounce(b);
@@ -1219,9 +1296,9 @@ pub const ReadPath = struct {
             stats.read_dma_window_bytes.add(w.len);
         }
         if (!self.still(key, before)) return .moved;
+        if (!device_true) self.depositWindowSpan(key, block_rel, b.bytes[0..@intCast(w.len)], ino, epoch, before);
         @memcpy(out[0..got], b.bytes[w.lo..w.hi]);
         @memset(out[got..], 0);
-        stats.read_copy_dest_bytes.add(out.len);
         return .{ .served = out.len };
     }
 
@@ -1247,7 +1324,6 @@ pub const ReadPath = struct {
         const end: usize = @intCast(@min(rel_start + out.len, view.len));
         @memcpy(out[0 .. end - start], view[start..end]);
         @memset(out[end - start ..], 0);
-        stats.read_copy_dest_bytes.add(out.len);
         return .{ .served = out.len };
     }
 
@@ -1257,21 +1333,37 @@ pub const ReadPath = struct {
     /// another member's tenant lives in a block this member's word never
     /// ledgered, so the incarnation alone proves nothing). A move
     /// re-resolves (`stale_binding_rebinds`); a kind change re-enters.
-    fn readPacked(self: *ReadPath, io: Io, ino: u64, info: FileInfo, offset: u64, out: []u8) Error!usize {
+    fn readPacked(self: *ReadPath, io: Io, ino: u64, info: FileInfo, offset: u64, out: []u8, flags: Flags) Error!usize {
+        const device_true = self.cfg.direct_device_true and flags.odirect;
+        if (device_true) stats.read_device_true_reads.inc();
         var cur = info;
         var attempt: u32 = 0;
         while (attempt < IDENTITY_LOOP) : (attempt += 1) {
             const m = cur.durable_copy orelse return error.InputOutput;
-            const got = try self.readMappingWindow(m, offset, out);
+            const got = try self.readMappingWindow(ino, m, offset, out, device_true);
             const fresh = self.meta.file(self.meta.ctx, ino) orelse return error.FileNotFound;
             if (fresh.kind == .packed_ and fresh.durable_copy != null and fresh.durable_copy.?.eql(m)) switch (got) {
-                .served => |n| return n,
+                .served => |n| {
+                    stats.read_copy_dest_bytes.add(n);
+                    return n;
+                },
+                .cached => |c| {
+                    self.accountWindowGrainHit(c, out[0..c.got], flags.odirect);
+                    return c.len;
+                },
                 .corrupt => return error.InputOutput,
                 .moved => {},
-            };
+            } else switch (got) {
+                .cached => |c| {
+                    read_cache.stats.read_cache_grain_binding_refusals.inc();
+                    self.loseForeign(c.key);
+                },
+                .served => self.loseForeign(BlockKey.fromMapping(m)),
+                .moved, .corrupt => {},
+            }
             stats.stale_binding_rebinds.inc();
             cur = fresh;
-            if (cur.kind != .packed_) return self.read(io, ino, offset, out.len, .{ .buf = out }, .{});
+            if (cur.kind != .packed_) return self.read(io, ino, offset, out.len, .{ .buf = out }, .{ .odirect = flags.odirect });
         }
         log.err("read of ino {d}: the packed tenant kept moving across {d} re-resolves", .{ ino, IDENTITY_LOOP });
         return error.InputOutput;
@@ -1495,11 +1587,13 @@ pub const ReadPath = struct {
     /// between the serve and the re-read would differ legitimately, so the
     /// seam is for rows whose writes are sequenced.
     fn verifyGrainServe(self: *ReadPath, key: BlockKey, rel_s: u64, served: []const u8) void {
-        if (!self.seams.verify_grain_serves) return;
-        const b = self.acquireBounce(served.len) catch return;
+        if (!self.seams.verify_grain_serves or served.len == 0) return;
+        const win = Window.of(rel_s, rel_s + served.len, self.stride());
+        const b = self.acquireBounce(win.len()) catch return;
         defer self.releaseBounce(b);
-        _ = self.vols.read_range(self.vols.ctx, key.vol_tag, key.offset + rel_s, b.bytes[0..served.len], .pooled) catch return;
-        if (!std.mem.eql(u8, served, b.bytes[0..served.len])) read_cache.stats.read_cache_stale_served.fire("a read cache grain serve differed from the device after its binding recheck");
+        _ = self.vols.read_range(self.vols.ctx, key.vol_tag, key.offset + win.aligned_start, b.bytes[0..@intCast(win.len())], .pooled) catch return;
+        const lo: usize = @intCast(rel_s - win.aligned_start);
+        if (!std.mem.eql(u8, served, b.bytes[lo..][0..served.len])) read_cache.stats.read_cache_stale_served.fire("a read cache grain serve differed from the device after its binding recheck");
     }
 
     fn fillClass(self: *ReadPath, ino: u64, device_true: bool, now: u64) FillClass {
@@ -3838,4 +3932,68 @@ test "e2e (Linux, nvme_dev.Device): cold whole-block fill → hot hit → purge 
     try Fixture.expected(9 * DeviceFixture.bs + 4096, buf[0..4096]);
     try testing.expectEqual(before_dt + 1, nvme_dev.stats.get_obj.load());
     try testing.expectEqual(dt0 + 1, stats.read_device_true_reads.load());
+}
+
+test "packed small-file ReadCache: cold DMA deposits grains, warm reads (unaligned and >64 KiB) serve with zero device reads, verify seam holds, epoch bump and purge invalidate" {
+    const f = try Fixture.init(testing.allocator, .{ .read_cache_bytes = 2 * derive.MiB });
+    defer f.deinit();
+    f.rp.seams.verify_grain_serves = true;
+    const pack_off: u64 = 2 * Fixture.bs;
+    if (f.alloc.stateOf(2) != .allocated) _ = try f.alloc.allocateSpecificBlock(2);
+    f.alloc.publishBlock(2);
+    // Small 12 KiB packed tenant at rel_off = 8192 inside pack block 2.
+    f.kind = .packed_;
+    f.size = 12 * derive.KiB;
+    f.bindings[0] = Mapping.tenant(Fixture.vol_tag, pack_off, 1, 8192, 12 * derive.KiB);
+    const out = try testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), 128 * derive.KiB);
+    defer testing.allocator.free(out);
+
+    const reads0 = f.device_reads.load(.monotonic);
+    const grain0 = stats.read_copy_grain_serve_bytes.load();
+    // Cold read: 1 DMA, deposits grains into `rp.grains`.
+    try testing.expectEqual(@as(usize, 12 * derive.KiB), try f.rp.read(testing.io, 71, 0, 12 * derive.KiB, .{ .buf = out[0 .. 12 * derive.KiB] }, .{}));
+    try Fixture.expected(pack_off + 8192, out[0 .. 12 * derive.KiB]);
+    try testing.expectEqual(reads0 + 1, f.device_reads.load(.monotonic));
+    const k = BlockKey.init(Fixture.vol_tag, pack_off);
+    try testing.expect(f.rp.grains.contains(k, 8192, 8192 + 12 * derive.KiB));
+
+    // Warm unaligned sub-grain read [100, 400): served from `rp.grains` with 0
+    // new device reads (excluding verify seam's own aligned re-read check).
+    f.rp.seams.verify_grain_serves = false;
+    @memset(out[0..300], 0);
+    try testing.expectEqual(@as(usize, 300), try f.rp.read(testing.io, 71, 100, 300, .{ .buf = out[0..300] }, .{}));
+    try Fixture.expected(pack_off + 8192 + 100, out[0..300]);
+    try testing.expectEqual(reads0 + 1, f.device_reads.load(.monotonic));
+    try testing.expectEqual(grain0 + 300, stats.read_copy_grain_serve_bytes.load());
+
+    // Unaligned read WITH verify_grain_serves enabled: outward-aligned check
+    // succeeds with 0 stale-served tripwires.
+    f.rp.seams.verify_grain_serves = true;
+    const stale0 = read_cache.stats.read_cache_stale_served.load();
+    try testing.expectEqual(@as(usize, 300), try f.rp.read(testing.io, 71, 100, 300, .{ .buf = out[0..300] }, .{}));
+    try testing.expectEqual(stale0, read_cache.stats.read_cache_stale_served.load());
+    f.rp.seams.verify_grain_serves = false;
+
+    // Wider-than-WINDOW_MAX (128 KiB) packed tenant at rel_off = 64 KiB:
+    // cold DMA deposits 2 × 64 KiB spans; warm read serves all 128 KiB with 0 DMAs.
+    f.size = 128 * derive.KiB;
+    f.bindings[0] = Mapping.tenant(Fixture.vol_tag, pack_off, 1, 64 * derive.KiB, 128 * derive.KiB);
+    const before_big = f.device_reads.load(.monotonic);
+    try testing.expectEqual(@as(usize, 128 * derive.KiB), try f.rp.read(testing.io, 72, 0, 128 * derive.KiB, .{ .buf = out }, .{}));
+    try Fixture.expected(pack_off + 64 * derive.KiB, out);
+    try testing.expectEqual(before_big + 1, f.device_reads.load(.monotonic));
+    @memset(out, 0);
+    try testing.expectEqual(@as(usize, 128 * derive.KiB), try f.rp.read(testing.io, 72, 0, 128 * derive.KiB, .{ .buf = out }, .{}));
+    try Fixture.expected(pack_off + 64 * derive.KiB, out);
+    try testing.expectEqual(before_big + 1, f.device_reads.load(.monotonic));
+
+    // Epoch bump on ino 72 invalidates its cached grains -> next read DMAs.
+    lease_epoch.bump(72);
+    try testing.expectEqual(@as(usize, 4096), try f.rp.read(testing.io, 72, 0, 4096, .{ .buf = out[0..4096] }, .{}));
+    try testing.expectEqual(before_big + 2, f.device_reads.load(.monotonic));
+
+    // Whole-block purge drops every cached grain of pack block 2.
+    try testing.expect(purge.purgeBlockKey(f.rp.tiers, k) >= 1);
+    try testing.expect(!f.rp.grains.contains(k, 8192, 8192 + 4096));
+    try testing.expect(!f.rp.grains.contains(k, 64 * derive.KiB, 64 * derive.KiB + 4096));
 }

@@ -43,18 +43,19 @@ shared-disk model.
 
 ## Status
 
-Release train `0.3.1` (tag `v0.3.1`, 2026-12-07 — a client-side point release over `v0.3.0` of
-2026-12-06 adding lazy binding in the `LD_PRELOAD` shim and fixing the client's spin-before-park
-regime; daemon, format and wire are unchanged, so `0.3.0`'s suite verdict on Linux 7.4-rc5 with the
-FUSE module rebuilt for the abort fix named below stands alongside `0.3.1`'s full gate; `0.2.0` of
-2026-11-29 was the last train judged on 7.3.1). The on-disk format and the wire protocol are
-forward-only: an older binary refuses a newer volume, and a mount refuses an unknown format bit
-loudly. Treat it as pre-production software: every release runs xfstests (`-g auto`), LTP,
+Release train `0.3.2` (tag `v0.3.2`, 2026-12-12 — judged on Linux 7.4-rc5 with the FUSE module
+rebuilt for the abort fix named below: full venue gate `75/75`, full `pjdfstest` `8,798/8,798`,
+full `LTP` `fs` + `syscalls`, and full `xfstests -g auto` `798` tests passing with zero
+unadjudicated failures and clean `fsck --offline --scrub`, `docs/evidence/v0.3.2-conformance.md`;
+`v0.3.1` of 2026-12-07 added lazy binding in the `LD_PRELOAD` shim over `v0.3.0` of 2026-12-06;
+`v0.2.0` of 2026-11-29 was the last train judged on 7.3.1). The on-disk format and the wire
+protocol are forward-only: an older binary refuses a newer volume, and a mount refuses an unknown
+format bit loudly. Treat it as pre-production software: releases run xfstests (`-g auto`), LTP,
 pjdfstest, mdtest and the project's own smoke and crash-consistency rows on the floor kernel (the
 few adjudicated exceptions are listed with their reasons in `docs/gates/`), and the NVMe-oF fencing
 rows once more across two guests under the kernel's default native multipath (`scripts/dev/y-rig
-cross`) — but it has not seen a production fleet yet. Since `0.3.0` the gate train has kept `dev` green (three consecutive full gates per code head).
-Since `v0.3.1`, `dev` adds cross-node shared-file sub-block coherence and `kvmap` foreign writes
+cross`) — but it has not seen a production fleet yet.
+Over `v0.3.1`, `v0.3.2` adds cross-node shared-file sub-block coherence and `kvmap` foreign writes
 (`docs/evidence/cross-node-shared-writes.md`), online and offline CoW cloning across all layouts
 (`docs/evidence/cow-clone-online-kvmap.md`), unified multi-MDT/OST CLI reporting (`status`, `df`,
 `clients` / `clients detail`), fixes landed for all remaining rare flake rows in
@@ -66,7 +67,7 @@ simplification and profile-guided lifts (`docs/evidence/rw-kiss-waves-1-2.md`,
 paths (`error.FencerNode`, `claim convert-pr`, and appender-page layout-1;
 `docs/evidence/pr8-retire-migration-code.md`).
 
-Indicative rates on `dev` (`e798897e`, code head `ebf98140`, 2026-12-11 — single clean
+Indicative rates for `v0.3.2` (`e798897e`, code head `ebf98140`, 2026-12-11 — single clean
 `-Dprofile=dist` build covering Waves 1–3, `FOPEN_CACHE_DIR`, and packed small-file `ReadCache`,
 `docs/evidence/perf-dev-2026-12-11.md`) on the development workstation (32 threads, RAM-backed NVMe
 namespaces, 2 metadata + 2 data volumes, Linux 7.4-rc5 with the rebuilt FUSE module; data rows `fio`

@@ -53,6 +53,7 @@ const grant = @import("../extent_grant.zig");
 const lt = @import("../slots/lease_table.zig");
 const slots_plane = @import("../slots/plane.zig");
 const slots_acquire = @import("../slots/acquire.zig");
+const quota_service = @import("../quota_service.zig");
 const slots_door = @import("../slots/door.zig");
 const tails_spill = @import("../slots/tails_spill.zig");
 const xv_set_bind = @import("../xv/set_bind.zig");
@@ -110,6 +111,10 @@ pub const VolumeBinding = struct {
     window_slots: std.ArrayList(u16) = .empty,
     /// The appender under recovery (the returns name it).
     recovering_id: u32 = 0,
+    /// Kind-10 (`TREE_QUOTA_DELTA`) frames collected from the dead appender's ring.
+    quota_deltas: std.ArrayList(quota_service.DeadQuotaFrame) = .empty,
+    /// Optional hook wired by `WirePlane` to fold dead-appender quota deltas and revoke grants.
+    quota_recovery: ?QuotaRecoverySink = null,
     /// Ring 0's head at the root install: every replayed record's floor
     /// (a position in ring 0's domain; the dead ring's positions never
     /// reach ring 0's tail rule).
@@ -126,6 +131,11 @@ pub const VolumeBinding = struct {
     quarantines: std.AutoHashMapUnmanaged(u16, u64) = .empty,
     /// `SQUEEZEFS_TEST_RECOVERY_HOLD`, read once here.
     hold: Hold = .{},
+
+    pub const QuotaRecoverySink = struct {
+        ctx: *anyopaque,
+        recover: *const fn (ctx: *anyopaque, appender_id: u32, vol_idx: u16, frames: []const quota_service.DeadQuotaFrame) void,
+    };
 
     /// The recovery's test hold: `park_after_flush` parks the run at the
     /// end of step 6 until the harness sets `release`.
@@ -175,6 +185,7 @@ pub const VolumeBinding = struct {
         self.dropWindow();
         self.refs.deinit(self.gpa);
         self.window_slots.deinit(self.gpa);
+        self.quota_deltas.deinit(self.gpa);
         self.links.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
         self.quarantines.deinit(self.gpa);
@@ -216,6 +227,7 @@ pub const VolumeBinding = struct {
         self.window = null;
         self.refs.clearRetainingCapacity();
         self.window_slots.clearRetainingCapacity();
+        self.quota_deltas.clearRetainingCapacity();
     }
 
     fn noteWindowSlot(self: *VolumeBinding, slot: u16) Allocator.Error!void {
@@ -388,6 +400,10 @@ pub const VolumeBinding = struct {
                 }
                 if (tag.tree_id == records.DELTA_KIND) {
                     try out.append(gpa, .{ .slot = 0, .level = 0, .seq = f.seq, .kind = .data_delta, .handle = handle });
+                    continue;
+                }
+                if (tag.tree_id == key.TREE_QUOTA_DELTA) {
+                    try self.quota_deltas.append(self.gpa, .{ .seq = f.seq, .key = f.key, .value = f.value });
                     continue;
                 }
                 if (!key.isSlotTreeKind(tag.tree_id)) continue;
@@ -693,6 +709,9 @@ pub const VolumeBinding = struct {
     fn replayDataDeltasFn(ctx: *anyopaque, identity: WriterIdentity, recs: []const WindowRecord) Error!void {
         const self = self_(ctx);
         const gpa = self.gpa;
+        if (self.quota_recovery) |qr| {
+            qr.recover(qr.ctx, self.recovering_id, self.be.index, self.quota_deltas.items);
+        }
         var deltas: std.ArrayList(data_bitmap.DataBitmap.ReplayRecord) = .empty;
         defer deltas.deinit(gpa);
         for (recs) |r| if (r.kind == .data_delta) {

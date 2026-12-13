@@ -26,6 +26,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const delta_codec = @import("delta_codec.zig");
 const key = @import("../key.zig");
+const jc = @import("../journal_core.zig");
 const tx = @import("../tx.zig");
 const log = @import("../../core/log.zig");
 
@@ -49,8 +50,27 @@ pub const AcquireReply = struct {
     over_hard: bool = false,
     /// True iff QMT observes usage >= soft threshold (drives warning episode).
     over_soft: bool = false,
+    /// Current cluster-wide effective usage observed by QMT (feeds statfs/df).
+    used_bytes: u64 = 0,
+    used_inodes: u64 = 0,
     /// Authoritative cluster `config_gen`.
     config_gen: u64 = 0,
+    /// Authoritative enforcement mask + statfs posture piggybacked on reply.
+    enforced_mask: ?u8 = null,
+    statfs_project: ?bool = null,
+};
+
+/// Local cell deltas piggybacked on `QuotaAcquire` so unsynced root-bypass
+/// writes or transfers are immediately visible to QMT before carving grants.
+pub const CellDeltas = struct {
+    grant_dbytes: i64 = 0,
+    grant_dinodes: i64 = 0,
+    bypass_dbytes: i64 = 0,
+    bypass_dinodes: i64 = 0,
+
+    pub fn isZero(self: CellDeltas) bool {
+        return self.grant_dbytes == 0 and self.grant_dinodes == 0 and self.bypass_dbytes == 0 and self.bypass_dinodes == 0;
+    }
 };
 
 /// Callback seam for acquiring grants from QMT (strictly called BEFORE any
@@ -62,6 +82,7 @@ pub const AcquireSeam = struct {
         qkey: types.QuotaKey,
         min_bytes: u64,
         min_inodes: u64,
+        deltas: CellDeltas,
     ) anyerror!AcquireReply,
 };
 
@@ -92,10 +113,30 @@ pub const RecallReply = struct {
 /// One delta item snapshot prepared for `QuotaSync` to QMT.
 pub const SyncItem = struct {
     qkey: types.QuotaKey,
+    /// Exact journal-backed delta strictly up to `safe_seq` (when `has_journal_split`
+    /// is true; otherwise defaults to `grant + bypass`).
+    journal_dbytes: i64 = 0,
+    journal_dinodes: i64 = 0,
+    has_journal_split: bool = false,
     grant_dbytes: i64 = 0,
     grant_dinodes: i64 = 0,
     bypass_dbytes: i64 = 0,
     bypass_dinodes: i64 = 0,
+
+    pub fn durableBytes(self: SyncItem) i64 {
+        return if (self.has_journal_split) self.journal_dbytes else self.grant_dbytes + self.bypass_dbytes;
+    }
+
+    pub fn durableInodes(self: SyncItem) i64 {
+        return if (self.has_journal_split) self.journal_dinodes else self.grant_dinodes + self.bypass_dinodes;
+    }
+};
+
+/// Snapshot of a peer's unused local grants for manager failover adoption.
+pub const GrantSnapshot = struct {
+    qkey: types.QuotaKey,
+    bytes_avail: u64,
+    inodes_avail: u64,
 };
 
 /// One per-(QuotaType, id) local grant & accounting cell.
@@ -187,6 +228,38 @@ pub const GrantCell = struct {
         if (amount == 0) return;
         _ = slot.fetchAdd(amount, .acq_rel);
     }
+
+    /// Lock-free CAS consume of up to `want` from `slot` (used by root bypass
+    /// commits to draw down local grants before accumulating `bypass_dbytes`).
+    fn tryConsumeUpTo(slot: *Atomic(u64), want: u64) u64 {
+        if (want == 0) return 0;
+        var cur = slot.load(.acquire);
+        while (cur > 0) {
+            const take = @min(cur, want);
+            if (slot.cmpxchgWeak(cur, cur - take, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                return take;
+            }
+        }
+        return 0;
+    }
+
+    fn drainDeltas(self: *GrantCell) CellDeltas {
+        return .{
+            .grant_dbytes = self.grant_dbytes.swap(0, .acq_rel),
+            .grant_dinodes = self.grant_dinodes.swap(0, .acq_rel),
+            .bypass_dbytes = self.bypass_dbytes.swap(0, .acq_rel),
+            .bypass_dinodes = self.bypass_dinodes.swap(0, .acq_rel),
+        };
+    }
+
+    fn restoreDeltas(self: *GrantCell, d: CellDeltas) void {
+        if (d.grant_dbytes != 0) _ = self.grant_dbytes.fetchAdd(d.grant_dbytes, .acq_rel);
+        if (d.grant_dinodes != 0) _ = self.grant_dinodes.fetchAdd(d.grant_dinodes, .acq_rel);
+        if (d.bypass_dbytes != 0) _ = self.bypass_dbytes.fetchAdd(d.bypass_dbytes, .acq_rel);
+        if (d.bypass_dinodes != 0) _ = self.bypass_dinodes.fetchAdd(d.bypass_dinodes, .acq_rel);
+    }
 };
 
 /// Held reservation for one in-flight filesystem mutation across up to 3 axes.
@@ -197,8 +270,11 @@ pub const QuotaReservation = struct {
     cells: [types.QuotaType.count]?*GrantCell = .{ null, null, null },
     reserved_bytes: [types.QuotaType.count]u64 = .{ 0, 0, 0 },
     reserved_inodes: [types.QuotaType.count]u64 = .{ 0, 0, 0 },
+    staged_bytes: u64 = 0,
+    staged_inodes: u64 = 0,
     bypass: bool = false,
     active: bool = false,
+    staged: bool = false,
 
     pub const noop: QuotaReservation = .{};
 
@@ -216,33 +292,46 @@ pub const QuotaReservation = struct {
         self.active = false;
     }
 
-    /// Settle the reservation against the actual committed `(actual_bytes, actual_inodes)`:
-    /// refunds any excess `(reserved - actual)` back to local grants immediately,
-    /// updates local unsynced delta counters, and stages a kind-10 `TREE_QUOTA_DELTA`
-    /// record into `t` (when non-null and delta non-zero).
-    pub fn commit(
+    /// Stage the kind-10 `TREE_QUOTA_DELTA` frame into `kv_tx` BEFORE
+    /// `be.commit(kv_tx)` without settling local `GrantCell` deltas yet.
+    /// Pair with `finish()` immediately after `be.commit(kv_tx)` succeeds;
+    /// if the commit fails, `errdefer res.release()` returns the full
+    /// reservation cleanly with zero undo math.
+    pub fn stage(
         self: *QuotaReservation,
         actual_bytes: u64,
         actual_inodes: u64,
-        t: ?*tx.KvTx,
+        kv_tx: *tx.KvTx,
     ) Allocator.Error!void {
         if (!self.active) return;
-        const qsd = self.qsd orelse {
-            self.active = false;
-            return;
-        };
+        const qsd = self.qsd orelse return;
+        self.staged_bytes = actual_bytes;
+        self.staged_inodes = actual_inodes;
+        self.staged = true;
+        if (actual_bytes == 0 and actual_inodes == 0) return;
+        const batch = types.QuotaDeltaBatch.forTriplet(
+            self.triplet,
+            @intCast(actual_bytes),
+            @intCast(actual_inodes),
+        );
+        try qsd.stageDeltaRecord(kv_tx, &batch);
+    }
 
-        var batch: types.QuotaDeltaBatch = .{};
-        for (types.QuotaType.all, 0..) |qt, i| {
+    /// Settle a previously `stage()`d reservation after `be.commit(kv_tx)` succeeded.
+    pub fn finish(self: *QuotaReservation) void {
+        if (!self.active) return;
+        const actual_bytes = self.staged_bytes;
+        const actual_inodes = self.staged_inodes;
+        self.settleCells(actual_bytes, actual_inodes);
+    }
+
+    fn settleCells(self: *QuotaReservation, actual_bytes: u64, actual_inodes: u64) void {
+        for (0..types.QuotaType.count) |i| {
             const cell = self.cells[i] orelse continue;
             const rb = self.reserved_bytes[i];
             const ri = self.reserved_inodes[i];
             self.reserved_bytes[i] = 0;
             self.reserved_inodes[i] = 0;
-
-            if (actual_bytes != 0 or actual_inodes != 0) {
-                batch.add(self.triplet.keyFor(qt), @intCast(actual_bytes), @intCast(actual_inodes));
-            }
 
             if (rb > actual_bytes) {
                 GrantCell.returnUnused(&cell.bytes_avail, rb - actual_bytes);
@@ -251,12 +340,20 @@ pub const QuotaReservation = struct {
                 GrantCell.returnUnused(&cell.inodes_avail, ri - actual_inodes);
             }
 
-            // Bytes/inodes backed by a reservation go to grant_delta; unreserved
-            // (root bypass or unconstrained axis) go to bypass_delta.
-            const g_bytes: u64 = @min(rb, actual_bytes);
-            const b_bytes: u64 = actual_bytes - g_bytes;
-            const g_inodes: u64 = @min(ri, actual_inodes);
-            const b_inodes: u64 = actual_inodes - g_inodes;
+            var g_bytes: u64 = @min(rb, actual_bytes);
+            var b_bytes: u64 = actual_bytes - g_bytes;
+            if (b_bytes != 0) {
+                const taken = GrantCell.tryConsumeUpTo(&cell.bytes_avail, b_bytes);
+                g_bytes += taken;
+                b_bytes -= taken;
+            }
+            var g_inodes: u64 = @min(ri, actual_inodes);
+            var b_inodes: u64 = actual_inodes - g_inodes;
+            if (b_inodes != 0) {
+                const taken = GrantCell.tryConsumeUpTo(&cell.inodes_avail, b_inodes);
+                g_inodes += taken;
+                b_inodes -= taken;
+            }
 
             if (g_bytes != 0) _ = cell.grant_dbytes.fetchAdd(@intCast(g_bytes), .acq_rel);
             if (b_bytes != 0) _ = cell.bypass_dbytes.fetchAdd(@intCast(b_bytes), .acq_rel);
@@ -264,10 +361,120 @@ pub const QuotaReservation = struct {
             if (b_inodes != 0) _ = cell.bypass_dinodes.fetchAdd(@intCast(b_inodes), .acq_rel);
         }
         self.active = false;
+        self.staged = false;
+    }
 
-        if (t) |kv_tx| {
-            if (!batch.isEmpty()) try qsd.stageDeltaRecord(kv_tx, &batch);
+    /// Settle the reservation against the actual committed `(actual_bytes, actual_inodes)`
+    /// in one step: refunds excess, updates local deltas, and stages a kind-10 frame into `t`.
+    pub fn commit(
+        self: *QuotaReservation,
+        actual_bytes: u64,
+        actual_inodes: u64,
+        t: ?*tx.KvTx,
+    ) Allocator.Error!void {
+        if (!self.active) return;
+        if (t) |kv_tx| try self.stage(actual_bytes, actual_inodes, kv_tx);
+        self.settleCells(actual_bytes, actual_inodes);
+    }
+
+    /// Settle the reservation's `GrantCell`s against `(actual_bytes, actual_inodes)`
+    /// without staging another kind-10 frame (used when the kind-10 frame was already
+    /// staged onto `KvTx` by an inner applier such as `xv/applier.zig` or `DataPlane.mapMerge`).
+    pub fn finishActual(self: *QuotaReservation, actual_bytes: u64, actual_inodes: u64) void {
+        if (!self.active) return;
+        self.settleCells(actual_bytes, actual_inodes);
+    }
+};
+
+/// Held reservation for an ownership transfer (`chown` / `chgrp` / `chproj`).
+/// Reserves `(alloc_bytes, 1)` ONLY on axes where `new_trip != old_trip`,
+/// stages `QuotaDeltaBatch.forTransfer` onto `KvTx` before commit, and settles
+/// new-owner debit + old-owner immediate credit on `finish()` after commit.
+pub const QuotaTransferReservation = struct {
+    qsd: ?*Qsd = null,
+    old_trip: types.QuotaTriplet = .{ .uid = 0, .gid = 0, .projid = 0 },
+    new_trip: types.QuotaTriplet = .{ .uid = 0, .gid = 0, .projid = 0 },
+    alloc_bytes: u64 = 0,
+    changed: [types.QuotaType.count]bool = .{ false, false, false },
+    old_cells: [types.QuotaType.count]?*GrantCell = .{ null, null, null },
+    new_cells: [types.QuotaType.count]?*GrantCell = .{ null, null, null },
+    reserved_bytes: [types.QuotaType.count]u64 = .{ 0, 0, 0 },
+    reserved_inodes: [types.QuotaType.count]u64 = .{ 0, 0, 0 },
+    active: bool = false,
+
+    pub const noop: QuotaTransferReservation = .{};
+
+    pub fn release(self: *QuotaTransferReservation) void {
+        if (!self.active) return;
+        for (0..types.QuotaType.count) |i| {
+            if (self.new_cells[i]) |cell| {
+                GrantCell.returnUnused(&cell.bytes_avail, self.reserved_bytes[i]);
+                GrantCell.returnUnused(&cell.inodes_avail, self.reserved_inodes[i]);
+            }
+            self.reserved_bytes[i] = 0;
+            self.reserved_inodes[i] = 0;
         }
+        self.active = false;
+    }
+
+    pub fn stage(self: *QuotaTransferReservation, kv_tx: *tx.KvTx) Allocator.Error!void {
+        if (!self.active) return;
+        const qsd = self.qsd orelse return;
+        const batch = types.QuotaDeltaBatch.forTransfer(self.old_trip, self.new_trip, self.alloc_bytes);
+        if (!batch.isEmpty()) try qsd.stageDeltaRecord(kv_tx, &batch);
+    }
+
+    pub fn finish(self: *QuotaTransferReservation) void {
+        if (!self.active) return;
+        for (0..types.QuotaType.count) |i| {
+            if (!self.changed[i]) continue;
+            // Debit new owner cell.
+            if (self.new_cells[i]) |nc| {
+                const rb = self.reserved_bytes[i];
+                const ri = self.reserved_inodes[i];
+                self.reserved_bytes[i] = 0;
+                self.reserved_inodes[i] = 0;
+                if (rb > self.alloc_bytes) GrantCell.returnUnused(&nc.bytes_avail, rb - self.alloc_bytes);
+                if (ri > 1) GrantCell.returnUnused(&nc.inodes_avail, ri - 1);
+                var gb = @min(rb, self.alloc_bytes);
+                var bb = self.alloc_bytes - gb;
+                if (bb != 0) {
+                    const taken = GrantCell.tryConsumeUpTo(&nc.bytes_avail, bb);
+                    gb += taken;
+                    bb -= taken;
+                }
+                var gi: u64 = @min(ri, 1);
+                var bi: u64 = 1 - gi;
+                if (bi != 0) {
+                    const taken = GrantCell.tryConsumeUpTo(&nc.inodes_avail, bi);
+                    gi += taken;
+                    bi -= taken;
+                }
+                if (gb != 0) _ = nc.grant_dbytes.fetchAdd(@intCast(gb), .acq_rel);
+                if (bb != 0) _ = nc.bypass_dbytes.fetchAdd(@intCast(bb), .acq_rel);
+                if (gi != 0) _ = nc.grant_dinodes.fetchAdd(@intCast(gi), .acq_rel);
+                if (bi != 0) _ = nc.bypass_dinodes.fetchAdd(@intCast(bi), .acq_rel);
+            }
+            // Immediately credit old owner cell (ordering law: grant_dbytes -= freed BEFORE bytes_avail += freed).
+            if (self.old_cells[i]) |oc| {
+                const allow_reuse = !oc.over_hard.load(.acquire);
+                if (self.alloc_bytes != 0) {
+                    if (allow_reuse and oc.hard_bytes.load(.acquire) != 0) {
+                        _ = oc.grant_dbytes.fetchSub(@intCast(self.alloc_bytes), .acq_rel);
+                        _ = oc.bytes_avail.fetchAdd(self.alloc_bytes, .acq_rel);
+                    } else {
+                        _ = oc.bypass_dbytes.fetchSub(@intCast(self.alloc_bytes), .acq_rel);
+                    }
+                }
+                if (allow_reuse and oc.hard_inodes.load(.acquire) != 0) {
+                    _ = oc.grant_dinodes.fetchSub(1, .acq_rel);
+                    _ = oc.inodes_avail.fetchAdd(1, .acq_rel);
+                } else {
+                    _ = oc.bypass_dinodes.fetchSub(1, .acq_rel);
+                }
+            }
+        }
+        self.active = false;
     }
 };
 
@@ -283,11 +490,14 @@ pub const QuotaSyncTracker = struct {
     pub const WindowSlot = struct {
         seq: u64,
         state: SlotState = .pending,
-        batch: types.QuotaDeltaBatch = .{},
+        items: []types.QuotaDeltaItem = &.{},
     };
 
     gpa: Allocator,
-    mutex: std.Io.Mutex = .init,
+    /// Non-parking spinlock: `completeWindowItems` is invoked from the dedicated
+    /// `sqz-jrnl<N>` OS thread (not an `SqzIo` fiber), so `std.Io.Mutex` must
+    /// not be used here.
+    lock: jc.SpinLock = .{},
     slots: std.ArrayList(WindowSlot) = .empty,
     ready: std.AutoHashMapUnmanaged(types.QuotaKey, delta_codec.DeltaFold.NetDelta) = .empty,
     safe_seq: u64 = 0,
@@ -297,16 +507,29 @@ pub const QuotaSyncTracker = struct {
     }
 
     pub fn deinit(self: *QuotaSyncTracker) void {
+        for (self.slots.items) |s| if (s.items.len != 0) self.gpa.free(s.items);
         self.slots.deinit(self.gpa);
         self.ready.deinit(self.gpa);
         self.* = undefined;
     }
 
+    /// Reset pending slots and `safe_seq` (used on `rejoinInPlace` when a new
+    /// appender ring starts at a fresh sequence space).
+    pub fn reset(self: *QuotaSyncTracker) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        for (self.slots.items) |s| if (s.items.len != 0) self.gpa.free(s.items);
+        self.slots.clearRetainingCapacity();
+        self.ready.clearRetainingCapacity();
+        self.safe_seq = 0;
+    }
+
     /// Register a journal window at strictly ascending `seq` (called when
     /// `Conveyor` stamps `seq_base` for a window carrying kind-10 frames).
     pub fn registerWindow(self: *QuotaSyncTracker, io: std.Io, seq: u64) Allocator.Error!void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        _ = io;
+        self.lock.lock();
+        defer self.lock.unlock();
         if (self.slots.items.len > 0) {
             assert(seq > self.slots.items[self.slots.items.len - 1].seq);
         } else {
@@ -325,12 +548,27 @@ pub const QuotaSyncTracker = struct {
         committed: bool,
         batch: *const types.QuotaDeltaBatch,
     ) Allocator.Error!void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        return self.completeWindowItems(io, seq, committed, batch.slice());
+    }
+
+    /// Arbitrary-length variant for group-commit windows carrying > `MAX_DELTA_ITEMS`
+    /// distinct `(qtype, id)` pairs across multiple surviving members.
+    pub fn completeWindowItems(
+        self: *QuotaSyncTracker,
+        io: std.Io,
+        seq: u64,
+        committed: bool,
+        items: []const types.QuotaDeltaItem,
+    ) Allocator.Error!void {
+        _ = io;
+        self.lock.lock();
+        defer self.lock.unlock();
         for (self.slots.items) |*s| {
             if (s.seq == seq) {
                 s.state = if (committed) .committed else .aborted;
-                if (committed) s.batch = batch.*;
+                if (committed and items.len != 0) {
+                    s.items = try self.gpa.dupe(types.QuotaDeltaItem, items);
+                }
                 break;
             }
         }
@@ -339,13 +577,14 @@ pub const QuotaSyncTracker = struct {
         while (drained < self.slots.items.len and self.slots.items[drained].state != .pending) : (drained += 1) {
             const s = self.slots.items[drained];
             if (s.state == .committed) {
-                for (s.batch.slice()) |it| {
+                for (s.items) |it| {
                     const gop = try self.ready.getOrPut(self.gpa, it.key);
                     if (!gop.found_existing) gop.value_ptr.* = .{};
                     gop.value_ptr.dbytes += it.dbytes;
                     gop.value_ptr.dinodes += it.dinodes;
                 }
             }
+            if (s.items.len != 0) self.gpa.free(s.items);
             self.safe_seq = s.seq;
         }
         if (drained > 0) {
@@ -363,8 +602,9 @@ pub const QuotaSyncTracker = struct {
     /// Atomically snapshot all ready deltas up to `safe_seq` for `QuotaSync`
     /// and clear `ready`. Caller frees `snap.items` with `self.gpa`.
     pub fn takeSnapshot(self: *QuotaSyncTracker, io: std.Io) Allocator.Error!Snapshot {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        _ = io;
+        self.lock.lock();
+        defer self.lock.unlock();
         var out: std.ArrayList(types.QuotaDeltaItem) = .empty;
         errdefer out.deinit(self.gpa);
         var it = self.ready.iterator();
@@ -382,8 +622,9 @@ pub const QuotaSyncTracker = struct {
     }
 
     pub fn safeSeq(self: *QuotaSyncTracker, io: std.Io) u64 {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        _ = io;
+        self.lock.lock();
+        defer self.lock.unlock();
         return self.safe_seq;
     }
 };
@@ -449,18 +690,22 @@ pub const Qsd = struct {
     /// When `config_gen` advances, stale cached rules are invalidated so
     /// subsequent ops refresh from QMT on demand.
     pub fn applyConfig(self: *Qsd, cfg: types.QuotaConfig) void {
+        self.applyConfigFields(cfg.enforced_mask, cfg.statfs_project, cfg.config_gen);
+    }
+
+    pub fn applyConfigFields(self: *Qsd, enforced_mask: u8, statfs_project: bool, config_gen: u64) void {
         const prev_gen = self.config_gen.load(.acquire);
-        self.enforced_mask.store(cfg.enforced_mask, .release);
-        self.statfs_project.store(cfg.statfs_project, .release);
-        types.stats.quota_enforced_mask.set(cfg.enforced_mask);
-        if (cfg.config_gen > prev_gen) {
-            self.config_gen.store(cfg.config_gen, .release);
+        self.enforced_mask.store(enforced_mask, .release);
+        self.statfs_project.store(statfs_project, .release);
+        types.stats.quota_enforced_mask.set(enforced_mask);
+        if (config_gen > prev_gen) {
+            self.config_gen.store(config_gen, .release);
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             var it = self.cells.valueIterator();
             while (it.next()) |cp| {
                 // Force rule re-check against QMT if a limit may have changed.
-                if (cp.*.config_gen.load(.acquire) < cfg.config_gen) {
+                if (cp.*.config_gen.load(.acquire) < config_gen) {
                     cp.*.rule_loaded.store(false, .release);
                 }
             }
@@ -533,6 +778,122 @@ pub const Qsd = struct {
         return res;
     }
 
+    /// Reserve target quota for an ownership transfer (`chown`/`chgrp`/`chproj`)
+    /// on all axes where `new_trip != old_trip`, in canonical `U -> G -> P` order.
+    /// MUST be called strictly BEFORE `(3.5)/(3.7)/(4a)/(4b)` locks.
+    pub fn reserveTransfer(
+        self: *Qsd,
+        old_trip: types.QuotaTriplet,
+        new_trip: types.QuotaTriplet,
+        caller_uid: u32,
+        alloc_bytes: u64,
+    ) types.EnforceError!QuotaTransferReservation {
+        const mask = self.enforcedMask();
+        if ((mask & types.ENFORCE_ALL) == 0) return QuotaTransferReservation.noop;
+
+        var any_changed = false;
+        var res: QuotaTransferReservation = .{
+            .qsd = self,
+            .old_trip = old_trip,
+            .new_trip = new_trip,
+            .alloc_bytes = alloc_bytes,
+            .active = true,
+        };
+        errdefer res.release();
+
+        for (types.QuotaType.all, 0..) |qt, i| {
+            const old_k = old_trip.keyFor(qt);
+            const new_k = new_trip.keyFor(qt);
+            if (old_k.id == new_k.id) continue;
+            any_changed = true;
+            res.changed[i] = true;
+            res.old_cells[i] = try self.getOrCreateCell(old_k);
+            const nc = try self.getOrCreateCell(new_k);
+            res.new_cells[i] = nc;
+
+            const axis_enforced = (mask & qt.maskBit()) != 0;
+            if (!axis_enforced) continue;
+            if (caller_uid == 0) {
+                if (nc.rule_present.load(.acquire) and (nc.hard_bytes.load(.acquire) != 0 or nc.hard_inodes.load(.acquire) != 0)) {
+                    types.stats.quota_root_bypass_ops.inc();
+                }
+                continue;
+            }
+            try self.reserveOneAxis(nc, alloc_bytes, 1, &res.reserved_bytes[i], &res.reserved_inodes[i]);
+        }
+        if (!any_changed) {
+            res.active = false;
+            return QuotaTransferReservation.noop;
+        }
+        return res;
+    }
+
+    /// Stage a negative kind-10 (`TREE_QUOTA_DELTA`) frame into `kv_tx` BEFORE
+    /// `commit(kv_tx)` without mutating `GrantCell`s yet; pair with
+    /// `credit(triplet, freed_bytes, freed_inodes, null)` after commit succeeds.
+    pub fn stageCredit(
+        self: *Qsd,
+        triplet: types.QuotaTriplet,
+        freed_bytes: u64,
+        freed_inodes: u64,
+        kv_tx: *tx.KvTx,
+    ) Allocator.Error!void {
+        if (!self.anyEnforced()) return;
+        if (freed_bytes == 0 and freed_inodes == 0) return;
+        const batch = types.QuotaDeltaBatch.forTriplet(
+            triplet,
+            -@as(i64, @intCast(freed_bytes)),
+            -@as(i64, @intCast(freed_inodes)),
+        );
+        try self.stageDeltaRecord(kv_tx, &batch);
+    }
+
+    /// Stage a positive kind-10 (`TREE_QUOTA_DELTA`) frame into `kv_tx` BEFORE
+    /// `commit(kv_tx)` without mutating `GrantCell`s yet.
+    pub fn stageDebit(
+        self: *Qsd,
+        triplet: types.QuotaTriplet,
+        added_bytes: u64,
+        added_inodes: u64,
+        kv_tx: *tx.KvTx,
+    ) Allocator.Error!void {
+        if (!self.anyEnforced()) return;
+        if (added_bytes == 0 and added_inodes == 0) return;
+        const batch = types.QuotaDeltaBatch.forTriplet(
+            triplet,
+            @intCast(added_bytes),
+            @intCast(added_inodes),
+        );
+        try self.stageDeltaRecord(kv_tx, &batch);
+    }
+
+    /// Account an unreserved debit directly to `bypass_dbytes`/`bypass_dinodes`
+    /// (for root bypass or already-enforced transitions settled in `mapMerge`).
+    pub fn recordBypassDebit(
+        self: *Qsd,
+        triplet: types.QuotaTriplet,
+        added_bytes: u64,
+        added_inodes: u64,
+    ) Allocator.Error!void {
+        if (!self.anyEnforced()) return;
+        if (added_bytes == 0 and added_inodes == 0) return;
+        for (types.QuotaType.all) |qt| {
+            const cell = try self.getOrCreateCell(triplet.keyFor(qt));
+            if (added_bytes != 0) {
+                const taken = GrantCell.tryConsumeUpTo(&cell.bytes_avail, added_bytes);
+                if (taken != 0) _ = cell.grant_dbytes.fetchAdd(@intCast(taken), .acq_rel);
+                const rem = added_bytes - taken;
+                if (rem != 0) _ = cell.bypass_dbytes.fetchAdd(@intCast(rem), .acq_rel);
+            }
+            if (added_inodes != 0) {
+                const taken = GrantCell.tryConsumeUpTo(&cell.inodes_avail, added_inodes);
+                if (taken != 0) _ = cell.grant_dinodes.fetchAdd(@intCast(taken), .acq_rel);
+                const rem = added_inodes - taken;
+                if (rem != 0) _ = cell.bypass_dinodes.fetchAdd(@intCast(rem), .acq_rel);
+            }
+        }
+    }
+
     fn reserveOneAxis(
         self: *Qsd,
         cell: *GrantCell,
@@ -596,12 +957,18 @@ pub const Qsd = struct {
         const max_attempts: usize = 4; // bounded QMT acquire retries under local contention
         for (0..max_attempts) |_| {
             types.stats.quota_acquire_rpcs.inc();
-            const reply = seam.acquire(seam.ctx, cell.qkey, want_bytes, want_inodes) catch {
+            const deltas = cell.drainDeltas();
+            const reply = seam.acquire(seam.ctx, cell.qkey, want_bytes, want_inodes, deltas) catch {
+                cell.restoreDeltas(deltas);
                 // Transport/QMT refusal surfaces cleanly on strict quota enforcement.
                 types.stats.noteEdquot(cell.qkey.qtype);
                 return types.exceededFor(cell.qkey.qtype);
             };
             cell.applyRule(reply.limits, reply.over_hard, reply.over_soft, reply.config_gen);
+            if (reply.enforced_mask) |em| {
+                const sp = reply.statfs_project orelse self.statfsProjectEnabled();
+                self.applyConfigFields(em, sp, reply.config_gen);
+            }
             if (reply.granted_bytes != 0) _ = cell.bytes_avail.fetchAdd(reply.granted_bytes, .acq_rel);
             if (reply.granted_inodes != 0) _ = cell.inodes_avail.fetchAdd(reply.granted_inodes, .acq_rel);
 
@@ -738,6 +1105,38 @@ pub const Qsd = struct {
         return out.toOwnedSlice(gpa);
     }
 
+    /// Non-destructively read this node's currently unsynced local net delta
+    /// for `qkey` (used by project-scoped `statfs`/`df` so local writes/rms
+    /// reflect immediately without waiting for `QuotaSync`).
+    pub fn peekUnsyncedDelta(self: *Qsd, qkey: types.QuotaKey) delta_codec.DeltaFold.NetDelta {
+        self.mu.lockUncancelable(self.io);
+        const maybe_cell = self.cells.get(qkey);
+        self.mu.unlock(self.io);
+        const c = maybe_cell orelse return .{};
+        return .{
+            .dbytes = c.grant_dbytes.load(.acquire) + c.bypass_dbytes.load(.acquire),
+            .dinodes = c.grant_dinodes.load(.acquire) + c.bypass_dinodes.load(.acquire),
+        };
+    }
+
+    /// Snapshot all currently held unused local grants (for manager failover adoption).
+    pub fn snapshotGrants(self: *Qsd, gpa: Allocator) Allocator.Error![]GrantSnapshot {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var out: std.ArrayList(GrantSnapshot) = .empty;
+        errdefer out.deinit(gpa);
+        var it = self.cells.valueIterator();
+        while (it.next()) |cp| {
+            const c = cp.*;
+            const ba = c.bytes_avail.load(.acquire);
+            const ia = c.inodes_avail.load(.acquire);
+            if (ba != 0 or ia != 0) {
+                try out.append(gpa, .{ .qkey = c.qkey, .bytes_avail = ba, .inodes_avail = ia });
+            }
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
     /// Return ALL unused grants on clean unmount (`QuotaReturn` RPC payload).
     pub fn drainAllGrants(self: *Qsd, gpa: Allocator) Allocator.Error![]RecallReply {
         self.mu.lockUncancelable(self.io);
@@ -803,7 +1202,7 @@ test "Qsd local CAS fast path, excess refund, rollback on partial P failure, roo
         proj_granted: u64 = 0,
         acquires: u64 = 0,
 
-        fn acquire(ctx: *anyopaque, qk: types.QuotaKey, min_b: u64, min_i: u64) anyerror!AcquireReply {
+        fn acquire(ctx: *anyopaque, qk: types.QuotaKey, min_b: u64, min_i: u64, _: CellDeltas) anyerror!AcquireReply {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.acquires += 1;
             _ = min_i;
@@ -889,11 +1288,14 @@ test "Qsd local CAS fast path, excess refund, rollback on partial P failure, roo
     try testing.expectEqual(acq_before, fake.acquires);
     res2.release(); // Aborted op returns 4096 immediately to local grant!
 
-    // 4. Root (`uid == 0`) bypasses project hard limit (even when exhausted) and still accounts into bypass_delta.
+    // 4. Root (`uid == 0`) bypasses project hard limit, draws down the 4096 B
+    //    local grant first (preventing non-root overdraw), and accounts the
+    //    remaining 12_288 B into `bypass_dbytes`.
     var r_res = try qsd.reserve(tr, 0, 16_384, 1);
     try r_res.commit(16_384, 1, null);
     const p_cell = try qsd.getOrCreateCell(types.QuotaKey.project(7));
-    try testing.expectEqual(@as(i64, 16_384), p_cell.bypass_dbytes.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), p_cell.bytes_avail.load(.acquire));
+    try testing.expectEqual(@as(i64, 12_288), p_cell.bypass_dbytes.load(.acquire));
 }
 
 test "QuotaSyncTracker drains strictly in contiguous seq order across out-of-order lane completions" {

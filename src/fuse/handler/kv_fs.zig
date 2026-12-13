@@ -108,6 +108,7 @@ const checksum = @import("../../core/checksum.zig");
 const clock = @import("../../core/clock.zig");
 const log = @import("../../core/log.zig");
 const key = @import("../../meta/key.zig");
+const meta_journal = @import("../../meta/journal.zig");
 const record = @import("../../meta/record.zig");
 const tx = @import("../../meta/tx.zig");
 const tree = @import("../../meta/tree.zig");
@@ -116,6 +117,9 @@ const dlm = @import("../../meta/dlm.zig");
 const lock_order = @import("../../sync/lock_order.zig");
 const sync = @import("../../sync/sync.zig");
 const economy = @import("../../meta/economy.zig");
+const quota_types = @import("../../meta/quota/types.zig");
+const quota_delta = @import("../../meta/quota/delta_codec.zig");
+const quota_qsd = @import("../../meta/quota/qsd.zig");
 const virtual_inodes = @import("virtual_inodes.zig");
 const inode_flags = @import("inode_flags.zig");
 const fiemap = @import("fiemap.zig");
@@ -1125,6 +1129,23 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// at every destroy commit (the cadence, beside every op's reads):
         /// on a cache line of its own.
         destroys: OwnLine(inos.DestroyTally) = .{ .v = .{} },
+        /// Mounted quota daemon (`Qsd`), bound by `mount.zig` (or portable
+        /// unit tests) and unbound BEFORE `WirePlane.stop()`.
+        qsd: ?*quota_qsd.Qsd = null,
+        /// Project-scoped `statfs`/`df` query face (`QuotaPlane.queryProjectStatfs`).
+        statfs_quota: ?ProjectStatfsSeam = null,
+
+        pub const ProjectQuotaView = struct {
+            bytes_hard: u64 = 0,
+            bytes_used: u64 = 0,
+            inodes_hard: u64 = 0,
+            inodes_used: u64 = 0,
+        };
+
+        pub const ProjectStatfsSeam = struct {
+            ctx: *anyopaque,
+            query: *const fn (ctx: *anyopaque, projid: u32) ?ProjectQuotaView,
+        };
 
         /// Bind the store and the data face (the daemon's mount; `init` is
         /// the FUSE op).
@@ -1229,6 +1250,71 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
 
         pub fn bindForeignWrite(self: *Self, w: ?ForeignWrite) void {
             self.foreign_write = w;
+        }
+
+        /// Bind (or, with null, unbind BEFORE `WirePlane.stop()`) the mount's `Qsd`,
+        /// wiring the Local Quota Valve (`kickCorpsesForQuota`) automatically.
+        pub fn bindQsd(self: *Self, q: ?*quota_qsd.Qsd) void {
+            if (self.qsd) |prev| prev.corpse_kick = null;
+            self.qsd = q;
+            if (q) |curr| curr.bindCorpseKick(.{ .ctx = self, .kick = &kickCorpsesForQuota });
+        }
+
+        /// Bind (or clear) the project-scoped `statfs`/`df` query seam.
+        pub fn bindProjectStatfs(self: *Self, s: ?ProjectStatfsSeam) void {
+            self.statfs_quota = s;
+        }
+
+        /// Local Quota Valve (`Qsd.CorpseKickSeam`): synchronously drains pending
+        /// forgotten corpses so their bytes and inodes credit immediately before
+        /// issuing a QMT RPC or returning `EDQUOT`. Safe because every quota
+        /// reservation runs strictly BEFORE `(3.5)/(3.7)/(4a)` locks.
+        fn kickCorpsesForQuota(ctx: *anyopaque) u64 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const before = self.destroys.v.load();
+            var trace = op_trace.OpTrace.begin(0, .other);
+            defer trace.finish();
+            var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            self.drainGather(&c, 1, false) catch {};
+            return self.destroys.v.load() -| before;
+        }
+
+        fn quotaEnforced(self: *const Self) bool {
+            const q = self.qsd orelse return false;
+            return q.anyEnforced();
+        }
+
+        fn reserveQuota(self: *Self, triplet: quota_types.QuotaTriplet, caller_uid: u32, want_bytes: u64, want_inodes: u64) Error!quota_qsd.QuotaReservation {
+            const q = self.qsd orelse return .noop;
+            if (!q.anyEnforced()) return .noop;
+            return q.reserve(triplet, caller_uid, want_bytes, want_inodes) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.QuotaExceeded,
+            };
+        }
+
+        fn reserveTransferQuota(self: *Self, old_trip: quota_types.QuotaTriplet, new_trip: quota_types.QuotaTriplet, caller_uid: u32, alloc_bytes: u64) Error!quota_qsd.QuotaTransferReservation {
+            const q = self.qsd orelse return .noop;
+            if (!q.anyEnforced()) return .noop;
+            return q.reserveTransfer(old_trip, new_trip, caller_uid, alloc_bytes) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.QuotaExceeded,
+            };
+        }
+
+        fn reserveDataHoles(self: *Self, ino: u64, triplet: quota_types.QuotaTriplet, caller_uid: u32, first_blk: u32, last_blk: u32) Error!void {
+            if (!@hasDecl(Data, "reserveHoleBlocks")) return;
+            return self.data.reserveHoleBlocks(ino, triplet, caller_uid, first_blk, last_blk);
+        }
+
+        fn commitDataHoles(self: *Self, ino: u64, first_blk: u32, last_blk: u32) void {
+            if (!@hasDecl(Data, "commitHoleWriters")) return;
+            self.data.commitHoleWriters(ino, first_blk, last_blk);
+        }
+
+        fn abortDataHoles(self: *Self, ino: u64, first_blk: u32, last_blk: u32) void {
+            if (!@hasDecl(Data, "abortHoleWriters")) return;
+            self.data.abortHoleWriters(ino, first_blk, last_blk);
         }
 
         fn contendedSlot(self: *Self, local: u64) *ContendedEntry {
@@ -1647,6 +1733,24 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 };
             }
 
+            // Pre-reserve quota for CoW destination bytes STRICTLY BEFORE `(3.7)` locks.
+            const dest_v0 = try self.readHeld(dest);
+            const dest_trip: quota_types.QuotaTriplet = .{ .uid = dest_v0.uid, .gid = dest_v0.gid, .projid = dest_v0.projid };
+            var cow_qres: quota_qsd.QuotaReservation = .noop;
+            var cow_settled_bytes: u64 = 0;
+            defer {
+                if (cow_qres.active) {
+                    if (cow_settled_bytes != 0) cow_qres.finishActual(cow_settled_bytes, 0) else cow_qres.release();
+                }
+            }
+            if (self.quotaEnforced() and block_count > 0) {
+                const sv0 = try self.readHeld(src);
+                const max_src_blocks: u64 = @min(sv0.alloc_bytes / bs, @as(u64, block_count));
+                if (max_src_blocks > 0) {
+                    cow_qres = try self.reserveQuota(dest_trip, c.uid, max_src_blocks * bs, 0);
+                }
+            }
+
             var after: AfterCommit = .{};
             defer self.dropAfter(&after);
             var out: CowShareOutcome = .{};
@@ -1815,10 +1919,33 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
                         }
                     }
-                    try stageDestSizeAndTimes(t, dest, final_dest_size, @as(u64, merged.items.len) * bs);
+                    const new_alloc_inline = @as(u64, merged.items.len) * bs;
+                    const old_alloc_inline = (try self.readInode(dest)).alloc_bytes;
+                    try stageDestSizeAndTimes(t, dest, final_dest_size, new_alloc_inline);
+                    var inline_credit: u64 = 0;
+                    if (new_alloc_inline > old_alloc_inline) {
+                        if (cow_qres.active) {
+                            try cow_qres.stage(new_alloc_inline - old_alloc_inline, 0, t);
+                        } else if (self.qsd) |q| {
+                            try q.stageDebit(dest_trip, new_alloc_inline - old_alloc_inline, 0, t);
+                        }
+                    } else if (new_alloc_inline < old_alloc_inline) {
+                        inline_credit = old_alloc_inline - new_alloc_inline;
+                        if (self.qsd) |q| try q.stageCredit(dest_trip, inline_credit, 0, t);
+                    }
                     if (after.n != 0) self.holdAfter(&after);
                     t_owned = false;
                     try self.commit(c, t);
+                    if (new_alloc_inline > old_alloc_inline) {
+                        if (cow_qres.active) {
+                            cow_qres.finish();
+                        } else if (self.qsd) |q| {
+                            q.recordBypassDebit(dest_trip, new_alloc_inline - old_alloc_inline, 0) catch {};
+                        }
+                    } else {
+                        cow_qres.release();
+                        if (inline_credit != 0) if (self.qsd) |q| q.credit(dest_trip, inline_credit, 0, null) catch {};
+                    }
                     pinned_owned = false;
                     out.blocks_shared = src_inline_binds.items.len;
                     committed_size = final_dest_size;
@@ -1869,12 +1996,18 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                                 try self.stageLayoutRaw(t, dest, Layout.stripedInline(dest_had_size, &.{}));
                             }
                             const migrated_alloc = @as(u64, surviving_dest) * bs;
+                            var mig_credit: u64 = 0;
                             if (migrated_alloc != dest_alloc_bytes) {
                                 try t.stageDelta(key.TREE_INODES, &key.inodeKey(dest), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = migrated_alloc } });
+                                if (migrated_alloc < dest_alloc_bytes) {
+                                    mig_credit = dest_alloc_bytes - migrated_alloc;
+                                    if (self.qsd) |q| try q.stageCredit(dest_trip, mig_credit, 0, t);
+                                }
                             }
                             if (after.n != 0) self.holdAfter(&after);
                             t_owned = false;
                             try self.commit(c, t);
+                            if (mig_credit != 0) if (self.qsd) |q| q.credit(dest_trip, mig_credit, 0, null) catch {};
                             dest_alloc_bytes = migrated_alloc;
                         }
                     } else if (!dest_is_kvmap and dest_rec != null) {
@@ -1987,8 +2120,26 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         } else {
                             try t_dst.stageDelta(key.TREE_INODES, &key.inodeKey(dest), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = next_alloc } });
                         }
+                        var chunk_debit: u64 = 0;
+                        var chunk_credit: u64 = 0;
+                        if (next_alloc > dest_alloc_bytes) {
+                            chunk_debit = next_alloc - dest_alloc_bytes;
+                            if (self.qsd) |q| try q.stageDebit(dest_trip, chunk_debit, 0, t_dst);
+                        } else if (next_alloc < dest_alloc_bytes) {
+                            chunk_credit = dest_alloc_bytes - next_alloc;
+                            if (self.qsd) |q| try q.stageCredit(dest_trip, chunk_credit, 0, t_dst);
+                        }
                         t_owned = false;
                         try self.commit(c, t_dst);
+                        if (chunk_debit != 0) {
+                            if (cow_qres.active) {
+                                cow_settled_bytes += chunk_debit;
+                            } else if (self.qsd) |q| {
+                                q.recordBypassDebit(dest_trip, chunk_debit, 0) catch {};
+                            }
+                        } else if (chunk_credit != 0) {
+                            if (self.qsd) |q| q.credit(dest_trip, chunk_credit, 0, null) catch {};
+                        }
                         chunk_pinned_owned = false;
                         dest_alloc_bytes = next_alloc;
                         out.blocks_shared += ch.bindings.items.len;
@@ -2111,6 +2262,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             switch (kind) {
                 .staged => unreachable, // checked above
                 .inline_ => {
+                    const clone_bytes = if (rec) |r| layout.quotaBytes(r.layout, self.block_size) else 0;
+                    const dv_clone = try self.readHeld(dest);
+                    var qres = try self.reserveQuota(.{ .uid = dv_clone.uid, .gid = dv_clone.gid, .projid = dv_clone.projid }, c.uid, clone_bytes, 0);
+                    errdefer qres.release();
                     const pair = self.lockLayoutPair(src, dest);
                     defer pair.release(self.io);
                     const t = try self.beginExclusive(dest, @src());
@@ -2121,9 +2276,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         try self.stageLayoutRaw(t, dest, r.layout);
                         inline_bytes = r.layout.data.len;
                     }
-                    try stageDestSizeAndTimes(t, dest, src_size, if (rec) |r| layout.quotaBytes(r.layout, self.block_size) else 0);
+                    try stageDestSizeAndTimes(t, dest, src_size, clone_bytes);
+                    try qres.stage(clone_bytes, 0, t);
                     t_owned = false;
                     try self.commit(c, t);
+                    qres.finish();
                     self.data.invalidateMapCache(dest);
                     _ = self.pending.retire(dest);
                     return .{ .dest_ino = entry.nodeid, .blocks_shared = 0, .inline_bytes = inline_bytes };
@@ -2131,6 +2288,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 .packed_ => {
                     const r = rec.?;
                     const m = r.layout.durableCopy() orelse return error.InputOutput;
+                    const clone_bytes = layout.quotaBytes(r.layout, self.block_size);
+                    const dv_clone = try self.readHeld(dest);
+                    var qres = try self.reserveQuota(.{ .uid = dv_clone.uid, .gid = dv_clone.gid, .projid = dv_clone.projid }, c.uid, clone_bytes, 0);
+                    errdefer qres.release();
                     const pair = self.lockLayoutPair(src, dest);
                     defer pair.release(self.io);
                     if (!self.data.pinForClone(m)) return error.InputOutput;
@@ -2152,9 +2313,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     } else {
                         try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
                     }
-                    try stageDestSizeAndTimes(t, dest, src_size, layout.quotaBytes(r.layout, self.block_size));
+                    try stageDestSizeAndTimes(t, dest, src_size, clone_bytes);
+                    try qres.stage(clone_bytes, 0, t);
                     t_owned = false;
                     try self.commit(c, t);
+                    qres.finish();
                     pin_owned = false;
                     self.data.invalidateMapCache(dest);
                     _ = self.pending.retire(dest);
@@ -2270,6 +2433,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     const m = src_rec.?.layout.durableCopy() orelse return error.InputOutput;
                     if (m.damaged) return error.InputOutput;
                     self.data.sealOpenPackForClone(m);
+                    const clone_bytes = layout.quotaBytes(src_rec.?.layout, self.block_size);
+                    var qres = try self.reserveQuota(.{ .uid = dv.uid, .gid = dv.gid, .projid = dv.projid }, c.uid, clone_bytes, 0);
+                    defer qres.release();
                     var pinned_ok = false;
                     {
                         const pair = self.lockLayoutPair(src, dest);
@@ -2292,9 +2458,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             } else {
                                 try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
                             }
-                            try stageDestSizeAndTimes(t, dest, final_dest_size, layout.quotaBytes(src_rec.?.layout, self.block_size));
+                            try stageDestSizeAndTimes(t, dest, final_dest_size, clone_bytes);
+                            try qres.stage(clone_bytes, 0, t);
                             t_owned = false;
                             try self.commit(c, t);
+                            qres.finish();
                             pin_owned = false;
                         }
                     }
@@ -2325,12 +2493,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     defer self.freeLayout(drec);
                     var dest_kind = kindOf(drec);
                     if (!replace_whole_dest and dest_kind != .striped) {
+                        var promo_qres = try self.reserveQuota(.{ .uid = dv.uid, .gid = dv.gid, .projid = dv.projid }, c.uid, (if (dest_size > 0) self.block_size else 0) -| dv.alloc_bytes, 0);
+                        defer promo_qres.release();
                         var lock: ?Data.LayoutGuard = self.data.lockLayout(self.io, dest);
                         defer self.dropLayoutLock(&lock);
                         const drec_locked = try self.readLayout(dest);
                         defer self.freeLayout(drec_locked);
                         if (kindOf(drec_locked) != .striped) {
-                            _ = try self.promoteToStriped(c, dest, drec_locked, dest_size);
+                            _ = try self.promoteToStriped(c, dest, drec_locked, dest_size, &promo_qres);
                         }
                         dest_kind = .striped;
                     }
@@ -4050,6 +4220,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// bindings (the `−ref` riders) and the framed bytes they cost.
         const Corpse = struct {
             ino: u64,
+            triplet: quota_types.QuotaTriplet = .{ .uid = 0, .gid = 0, .projid = 0 },
+            alloc_bytes: u64 = 0,
+            charge_quota: bool = true,
             kvs: std.ArrayList(tree.KeyValue) = .empty,
             after: AfterCommit = .{},
             bytes: u64 = 0,
@@ -4145,7 +4318,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var refused = false;
             for (live[0..n_live]) |ino| {
                 const v = (try self.readInodeOpt(ino)) orelse continue;
-                var p: Corpse = .{ .ino = ino };
+                var p: Corpse = .{
+                    .ino = ino,
+                    .triplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid },
+                    .alloc_bytes = v.alloc_bytes,
+                    .charge_quota = (v.flags & record.INODE_FLAG_STRIPE) == 0,
+                };
                 {
                     errdefer tree.deinitKeyValues(gpa, &p.kvs);
                     const start = key.xattrKey(ino, 0, 0);
@@ -4185,7 +4363,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         tree.deinitKeyValues(gpa, &p.kvs);
                         continue;
                     }
-                    p.bytes = inos.destroyEntryBytes(p.kvs.items.len) + @as(u64, p.after.n) * block_refs.REF_RECORD_JOURNAL_BYTES;
+                    const quota_frame_bytes: u64 = if (self.quotaEnforced()) meta_journal.recordFrameLen(quota_delta.QUOTA_DELTA_KEY_LEN, quota_delta.WIRE_MAX_LEN) else 0;
+                    p.bytes = inos.destroyEntryBytes(p.kvs.items.len) + @as(u64, p.after.n) * block_refs.REF_RECORD_JOURNAL_BYTES + quota_frame_bytes;
                     try payloads.ensureUnusedCapacity(gpa, 1);
                     try plans.append(gpa, p);
                 }
@@ -4268,6 +4447,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 for (p.after.slice()) |e| {
                     try block_refs.stageOps(t, &.{block_refs.released(.{ .vol_tag = e.mapping.vol_tag, .block_idx = e.mapping.blockIdx(self.geo.chunk), .owner_ino = p.ino, .block_index = e.block })});
                 }
+                if (p.charge_quota) if (self.qsd) |q| try q.stageCredit(p.triplet, p.alloc_bytes, 1, t);
                 _ = self.pending.retire(p.ino);
                 destroyed += 1;
             }
@@ -4282,6 +4462,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             t.reclaim = true;
             t_owned = false;
             try self.commit(c, t);
+            if (self.qsd) |q| if (q.anyEnforced()) {
+                for (run) |*p| {
+                    if (p.charge_quota) q.credit(p.triplet, p.alloc_bytes, 1, null) catch {};
+                }
+            };
             for (run) |*p| p.committed = true;
             fuse_reclaim_destroys.add(destroyed);
             self.destroys.v.noteCommitted(destroyed);
@@ -4383,7 +4568,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     self.data.flushCustody(self.io, local);
                     try self.data.barrierData(self.io, &.{local});
                 }
-                const rep = try self.shipRecord(a.ino, .{ .setattr = .{ .mode = req.mode, .uid = req.uid, .gid = req.gid, .size = req.size, .atime = req.atime, .mtime = req.mtime, .ctime = req.ctime, .kill_suidgid = a.attr.kill_suidgid } });
+                const rep = try self.shipRecord(a.ino, .{ .setattr = .{ .mode = req.mode, .uid = req.uid, .gid = req.gid, .size = req.size, .atime = req.atime, .mtime = req.mtime, .ctime = req.ctime, .kill_suidgid = a.attr.kill_suidgid, .caller_root = c.uid == 0 } });
                 // The holder set the size (no guard of this mount's held
                 // it): the ring's high-water follows (decision 0003 §CE).
                 if (req.size) |sz| if (self.ring) |r| r.sizeSet(a.ino, sz);
@@ -4395,6 +4580,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var kind: layout.Kind = .inline_;
             var layout_lock: ?Data.LayoutGuard = null;
             errdefer if (layout_lock) |g| g.release(self.io);
+            const has_owner_change = a.attr.uid != null or a.attr.gid != null;
+            var xfer_res: quota_qsd.QuotaTransferReservation = .noop;
+            errdefer xfer_res.release();
             if (a.attr.size) |sz| {
                 const probe = try self.readHeld(local);
                 // The flag law BEFORE the size path's side effects (its
@@ -4418,6 +4606,28 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 // before the truncate's tx journals the size it starts from
                 // (§AL.5).
                 if (kind == .striped and self.pending.claimOf(local) != 0) try self.data.barrierData(self.io, &.{local});
+            } else if (has_owner_change and self.quotaEnforced()) {
+                const probe = try self.readHeld(local);
+                if (judge_flags) try refuseSetattr(probe, a.attr);
+                if (probe.mode & S.IFMT == S.IFREG and self.data.hasVolumes()) {
+                    const rec = try self.readLayout(local);
+                    kind = kindOf(rec);
+                    self.freeLayout(rec);
+                    self.settleCustody(local, kind);
+                }
+            }
+            // Reserve ownership-transfer quota strictly BEFORE `(3.7)` and `(4a)`.
+            if (has_owner_change and self.quotaEnforced()) {
+                const pre_v = try self.readHeld(local);
+                const old_trip: quota_types.QuotaTriplet = .{ .uid = pre_v.uid, .gid = pre_v.gid, .projid = pre_v.projid };
+                const new_trip: quota_types.QuotaTriplet = .{
+                    .uid = a.attr.uid orelse pre_v.uid,
+                    .gid = a.attr.gid orelse pre_v.gid,
+                    .projid = pre_v.projid,
+                };
+                xfer_res = try self.reserveTransferQuota(old_trip, new_trip, c.uid, pre_v.alloc_bytes);
+            }
+            if (a.attr.size != null or xfer_res.active) {
                 // (3.7) before the 4a set, held across the commit (module doc).
                 layout_lock = self.data.lockLayout(self.io, local);
             }
@@ -4428,6 +4638,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // The flag law on the record in hand (the size path judged
             // its probe above, before its side effects).
             if (judge_flags and a.attr.size == null) try refuseSetattr(stored, a.attr);
+            const old_alloc_before_trunc = stored.alloc_bytes;
+            const old_trip_stored: quota_types.QuotaTriplet = .{ .uid = stored.uid, .gid = stored.gid, .projid = stored.projid };
             var trunc_alloc: ?u64 = null;
             if (a.attr.size) |sz| {
                 // The size epoch moves BEFORE the clip, under the guards:
@@ -4450,6 +4662,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 t_owned = false;
                 self.store.abandon(t);
                 self.restoreStaged(&after);
+                xfer_res.release();
                 if (layout_lock) |g| g.release(self.io);
                 layout_lock = null;
                 return self.attrReply(a.ino, out.value, .unchecked);
@@ -4462,6 +4675,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = record.DELTA_MODE, .fields = .{ .mode = v.mode } });
                 }
             }
+            var trunc_credit_bytes: u64 = 0;
+            if (trunc_alloc) |na| if (na < old_alloc_before_trunc) {
+                trunc_credit_bytes = old_alloc_before_trunc - na;
+                if (self.qsd) |q| try q.stageCredit(old_trip_stored, trunc_credit_bytes, 0, t);
+            };
+            if (xfer_res.active) {
+                xfer_res.alloc_bytes = trunc_alloc orelse old_alloc_before_trunc;
+                try xfer_res.stage(t);
+            }
             self.holdAfter(&after);
             t_owned = false;
             const clip = if (a.attr.size) |sz| self.pending.clipClaim(local, sz) else null;
@@ -4469,6 +4691,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 if (clip) |cl| _ = try self.pending.parkClaim(local, cl.before);
                 return e;
             };
+            if (trunc_credit_bytes != 0) if (self.qsd) |q| q.credit(old_trip_stored, trunc_credit_bytes, 0, null) catch {};
+            xfer_res.finish();
             if (layout_lock) |g| g.release(self.io);
             layout_lock = null;
             if (a.attr.size == null) {
@@ -4677,19 +4901,39 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// True iff a block was reserved or zeroed.
         fn fallocateReserve(self: *Self, c: *Ctx, local: u64, end: u64, first: u32, last: u32, zeroing: bool) Error!bool {
             if (!self.data.hasVolumes()) return false;
+            const is_foreign = self.foreignSlot(globalOf(local));
+            // Pre-reserve promotion quota strictly BEFORE `(3.7)` `layout_lock`.
+            var promo_qres: quota_qsd.QuotaReservation = .noop;
+            defer promo_qres.release();
+            if (!is_foreign and self.quotaEnforced()) {
+                const pre_kind = (self.layoutKindView(local) catch null) orelse .inline_;
+                if (pre_kind != .striped and !(pre_kind == .inline_ and end <= self.inline_max)) {
+                    const pre_v = try self.readHeld(local);
+                    const need = (if (pre_v.size > 0) self.block_size else 0) -| pre_v.alloc_bytes;
+                    if (need != 0) promo_qres = try self.reserveQuota(.{ .uid = pre_v.uid, .gid = pre_v.gid, .projid = pre_v.projid }, c.uid, need, 0);
+                }
+            }
             var layout_lock: ?Data.LayoutGuard = self.data.lockLayout(self.io, local);
             defer self.dropLayoutLock(&layout_lock);
             const rec = try self.readLayout(local);
             defer self.freeLayout(rec);
             const kind = kindOf(rec);
             if (kind != .striped) {
-                if (kind == .inline_ and end <= self.inline_max and !self.foreignSlot(globalOf(local))) return false;
+                if (kind == .inline_ and end <= self.inline_max and !is_foreign) return false;
                 const v = try self.readInode(local);
-                _ = try self.promoteToStriped(c, local, rec, v.size);
+                _ = try self.promoteToStriped(c, local, rec, v.size, &promo_qres);
                 fuse_fallocate_promotions.inc();
             }
             self.dropLayoutLock(&layout_lock);
+            var reserved_holes = false;
+            if (!is_foreign and self.quotaEnforced()) {
+                const v_trip = try self.readHeld(local);
+                try self.reserveDataHoles(local, .{ .uid = v_trip.uid, .gid = v_trip.gid, .projid = v_trip.projid }, c.uid, first, last);
+                reserved_holes = true;
+            }
+            errdefer if (reserved_holes) self.abortDataHoles(local, first, last);
             const r = self.data.reserveBlocks(self.io, local, first, last, zeroing) catch |e| return writeError(e);
+            if (reserved_holes) self.commitDataHoles(local, first, last);
             fuse_fallocate_blocks_reserved.add(r.reserved);
             fuse_fallocate_blocks_zeroed.add(r.zeroed);
             return r.reserved != 0 or r.zeroed != 0;
@@ -4711,7 +4955,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             defer self.freeLayout(rec);
             var kind = kindOf(rec);
             if (kind != .striped and self.data.hasVolumes() and self.foreignSlot(globalOf(local))) {
-                _ = try self.promoteToStriped(c, local, rec, probe.size);
+                var noop_qres: quota_qsd.QuotaReservation = .noop;
+                _ = try self.promoteToStriped(c, local, rec, probe.size, &noop_qres);
                 fuse_fallocate_promotions.inc();
                 kind = .striped;
             }
@@ -4821,12 +5066,21 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 return error.NotSupported;
             }
             {
+                var promo_qres: quota_qsd.QuotaReservation = .noop;
+                defer promo_qres.release();
+                if (!self.foreignSlot(globalOf(local)) and self.quotaEnforced()) {
+                    const pre_kind = (self.layoutKindView(local) catch null) orelse .inline_;
+                    if (pre_kind != .striped) {
+                        const need = (if (probe.size > 0) self.block_size else 0) -| probe.alloc_bytes;
+                        if (need != 0) promo_qres = try self.reserveQuota(.{ .uid = probe.uid, .gid = probe.gid, .projid = probe.projid }, c.uid, need, 0);
+                    }
+                }
                 var layout_lock: ?Data.LayoutGuard = self.data.lockLayout(self.io, local);
                 defer self.dropLayoutLock(&layout_lock);
                 const rec = try self.readLayout(local);
                 defer self.freeLayout(rec);
                 if (kindOf(rec) != .striped) {
-                    _ = try self.promoteToStriped(c, local, rec, probe.size);
+                    _ = try self.promoteToStriped(c, local, rec, probe.size, &promo_qres);
                     fuse_fallocate_promotions.inc();
                 }
             }
@@ -4934,60 +5188,87 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const global = globalOf(local);
             noteSubjects(c, global, null);
             if (self.needsIntent(&.{ parent_global, global })) return self.xvCreate(c, parent_global, logical_parent, name, child, local, global, depth);
-            var plan: economy.GuardPlan = .{};
-            plan.inode_reqs[0] = .{ .ino = parent, .mode = if (is_dir) .exclusive else .shared };
-            plan.inode_len = 1;
-            plan.dentry_reqs[0] = .{ .parent = parent, .name = name, .mode = .exclusive };
-            plan.dentry_len = 1;
-            const held = try self.lockPlan(&plan);
-            const t = try self.beginWith(held, @src());
-            var t_owned = true;
-            errdefer if (t_owned) self.store.abandon(t);
-            const pv = try self.readDir(parent);
-            // An immutable directory takes no entry (`may_create`): the key
-            // parent's record is in hand; a striped directory's own too.
-            try refuseCreateIn(pv);
-            try self.refuseLogicalParent(parent_global, logical_parent, false);
-            var chain: ChainBuf = .{ .gpa = self.gpa };
-            defer chain.deinit();
-            var kvs: std.ArrayList(tree.KeyValue) = .empty;
-            defer tree.deinitKeyValues(self.gpa, &kvs);
-            if (try self.scanChain(parent, name, &chain, &kvs)) |f| {
-                t_owned = false;
-                self.store.abandon(t);
-                if (isOwnChild(c, f.global)) return self.ownCreate(f.global, logical_parent);
-                return error.PathAlreadyExists;
-            }
-            const stamp = now();
-            const rec_depth: u8 = if (is_dir) try self.recordDepth(depth, parent_global, logical_parent, pv) else 0;
-            const log_pv = try self.logicalParentOf(parent_global, logical_parent, pv);
-            const proj = inheritedProject(log_pv, is_dir);
-            const out = if (child.target) |target|
-                economy.stageSymlink(t, .{ .name_key = self.store.nameKey(), .now = stamp, .parent = parent, .parent_value = pv, .name = name, .uid = c.uid, .gid = c.gid, .local_ino = local, .global_ino = global, .target = target, .chain = chain.slice(), .park_parent_times = self.times_park, .projid = proj.projid }) catch |e| return switch (e) {
-                    error.SymlinkTargetTooLong, error.NameTooLong => error.NameTooLong,
-                    error.DentryChainOverflow => error.NoSpaceLeft,
-                    error.OutOfMemory => error.OutOfMemory,
+            var attempts: u32 = 0;
+            while (true) : (attempts += 1) {
+                // Reserve `(0, 1)` inode quota strictly BEFORE taking `(4a)` guards.
+                var qres: quota_qsd.QuotaReservation = .noop;
+                errdefer qres.release();
+                if (self.quotaEnforced()) {
+                    const pv0 = try self.readDir(parent);
+                    const log_pv0 = try self.logicalParentOf(parent_global, logical_parent, pv0);
+                    const gid0: u32 = if (pv0.mode & S.ISGID != 0) pv0.gid else c.gid;
+                    const proj0 = inheritedProject(log_pv0, is_dir).projid;
+                    qres = try self.reserveQuota(.{ .uid = c.uid, .gid = gid0, .projid = proj0 }, c.uid, 0, 1);
                 }
-            else
-                economy.stageCreate(t, .{ .name_key = self.store.nameKey(), .now = stamp, .parent = parent, .parent_value = pv, .name = name, .mode = child.mode, .uid = c.uid, .gid = c.gid, .rdev = child.rdev, .local_ino = local, .global_ino = global, .chain = chain.slice(), .park_parent_times = self.times_park, .flags2 = InodeValue.flags2ForDepth(rec_depth), .projid = proj.projid, .projinherit = proj.projinherit }) catch |e| return switch (e) {
-                    error.NameTooLong => error.NameTooLong,
-                    error.DentryChainOverflow => error.NoSpaceLeft,
-                    error.OutOfMemory => error.OutOfMemory,
+                var plan: economy.GuardPlan = .{};
+                plan.inode_reqs[0] = .{ .ino = parent, .mode = if (is_dir) .exclusive else .shared };
+                plan.inode_len = 1;
+                plan.dentry_reqs[0] = .{ .parent = parent, .name = name, .mode = .exclusive };
+                plan.dentry_len = 1;
+                const held = try self.lockPlan(&plan);
+                const t = try self.beginWith(held, @src());
+                var t_owned = true;
+                errdefer if (t_owned) self.store.abandon(t);
+                const pv = try self.readDir(parent);
+                // An immutable directory takes no entry (`may_create`): the key
+                // parent's record is in hand; a striped directory's own too.
+                try refuseCreateIn(pv);
+                try self.refuseLogicalParent(parent_global, logical_parent, false);
+                var chain: ChainBuf = .{ .gpa = self.gpa };
+                defer chain.deinit();
+                var kvs: std.ArrayList(tree.KeyValue) = .empty;
+                defer tree.deinitKeyValues(self.gpa, &kvs);
+                if (try self.scanChain(parent, name, &chain, &kvs)) |f| {
+                    t_owned = false;
+                    self.store.abandon(t);
+                    qres.release();
+                    if (isOwnChild(c, f.global)) return self.ownCreate(f.global, logical_parent);
+                    return error.PathAlreadyExists;
+                }
+                const stamp = now();
+                const rec_depth: u8 = if (is_dir) try self.recordDepth(depth, parent_global, logical_parent, pv) else 0;
+                const log_pv = try self.logicalParentOf(parent_global, logical_parent, pv);
+                const proj = inheritedProject(log_pv, is_dir);
+                const actual_gid: u32 = if (pv.mode & S.ISGID != 0) pv.gid else c.gid;
+                const max_parent_race_retries: u32 = 4; // bounded retry on concurrent parent chgrp/chproj
+                if (qres.active and (actual_gid != qres.triplet.gid or proj.projid != qres.triplet.projid) and attempts < max_parent_race_retries) {
+                    t_owned = false;
+                    self.store.abandon(t);
+                    qres.release();
+                    continue;
+                }
+                const out = if (child.target) |target|
+                    economy.stageSymlink(t, .{ .name_key = self.store.nameKey(), .now = stamp, .parent = parent, .parent_value = pv, .name = name, .uid = c.uid, .gid = c.gid, .local_ino = local, .global_ino = global, .target = target, .chain = chain.slice(), .park_parent_times = self.times_park, .projid = proj.projid }) catch |e| return switch (e) {
+                        error.SymlinkTargetTooLong, error.NameTooLong => error.NameTooLong,
+                        error.DentryChainOverflow => error.NoSpaceLeft,
+                        error.OutOfMemory => error.OutOfMemory,
+                    }
+                else
+                    economy.stageCreate(t, .{ .name_key = self.store.nameKey(), .now = stamp, .parent = parent, .parent_value = pv, .name = name, .mode = child.mode, .uid = c.uid, .gid = c.gid, .rdev = child.rdev, .local_ino = local, .global_ino = global, .chain = chain.slice(), .park_parent_times = self.times_park, .flags2 = InodeValue.flags2ForDepth(rec_depth), .projid = proj.projid, .projinherit = proj.projinherit }) catch |e| return switch (e) {
+                        error.NameTooLong => error.NameTooLong,
+                        error.DentryChainOverflow => error.NoSpaceLeft,
+                        error.OutOfMemory => error.OutOfMemory,
+                    };
+                if (out.parent == .parked_times) try self.parkParentTimes(parent, stamp);
+                // A directory's durable parent rides its own create (one record
+                // under the fresh ino's keys: the same leaf as its inode).
+                if (is_dir) try self.stageParentRecord(t, local, logical_parent, true);
+                try qres.stage(0, 1, t);
+                t_owned = false;
+                self.commit(c, t) catch |e| {
+                    if (self.redispatches(e)) {
+                        qres.release();
+                        return self.xvCreate(c, parent_global, logical_parent, name, child, local, global, depth);
+                    }
+                    return e;
                 };
-            if (out.parent == .parked_times) try self.parkParentTimes(parent, stamp);
-            // A directory's durable parent rides its own create (one record
-            // under the fresh ino's keys: the same leaf as its inode).
-            if (is_dir) try self.stageParentRecord(t, local, logical_parent, true);
-            t_owned = false;
-            self.commit(c, t) catch |e| {
-                if (self.redispatches(e)) return self.xvCreate(c, parent_global, logical_parent, name, child, local, global, depth);
-                return e;
-            };
-            if (is_dir) {
-                self.rememberParent(global, logical_parent);
-                self.rememberDepth(global, rec_depth);
+                qres.finish();
+                if (is_dir) {
+                    self.rememberParent(global, logical_parent);
+                    self.rememberDepth(global, rec_depth);
+                }
+                return self.entryOf(global, out.child);
             }
-            return self.entryOf(global, out.child);
         }
 
         /// The depth a new directory under `logical_parent` records
@@ -5076,8 +5357,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const rec_depth: u8 = if (economy.isDirMode(mode)) try self.recordDepth(depth, parent_global, logical_parent, pv) else 0;
             const log_pv = try self.logicalParentOf(parent_global, logical_parent, pv);
             const proj = inheritedProject(log_pv, economy.isDirMode(mode));
+            // Reserve `(0, 1)` inode quota on this creator (the child's holder)
+            // before running the cross-owner intent; `xv/applier.zig` stages kind-10
+            // `(0, +1)` in `.create_inode` (and `(0, -1)` in `destroyUnnamed` on rollback).
+            var qres = try self.reserveQuota(.{ .uid = c.uid, .gid = gid, .projid = proj.projid }, c.uid, 0, 1);
+            errdefer qres.release();
             const plan = sym_xv.steps.planCreate(.{ .parent = parent_global, .name = name, .child = global, .mode = mode, .uid = c.uid, .gid = gid, .rdev = child.rdev, .size = size, .now = now(), .flags2 = InodeValue.flags2ForDepth(rec_depth), .projid = proj.projid, .projinherit = proj.projinherit });
             const done = try self.runPlan(c, &plan);
+            qres.finishActual(0, 1);
             if (economy.isDirMode(mode)) {
                 self.rememberParent(global, logical_parent);
                 self.rememberDepth(global, rec_depth);
@@ -5231,6 +5518,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 }
                 if (self.needsIntent(homes[0..n])) return self.xvRename(c, a, logical, flags, whiteout, old0, new0);
             }
+            // Pre-reserve `(0, 1)` for `RENAME_WHITEOUT` strictly BEFORE `(4a)` guards.
+            var wo_qres: quota_qsd.QuotaReservation = .noop;
+            errdefer wo_qres.release();
+            if (whiteout and self.quotaEnforced()) {
+                const old_pv0 = try self.readDir(old_parent);
+                const old_log0 = try self.logicalParentOf(a.parent, logical.old, old_pv0);
+                const wo_proj0 = inheritedProject(old_log0, false).projid;
+                wo_qres = try self.reserveQuota(.{ .uid = 0, .gid = 0, .projid = wo_proj0 }, c.uid, 0, 1);
+            }
             // The conservative set: both parents exclusive (≥ what the
             // staged records require), both inodes, both names.
             var plan: economy.GuardPlan = .{};
@@ -5319,11 +5615,18 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 if (old.isDir()) try self.stageParentRecord(t, old.local, logical.new, false);
                 if (flags.exchange) if (new) |n| if (n.isDir()) try self.stageParentRecord(t, n.local, logical.old, false);
             }
+            if (wo != null) {
+                try wo_qres.stage(0, 1, t);
+            }
             t_owned = false;
             self.commit(c, t) catch |e| {
-                if (self.redispatches(e)) return self.xvRename(c, a, logical, flags, whiteout, old, new);
+                if (self.redispatches(e)) {
+                    wo_qres.release();
+                    return self.xvRename(c, a, logical, flags, whiteout, old, new);
+                }
                 return e;
             };
+            wo_qres.finish();
             if (old.isDir()) self.rememberParent(old.global, logical.new);
             if (new) |n| {
                 if (flags.exchange) {
@@ -5626,6 +5929,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 // The size epoch moves before the clip (as the truncate's).
                 try self.noteSizeSet(local, 0);
                 stored.size = self.claimedSize(local, stored);
+                const old_alloc_open = stored.alloc_bytes;
+                const open_trip: quota_types.QuotaTriplet = .{ .uid = stored.uid, .gid = stored.gid, .projid = stored.projid };
                 var trunc_alloc: ?u64 = null;
                 try self.stageTruncate(c, t, local, stored, 0, &after, &trunc_alloc);
                 stored.size = 0;
@@ -5633,9 +5938,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 stored.mtime = stamp;
                 stored.ctime = stamp;
                 var mask: u16 = record.DELTA_SIZE | record.DELTA_ATIME | record.DELTA_TIMES;
+                var open_credit: u64 = 0;
                 if (trunc_alloc) |ab| {
                     stored.alloc_bytes = ab;
                     mask |= record.DELTA_ALLOC_BYTES;
+                    if (ab < old_alloc_open) {
+                        open_credit = old_alloc_open - ab;
+                        if (self.qsd) |q| try q.stageCredit(open_trip, open_credit, 0, t);
+                    }
                 }
                 if (a.open_flags & abi.FUSE_OPEN_KILL_SUIDGID != 0) {
                     const prev_mode = stored.mode;
@@ -5650,6 +5960,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     if (clip) |cl| _ = try self.pending.parkClaim(local, cl.before);
                     return e;
                 };
+                if (open_credit != 0) if (self.qsd) |q| q.credit(open_trip, open_credit, 0, null) catch {};
                 layout_lock.?.release(self.io);
                 layout_lock = null;
                 if (clip) |cl| _ = self.pending.retireIfStill(local, cl.after);
@@ -5811,6 +6122,44 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (a.shared_size) |size| if (self.data.hasVolumes() and self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0 and !self.foreignSlot(a.ino)) {
                 return self.writeStripedShared(c, local, a, size, end);
             };
+            const is_foreign = self.foreignSlot(a.ino);
+            // Foreign-slot write while quotas are enforced: route synchronously
+            // to the slot holder (`ship_write`) carrying `caller_root` so hard
+            // limits return `EDQUOT` immediately and accounting stays 100% on
+            // the holder (Holder Law).
+            if (is_foreign and self.quotaEnforced() and self.foreign_write != null and self.foreign_claim_hold == null) {
+                const bytes = try self.payloadBytes(a);
+                if (try self.shipForeignWrite(c, local, a, bytes)) |res| {
+                    fuse_write_striped.inc();
+                    return .{ .size = res.written };
+                }
+            }
+            // Pre-reserve quota for non-striped / promotion writes strictly
+            // BEFORE acquiring `(3.7)` `layout_lock` (lock-order law).
+            var pre_qres: quota_qsd.QuotaReservation = .noop;
+            defer pre_qres.release();
+            if (!is_foreign and self.quotaEnforced() and len > 0) {
+                const cached0 = if (self.data.hasVolumes()) self.data.cachedReadHead(local) else null;
+                const fast_staged_ow = cached0 != null and cached0.?.kind == .staged and end <= @max(cached0.?.size, self.pending.claimOf(local));
+                const known_striped = cached0 != null and cached0.?.kind == .striped;
+                if (!fast_staged_ow and !known_striped) {
+                    const pre_kind: layout.Kind = if (cached0) |h| h.kind else if (self.data.hasVolumes()) ((self.layoutKindView(local) catch null) orelse .inline_) else .inline_;
+                    if (pre_kind != .striped) {
+                        const pre_v = try self.readHeld(local);
+                        const max_reach = @max(pre_v.size, end);
+                        const want_alloc: u64 = if (!self.data.hasVolumes() or max_reach <= self.block_size)
+                            layout.subBlockQuotaBytes(max_reach, self.block_size)
+                        else if (pre_v.size > 0)
+                            self.block_size
+                        else
+                            0;
+                        const delta_want = want_alloc -| pre_v.alloc_bytes;
+                        if (delta_want != 0) {
+                            pre_qres = try self.reserveQuota(.{ .uid = pre_v.uid, .gid = pre_v.gid, .projid = pre_v.projid }, c.uid, delta_want, 0);
+                        }
+                    }
+                }
+            }
             // (3.7) BEFORE the layout read, held across the arm's commit
             // (module doc): the inline and staged arms and the striped
             // promotion are layout-record RMWs — against the plane's own
@@ -5830,7 +6179,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // declines (a growing or straddling write, a synced record, a
             // KILLPRIV write, a foreign slot, a missing resident) takes the
             // arms below with the record in hand.
-            const is_foreign = self.foreignSlot(a.ino);
             // One compact header lookup in `read_view.Table.heads` serves the
             // staged fast path, the layout kind check, and `writeStriped`'s
             // prelude (replacing 3–4 separate lookups per non-shared write).
@@ -5870,7 +6218,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     fuse_write_no_data_volume_refused.inc();
                     return error.FileTooBig;
                 }
-                return self.writeInline(c, local, a, rec, end, &layout_lock);
+                return self.writeInline(c, local, a, rec, end, &layout_lock, &pre_qres);
             }
             // A FOREIGN-slot file (charter §5.5 "the layout publish" of a
             // file another appender holds) is always written through the
@@ -5881,7 +6229,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // holder's door refuses.
             if (is_foreign) {
                 fuse_write_foreign_striped.inc();
-                return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, null);
+                return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, null, &pre_qres);
             }
             // A small write takes the WRITE CACHE where the mount holds one
             // (decision 0003 §CD, the owner's ruling "small files should go
@@ -5898,14 +6246,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // striped file never takes the arm: its reach is not read.
             const fits_inline = kind == .inline_ and end <= self.inline_max;
             const reach: ?u64 = if (self.data.stagingOn() and kind != .striped) @max(end, (try self.readHeld(local)).size) else null;
-            if (fits_inline and (reach == null or reach.? <= layout.inlineRecordMax())) return self.writeInline(c, local, a, rec, end, &layout_lock);
+            if (fits_inline and (reach == null or reach.? <= layout.inlineRecordMax())) return self.writeInline(c, local, a, rec, end, &layout_lock, &pre_qres);
             if (reach != null and reach.? <= self.block_size) {
-                if (try self.writeStaged(c, local, a, rec, end, &layout_lock)) |w| return w;
+                if (try self.writeStaged(c, local, a, rec, end, &layout_lock, &pre_qres)) |w| return w;
                 // The ring refused a write that fits the record: the
                 // cache-less mount's arm for it, never a whole block.
                 if (fits_inline) {
                     fuse_write_staged_ring_full_inline.inc();
-                    return self.writeInline(c, local, a, rec, end, &layout_lock);
+                    return self.writeInline(c, local, a, rec, end, &layout_lock, &pre_qres);
                 }
                 // The ring cannot hold the image (no hole, the pool at its
                 // cap): the ring is a cache, never the set's capacity — the
@@ -5916,12 +6264,22 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 // bytes (rung 9: a 20-writer fsstress burst answered ENOSPC
                 // on a volume with 1,700 free blocks).
                 fuse_write_staged_ring_full_own_block.inc();
+                if (self.quotaEnforced()) {
+                    // Ring-full fallback promotes to striped (block 0 = block_size):
+                    // drop `(3.7)` and ensure `pre_qres` covers promotion delta.
+                    self.dropLayoutLock(&layout_lock);
+                    pre_qres.release();
+                    const pre_v = try self.readHeld(local);
+                    const need = (if (pre_v.size > 0) self.block_size else 0) -| pre_v.alloc_bytes;
+                    if (need != 0) pre_qres = try self.reserveQuota(.{ .uid = pre_v.uid, .gid = pre_v.gid, .projid = pre_v.projid }, c.uid, need, 0);
+                    layout_lock = self.data.lockLayout(self.io, local);
+                }
                 var in_hand = a;
                 in_hand.data = try self.payloadBytes(a);
                 in_hand.held = null;
-                return self.writeStriped(c, local, in_hand, rec, kind, end, &layout_lock, cached_head);
+                return self.writeStriped(c, local, in_hand, rec, kind, end, &layout_lock, cached_head, &pre_qres);
             }
-            return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, cached_head);
+            return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, cached_head, &pre_qres);
         }
 
         /// The (3.7) guard leaves right after its commit landed (before
@@ -5937,7 +6295,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return h.extract(h.ctx, self.io) catch return error.InputOutput;
         }
 
-        fn writeInline(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, end: u64, layout_lock: *?Data.LayoutGuard) Error!filesystem.Written {
+        fn writeInline(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, end: u64, layout_lock: *?Data.LayoutGuard, qres: *quota_qsd.QuotaReservation) Error!filesystem.Written {
             const data = try self.payloadBytes(a);
             const t = try self.beginExclusive(local, @src());
             var t_owned = true;
@@ -5945,6 +6303,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var v = try self.readHeld(local);
             try self.refuseWriteOn(v, local, a);
             if (v.mode & S.IFMT != S.IFREG) return error.InvalidArgument;
+            const old_alloc = v.alloc_bytes;
             // The new image: the old bytes zero-extended to max(old, end), the write overlaid.
             const old_data: []const u8 = if (rec) |r| r.layout.data else &.{};
             const new_len: usize = @intCast(@max(old_data.len, end));
@@ -5955,10 +6314,28 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             @memcpy(buf[@intCast(a.offset)..@intCast(end)], data);
             const size = @max(v.size, end);
             const new_l = Layout.inlineData(size, buf);
+            const new_alloc = layout.quotaBytes(new_l, self.block_size);
             try self.publishNoAlloc(t, local, rec, new_l, &.{});
-            try self.stageInodePostlude(t, local, &v, size, a.write_flags, layout.quotaBytes(new_l, self.block_size));
+            try self.stageInodePostlude(t, local, &v, size, a.write_flags, new_alloc);
+            const delta_bytes = new_alloc -| old_alloc;
+            if (delta_bytes != 0) {
+                if (qres.active) {
+                    try qres.stage(delta_bytes, 0, t);
+                } else if (self.qsd) |q| {
+                    try q.stageDebit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, delta_bytes, 0, t);
+                }
+            }
             t_owned = false;
             try self.commit(c, t);
+            if (delta_bytes != 0) {
+                if (qres.active) {
+                    qres.finish();
+                } else if (self.qsd) |q| {
+                    q.recordBypassDebit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, delta_bytes, 0) catch {};
+                }
+            } else {
+                qres.release();
+            }
             self.dropLayoutLock(layout_lock);
             _ = self.pending.retire(local);
             fuse_write_inline.inc();
@@ -5976,7 +6353,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// inode's Δ(size, mtime, ctime). A displaced tenant freed after.
         /// Null ⇔ the ring refused the image (nothing recorded, nothing
         /// published): the caller's own-block arm.
-        fn writeStaged(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, end: u64, layout_lock: *?Data.LayoutGuard) Error!?filesystem.Written {
+        fn writeStaged(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, end: u64, layout_lock: *?Data.LayoutGuard, qres: *quota_qsd.QuotaReservation) Error!?filesystem.Written {
             const data = try self.payloadBytes(a);
             const probe = try self.readHeld(local);
             try self.refuseWriteOn(probe, local, a);
@@ -6064,9 +6441,19 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var t_owned = true;
             errdefer if (t_owned) self.store.abandon(t);
             var v = try self.readHeld(local);
+            const old_alloc = v.alloc_bytes;
             const new_l = Layout.staged(size, file_id, null);
+            const new_alloc = layout.quotaBytes(new_l, self.block_size);
             try self.publishNoAlloc(t, local, rec, new_l, &.{});
-            try self.stageInodePostlude(t, local, &v, size, a.write_flags, layout.quotaBytes(new_l, self.block_size));
+            try self.stageInodePostlude(t, local, &v, size, a.write_flags, new_alloc);
+            const delta_bytes = new_alloc -| old_alloc;
+            if (delta_bytes != 0) {
+                if (qres.active) {
+                    try qres.stage(delta_bytes, 0, t);
+                } else if (self.qsd) |q| {
+                    try q.stageDebit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, delta_bytes, 0, t);
+                }
+            }
             self.holdAfter(&after);
             t_owned = false;
             self.commit(c, t) catch |e| {
@@ -6082,6 +6469,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 if (!in_place and !keep_identity) self.data.releaseStaged(k, generation);
                 return e;
             };
+            if (delta_bytes != 0) {
+                if (qres.active) {
+                    qres.finish();
+                } else if (self.qsd) |q| {
+                    q.recordBypassDebit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, delta_bytes, 0) catch {};
+                }
+            } else {
+                qres.release();
+            }
             self.dropLayoutLock(layout_lock);
             _ = self.pending.retire(local);
             self.afterCommit(&after);
@@ -6167,9 +6563,36 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// reads were 2.4 µs of the 11 µs write handler.
         fn writeStripedShared(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, size: u64, end: u64) Error!filesystem.Written {
             assert(end <= size);
+            var reserved_holes = false;
+            var first_blk: u32 = 0;
+            var last_blk: u32 = 0;
+            if (self.quotaEnforced() and a.offset < end) {
+                first_blk = @intCast(a.offset / self.block_size);
+                last_blk = @intCast((end - 1) / self.block_size);
+                var any_hole = false;
+                var b: u64 = first_blk;
+                while (b <= last_blk) : (b += 1) {
+                    if (self.data.boundAt(local, @intCast(b)) == .hole) {
+                        any_hole = true;
+                        break;
+                    }
+                }
+                if (any_hole) {
+                    const trip: quota_types.QuotaTriplet = if (self.data.cachedReadHead(local)) |h|
+                        .{ .uid = h.uid, .gid = h.gid, .projid = h.projid }
+                    else blk: {
+                        const v = try self.readHeld(local);
+                        break :blk .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                    };
+                    try self.reserveDataHoles(local, trip, c.uid, first_blk, last_blk);
+                    reserved_holes = true;
+                }
+            }
+            errdefer if (reserved_holes) self.abortDataHoles(local, first_blk, last_blk);
             const payload = try self.stripedPayload(a);
             c.stage(.write_admitted);
             const outcome = self.data.write(self.io, local, a.offset, payload, a.class, .{ .kind = .striped, .size = size, .map_resident = true }, .{ .ctx = c, .parked = &stampParkedPool }) catch |e| return writeError(e);
+            if (reserved_holes) self.commitDataHoles(local, first_blk, last_blk);
             c.stage(.write_done);
             if (self.write_hold_pre_guard) self.holdPostlude();
             {
@@ -6189,7 +6612,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// payload DMA'd to its own block, the striped layout naming it
         /// published — block I/O before the type flip), then the data
         /// plane's admission per piece, then the inode's size claim.
-        fn writeStriped(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, kind: layout.Kind, end: u64, layout_lock: *?Data.LayoutGuard, cached_head: ?Data.CachedReadHead) Error!filesystem.Written {
+        fn writeStriped(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, kind: layout.Kind, end: u64, layout_lock: *?Data.LayoutGuard, cached_head: ?Data.CachedReadHead, promo_qres: *quota_qsd.QuotaReservation) Error!filesystem.Written {
             if (end > self.maxFileSize()) {
                 fuse_write_u32_index_refused.inc();
                 return error.FileTooBig;
@@ -6204,7 +6627,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 if (len < self.block_size or a.offset % self.block_size != 0) {
                     self.dropLayoutLock(layout_lock);
                     const bytes = try self.payloadBytes(a);
-                    if (try self.shipForeignWrite(local, a, bytes)) |res| {
+                    if (try self.shipForeignWrite(c, local, a, bytes)) |res| {
                         fuse_write_striped.inc();
                         return .{ .size = res.written };
                     }
@@ -6215,12 +6638,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // the claim if a size set landed there since (a truncate crossed
             // this write).
             const claim_epoch = if (is_foreign) try self.foreignSizeEpoch(local) else 0;
-            // Warm local striped file: `HeadTable` carries current `size` and
-            // `flags` under `ino_witness` (only regular files hold a striped
-            // layout), avoiding a `TREE_INODES` lookup before the data write.
+            // Warm local striped file: `HeadTable` carries current `size`,
+            // `flags`, and `(uid, gid, projid)` under `ino_witness` (only
+            // regular files hold a striped layout), avoiding a `TREE_INODES`
+            // lookup before the data write.
             const probe: InodeValue = if (kind == .striped and !is_foreign)
                 if (cached_head orelse self.data.cachedReadHead(local)) |h|
-                    .{ .mode = S.IFREG, .size = h.size, .flags = h.flags }
+                    .{ .mode = S.IFREG, .uid = h.uid, .gid = h.gid, .projid = h.projid, .size = h.size, .flags = h.flags }
                 else
                     try self.readHeld(local)
             else
@@ -6233,12 +6657,25 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var old_size = self.claimedSize(local, probe);
             // The promotion's layout RMW runs under the (3.7) guard the
             // write took; the data plane's own I/O below runs without it.
-            if (kind != .striped) old_size = try self.promoteToStriped(c, local, rec, probe.size);
+            if (kind != .striped) old_size = try self.promoteToStriped(c, local, rec, probe.size, promo_qres);
             self.dropLayoutLock(layout_lock);
+            // Reserve striped hole blocks strictly AFTER `(3.7)` dropped and
+            // BEFORE entering write-path level-(3) locks.
+            var reserved_holes = false;
+            var first_blk: u32 = 0;
+            var last_blk: u32 = 0;
+            if (!is_foreign and self.quotaEnforced() and a.offset < end) {
+                first_blk = @intCast(a.offset / self.block_size);
+                last_blk = @intCast((end - 1) / self.block_size);
+                try self.reserveDataHoles(local, .{ .uid = probe.uid, .gid = probe.gid, .projid = probe.projid }, c.uid, first_blk, last_blk);
+                reserved_holes = true;
+            }
+            errdefer if (reserved_holes) self.abortDataHoles(local, first_blk, last_blk);
             const conflict0 = if (is_foreign) self.data.conflictEpoch(local) else 0;
             const payload = try self.stripedPayload(a);
             c.stage(.write_admitted);
             const outcome = self.data.write(self.io, local, a.offset, payload, a.class, .{ .kind = .striped, .size = old_size, .map_resident = true }, .{ .ctx = c, .parked = &stampParkedPool }) catch |e| return writeError(e);
+            if (reserved_holes) self.commitDataHoles(local, first_blk, last_blk);
             c.stage(.write_done);
             if (self.write_hold_pre_guard) self.holdPostlude();
             // The postlude: SIZE NEVER LEADS DATA — durably (the ordered law,
@@ -6256,7 +6693,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     self.markContendedForeign(local);
                     if (self.foreign_write != null) {
                         const bytes = try self.payloadBytes(a);
-                        if (try self.shipForeignWrite(local, a, bytes)) |res| {
+                        if (try self.shipForeignWrite(c, local, a, bytes)) |res| {
                             fuse_write_striped.inc();
                             return .{ .size = res.written };
                         }
@@ -6318,12 +6755,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
 
         /// Ship `bytes` in ≤ `SHIP_WRITE_MAX` chunks to the file's slot holder.
         /// Returns `null` if a redirect moved the slot to this mount.
-        fn shipForeignWrite(self: *Self, local: u64, a: filesystem.WriteArgs, bytes: []const u8) Error!?sym_xv.record_ship.WriteFace.WriteResult {
+        fn shipForeignWrite(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, bytes: []const u8) Error!?sym_xv.record_ship.WriteFace.WriteResult {
             const fw = self.foreign_write orelse return null;
             var wflags: u16 = 0;
             if (a.flags & O_APPEND_BIT != 0) wflags |= wire_verbs.SHIP_WRITE_APPEND;
             if (a.flags & SYNC_FLAGS != 0) wflags |= wire_verbs.SHIP_WRITE_SYNC;
             if (a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID != 0) wflags |= wire_verbs.SHIP_WRITE_KILL_SUIDGID;
+            if (c.uid == 0) wflags |= wire_verbs.SHIP_WRITE_CALLER_ROOT;
             var total_written: u32 = 0;
             var last_size: u64 = 0;
             var last_inode: ?InodeValue = null;
@@ -6409,6 +6847,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         fn writeError(e: write_admit.Error) Error {
             return switch (e) {
                 error.NoSpaceLeft => error.NoSpaceLeft,
+                error.QuotaExceeded => error.QuotaExceeded,
                 error.InputOutput => error.InputOutput,
                 error.VolumeFailed => error.VolumeFailed,
                 error.WriterGuardFenced => error.WriterGuardFenced,
@@ -6652,7 +7091,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// settle, the clip, the extension zeros — on the wire service's
         /// own op context.
         pub fn servedTruncateFace(self: *Self) sym_xv.record_ship.TruncateFace {
-            return .{ .ctx = self, .truncate = &servedTruncate, .stale_claim = &servedStaleClaim, .deleted = &servedDeleted };
+            return .{
+                .ctx = self,
+                .truncate = &servedTruncate,
+                .truncate_as = &servedTruncateAs,
+                .settle_custody = &servedSettleCustody,
+                .stale_claim = &servedStaleClaim,
+                .deleted = &servedDeleted,
+            };
         }
 
         /// Holder-side `ship_write` / `ship_fsync` face (`record_ship.WriteFace`).
@@ -6680,7 +7126,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (flags & wire_verbs.SHIP_WRITE_KILL_SUIDGID != 0) write_flags |= abi.FUSE_WRITE_KILL_SUIDGID;
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
-            var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            const caller_uid: u32 = if (flags & wire_verbs.SHIP_WRITE_CALLER_ROOT != 0) 0 else 1;
+            var c: Ctx = .{ .unique = 0, .uid = caller_uid, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
             const w = self.write(&c, .{
                 .ino = global,
                 .fh = 0,
@@ -6696,6 +7143,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 error.PermissionDenied, error.AccessDenied => error.PermissionDenied,
                 error.FileTooBig => error.FileTooBig,
                 error.NoSpaceLeft => error.NoSpaceLeft,
+                error.QuotaExceeded => error.QuotaExceeded,
                 error.InvalidArgument => error.InvalidArgument,
                 else => error.Io,
             };
@@ -6762,11 +7210,22 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         }
 
         fn servedTruncate(ctx: *anyopaque, global: u64, size: u64) errors.Error!void {
+            return servedTruncateAs(ctx, global, size, true);
+        }
+
+        fn servedTruncateAs(ctx: *anyopaque, global: u64, size: u64, caller_root: bool) errors.Error!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
-            var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            var c: Ctx = .{ .unique = 0, .uid = if (caller_root) 0 else 1, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
             _ = try self.setattr(&c, .{ .ino = global, .attr = .{ .size = size } });
+        }
+
+        fn servedSettleCustody(ctx: *anyopaque, global: u64) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (!self.data_live or !self.data.hasVolumes()) return;
+            const local = localOf(global) catch return;
+            if (self.data.hasWriteCustody(local)) self.data.flushCustody(self.io, local);
         }
 
         /// THE GRANT'S LANDING (charter §5.5 tokens, §6.1 coherence —
@@ -6882,7 +7341,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// it (a truncate-grown file) is the sparse zero run the striped
         /// layout's `size` names — never a second block of zeros (and never
         /// EFBIG: fstests generic/030).
-        fn promoteToStriped(self: *Self, c: *Ctx, local: u64, rec: ?LayoutRec, size: u64) Error!u64 {
+        fn promoteToStriped(self: *Self, c: *Ctx, local: u64, rec: ?LayoutRec, size: u64, promo_qres: *quota_qsd.QuotaReservation) Error!u64 {
             var after: AfterCommit = .{};
             defer self.dropAfter(&after);
             var entries: [1]layout.MapEntryWire = undefined;
@@ -6913,9 +7372,28 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 const t = try self.beginExclusive(local, @src());
                 var t_owned = true;
                 errdefer if (t_owned) self.store.abandon(t);
+                const v = try self.readHeld(local);
+                const new_alloc = layout.quotaBytes(new, self.block_size);
+                const delta_bytes = new_alloc -| v.alloc_bytes;
                 try self.publish(t, local, rec, new, proofs);
+                if (delta_bytes != 0) {
+                    if (promo_qres.active) {
+                        try promo_qres.stage(delta_bytes, 0, t);
+                    } else if (self.qsd) |q| {
+                        try q.stageDebit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, delta_bytes, 0, t);
+                    }
+                }
                 t_owned = false;
                 try self.commit(c, t);
+                if (delta_bytes != 0) {
+                    if (promo_qres.active) {
+                        promo_qres.finish();
+                    } else if (self.qsd) |q| {
+                        q.recordBypassDebit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, delta_bytes, 0) catch {};
+                    }
+                } else {
+                    promo_qres.release();
+                }
             }
             if (self.promote_kill_after_commit) {
                 // The ring release below is outside the transaction: a kill
@@ -7310,7 +7788,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// charter's rule), else the metadata heap; `ffree` from the LIVE
         /// inode population (minted − destroyed, + the root), published as
         /// `live_inodes`.
-        pub fn statfs(self: *Self, _: *Ctx, _: filesystem.StatfsArgs) Error!filesystem.Statfs {
+        pub fn statfs(self: *Self, _: *Ctx, a: filesystem.StatfsArgs) Error!filesystem.Statfs {
             const used_inos = inos.publishLiveInodes(&.{self.store.allocatedInos() -| self.destroys.v.load()});
             var total: u64 = 0;
             var free: u64 = 0;
@@ -7322,7 +7800,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 total = sp.total_bytes;
                 free = sp.free_bytes;
             }
-            return .{
+            var out: filesystem.Statfs = .{
                 .blocks = total / STATFS_BSIZE,
                 .bfree = free / STATFS_BSIZE,
                 .bavail = free / STATFS_BSIZE,
@@ -7332,6 +7810,36 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 .namelen = @intCast(NAME_MAX),
                 .frsize = STATFS_BSIZE,
             };
+            // Project-scoped `df`/`statfs` (ON by default when project quotas
+            // are enforced and the queried inode carries a non-zero `projid`).
+            if (self.statfs_quota) |sq| {
+                if (self.qsd) |q| if (q.statfsProjectEnabled() and (q.enforcedMask() & quota_types.ENFORCE_PROJECT) != 0) {
+                    if (a.ino != 0 and !virtual_inodes.isVirtualIno(a.ino)) {
+                        if (localOf(a.ino)) |local| {
+                            if (self.readHeld(local)) |v| {
+                                if (v.projid != 0) {
+                                    if (sq.query(sq.ctx, v.projid)) |pq| {
+                                        if (pq.bytes_hard != 0) {
+                                            const lim_blocks = pq.bytes_hard / STATFS_BSIZE;
+                                            const used_blocks = (pq.bytes_used + STATFS_BSIZE - 1) / STATFS_BSIZE;
+                                            const rem_blocks = lim_blocks -| used_blocks;
+                                            out.blocks = @min(out.blocks, lim_blocks);
+                                            out.bfree = @min(out.bfree, rem_blocks);
+                                            out.bavail = @min(out.bavail, rem_blocks);
+                                        }
+                                        if (pq.inodes_hard != 0) {
+                                            const rem_inos = pq.inodes_hard -| pq.inodes_used;
+                                            out.files = @min(out.files, pq.inodes_hard);
+                                            out.ffree = @min(out.ffree, rem_inos);
+                                        }
+                                    }
+                                }
+                            } else |_| {}
+                        } else |_| {}
+                    }
+                };
+            }
+            return out;
         }
 
         pub fn setxattr(self: *Self, c: *Ctx, a: filesystem.SetxattrArgs) Error!void {
@@ -7530,9 +8038,36 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 _ = try self.shipRecord(a.ino, .{ .setattr = .{
                     .flags = if (want.flags != cur.flags) (want.flags & record.INODE_FLAGS_ATTR) else null,
                     .projid = if (want.projid != cur.projid) want.projid else null,
+                    .caller_root = c.uid == 0,
                 } });
                 fuse_inode_flag_sets.inc();
                 return ok;
+            }
+            // Pre-check `chproj`, settle write custody, and reserve project
+            // transfer quota strictly BEFORE acquiring `(3.7)` and `(4a)`.
+            var xfer_res: quota_qsd.QuotaTransferReservation = .noop;
+            errdefer xfer_res.release();
+            var layout_lock: ?Data.LayoutGuard = null;
+            errdefer if (layout_lock) |g| g.release(self.io);
+            if (self.quotaEnforced()) {
+                const pre_v = try self.readHeld(local);
+                const pre_want = inode_flags.resolveSet(cmd, pre_v.flags, pre_v.projid, a.in) catch |e| return setFlagsError(e);
+                if (inode_flags.projectChangeRefused(pre_v, pre_want, c.uid)) return flagRefusal();
+                if (pre_want.flags == pre_v.flags and pre_want.projid == pre_v.projid) return ok;
+                if (pre_want.projid != pre_v.projid) {
+                    if (pre_v.mode & S.IFMT == S.IFREG and self.data.hasVolumes()) {
+                        const rec0 = try self.readLayout(local);
+                        const kind0 = kindOf(rec0);
+                        self.freeLayout(rec0);
+                        self.settleCustody(local, kind0);
+                    }
+                    const settled_v = try self.readHeld(local);
+                    const old_trip: quota_types.QuotaTriplet = .{ .uid = settled_v.uid, .gid = settled_v.gid, .projid = settled_v.projid };
+                    const new_trip: quota_types.QuotaTriplet = .{ .uid = settled_v.uid, .gid = settled_v.gid, .projid = pre_want.projid };
+                    xfer_res = try self.reserveTransferQuota(old_trip, new_trip, c.uid, settled_v.alloc_bytes);
+                    // (3.7) before `(4a)` so `v.alloc_bytes` cannot move across project transfer.
+                    layout_lock = self.data.lockLayout(self.io, local);
+                }
             }
             const t = try self.beginExclusive(local, @src());
             var t_owned = true;
@@ -7543,6 +8078,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (want.flags == v.flags and want.projid == v.projid) {
                 t_owned = false;
                 self.store.abandon(t);
+                xfer_res.release();
+                if (layout_lock) |g| g.release(self.io);
+                layout_lock = null;
                 return ok;
             }
             var mask: u16 = record.DELTA_ATIME | record.DELTA_TIMES;
@@ -7556,8 +8094,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             }
             v.ctime = now();
             try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = mask, .fields = v });
+            if (xfer_res.active) {
+                xfer_res.alloc_bytes = v.alloc_bytes;
+                try xfer_res.stage(t);
+            }
             t_owned = false;
             try self.commit(c, t);
+            xfer_res.finish();
+            if (layout_lock) |g| g.release(self.io);
+            layout_lock = null;
             _ = self.pending.retire(local);
             fuse_inode_flag_sets.inc();
             // The write law tightened: a direct client's WRITE lease of the
@@ -7789,6 +8334,9 @@ pub const NoData = struct {
     pub const CachedReadHead = struct {
         size: u64,
         flags: u32 = 0,
+        uid: u32 = 0,
+        gid: u32 = 0,
+        projid: u32 = 0,
         atime: u64 = 0,
         mtime: u64 = 0,
         ctime: u64 = 0,
@@ -14040,4 +14588,196 @@ test "every reply's errno is a row of the ONE table" {
         const c = h.call(p.req, p.nodeid);
         try testing.expectEqual(errors.toErrno(p.want), c.errno().?);
     }
+}
+
+test "quotas in KvFs: hard byte & inode enforcement, Local Quota Valve zero-delay delete reuse, truncate/O_TRUNC credit, root bypass, chown/chproj atomic transfer, true deletion, and project-scoped statfs" {
+    const quota_qmt = @import("../../meta/quota/qmt.zig");
+    const gpa = testing.allocator;
+
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    h.data.inline_max = 16384;
+    h.fs.inline_max = 16384;
+
+    var qmt = quota_qmt.Qmt.init(gpa, testing.io, 1 << 20);
+    defer qmt.deinit();
+    var qsd = quota_qsd.Qsd.init(gpa, testing.io, 1);
+    defer qsd.deinit();
+
+    const Bridge = struct {
+        qmt: *quota_qmt.Qmt,
+        qsd: *quota_qsd.Qsd,
+
+        fn acquire(ctx: *anyopaque, qkey: quota_types.QuotaKey, min_bytes: u64, min_inodes: u64, deltas: quota_qsd.CellDeltas) anyerror!quota_qsd.AcquireReply {
+            const b: *@This() = @ptrCast(@alignCast(ctx));
+            return b.qmt.acquireWithDeltas(1, qkey, min_bytes, min_inodes, deltas);
+        }
+
+        fn statfsProject(ctx: *anyopaque, projid: u32) ?MemFs.ProjectQuotaView {
+            const b: *@This() = @ptrCast(@alignCast(ctx));
+            const qkey: quota_types.QuotaKey = .{ .qtype = .project, .id = projid };
+            const snap = b.qmt.queryKey(qkey);
+            const lim = snap.limits orelse return null;
+            const d = b.qsd.peekUnsyncedDelta(qkey);
+            const used_b: u64 = if (d.dbytes >= 0)
+                snap.usage.bytes + @as(u64, @intCast(d.dbytes))
+            else
+                snap.usage.bytes -| @as(u64, @intCast(-d.dbytes));
+            const used_i: u64 = if (d.dinodes >= 0)
+                snap.usage.inodes + @as(u64, @intCast(d.dinodes))
+            else
+                snap.usage.inodes -| @as(u64, @intCast(-d.dinodes));
+            return .{
+                .bytes_hard = lim.bytes_hard,
+                .bytes_used = used_b,
+                .inodes_hard = lim.inodes_hard,
+                .inodes_used = used_i,
+            };
+        }
+    };
+
+    var bridge: Bridge = .{ .qmt = &qmt, .qsd = &qsd };
+    qsd.bindAcquire(.{ .ctx = &bridge, .acquire = &Bridge.acquire });
+    h.fs.bindQsd(&qsd);
+    defer h.fs.bindQsd(null);
+    h.fs.bindProjectStatfs(.{ .ctx = &bridge, .query = &Bridge.statfsProject });
+    defer h.fs.bindProjectStatfs(null);
+
+    // Enable U+G+P enforcement with project-scoped statfs ON.
+    var cfg = qmt.getConfig();
+    cfg.enforced_mask = quota_types.ENFORCE_ALL;
+    cfg.statfs_project = true;
+    cfg = try qmt.setConfig(cfg);
+    qsd.applyConfig(cfg);
+
+    // Set uid 1000 limits: soft 4 KiB / hard 8 KiB, hard 2 inodes.
+    const uid1000: quota_types.QuotaKey = .{ .qtype = .user, .id = 1000 };
+    _ = try qmt.setLimit(uid1000, .{ .bytes_soft = 4096, .bytes_hard = 8192, .inodes_soft = 0, .inodes_hard = 2 });
+    qsd.applyConfig(qmt.getConfig());
+
+    // 1. Inode hard limit (2) + Local Quota Valve zero-delay delete reuse.
+    const f1 = try h.create(1, "f1", 0o644);
+    const f2 = try h.create(1, "f2", 0o644);
+    // 3rd create hits exact inode hard limit -> EDQUOT.
+    try testing.expectEqual(linux.E.DQUOT, h.call(.{ .create = .{ .name = "f3", .mode = S.IFREG | 0o644, .flags = 0, .umask = 0, .open_flags = 0 } }, 1).errno().?);
+
+    // Unlink + release + forget f2 (corpse sits gathered, NOT manually drained!).
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .unlink = .{ .name = "f2" } }, 1).errno());
+    h.release(f2);
+    h.forget(f2, 1);
+
+    // Immediately creating f3 fires Local Quota Valve -> drains corpse -> credits 1 inode -> SUCCEEDS!
+    const f3 = try h.create(1, "f3", 0o644);
+
+    // 2. Byte hard limit (8 KiB) + truncate / O_TRUNC immediate credit reuse.
+    const payload: [4096]u8 = @splat('x');
+    try testing.expectEqual(@as(?linux.E, null), h.write(f1, 0, &payload, 0).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.write(f3, 0, &payload, 0).errno());
+    // Writing another 4 KiB into f1 (growing from 4 KiB -> 8 KiB, total 12 KiB > 8 KiB) -> EDQUOT!
+    try testing.expectEqual(linux.E.DQUOT, h.write(f1, 4096, &payload, 0).errno().?);
+
+    // Truncate f3 to 0 -> immediately credits 4 KiB -> f1 can immediately grow to 8 KiB!
+    var sa = abi.zeroed(abi.fuse_setattr_in);
+    sa.valid = abi.FATTR_SIZE;
+    sa.size = 0;
+    try testing.expectEqual(@as(?linux.E, null), h.setattr(f3, sa).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.write(f1, 4096, &payload, 0).errno());
+
+    // Open f1 with O_TRUNC -> immediately credits 8 KiB -> f3 can write 8 KiB!
+    h.release(f1);
+    const open_trunc = h.call(.{ .open = .{ .flags = O_TRUNC, .open_flags = 0 } }, f1);
+    try testing.expectEqual(@as(?linux.E, null), open_trunc.errno());
+    try testing.expectEqual(@as(?linux.E, null), h.write(f3, 0, &payload, 0).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.write(f3, 4096, &payload, 0).errno());
+    // Now at 8 KiB again: writing 1 byte into f1 -> 4 KiB grain -> EDQUOT!
+    try testing.expectEqual(linux.E.DQUOT, h.write(f1, 0, "a", 0).errno().?);
+
+    // 3. Root (uid 0) bypasses enforcement on f1 (owned by uid 1000) and is still accounted!
+    const win0: abi.fuse_write_in = .{ .fh = 1, .offset = 0, .size = payload.len, .write_flags = 0, .lock_owner = 0, .flags = 0, .padding = 0 };
+    const root_w = h.callAs(.{ .write = .{ .in = win0, .data = &payload } }, f1, 0, 0, 1);
+    try testing.expectEqual(@as(?linux.E, null), root_w.errno());
+
+    // 4. chown atomic transfer + enforcement:
+    // Give uid 1001 hard limit = 4 KiB, 1 inode.
+    const uid1001: quota_types.QuotaKey = .{ .qtype = .user, .id = 1001 };
+    _ = try qmt.setLimit(uid1001, .{ .bytes_soft = 0, .bytes_hard = 4096, .inodes_soft = 0, .inodes_hard = 1 });
+    qsd.applyConfig(qmt.getConfig());
+
+    // Non-root chown of 8 KiB file f3 to uid 1001 -> EDQUOT (exceeds 4 KiB)!
+    var ch_fail = abi.zeroed(abi.fuse_setattr_in);
+    ch_fail.valid = abi.FATTR_UID;
+    ch_fail.uid = 1001;
+    try testing.expectEqual(linux.E.DQUOT, h.callAs(.{ .setattr = ch_fail }, f3, 1000, 1000, 7).errno().?);
+    try testing.expectEqual(@as(u32, 1000), (try h.getattr(f3)).uid);
+
+    // Non-root chown of 4 KiB file f1 to uid 1001 -> succeeds (4 KiB <= 4 KiB, 1 <= 1)!
+    try testing.expectEqual(@as(?linux.E, null), h.callAs(.{ .setattr = ch_fail }, f1, 1000, 1000, 7).errno());
+    try testing.expectEqual(@as(u32, 1001), (try h.getattr(f1)).uid);
+
+    // 5. True deletion of uid 1001's rule -> no 0/0/0/0 ghost -> uid 1001 can now write past 4 KiB!
+    try testing.expect(try qmt.deleteLimit(uid1001));
+    qsd.deleteCachedRule(uid1001, qmt.getConfig().config_gen);
+    const win1: abi.fuse_write_in = .{ .fh = 1, .offset = 4096, .size = payload.len, .write_flags = 0, .lock_owner = 0, .flags = 0, .padding = 0 };
+    const w1001 = h.callAs(.{ .write = .{ .in = win1, .data = &payload } }, f1, 1001, 1000, 7);
+    try testing.expectEqual(@as(?linux.E, null), w1001.errno());
+
+    // 6. Project chproj transfer + project-scoped statfs!
+    const p10: quota_types.QuotaKey = .{ .qtype = .project, .id = 10 };
+    const p20: quota_types.QuotaKey = .{ .qtype = .project, .id = 20 };
+    _ = try qmt.setLimit(p10, .{ .bytes_soft = 0, .bytes_hard = 16384, .inodes_soft = 0, .inodes_hard = 4 });
+    _ = try qmt.setLimit(p20, .{ .bytes_soft = 0, .bytes_hard = 4096, .inodes_soft = 0, .inodes_hard = 1 });
+    qsd.applyConfig(qmt.getConfig());
+
+    // Create project directory (as root so uid 1000's 2-inode cap doesn't block mkdir), assign projid 10 + PROJINHERIT.
+    const pdir_rep = h.callAs(.{ .mkdir = .{ .name = "pdir", .mode = S.IFDIR | 0o755, .umask = 0 } }, 1, 0, 0, 1);
+    const pdir = (try h.entry(pdir_rep)).nodeid;
+    var fsx: inode_flags.Fsxattr = .zero;
+    fsx.fsx_xflags = inode_flags.FS_XFLAG_PROJINHERIT;
+    fsx.fsx_projid = 10;
+    const setx_in: abi.fuse_ioctl_in = .{ .fh = 0, .flags = 0, .cmd = inode_flags.FS_IOC_FSSETXATTR, .arg = 0, .in_size = @sizeOf(inode_flags.Fsxattr), .out_size = 0 };
+    try testing.expectEqual(@as(?linux.E, null), h.callAs(.{ .ioctl = .{ .in = setx_in, .data = std.mem.asBytes(&fsx) } }, pdir, 0, 0, 1).errno());
+
+    // Non-root cannot arbitrarily change projid (EPERM, Linux/ext4/XFS semantics).
+    var fsx20: inode_flags.Fsxattr = .zero;
+    fsx20.fsx_projid = 20;
+    try testing.expectEqual(linux.E.PERM, h.callAs(.{ .ioctl = .{ .in = setx_in, .data = std.mem.asBytes(&fsx20) } }, f3, 1000, 1000, 7).errno().?);
+
+    // Root moves 8 KiB file f3 into project 10 (limit 16 KiB, 4 inodes) -> atomically transfers usage!
+    var fsx10: inode_flags.Fsxattr = .zero;
+    fsx10.fsx_projid = 10;
+    try testing.expectEqual(@as(?linux.E, null), h.callAs(.{ .ioctl = .{ .in = setx_in, .data = std.mem.asBytes(&fsx10) } }, f3, 0, 0, 1).errno());
+
+    // Project-scoped statfs on `pdir` (projid 10): hard = 16 KiB (4 blocks of 4 KiB), used = 8 KiB (2 blocks), free = 2 blocks; files = 4, used = 2 (pdir + f3), ffree = 2!
+    const st_on_rep = h.call(.statfs, pdir);
+    try testing.expectEqual(@as(?linux.E, null), st_on_rep.errno());
+    const st_on = (abi.decodeExact(abi.fuse_statfs_out, st_on_rep.outBytes()) orelse return error.TestBadReply).st;
+    try testing.expectEqual(@as(u64, 4), st_on.blocks);
+    try testing.expectEqual(@as(u64, 2), st_on.bfree);
+    try testing.expectEqual(@as(u64, 2), st_on.bavail);
+    try testing.expectEqual(@as(u64, 4), st_on.files);
+    try testing.expectEqual(@as(u64, 2), st_on.ffree);
+
+    // Non-root (uid 1001, unlimited user quota) creates a file inside `pdir` -> inherits projid 10,
+    // writes 8 KiB (reaching exact 16 KiB project hard limit), and next 4 KiB write hits EDQUOT!
+    const pf_rep = h.callAs(.{ .create = .{ .name = "pf", .mode = S.IFREG | 0o644, .flags = 0, .umask = 0, .open_flags = 0 } }, pdir, 1001, 1000, 7);
+    try testing.expectEqual(@as(?linux.E, null), pf_rep.errno());
+    const pf = (abi.decodePrefix(abi.fuse_entry_out, pf_rep.outBytes()) orelse return error.TestBadReply).nodeid;
+    try testing.expectEqual(@as(?linux.E, null), h.callAs(.{ .write = .{ .in = win0, .data = &payload } }, pf, 1001, 1000, 7).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.callAs(.{ .write = .{ .in = win1, .data = &payload } }, pf, 1001, 1000, 7).errno());
+    const win2: abi.fuse_write_in = .{ .fh = 1, .offset = 8192, .size = payload.len, .write_flags = 0, .lock_owner = 0, .flags = 0, .padding = 0 };
+    try testing.expectEqual(linux.E.DQUOT, h.callAs(.{ .write = .{ .in = win2, .data = &payload } }, pf, 1001, 1000, 7).errno().?);
+    h.release(pf);
+
+    // Toggle statfs_project OFF -> statfs returns full filesystem totals (> 4 blocks, > 4 files)!
+    var cfg_off = qmt.getConfig();
+    cfg_off.statfs_project = false;
+    qsd.applyConfig(try qmt.setConfig(cfg_off));
+    const st_off_rep = h.call(.statfs, pdir);
+    try testing.expectEqual(@as(?linux.E, null), st_off_rep.errno());
+    const st_off = (abi.decodeExact(abi.fuse_statfs_out, st_off_rep.outBytes()) orelse return error.TestBadReply).st;
+    try testing.expect(st_off.files > 4);
+
+    h.release(f1);
+    h.release(f3);
 }

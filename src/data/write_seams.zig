@@ -315,6 +315,8 @@ pub const MergeError = error{
     /// the same block: discard the speculative block and fall back to
     /// holder-serialized `ship_write`.
     BlockConflict,
+    /// Quota hard limit reached at the holder.
+    QuotaExceeded,
     /// A device/commit transient: the caller's never-lossy ladder.
     Transient,
     OutOfMemory,

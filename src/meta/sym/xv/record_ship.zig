@@ -45,6 +45,8 @@ const layout = @import("../../../data/layout.zig");
 const token_cache = @import("../tokens/token_cache.zig");
 const ops = @import("ops.zig");
 const stripe = @import("stripe.zig");
+const quota_types = @import("../../quota/types.zig");
+const quota_qsd = @import("../../quota/qsd.zig");
 
 const S = economy.S;
 pub const Link = token_cache.Link;
@@ -132,6 +134,8 @@ pub const Setattr = struct {
     /// With `size_claim`: the holder's size epoch the claimer's write read
     /// its size under (0 = none).
     claim_epoch: u64 = 0,
+    /// Caller is root (`uid == 0`: bypasses quota hard limits, still accounted).
+    caller_root: bool = false,
 
     pub fn toWire(self: Setattr) verbs.SetattrWire {
         var w: verbs.SetattrWire = .none;
@@ -177,6 +181,7 @@ pub const Setattr = struct {
             w.valid |= verbs.SETATTR_PROJID;
             w.projid = v;
         }
+        if (self.caller_root) w.valid |= verbs.SETATTR_CALLER_ROOT;
         return w;
     }
 
@@ -195,6 +200,7 @@ pub const Setattr = struct {
             .atime_touch = w.valid & verbs.SETATTR_ATIME_TOUCH != 0,
             .size_claim = w.valid & verbs.SETATTR_SIZE_CLAIM != 0,
             .claim_epoch = w.claim_epoch,
+            .caller_root = w.valid & verbs.SETATTR_CALLER_ROOT != 0,
         };
     }
 };
@@ -222,7 +228,7 @@ pub const PublishFace = struct {
     ctx: *anyopaque,
     stage: *const fn (ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, prev: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire) PublishError!void,
 
-    pub const PublishError = error{ OutOfMemory, Rejected, ProofMissing };
+    pub const PublishError = error{ OutOfMemory, Rejected, ProofMissing, QuotaExceeded };
 };
 
 /// What a served verb answered.
@@ -240,6 +246,12 @@ pub const Reply = struct {
 pub const TruncateFace = struct {
     ctx: *anyopaque,
     truncate: *const fn (ctx: *anyopaque, global: u64, size: u64) errors.Error!void,
+    /// Optional caller-root-aware variant of `truncate` for quota enforcement
+    /// when a non-root foreign caller grows an inline/staged file.
+    truncate_as: ?*const fn (ctx: *anyopaque, global: u64, size: u64, caller_root: bool) errors.Error!void = null,
+    /// Optional custody settle hook called before foreign `chown`/`chproj`
+    /// reads `v.alloc_bytes` so parked striped writes commit under the old owner.
+    settle_custody: ?*const fn (ctx: *anyopaque, global: u64) void = null,
     /// A write's claim made under the holder's size epoch `epoch`: true
     /// iff a size-setting commit landed here since — the claim is REFUSED,
     /// and the face has run its size path at the current size, clipping
@@ -259,7 +271,7 @@ pub const WriteFace = struct {
     fsync: *const fn (ctx: *anyopaque, global: u64, datasync: bool) WriteResultError!void,
 
     pub const WriteResult = struct { written: u32, new_size: u64, inode: ?InodeValue = null };
-    pub const WriteResultError = error{ OutOfMemory, SlotMoved, Gone, Deferred, PermissionDenied, FileTooBig, NoSpaceLeft, InvalidArgument, Io };
+    pub const WriteResultError = error{ OutOfMemory, SlotMoved, Gone, Deferred, PermissionDenied, FileTooBig, NoSpaceLeft, QuotaExceeded, InvalidArgument, Io };
 };
 
 /// Holder-side face for conditional block-delta merge (`merge_blocks`).
@@ -271,7 +283,7 @@ pub const MergeFace = struct {
         served: struct { clipped: u8 = 0, new_size: u64 = 0 },
         conflict,
     };
-    pub const MergeResultError = error{ OutOfMemory, SlotMoved, Gone, Deferred, Rejected, Io };
+    pub const MergeResultError = error{ OutOfMemory, SlotMoved, Gone, Deferred, Rejected, QuotaExceeded, Io };
 };
 
 /// Client-side result of `shipMergeBlocks`.
@@ -293,7 +305,7 @@ pub fn writeCoreError(e: ShipWriteError) errors.Error {
 }
 
 /// `Gone`: the holder has no live record of the object (decision 0003 §DH).
-pub const ShipError = error{ OutOfMemory, SlotMoved, HolderUnreachable, Deferred, Io, Rejected, ValueTooLarge, NoAttribute, Gone };
+pub const ShipError = error{ OutOfMemory, SlotMoved, HolderUnreachable, Deferred, Io, Rejected, ValueTooLarge, NoAttribute, Gone, QuotaExceeded };
 
 pub fn coreError(e: ShipError) errors.Error {
     return switch (e) {
@@ -307,6 +319,7 @@ pub fn coreError(e: ShipError) errors.Error {
         error.NoAttribute => error.NoAttribute,
         // A member's descriptor outlived the file: the stale handle.
         error.Gone => error.StaleHandle,
+        error.QuotaExceeded => error.QuotaExceeded,
     };
 }
 
@@ -366,6 +379,7 @@ pub fn ship(resolver: ops.Resolver, volume: u16, global: u64, call: Call, lease_
                     },
                     error.ValueTooLarge => return error.ValueTooLarge,
                     error.NoAttribute => return error.NoAttribute,
+                    error.QuotaExceeded => return error.QuotaExceeded,
                     error.ConnectionLost, error.HolderUnreachable, error.NotManager => {
                         if (call.isPublish()) stats.foreign_publish_refusals.inc();
                         return error.HolderUnreachable;
@@ -457,6 +471,7 @@ pub fn shipWrite(resolver: ops.Resolver, volume: u16, global: u64, offset: u64, 
                     error.PermissionDenied => return error.PermissionDenied,
                     error.FileTooBig => return error.FileTooBig,
                     error.NoSpaceLeft => return error.NoSpaceLeft,
+                    error.QuotaExceeded => return error.QuotaExceeded,
                     error.InvalidArgument => return error.InvalidArgument,
                     error.ConnectionLost, error.HolderUnreachable, error.NotManager => return error.HolderUnreachable,
                     else => return error.Io,
@@ -515,6 +530,7 @@ pub fn shipMergeBlocks(resolver: ops.Resolver, volume: u16, global: u64, req_in:
                         stats.foreign_publish_refusals.inc();
                         return error.Rejected;
                     },
+                    error.QuotaExceeded => return error.QuotaExceeded,
                     error.ConnectionLost, error.HolderUnreachable, error.NotManager => {
                         stats.foreign_publish_refusals.inc();
                         return error.HolderUnreachable;
@@ -697,6 +713,12 @@ pub fn RecordShipService(comptime Store: type) type {
         write_face: std.atomic.Value(?*const WriteFace) = .init(null),
         /// Cross-node conditional delta `merge_blocks` face (the data plane's).
         merge_face: std.atomic.Value(?*const MergeFace) = .init(null),
+        /// Holder's local QSD for enforcing/accounting foreign-slot `chown`/`chproj`.
+        qsd: std.atomic.Value(?*quota_qsd.Qsd) = .init(null),
+
+        pub fn armQsd(self: *Self, q: ?*quota_qsd.Qsd) void {
+            self.qsd.store(q, .release);
+        }
 
         pub fn armPublish(self: *Self, face: ?*const PublishFace) void {
             self.publish.store(face, .release);
@@ -740,6 +762,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 error.PermissionDenied => service.Answer.refused(error.PermissionDenied, "ship_write refused by inode flags"),
                 error.FileTooBig => service.Answer.refused(error.FileTooBig, "ship_write past file size limit"),
                 error.NoSpaceLeft => service.Answer.refused(error.NoSpaceLeft, "ship_write out of space"),
+                error.QuotaExceeded => service.Answer.refused(error.QuotaExceeded, "ship_write quota exceeded"),
                 error.InvalidArgument => service.Answer.refused(error.InvalidArgument, "ship_write invalid argument"),
                 error.Io => service.Answer.refused(error.InputOutput, "ship_write I/O error at holder"),
             };
@@ -775,6 +798,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 error.Deferred => service.Answer.deferred("merge_blocks deferred at holder"),
                 error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving merge_blocks"),
                 error.Rejected => service.Answer.rejected("merge_blocks rejected (proof missing or corrupt)"),
+                error.QuotaExceeded => service.Answer.refused(error.QuotaExceeded, "merge_blocks quota exceeded"),
                 error.Io => service.Answer.refused(error.InputOutput, "merge_blocks I/O error at holder"),
             };
             switch (res) {
@@ -844,6 +868,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 // `STATUS_REJECTED`, never the merits tripwire (the
                 // requester counts its terminal publish failures).
                 error.Rejected => service.Answer.rejected("the holder rejected the record verb (no publish face, a block without its DMA proof, or an unarmed command)"),
+                error.QuotaExceeded => service.Answer.refused(error.QuotaExceeded, "quota exceeded"),
                 error.Io, error.HolderUnreachable => blk: {
                     stats.record_refusals.fire("a served record verb failed on its merits");
                     break :blk service.Answer.refused(error.InputOutput, "the holder could not apply the record verb");
@@ -875,9 +900,14 @@ pub fn RecordShipService(comptime Store: type) type {
             // the entry as `max(size, claim)` (below).
             if (call == .setattr and !call.setattr.size_claim) if (call.setattr.size) |sz| {
                 const face = self.truncate.load(.acquire) orelse return error.Rejected;
-                face.truncate(face.ctx, global, sz) catch |e| return switch (e) {
+                const trunc_res = if (face.truncate_as) |f|
+                    f(face.ctx, global, sz, call.setattr.caller_root)
+                else
+                    face.truncate(face.ctx, global, sz);
+                trunc_res catch |e| return switch (e) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.SlotMoved => error.SlotMoved,
+                    error.QuotaExceeded => error.QuotaExceeded,
                     error.FileNotFound, error.StaleHandle => gone(),
                     else => error.Io,
                 };
@@ -914,148 +944,220 @@ pub fn RecordShipService(comptime Store: type) type {
                 stats.record_served.inc();
                 return .{ .inode = (a.readInode(global) catch return error.Io) orelse before };
             }
-            // The record is read AS ITS HOLDER's only under the slot's door
-            // token, held to the entry's terminal outcome (decision 0003
-            // §CQ): a moved slot's forgotten tree reads as no record (an
-            // EIO and the merits tripwire), and an answer that commits
-            // nothing (an atime no-op, an absent xattr) meets no door.
-            var door = a.enterDoor(route_table.slotOf(global)) catch |e| return switch (e) {
-                error.SlotBusy => error.SlotMoved,
-                error.Deferred => error.Deferred,
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.Io,
-            };
-            const t = a.store.begin(@src()) catch {
-                door.release();
-                return error.OutOfMemory;
-            };
-            t.door = door;
-            var owned = true;
-            errdefer if (owned) a.store.abandon(t);
-            var v = (a.readInode(global) catch return error.Io) orelse return gone();
-            const now: u64 = @bitCast(clock.realtimeCoarseNs());
-            switch (call) {
-                .setattr => |s| if (s.atime_touch) {
-                    // A non-holder's READ (charter §4 "Access time"): the
-                    // stamp advances the record's atime or does nothing —
-                    // a Δatime alone, no ctime (a read is no status
-                    // change), nothing else of the verb read.
-                    const x = s.atime orelse return error.Rejected;
-                    if (!economy.laterThan(x, v.atime)) {
-                        owned = false;
-                        a.store.abandon(t);
-                        stats.record_served.inc();
-                        return .{ .inode = v };
-                    }
-                    t.stageDelta(key.TREE_INODES, &key.inodeKey(k), .{ .mask = record.DELTA_ATIME, .fields = .{ .atime = x } }) catch return error.OutOfMemory;
-                    v.atime = x;
-                    stats.record_atime_touches.inc();
-                } else {
-                    var mask: u16 = record.DELTA_CTIME;
-                    if (s.mode) |m| {
-                        v.mode = (v.mode & S.IFMT) | (m & ~@as(u32, S.IFMT));
-                        mask |= record.DELTA_MODE;
-                    }
-                    if (s.uid) |u| {
-                        v.uid = u;
-                        mask |= record.DELTA_UID;
-                    }
-                    if (s.gid) |g| {
-                        v.gid = g;
-                        mask |= record.DELTA_GID;
-                    }
-                    // THE CLAIM LAW: a non-holder write's bytes and their
-                    // binding reached this layout through its publish
-                    // before its claim, so the claim raises the size and
-                    // touches no byte — the truncate-up path's extension
-                    // zeros would land over [size, claim), the claimer's own
-                    // bytes (a joiner's `>>` read back zeros on both
-                    // mounts); a claim at or below the size moves nothing.
-                    if (s.size) |sz| {
-                        v.size = if (!s.size_claim) sz else if (claim_refused) v.size else @max(v.size, sz);
-                        mask |= record.DELTA_SIZE;
-                    }
-                    if (s.size_claim) stats.record_size_claims.inc();
-                    if (claim_refused) stats.record_size_claims_refused.inc();
-                    if (s.atime) |x| {
-                        v.atime = x;
-                        mask |= record.DELTA_ATIME;
-                    }
-                    if (s.mtime) |x| {
-                        v.mtime = x;
-                        mask |= record.DELTA_MTIME;
-                    }
-                    // The attribute bits alone: STRIPE is the format's.
-                    if (s.flags) |f| {
-                        v.flags = (v.flags & ~record.INODE_FLAGS_ATTR) | (f & record.INODE_FLAGS_ATTR);
-                        mask |= record.DELTA_FLAGS;
-                    }
-                    if (s.projid) |p| {
-                        v.projid = p;
-                        mask |= record.DELTA_PROJID;
-                    }
-                    // KILLPRIV_V2 at the holder: the mode strip and the
-                    // caps xattr's Delete ride this tx, as the local
-                    // truncate's `killpriv` (the writer's kernel told the
-                    // writer; the holder never sees the flag otherwise).
-                    if (s.kill_suidgid) {
-                        v.mode = economy.killSuidgidMode(v.mode);
-                        mask |= record.DELTA_MODE;
-                        if (try self.findXattr(k, CAPS_XATTR)) |hit| t.stageDelete(key.TREE_XATTRS, &hit.k) catch return error.OutOfMemory;
-                        stats.record_killpriv_strips.inc();
-                    }
-                    v.ctime = s.ctime orelse now;
-                    t.stageDelta(key.TREE_INODES, &key.inodeKey(k), .{ .mask = mask, .fields = v }) catch return error.OutOfMemory;
-                },
-                .setxattr => |x| {
-                    try self.stageXattr(t, k, x.name, x.value);
-                    v.ctime = now;
-                    t.stageDelta(key.TREE_INODES, &key.inodeKey(k), record.InodeDelta.ctime(now)) catch return error.OutOfMemory;
-                },
-                .removexattr => |x| {
-                    const hit = (try self.findXattr(k, x.name)) orelse {
-                        // Served (the answer is the caller's ENODATA).
-                        stats.record_served.inc();
-                        return error.NoAttribute;
-                    };
-                    t.stageDelete(key.TREE_XATTRS, &hit.k) catch return error.OutOfMemory;
-                    v.ctime = now;
-                    t.stageDelta(key.TREE_INODES, &key.inodeKey(k), record.InodeDelta.ctime(now)) catch return error.OutOfMemory;
-                },
-                .publish_layout => |p| {
-                    // The layout record AND its `±ref` diff through the data
-                    // plane's face (the refs live in this slot tree); the
-                    // layout record is the control plane's: no token
-                    // carries it beside the object's own.
-                    const face = self.publish.load(.acquire) orelse return error.Rejected;
-                    var occ: [256]u8 = undefined;
-                    var n: usize = 0;
-                    const hit = try self.scanXattr(k, layout.LAYOUT_XATTR_NAME, &occ, &n);
-                    const prev: ?[]u8 = if (hit) |h| ((a.store.lookup(a.gpa, key.TREE_XATTRS, &h.k) catch return error.Io) orelse return error.Io) else null;
-                    defer if (prev) |pv| a.gpa.free(pv);
-                    const coll: u8 = if (hit) |h| h.k[h.k.len - 1] else (key.firstFreeCollSeq(occ[0..n]) orelse return error.ValueTooLarge);
-                    face.stage(face.ctx, t, k, coll, prev, p.value, p.proofs) catch |e| return switch (e) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.Rejected, error.ProofMissing => error.Rejected,
-                    };
-                },
+            // Settle write custody before reading `alloc_bytes` for foreign `chown`/`chproj`
+            // so parked striped writes land under the old owner before transfer.
+            const is_xfer = call == .setattr and !call.setattr.atime_touch and (call.setattr.uid != null or call.setattr.gid != null or call.setattr.projid != null);
+            if (is_xfer) {
+                if (self.truncate.load(.acquire)) |face| if (face.settle_custody) |settle| settle(face.ctx, global);
             }
-            owned = false;
-            a.store.commit(t) catch |e| return switch (Store.coreError(e)) {
-                error.SlotMoved => error.SlotMoved,
-                error.Deferred => error.Deferred,
-                error.OutOfMemory => error.OutOfMemory,
-                error.ValueTooLarge => error.ValueTooLarge,
-                else => error.Io,
-            };
-            // The reply follows the holder's durability lane: the writer
-            // acks its application on this answer (a publish's bytes, a
-            // size claim) and cannot barrier this holder's ring itself.
-            a.barrier() catch return error.Io;
-            stats.record_served.inc();
-            if (call.isPublish()) stats.foreign_publish_served.inc();
-            self.sink.noteServed(global, call.isPublish());
-            return .{ .inode = v };
+            // Retry loop in case `v.alloc_bytes` grew between pre-door reserve and door acquire.
+            var attempts: u32 = 0;
+            while (true) : (attempts += 1) {
+                // Pre-reserve quota for foreign-slot `chown`/`chproj` STRICTLY BEFORE
+                // taking the slot door (lock-order law).
+                var xfer_res: quota_qsd.QuotaTransferReservation = .noop;
+                errdefer xfer_res.release();
+                if (is_xfer) {
+                    if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+                        const pre_v = (a.readInode(global) catch return error.Io) orelse return gone();
+                        const old_trip: quota_types.QuotaTriplet = .{ .uid = pre_v.uid, .gid = pre_v.gid, .projid = pre_v.projid };
+                        const new_trip: quota_types.QuotaTriplet = .{
+                            .uid = call.setattr.uid orelse pre_v.uid,
+                            .gid = call.setattr.gid orelse pre_v.gid,
+                            .projid = call.setattr.projid orelse pre_v.projid,
+                        };
+                        const caller_uid: u32 = if (call.setattr.caller_root) 0 else 1;
+                        xfer_res = q.reserveTransfer(old_trip, new_trip, caller_uid, pre_v.alloc_bytes) catch |e| return switch (e) {
+                            error.OutOfMemory => error.OutOfMemory,
+                            else => error.QuotaExceeded,
+                        };
+                    };
+                }
+                // The record is read AS ITS HOLDER's only under the slot's door
+                // token, held to the entry's terminal outcome (decision 0003
+                // §CQ): a moved slot's forgotten tree reads as no record (an
+                // EIO and the merits tripwire), and an answer that commits
+                // nothing (an atime no-op, an absent xattr) meets no door.
+                var door = a.enterDoor(route_table.slotOf(global)) catch |e| return switch (e) {
+                    error.SlotBusy => error.SlotMoved,
+                    error.Deferred => error.Deferred,
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Io,
+                };
+                const t = a.store.begin(@src()) catch {
+                    door.release();
+                    return error.OutOfMemory;
+                };
+                t.door = door;
+                var owned = true;
+                errdefer if (owned) a.store.abandon(t);
+                var v = (a.readInode(global) catch return error.Io) orelse return gone();
+                const max_xfer_retries: u32 = 8; // bounded retry if alloc_bytes grew before acquiring the slot door
+                if (xfer_res.active and !call.setattr.caller_root and (v.alloc_bytes > xfer_res.alloc_bytes or v.uid != xfer_res.old_trip.uid or v.gid != xfer_res.old_trip.gid or v.projid != xfer_res.old_trip.projid) and attempts < max_xfer_retries) {
+                    owned = false;
+                    a.store.abandon(t);
+                    xfer_res.release();
+                    continue;
+                }
+                var pub_credit_trip: quota_types.QuotaTriplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                var pub_credit_bytes: u64 = 0;
+                var pub_debit_bytes: u64 = 0;
+                const now: u64 = @bitCast(clock.realtimeCoarseNs());
+                switch (call) {
+                    .setattr => |s| if (s.atime_touch) {
+                        // A non-holder's READ (charter §4 "Access time"): the
+                        // stamp advances the record's atime or does nothing —
+                        // a Δatime alone, no ctime (a read is no status
+                        // change), nothing else of the verb read.
+                        const x = s.atime orelse return error.Rejected;
+                        if (!economy.laterThan(x, v.atime)) {
+                            owned = false;
+                            a.store.abandon(t);
+                            stats.record_served.inc();
+                            return .{ .inode = v };
+                        }
+                        t.stageDelta(key.TREE_INODES, &key.inodeKey(k), .{ .mask = record.DELTA_ATIME, .fields = .{ .atime = x } }) catch return error.OutOfMemory;
+                        v.atime = x;
+                        stats.record_atime_touches.inc();
+                    } else {
+                        var mask: u16 = record.DELTA_CTIME;
+                        if (s.mode) |m| {
+                            v.mode = (v.mode & S.IFMT) | (m & ~@as(u32, S.IFMT));
+                            mask |= record.DELTA_MODE;
+                        }
+                        if (s.uid) |u| {
+                            v.uid = u;
+                            mask |= record.DELTA_UID;
+                        }
+                        if (s.gid) |g| {
+                            v.gid = g;
+                            mask |= record.DELTA_GID;
+                        }
+                        // THE CLAIM LAW: a non-holder write's bytes and their
+                        // binding reached this layout through its publish
+                        // before its claim, so the claim raises the size and
+                        // touches no byte — the truncate-up path's extension
+                        // zeros would land over [size, claim), the claimer's own
+                        // bytes (a joiner's `>>` read back zeros on both
+                        // mounts); a claim at or below the size moves nothing.
+                        if (s.size) |sz| {
+                            v.size = if (!s.size_claim) sz else if (claim_refused) v.size else @max(v.size, sz);
+                            mask |= record.DELTA_SIZE;
+                        }
+                        if (s.size_claim) stats.record_size_claims.inc();
+                        if (claim_refused) stats.record_size_claims_refused.inc();
+                        if (s.atime) |x| {
+                            v.atime = x;
+                            mask |= record.DELTA_ATIME;
+                        }
+                        if (s.mtime) |x| {
+                            v.mtime = x;
+                            mask |= record.DELTA_MTIME;
+                        }
+                        // The attribute bits alone: STRIPE is the format's.
+                        if (s.flags) |f| {
+                            v.flags = (v.flags & ~record.INODE_FLAGS_ATTR) | (f & record.INODE_FLAGS_ATTR);
+                            mask |= record.DELTA_FLAGS;
+                        }
+                        if (s.projid) |p| {
+                            v.projid = p;
+                            mask |= record.DELTA_PROJID;
+                        }
+                        // KILLPRIV_V2 at the holder: the mode strip and the
+                        // caps xattr's Delete ride this tx, as the local
+                        // truncate's `killpriv` (the writer's kernel told the
+                        // writer; the holder never sees the flag otherwise).
+                        if (s.kill_suidgid) {
+                            v.mode = economy.killSuidgidMode(v.mode);
+                            mask |= record.DELTA_MODE;
+                            if (try self.findXattr(k, CAPS_XATTR)) |hit| t.stageDelete(key.TREE_XATTRS, &hit.k) catch return error.OutOfMemory;
+                            stats.record_killpriv_strips.inc();
+                        }
+                        v.ctime = s.ctime orelse now;
+                        t.stageDelta(key.TREE_INODES, &key.inodeKey(k), .{ .mask = mask, .fields = v }) catch return error.OutOfMemory;
+                        if (xfer_res.active) {
+                            xfer_res.alloc_bytes = v.alloc_bytes;
+                            xfer_res.stage(t) catch return error.OutOfMemory;
+                        }
+                    },
+                    .setxattr => |x| {
+                        try self.stageXattr(t, k, x.name, x.value);
+                        v.ctime = now;
+                        t.stageDelta(key.TREE_INODES, &key.inodeKey(k), record.InodeDelta.ctime(now)) catch return error.OutOfMemory;
+                    },
+                    .removexattr => |x| {
+                        const hit = (try self.findXattr(k, x.name)) orelse {
+                            // Served (the answer is the caller's ENODATA).
+                            stats.record_served.inc();
+                            return error.NoAttribute;
+                        };
+                        t.stageDelete(key.TREE_XATTRS, &hit.k) catch return error.OutOfMemory;
+                        v.ctime = now;
+                        t.stageDelta(key.TREE_INODES, &key.inodeKey(k), record.InodeDelta.ctime(now)) catch return error.OutOfMemory;
+                    },
+                    .publish_layout => |p| {
+                        // The layout record AND its `±ref` diff through the data
+                        // plane's face (the refs live in this slot tree); the
+                        // layout record is the control plane's: no token
+                        // carries it beside the object's own.
+                        const face = self.publish.load(.acquire) orelse return error.Rejected;
+                        var occ: [256]u8 = undefined;
+                        var n: usize = 0;
+                        const hit = try self.scanXattr(k, layout.LAYOUT_XATTR_NAME, &occ, &n);
+                        const prev: ?[]u8 = if (hit) |h| ((a.store.lookup(a.gpa, key.TREE_XATTRS, &h.k) catch return error.Io) orelse return error.Io) else null;
+                        defer if (prev) |pv| a.gpa.free(pv);
+                        const coll: u8 = if (hit) |h| h.k[h.k.len - 1] else (key.firstFreeCollSeq(occ[0..n]) orelse return error.ValueTooLarge);
+                        const staged_before = t.staged.items.len;
+                        face.stage(face.ctx, t, k, coll, prev, p.value, p.proofs) catch |e| return switch (e) {
+                            error.OutOfMemory => error.OutOfMemory,
+                            error.QuotaExceeded => error.QuotaExceeded,
+                            error.Rejected, error.ProofMissing => error.Rejected,
+                        };
+                        if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+                            var new_alloc: ?u64 = null;
+                            for (t.staged.items[staged_before..]) |op| {
+                                if (op.tree_id == key.TREE_INODES and op.kind == .delta) {
+                                    if (record.InodeDelta.decode(op.value)) |d| {
+                                        if (d.mask & record.DELTA_ALLOC_BYTES != 0) new_alloc = d.fields.alloc_bytes;
+                                    } else |_| {}
+                                }
+                            }
+                            if (new_alloc) |na| {
+                                pub_credit_trip = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                                if (na < v.alloc_bytes) {
+                                    pub_credit_bytes = v.alloc_bytes - na;
+                                    q.stageCredit(pub_credit_trip, pub_credit_bytes, 0, t) catch return error.OutOfMemory;
+                                } else if (na > v.alloc_bytes) {
+                                    pub_debit_bytes = na - v.alloc_bytes;
+                                    q.stageDebit(pub_credit_trip, pub_debit_bytes, 0, t) catch return error.OutOfMemory;
+                                }
+                            }
+                        };
+                    },
+                }
+                owned = false;
+                a.store.commit(t) catch |e| return switch (Store.coreError(e)) {
+                    error.SlotMoved => error.SlotMoved,
+                    error.Deferred => error.Deferred,
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.ValueTooLarge => error.ValueTooLarge,
+                    else => error.Io,
+                };
+                xfer_res.finish();
+                if (pub_credit_bytes != 0) {
+                    if (self.qsd.load(.acquire)) |q| q.credit(pub_credit_trip, pub_credit_bytes, 0, null) catch {};
+                } else if (pub_debit_bytes != 0) {
+                    if (self.qsd.load(.acquire)) |q| q.recordBypassDebit(pub_credit_trip, pub_debit_bytes, 0) catch {};
+                }
+                // The reply follows the holder's durability lane: the writer
+                // acks its application on this answer (a publish's bytes, a
+                // size claim) and cannot barrier this holder's ring itself.
+                a.barrier() catch return error.Io;
+                stats.record_served.inc();
+                if (call.isPublish()) stats.foreign_publish_served.inc();
+                self.sink.noteServed(global, call.isPublish());
+                return .{ .inode = v };
+            }
         }
 
         /// A verb on an object with no live record here: counted, `Gone`.

@@ -451,7 +451,7 @@ pub const Outcome = struct {
     }
 };
 
-pub const Error = error{ NoSpaceLeft, InputOutput, VolumeFailed, WriterGuardFenced, Held, OutOfMemory, WorkerShutdown, ReadOnlyFileSystem, FileTooBig };
+pub const Error = error{ NoSpaceLeft, QuotaExceeded, InputOutput, VolumeFailed, WriterGuardFenced, Held, OutOfMemory, WorkerShutdown, ReadOnlyFileSystem, FileTooBig };
 
 /// The data volumes' allocators as a picker: STRIPE-UNIT placement
 /// (`router.stripeUnitChoice`) over the active volumes with supply — a
@@ -1834,6 +1834,7 @@ pub const WritePath = struct {
                             return error.WriterGuardFenced;
                         },
                         error.NotFound, error.BlockConflict => return error.InputOutput,
+                        error.QuotaExceeded => return error.QuotaExceeded,
                         error.Transient => return error.InputOutput,
                         error.OutOfMemory => return error.OutOfMemory,
                     };

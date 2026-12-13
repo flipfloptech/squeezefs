@@ -151,10 +151,25 @@ pub const QuotaLimits = struct {
         return true;
     }
 
+    pub fn overSoftBytes(self: QuotaLimits, used: u64) bool {
+        return self.bytes_soft != 0 and used >= self.bytes_soft;
+    }
+
+    pub fn overHardBytes(self: QuotaLimits, used: u64) bool {
+        return self.bytes_hard != 0 and used >= self.bytes_hard;
+    }
+
+    pub fn overSoftInodes(self: QuotaLimits, used: u64) bool {
+        return self.inodes_soft != 0 and used >= self.inodes_soft;
+    }
+
+    pub fn overHardInodes(self: QuotaLimits, used: u64) bool {
+        return self.inodes_hard != 0 and used >= self.inodes_hard;
+    }
+
     /// Exceeds soft threshold on either axis (`soft > 0 and usage >= soft`).
     pub fn overSoft(self: QuotaLimits, u: QuotaUsage) bool {
-        return (self.bytes_soft != 0 and u.bytes >= self.bytes_soft) or
-            (self.inodes_soft != 0 and u.inodes >= self.inodes_soft);
+        return self.overSoftBytes(u.bytes) or self.overSoftInodes(u.inodes);
     }
 
     /// At or above hard ceiling on either axis (`hard > 0 and usage >= hard`).

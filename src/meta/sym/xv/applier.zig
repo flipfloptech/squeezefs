@@ -31,6 +31,7 @@ const economy = @import("../../economy.zig");
 const route_table = @import("../../routing/route_table.zig");
 const intent = @import("intent.zig");
 const steps = @import("steps.zig");
+const quota_qsd = @import("../../quota/qsd.zig");
 
 const assert = std.debug.assert;
 const S = economy.S;
@@ -121,9 +122,16 @@ pub fn Applier(comptime Store: type) type {
         gpa: Allocator,
         io: Io,
         store: *Store,
+        /// Optional local QSD for staging kind-10 `(0, +1)` / `(0, -1)` frames
+        /// on cross-owner `create_inode`, `mint_inode`, and `destroyUnnamed`.
+        qsd: std.atomic.Value(?*quota_qsd.Qsd) = .init(null),
 
         pub fn init(gpa: Allocator, io: Io, store: *Store) Self {
             return .{ .gpa = gpa, .io = io, .store = store };
+        }
+
+        pub fn armQsd(self: *Self, q: ?*quota_qsd.Qsd) void {
+            self.qsd.store(q, .release);
         }
 
         fn storeErr(e: Store.StoreError) Error {
@@ -278,6 +286,12 @@ pub fn Applier(comptime Store: type) type {
                 self.store.abandon(t);
             } else {
                 self.store.commit(t) catch |e| return storeErr(e);
+                if (step == .mint_inode and out.status == .applied) {
+                    if (self.qsd.load(.acquire)) |q| {
+                        const s = step.mint_inode;
+                        q.recordBypassDebit(.{ .uid = s.uid, .gid = s.gid, .projid = s.projid }, 0, 1) catch {};
+                    }
+                }
             }
             switch (out.status) {
                 .applied => stats.xv_steps_applied.inc(),
@@ -356,6 +370,9 @@ pub fn Applier(comptime Store: type) type {
                     if (try self.readInodeKey(k)) |v| return .{ .status = .already_applied, .inode = v };
                     const v: InodeValue = .{ .mode = s.mode, .uid = s.uid, .gid = s.gid, .nlink = 1, .rdev = s.rdev, .atime = now, .mtime = now, .ctime = now, .projid = s.projid };
                     try t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode());
+                    if (self.qsd.load(.acquire)) |q| {
+                        try q.stageDebit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, 0, 1, t);
+                    }
                     return .{ .status = .applied, .inode = v };
                 },
                 .create_inode => |s| {
@@ -365,6 +382,9 @@ pub fn Applier(comptime Store: type) type {
                     if (try self.readInodeKey(k)) |v| return .{ .status = .already_applied, .inode = v };
                     const v: InodeValue = .{ .mode = s.mode, .uid = s.uid, .gid = s.gid, .nlink = if (economy.isDirMode(s.mode)) 2 else 1, .flags = if (s.projinherit) record.INODE_FLAG_PROJINHERIT else 0, .rdev = s.rdev, .size = s.size, .atime = s.ts_ns, .mtime = s.ts_ns, .ctime = s.ts_ns, .flags2 = s.flags2, .projid = s.projid };
                     try t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode());
+                    if (self.qsd.load(.acquire)) |q| {
+                        try q.stageDebit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, 0, 1, t);
+                    }
                     return .{ .status = .applied, .inode = v };
                 },
             }
@@ -398,10 +418,14 @@ pub fn Applier(comptime Store: type) type {
         /// layout, no block).
         pub fn destroyUnnamed(self: *Self, global: u64, guards: tx.GuardSet) Error!void {
             const k = route_table.effectiveIno(global);
+            const existing = self.readInodeKey(k) catch null;
             const t = self.store.begin(@src()) catch return error.OutOfMemory;
             var owned = true;
             errdefer if (owned) self.store.abandon(t);
             try t.stageDelete(key.TREE_INODES, &key.inodeKey(k));
+            if (existing) |v| if (self.qsd.load(.acquire)) |q| {
+                try q.stageCredit(.{ .uid = v.uid, .gid = v.gid, .projid = v.projid }, v.alloc_bytes, 1, t);
+            };
             t.holdGuards(guards);
             owned = false;
             self.store.commit(t) catch |e| return storeErr(e);

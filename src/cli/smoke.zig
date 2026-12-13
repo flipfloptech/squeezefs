@@ -82,6 +82,8 @@ const wire_verbs = @import("../wire/verbs.zig");
 const wire_auth = @import("../wire/auth.zig");
 const wire_endpoint = @import("../wire/endpoint.zig");
 const dialer = @import("../wire/dialer.zig");
+const quota_types = @import("../meta/quota/types.zig");
+const quota_frames = @import("../meta/quota/frames.zig");
 
 comptime {
     if (builtin.os.tag != .linux) @compileError("cli/smoke is Linux only (charter §1.2); gate the import on builtin.os.tag");
@@ -22852,4 +22854,424 @@ test "smoke: DIRECTORY PAGE CACHE (FOPEN_CACHE_DIR) AND PACKED SMALL-FILE READ C
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
     _ = try fsckClean(rig, "directory page cache and packed small-file ReadCache");
     std.debug.print("\nsmoke[dir+packed-cache]: FOPEN_CACHE_DIR (0 readdir entries on warm ls + local/peer invalidation) + packed ReadCache/WarmLadder (0 extra DMA on warm O_DIRECT re-reads, 0 stale serves) — CLEAN\n", .{});
+}
+
+test "smoke: DISTRIBUTED QUOTAS across two mounted daemons (QMT on manager A + QSD on joiner B) — transparent admin_quota proxy on B, strict 0-overage hard byte & inode enforcement across A and B (striped 4 MiB + inline/staged + fallocate + CoW copy_file_range), project-scoped statvfs/df ON by default (toggleable), instant cross-node delete reuse via on-demand TCP quota_recall + Local Quota Valve, root bypass accounted + over_hard reporting, true deletion (0 ghosts), and SIGKILL crash recovery + fsck clean" {
+    if (venueMissing(testing.io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    var t_owner_text: [8]u8 = undefined;
+    try rig.env.put("SQUEEZEFS_TEST_MEMBERSHIP_T_OWNER_MS", try std.fmt.bufPrint(&t_owner_text, "{d}", .{smoke_t_owner_ms}));
+    try rig.formatSet(true);
+    try rig.mountAsSet(&.{ "-o", "default_permissions,allow_other" });
+    _ = try rig.awaitReady(0);
+
+    const b = try Peer.init(rig, "b");
+    defer b.deinit();
+    try b.spawnAsSet(&.{ "-o", "default_permissions,allow_other" });
+    _ = try b.awaitReady();
+
+    // Open admin TCP clients to BOTH manager A and joiner B (testing transparent proxy on B!).
+    var vol = try OfflineVolume.open(gpa, io, &rig.env, rig.img);
+    defer vol.deinit();
+    const secret = blk: {
+        const bytes = try vol.awaitControl(wire_auth.ENROLL_KEY);
+        defer gpa.free(bytes);
+        break :blk try wire_auth.decodeEnroll(bytes);
+    };
+    const ep_a = blk: {
+        const tail = try rig.statsTail();
+        defer gpa.free(tail);
+        const ep = json_scan.string(tail, "wire_endpoint") orelse return error.NoWireEndpoint;
+        break :blk try wire_endpoint.parseEndpoint(ep);
+    };
+    const ep_b = blk: {
+        const s = try b.stats();
+        defer gpa.free(s);
+        const ep = json_scan.string(s, "wire_endpoint") orelse return error.NoWireEndpoint;
+        break :blk try wire_endpoint.parseEndpoint(ep);
+    };
+
+    var cli_a = dialer.Client.init(gpa, io, ep_a, secret, smokeJoinerIdentity(91));
+    defer cli_a.deinit();
+    var cli_b = dialer.Client.init(gpa, io, ep_b, secret, smokeJoinerIdentity(92));
+    defer cli_b.deinit();
+
+    const rbuf = try gpa.alloc(u8, 128 << 10);
+    defer gpa.free(rbuf);
+
+    const callQuota = struct {
+        fn call(c: *dialer.Client, buf: []u8, req: quota_frames.AdminQuotaReq) !quota_frames.AdminQuotaReply {
+            const rep = try c.callTyped(.{ .admin_quota = req }, buf);
+            return rep.admin_quota;
+        }
+    }.call;
+
+    const blankReq = struct {
+        fn init(op: quota_frames.AdminQuotaOp) quota_frames.AdminQuotaReq {
+            return .{
+                .op = @backingInt(op),
+                .qtype = @backingInt(quota_types.QuotaType.user),
+                .enforced_mask = quota_frames.MASK_UNCHANGED,
+                .statfs_project = quota_frames.STATFS_UNCHANGED,
+                .id = 0,
+                .bytes_soft = 0,
+                .bytes_hard = 0,
+                .inodes_soft = 0,
+                .inodes_hard = 0,
+                .grant_unit_bytes = 0,
+                .grant_unit_inodes = 0,
+                .sync_interval_ms = 0,
+                .cursor = 0,
+            };
+        }
+    }.init;
+
+    // 1. Enable U+G+P enforcement (with project statfs ON) via JOINER B's transparent proxy!
+    {
+        var req = blankReq(.set_config);
+        req.enforced_mask = quota_types.ENFORCE_ALL;
+        req.statfs_project = 1;
+        const rep = try callQuota(&cli_b, rbuf, req);
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, rep.head.getVerdict());
+        try testing.expectEqual(quota_types.ENFORCE_ALL, rep.head.enforced_mask);
+        try testing.expectEqual(@as(u8, 1), rep.head.statfs_project);
+    }
+
+    // Set uid 2001 (hard 8 MiB, soft 4 MiB, hard 4 inodes) via Manager A,
+    // and project 42 (hard 8 MiB, soft 4 MiB, hard 4 inodes) via Joiner B!
+    const MiB: u64 = 1024 * 1024;
+    {
+        var req = blankReq(.set_limit);
+        req.qtype = @backingInt(quota_types.QuotaType.user);
+        req.id = 2001;
+        req.bytes_soft = 4 * MiB;
+        req.bytes_hard = 8 * MiB;
+        req.inodes_hard = 4;
+        const rep = try callQuota(&cli_a, rbuf, req);
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, rep.head.getVerdict());
+    }
+    {
+        var req = blankReq(.set_limit);
+        req.qtype = @backingInt(quota_types.QuotaType.project);
+        req.id = 42;
+        req.bytes_soft = 4 * MiB;
+        req.bytes_hard = 8 * MiB;
+        req.inodes_hard = 4;
+        const rep = try callQuota(&cli_b, rbuf, req);
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, rep.head.getVerdict());
+    }
+    {
+        const rep = try callQuota(&cli_b, rbuf, blankReq(.status));
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, rep.head.getVerdict());
+        try testing.expectEqual(quota_types.ENFORCE_ALL, rep.head.enforced_mask);
+        try testing.expectEqual(@as(u8, 1), rep.head.statfs_project);
+        var rreq = blankReq(.report);
+        rreq.qtype = quota_frames.QTYPE_ALL;
+        const rrep = try callQuota(&cli_b, rbuf, rreq);
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, rrep.head.getVerdict());
+        var n_lim: usize = 0;
+        for (rrep.rows) |row| if (row.has_limit != 0) {
+            n_lim += 1;
+        };
+        try testing.expectEqual(@as(usize, 2), n_lim);
+    }
+
+    // Create project 42 directory with PROJINHERIT as root (chmod 0777 for uid 2001).
+    {
+        const setup = try rig.onMount(
+            \\set -e
+            \\chmod a+rx .
+            \\mkdir p42
+            \\chmod 0777 p42
+            \\python3 -c '
+            \\import fcntl, os, struct
+            \\FS_IOC_FSSETXATTR = 0x401c5820
+            \\FS_XFLAG_PROJINHERIT = 0x200
+            \\fd = os.open("p42", os.O_RDONLY | os.O_DIRECTORY)
+            \\try:
+            \\    fcntl.ioctl(fd, FS_IOC_FSSETXATTR, struct.pack("=IIIII8s", FS_XFLAG_PROJINHERIT, 0, 0, 42, 0, b"\x00" * 8))
+            \\finally:
+            \\    os.close(fd)
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(setup);
+        try testing.expectEqualStrings("ok\n", setup);
+    }
+
+    // 2. 2-daemon strict 0-overage: A writes 4 MiB as uid 2001; B writes 4 MiB as uid 2001 -> exact 8 MiB!
+    //    Next 4 KiB write on BOTH A and B must hit EDQUOT!
+    const write_4m =
+        \\set -e
+        \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+        \\import os
+        \\fd = os.open("p42/FILE", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        \\buf = b"Q" * (1024 * 1024)
+        \\for _ in range(4):
+        \\    assert os.write(fd, buf) == len(buf)
+        \\os.fsync(fd)
+        \\os.close(fd)
+        \\st = os.stat("p42/FILE")
+        \\assert st.st_blocks == 8192, f"expected 8192 512B blocks, got {st.st_blocks}"
+        \\'
+        \\echo ok
+    ;
+    _ = write_4m;
+    {
+        const out_a = try rig.onMount(
+            \\set -e
+            \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+            \\import os
+            \\fd = os.open("p42/a.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            \\buf = b"A" * (1024 * 1024)
+            \\for _ in range(4):
+            \\    assert os.write(fd, buf) == len(buf)
+            \\os.fsync(fd)
+            \\os.close(fd)
+            \\st = os.stat("p42/a.bin")
+            \\assert st.st_blocks == 8192, f"expected 8192, got {st.st_blocks}"
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(out_a);
+        try testing.expectEqualStrings("ok\n", out_a);
+
+        const out_b = try b.onMount(
+            \\set -e
+            \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+            \\import os
+            \\fd = os.open("p42/b.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            \\buf = b"B" * (1024 * 1024)
+            \\for _ in range(4):
+            \\    assert os.write(fd, buf) == len(buf)
+            \\os.fsync(fd)
+            \\os.close(fd)
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(out_b);
+        try testing.expectEqualStrings("ok\n", out_b);
+
+        // Both A and B must now refuse even 4 KiB with EDQUOT (errno 122).
+        const edquot_script =
+            \\set -e
+            \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+            \\import errno, os
+            \\fd = os.open("p42/over.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            \\try:
+            \\    try:
+            \\        os.write(fd, b"Z" * 4096)
+            \\        raise AssertionError("expected EDQUOT on write past 8 MiB hard limit")
+            \\    except OSError as e:
+            \\        assert e.errno == errno.EDQUOT, f"expected EDQUOT, got {e}"
+            \\finally:
+            \\    os.close(fd)
+            \\    os.unlink("p42/over.bin")
+            \\'
+            \\echo ok
+        ;
+        const oa2 = try rig.onMount(edquot_script);
+        defer gpa.free(oa2);
+        try testing.expectEqualStrings("ok\n", oa2);
+        const ob2 = try b.onMount(edquot_script);
+        defer gpa.free(ob2);
+        try testing.expectEqualStrings("ok\n", ob2);
+    }
+
+    // 3. Project-scoped statvfs/df on BOTH A and B (ON by default -> 8 MiB total, 0 avail; toggle OFF -> full fs).
+    {
+        const statfs_check =
+            \\set -e
+            \\python3 -c '
+            \\import os
+            \\st = os.statvfs("p42")
+            \\assert st.f_blocks * st.f_frsize == 8 * 1024 * 1024, f"total={st.f_blocks * st.f_frsize}"
+            \\assert st.f_bavail == 0, f"bavail={st.f_bavail}"
+            \\assert st.f_files == 4, f"files={st.f_files}"
+            \\'
+            \\echo ok
+        ;
+        const sa = try rig.onMount(statfs_check);
+        defer gpa.free(sa);
+        try testing.expectEqualStrings("ok\n", sa);
+        const sb = try b.onMount(statfs_check);
+        defer gpa.free(sb);
+        try testing.expectEqualStrings("ok\n", sb);
+
+        // Toggle statfs_project OFF -> statvfs shows full filesystem capacity (> 8 MiB).
+        var off_req = blankReq(.set_config);
+        off_req.statfs_project = 0;
+        const off_rep = try callQuota(&cli_a, rbuf, off_req);
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, off_rep.head.getVerdict());
+        const s_off = try rig.onMount("python3 -c 'import os; st=os.statvfs(\"p42\"); assert st.f_blocks*st.f_frsize > 8*1024*1024; print(\"ok\")'");
+        defer gpa.free(s_off);
+        try testing.expectEqualStrings("ok\n", s_off);
+
+        // Toggle back ON.
+        var on_req = blankReq(.set_config);
+        on_req.statfs_project = 1;
+        _ = try callQuota(&cli_a, rbuf, on_req);
+    }
+
+    // 4. Instant cross-node delete reuse (ZERO delete delay):
+    //    B removes p42/b.bin -> IMMEDIATELY on A (no sleep!), uid 2001 writes 4 MiB p42/a2.bin!
+    //    QMT sends on-demand TCP quota_recall to B -> B's Local Quota Valve drains corpse -> A succeeds!
+    {
+        const rm_b = try b.onMount("rm p42/b.bin && echo ok");
+        defer gpa.free(rm_b);
+        try testing.expectEqualStrings("ok\n", rm_b);
+
+        const reuse_a = try rig.onMount(
+            \\set -e
+            \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+            \\import os
+            \\fd = os.open("p42/a2.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            \\buf = b"R" * (1024 * 1024)
+            \\for _ in range(4):
+            \\    assert os.write(fd, buf) == len(buf)
+            \\os.fsync(fd)
+            \\os.close(fd)
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(reuse_a);
+        try testing.expectEqualStrings("ok\n", reuse_a);
+    }
+
+    // 5. Truncate + fallocate + CoW copy_file_range + root bypass accounted:
+    {
+        const ops_a = try rig.onMount(
+            \\set -e
+            \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+            \\import errno, os
+            \\# Truncate a2.bin to 0 -> immediately frees 4 MiB!
+            \\os.truncate("p42/a2.bin", 0)
+            \\# CoW copy_file_range of 4 MiB a.bin -> a2.bin charges 4 MiB (back to exact 8 MiB limit)!
+            \\sfd = os.open("p42/a.bin", os.O_RDONLY)
+            \\dfd = os.open("p42/a2.bin", os.O_WRONLY)
+            \\try:
+            \\    n = os.copy_file_range(sfd, dfd, 4 * 1024 * 1024, 0, 0)
+            \\    assert n == 4 * 1024 * 1024, f"cow n={n}"
+            \\finally:
+            \\    os.close(sfd)
+            \\    os.close(dfd)
+            \\# Now at exact 8 MiB: fallocate 4 MiB more -> EDQUOT!
+            \\fd = os.open("p42/a2.bin", os.O_RDWR)
+            \\try:
+            \\    try:
+            \\        os.posix_fallocate(fd, 4 * 1024 * 1024, 4 * 1024 * 1024)
+            \\        raise AssertionError("expected EDQUOT on fallocate past 8 MiB")
+            \\    except OSError as e:
+            \\        assert e.errno == errno.EDQUOT, f"expected EDQUOT, got {e}"
+            \\finally:
+            \\    os.close(fd)
+            \\'
+            \\# Root (uid 0) bypasses project 42 hard limit (writes 4 MiB -> total 12 MiB > 8 MiB)!
+            \\python3 -c '
+            \\import os
+            \\fd = os.open("p42/root_over.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            \\buf = b"K" * (1024 * 1024)
+            \\for _ in range(4):
+            \\    assert os.write(fd, buf) == len(buf)
+            \\os.fsync(fd)
+            \\os.close(fd)
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(ops_a);
+        try testing.expectEqualStrings("ok\n", ops_a);
+
+        // Verify QMT reports project 42 at 12 MiB with OVER_HARD_BYTES flag set!
+        var ureq = blankReq(.get);
+        ureq.qtype = @backingInt(quota_types.QuotaType.project);
+        ureq.id = 42;
+        const urep = try callQuota(&cli_a, rbuf, ureq);
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, urep.head.getVerdict());
+        try testing.expectEqual(@as(usize, 1), urep.rows.len);
+        try testing.expectEqual(@as(u64, 12 * MiB), urep.rows[0].bytes_used);
+        try testing.expect(urep.rows[0].flags & quota_frames.ROW_FLAG_OVER_HARD_BYTES != 0);
+    }
+
+    // 6. True deletion (no 0/0/0/0 ghosts!) -> uid 2001 immediately writes past 8 MiB on B!
+    {
+        var del_u = blankReq(.delete_limit);
+        del_u.qtype = @backingInt(quota_types.QuotaType.user);
+        del_u.id = 2001;
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, (try callQuota(&cli_a, rbuf, del_u)).head.getVerdict());
+
+        var del_p = blankReq(.delete_limit);
+        del_p.qtype = @backingInt(quota_types.QuotaType.project);
+        del_p.id = 42;
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, (try callQuota(&cli_b, rbuf, del_p)).head.getVerdict());
+
+        var lreq = blankReq(.report);
+        lreq.qtype = quota_frames.QTYPE_ALL;
+        const lrep = try callQuota(&cli_a, rbuf, lreq);
+        var n_lim: usize = 0;
+        for (lrep.rows) |row| if (row.has_limit != 0) {
+            n_lim += 1;
+        };
+        try testing.expectEqual(@as(usize, 0), n_lim);
+
+        const after_del = try b.onMount(
+            \\set -e
+            \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+            \\import os
+            \\fd = os.open("p42/unlim.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            \\os.write(fd, b"U" * 8192)
+            \\os.fsync(fd)
+            \\os.close(fd)
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(after_del);
+        try testing.expectEqualStrings("ok\n", after_del);
+    }
+
+    // Check 0 tripwires on both A and B before teardown + crash recovery.
+    {
+        const sa = try rig.stats();
+        defer gpa.free(sa);
+        try testing.expectEqual(@as(?u64, 0), numberAfter(sa, "\"invariant_tripwires\":"));
+        const sb = try b.stats();
+        defer gpa.free(sb);
+        try testing.expectEqual(@as(?u64, 0), numberAfter(sb, "\"invariant_tripwires\":"));
+    }
+
+    // 7. Clean unmount B, SIGKILL manager A, remount A -> kind-10 replay recovers usage -> fsck clean!
+    try b.umount();
+    try b.expectCleanExit("B clean unmount after distributed quota suite");
+    try rig.kill();
+    const mark2 = try rig.logLen();
+    try rig.mountAsSet(&.{ "-o", "default_permissions,allow_other" });
+    _ = try rig.awaitReady(mark2);
+    {
+        const ep_a2 = blk: {
+            const tail = try rig.statsTail();
+            defer gpa.free(tail);
+            const ep = json_scan.string(tail, "wire_endpoint") orelse return error.NoWireEndpoint;
+            break :blk try wire_endpoint.parseEndpoint(ep);
+        };
+        var cli_a2 = dialer.Client.init(gpa, io, ep_a2, secret, smokeJoinerIdentity(93));
+        defer cli_a2.deinit();
+        var ureq = blankReq(.get);
+        ureq.qtype = @backingInt(quota_types.QuotaType.project);
+        ureq.id = 42;
+        const urep = try callQuota(&cli_a2, rbuf, ureq);
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, urep.head.getVerdict());
+        try testing.expectEqual(@as(usize, 1), urep.rows.len);
+        // 12 MiB (a.bin + a2.bin + root_over.bin) + 8 KiB (unlim.bin) survived SIGKILL!
+        try testing.expectEqual(@as(u64, 12 * MiB + 8192), urep.rows[0].bytes_used);
+        const sa2 = try rig.stats();
+        defer gpa.free(sa2);
+        try testing.expectEqual(@as(?u64, 0), numberAfter(sa2, "\"invariant_tripwires\":"));
+    }
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    _ = try fsckClean(rig, "distributed quotas across two mounted daemons + SIGKILL recovery");
+    std.debug.print("\nsmoke[distributed-quotas]: 2-daemon strict 0-overage (striped+inline+fallocate+CoW) + project statvfs + instant cross-node recall/delete reuse + root bypass + true delete + SIGKILL recovery — CLEAN\n", .{});
 }

@@ -276,7 +276,7 @@ pub fn flushOne(deps: Deps, io: Io, unit: *Unit) Disposition {
                             stats.writeback_stale_token_retries.inc();
                             continue;
                         },
-                        error.NotFound, error.BlockConflict => {
+                        error.NotFound, error.BlockConflict, error.QuotaExceeded => {
                             // 6. Verified-NotFound / foreign conflict: discard orphan mint.
                             if (e == error.NotFound) stats.writeback_orphan_discards.inc();
                             fsck_guard.deinit();

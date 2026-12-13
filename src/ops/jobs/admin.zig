@@ -27,6 +27,7 @@ const fabric_mod = @import("fabric.zig");
 const frames = @import("admin_frames.zig");
 const lattice = @import("../lifecycle/lattice.zig");
 const preflight = @import("preflight.zig");
+const quota_frames = @import("../../meta/quota/frames.zig");
 
 const Fabric = fabric_mod.Fabric;
 const Verdict = frames.Verdict;
@@ -319,6 +320,12 @@ pub const Client = struct {
     pub fn dismountForce(self: Client) Error!Verdict {
         const rep = try self.call(self.ctx, .{ .admin_dismount_force = .{ .reserved = 0 } });
         return rep.admin_dismount_force.get();
+    }
+
+    /// Online quota management verb (`admin_quota = 0x0708`).
+    pub fn quota(self: Client, req: quota_frames.AdminQuotaReq) Error!quota_frames.AdminQuotaReply {
+        const rep = try self.call(self.ctx, .{ .admin_quota = req });
+        return rep.admin_quota;
     }
 };
 

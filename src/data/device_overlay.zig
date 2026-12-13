@@ -1613,7 +1613,7 @@ pub const Overlay = struct {
                     self.teardown(rec);
                     return error.WriterGuardFenced;
                 },
-                error.NotFound, error.BlockConflict => {
+                error.NotFound, error.BlockConflict, error.QuotaExceeded => {
                     if (e == error.NotFound) stats.writeback_orphan_discards_overlay.inc();
                     stats.overlay_supersessions.inc();
                     _ = rec.core.supersede();

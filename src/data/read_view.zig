@@ -214,7 +214,9 @@ const BLOCK_TAG_MAPPING: u8 = 2;
 const HEAD_W_ATIME: usize = HEADER_WORDS;
 const HEAD_W_MTIME: usize = HEAD_W_ATIME + 1;
 const HEAD_W_CTIME: usize = HEAD_W_MTIME + 1;
-const HEAD_WORDS: usize = HEAD_W_CTIME + 1;
+const HEAD_W_UGID: usize = HEAD_W_CTIME + 1;
+const HEAD_W_PROJID: usize = HEAD_W_UGID + 1;
+const HEAD_WORDS: usize = HEAD_W_PROJID + 1;
 
 const HeadSlot = struct {
     w: [HEAD_WORDS]Atomic(u64) align(std.atomic.cache_line),
@@ -252,6 +254,9 @@ pub const InodeFacts = struct {
     atime: u64 = 0,
     mtime: u64 = 0,
     ctime: u64 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    projid: u32 = 0,
 };
 
 /// What a hit resolved.
@@ -263,6 +268,9 @@ pub const Found = struct {
     atime: u64 = 0,
     mtime: u64 = 0,
     ctime: u64 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    projid: u32 = 0,
     /// The layout as `layout.resolvePoint` reads it; null = no record.
     point: ?layout.Point,
 };
@@ -431,6 +439,8 @@ pub const Table = struct {
             const atime = s.w[HEAD_W_ATIME].load(.acquire);
             const mtime = s.w[HEAD_W_MTIME].load(.acquire);
             const ctime = s.w[HEAD_W_CTIME].load(.acquire);
+            const ugid = s.w[HEAD_W_UGID].load(.acquire);
+            const projid: u32 = @truncate(s.w[HEAD_W_PROJID].load(.acquire));
             var fid: [2]u64 = undefined;
             for (&fid, 0..) |*f, i| f.* = s.w[W_FID + i].load(.acquire);
             var dc: [MAPPING_WORDS]u64 = undefined;
@@ -447,6 +457,9 @@ pub const Table = struct {
             found.atime = atime;
             found.mtime = mtime;
             found.ctime = ctime;
+            found.uid = @truncate(ugid);
+            found.gid = @truncate(ugid >> @bitSizeOf(u32));
+            found.projid = projid;
             stats.read_view_head_hits.inc();
             return found;
         }
@@ -718,6 +731,8 @@ pub const Table = struct {
         s.w[HEAD_W_ATIME].store(facts.atime, .monotonic);
         s.w[HEAD_W_MTIME].store(facts.mtime, .monotonic);
         s.w[HEAD_W_CTIME].store(facts.ctime, .monotonic);
+        s.w[HEAD_W_UGID].store(@as(u64, facts.uid) | (@as(u64, facts.gid) << @bitSizeOf(u32)), .monotonic);
+        s.w[HEAD_W_PROJID].store(facts.projid, .monotonic);
         s.w[W_HEAD].store(enc.head, .monotonic);
         s.w[W_KVGEN].store(enc.kvgen, .monotonic);
         s.w[W_N].store(enc.n, .monotonic);

@@ -723,7 +723,7 @@ pub const Epochs = struct {
                         self.dropEpoch(io, e);
                         return .fence_dropped;
                     },
-                    error.NotFound, error.BlockConflict => {
+                    error.NotFound, error.BlockConflict, error.QuotaExceeded => {
                         // The ino is gone or a foreign conditional merge conflicted:
                         // every key the epoch minted is an orphan — the newest B per
                         // block and each intermediate B parked as the epoch's (freed

@@ -93,6 +93,9 @@ const errors = @import("../core/errors.zig");
 const log = @import("../core/log.zig");
 const clock = @import("../core/clock.zig");
 const derive = @import("../core/derive.zig");
+const quota_types = @import("quota/types.zig");
+const quota_codec = @import("quota/delta_codec.zig");
+const quota_qsd = @import("quota/qsd.zig");
 const core_rtt = @import("../core/rtt.zig");
 const knobs = @import("../core/knobs.zig");
 const sync = @import("../sync/sync.zig");
@@ -1335,6 +1338,12 @@ pub const Window = struct {
     /// The token union the pass took in flight at A1½ (arena-owned);
     /// settled at the terminal outcome.
     token_union: []const u64 = &.{},
+    /// Highest stamped record seq of a `TREE_QUOTA_DELTA` frame in this window
+    /// (0 when the window carries no kind-10 frames or no tracker is armed).
+    quota_seq: u64 = 0,
+    /// Decoded kind-10 quota delta items copied into `w.arena` while `m.q` is
+    /// still live (before `selfApply` can answer and deinit `m.q`).
+    quota_items: []const QuotaEntry = &.{},
     /// Who answers the members (§BB.1): the applier ahead of the landing,
     /// or the lane at its verdict — ONE of them, decided by a CAS from
     /// `none`; the lane's rollback claims it before it rolls anything
@@ -1378,6 +1387,11 @@ pub const Window = struct {
     claim_state: std.atomic.Value(ClaimState) = .init(.open),
     /// Set (release) once its members, parts and arm are published.
     helpable: std.atomic.Value(Helpable) = .init(.no),
+
+    pub const QuotaEntry = struct {
+        member_idx: u32,
+        item: quota_types.QuotaDeltaItem,
+    };
 
     /// One self-applying member's share of the window (§BC): its own
     /// arena (the members apply concurrently), its sub-range and seq, its
@@ -1800,6 +1814,9 @@ pub const Conveyor = struct {
     /// The armed kernel view (null before the FUSE session is up, and in
     /// the portable contracts): one acquire load per window.
     kernel: std.atomic.Value(?*const KernelView) = .init(null),
+    /// The armed per-volume quota sync tracker (null when quotas have not armed
+    /// a sync tracker): feeds exact contiguous `safe_seq` + kind-10 delta batches.
+    quota_tracker: std.atomic.Value(?*quota_qsd.QuotaSyncTracker) = .init(null),
     /// The window-fill hold's wake: every window's terminal outcome
     /// notifies (`finishWindow`, after `untrack`); the pass registers
     /// BEFORE it re-reads the in-flight count (`sync/notify.zig`'s law —
@@ -1976,6 +1993,15 @@ pub const Conveyor = struct {
 
     pub fn disarmKernel(self: *Conveyor) void {
         self.kernel.store(null, .release);
+    }
+
+    /// Arm the per-volume quota sync tracker (release pairs with pass/finishWindow acquire).
+    pub fn armQuotaTracker(self: *Conveyor, tracker: *quota_qsd.QuotaSyncTracker) void {
+        self.quota_tracker.store(tracker, .release);
+    }
+
+    pub fn disarmQuotaTracker(self: *Conveyor) void {
+        self.quota_tracker.store(null, .release);
     }
 
     // ---- committers ----
@@ -3129,6 +3155,25 @@ pub const Conveyor = struct {
         w.failed = failed;
         w.res = reg.res;
         w.seq_base = reg.seq_base;
+        if (self.quota_tracker.load(.acquire)) |qt| {
+            var max_qseq: u64 = 0;
+            var qentries: std.ArrayList(Window.QuotaEntry) = .empty;
+            for (window_members, 0..) |*m, mi| {
+                for (m.q.recs) |r| {
+                    if (r.tree_id != key.TREE_QUOTA_DELTA) continue;
+                    if (r.seq > max_qseq) max_qseq = r.seq;
+                    const qbatch = quota_codec.decodeBatch(r.value) catch continue;
+                    for (qbatch.slice()) |it| {
+                        qentries.append(wa, .{ .member_idx = @intCast(mi), .item = it }) catch {};
+                    }
+                }
+            }
+            if (max_qseq != 0) {
+                w.quota_items = qentries.items;
+                qt.registerWindow(self.deps.io, max_qseq) catch {};
+                w.quota_seq = max_qseq;
+            }
+        }
         var ri: usize = window_members[0].q.recs.len;
         while (ri > 0) {
             ri -= 1;
@@ -4415,6 +4460,19 @@ pub const Conveyor = struct {
         // (fan-out and rollback): parked grants wake to the post-commit
         // (or rolled-back) records.
         if (w.token_union.len != 0) if (self.tokens.load(.acquire)) |hook| hook.settle(hook.ctx, w.token_union);
+        if (w.quota_seq != 0) if (self.quota_tracker.load(.acquire)) |qt| {
+            if (result) |_| {
+                var items: std.ArrayList(quota_types.QuotaDeltaItem) = .empty;
+                defer items.deinit(self.deps.gpa);
+                for (w.quota_items) |qe| {
+                    if (w.failed[qe.member_idx] != null) continue;
+                    items.append(self.deps.gpa, qe.item) catch {};
+                }
+                qt.completeWindowItems(self.deps.io, w.quota_seq, true, items.items) catch {};
+            } else |_| {
+                qt.completeWindowItems(self.deps.io, w.quota_seq, false, &.{}) catch {};
+            }
+        };
         self.stats.window_total.record(rtt);
         // The answer, unless the applier gave it ahead of the landing
         // (§BB.1); the rollback arm claimed it already (§BB.5).

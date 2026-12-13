@@ -661,6 +661,14 @@ fn mountMain(ctx: *Ctx) u8 {
     const wire: ?*sym_wire.WirePlane = if (xv_bound) |xb| sym_wire.WirePlane.start(gpa, io, be, env, facts.cpus, ctx.budget_bytes, &xb.plane, ctx.opts.read_only) catch |e| return ctx.failed("the cluster wire could not arm: {s}", .{sym_wire.startReason(e)}) else null;
     var wire_live = true;
     defer if (wire_live) if (wire) |wp| wp.stop();
+    var quota_bound = false;
+    defer if (quota_bound) {
+        fs.bindQsd(null);
+        fs.bindProjectStatfs(null);
+        plane.bindQsd(null);
+        if (wire) |wp| wp.record_svc.armQsd(null);
+        if (xv_bound) |xb| xb.plane.apply.armQsd(null);
+    };
     if (wire) |wp| {
         vs.renderer.sources.mount.wire_endpoint = wp.endpointText();
         vs.renderer.sources.wire = wp;
@@ -714,6 +722,14 @@ fn mountMain(ctx: *Ctx) u8 {
         // and serves the grants; a joiner mints from pulled grants and
         // ships its terminal frees.
         wp.bindDataPlanes(plane) catch |e| return ctx.failed("the data planes could not arm over the wire ({s}) — see the log", .{@errorName(e)});
+        // Distributed quota plane: bind QSD + project-scoped statfs + Local Quota Valve
+        // into KvFs, DataPlane, record_ship, and xv applier (all unbound before wp.stop()).
+        fs.bindQsd(&wp.quota.qsd);
+        fs.bindProjectStatfs(.{ .ctx = wp.quota, .query = &queryProjectStatfsFn });
+        plane.bindQsd(&wp.quota.qsd);
+        wp.record_svc.armQsd(&wp.quota.qsd);
+        xv_bound.?.plane.apply.armQsd(&wp.quota.qsd);
+        quota_bound = true;
     }
     // THE JOB FABRIC (charter §8 "the coordinator is volume 0's manager"):
     // every writer runs a node (the local pool, the bodies over the plane);
@@ -1161,6 +1177,14 @@ fn mountMain(ctx: *Ctx) u8 {
     // every seam the planes hold INTO it unbound first (nothing may reach
     // a stopped plane).
     if (wire) |wp| {
+        if (quota_bound) {
+            fs.bindQsd(null);
+            fs.bindProjectStatfs(null);
+            plane.bindQsd(null);
+            wp.record_svc.armQsd(null);
+            xv_bound.?.plane.apply.armQsd(null);
+            quota_bound = false;
+        }
         fs.bindForeignWatch(null);
         fs.bindForeignWrite(null);
         plane.bindForeignLayout(null);
@@ -1397,6 +1421,17 @@ fn shipForeignWriteFn(ctx: *anyopaque, global: u64, offset: u64, data: []const u
 fn shipForeignFsyncFn(ctx: *anyopaque, global: u64, datasync: bool) errors.Error!?void {
     const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
     return wp.shipForeignFsync(global, datasync);
+}
+
+fn queryProjectStatfsFn(ctx: *anyopaque, projid: u32) ?BackendFs.ProjectQuotaView {
+    const qp: *@import("../meta/sym/quota_service.zig").QuotaPlane = @ptrCast(@alignCast(ctx));
+    const st = qp.queryProjectStatfs(projid) orelse return null;
+    return .{
+        .bytes_hard = st.bytes_hard,
+        .bytes_used = st.bytes_used,
+        .inodes_hard = st.inodes_hard,
+        .inodes_used = st.inodes_used,
+    };
 }
 
 fn stripeFloor(be: *meta_set.MetaSet) sym_xv.stripe.Floor {

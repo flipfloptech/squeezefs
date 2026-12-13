@@ -118,6 +118,8 @@ const set_config = @import("set_config.zig");
 const data_superblock = @import("data_superblock.zig");
 const verbs = @import("../wire/verbs.zig");
 const record_ship = @import("../meta/sym/xv/record_ship.zig");
+const quota_types = @import("../meta/quota/types.zig");
+const quota_qsd = @import("../meta/quota/qsd.zig");
 const seams = @import("write_seams.zig");
 const size_epoch = @import("size_epoch.zig");
 const lease_epoch = @import("lease_epoch.zig");
@@ -611,8 +613,229 @@ pub const DataPlane = struct {
     /// extending write's size is readable before it is durable, so the
     /// plane's reads and its write side fold it as the attr replies do.
     claims: ?ClaimSource = null,
+    /// Bound `Qsd` for striped hole-write quota custody, kind-10 staging, and
+    /// credit/settlement on `mapMerge` / `mapPunch` / `mapShift` / sweeps.
+    qsd: Atomic(?*quota_qsd.Qsd) = .init(null),
+    custody_quota_lock: jc.SpinLock = .{},
+    custody_quota: std.AutoHashMapUnmanaged(CustodyQuotaKey, CustodyQuotaEntry) = .empty,
     /// `dismount` ran (once; `close` runs it if nobody did).
     dismounted: bool = false,
+
+    const CustodyQuotaKey = struct { ino: u64, block: u32 };
+    const CustodyQuotaEntry = struct {
+        res: quota_qsd.QuotaReservation,
+        active_writers: u32 = 0,
+    };
+
+    /// Bind (or, with null, unbind BEFORE `WirePlane.stop()`) the mount's `Qsd`.
+    pub fn bindQsd(self: *DataPlane, q: ?*quota_qsd.Qsd) void {
+        if (q == null) self.releaseAllCustodyQuota();
+        self.qsd.store(q, .release);
+    }
+
+    /// Reserve `block_size` once per currently-unmapped hole block in
+    /// `[first_blk, last_blk]` BEFORE taking write-path/layout locks.
+    /// Already-bound blocks (W1 / overwrites) and blocks already reserved in
+    /// `custody_quota` pay zero quota RPCs.
+    pub fn reserveHoleBlocks(
+        self: *DataPlane,
+        ino: u64,
+        triplet: quota_types.QuotaTriplet,
+        caller_uid: u32,
+        first_blk: u32,
+        last_blk: u32,
+    ) (Error || error{QuotaExceeded})!void {
+        const q = self.qsd.load(.acquire) orelse return;
+        if (!q.anyEnforced()) return;
+        if (first_blk > last_blk) return;
+
+        var stack_blks: [64]u32 = undefined;
+        var stack_n: usize = 0;
+        var extra_blks: std.ArrayList(u32) = .empty;
+        defer extra_blks.deinit(self.gpa);
+        errdefer {
+            for (stack_blks[0..stack_n]) |b| self.abortOneHoleWriter(ino, b);
+            for (extra_blks.items) |b| self.abortOneHoleWriter(ino, b);
+        }
+
+        var b: u64 = first_blk;
+        while (b <= last_blk) : (b += 1) {
+            const blk: u32 = @intCast(b);
+            if (self.boundAt(ino, blk) != .hole) continue;
+
+            self.custody_quota_lock.lock();
+            if (self.custody_quota.getPtr(.{ .ino = ino, .block = blk })) |entry| {
+                entry.active_writers += 1;
+                self.custody_quota_lock.unlock();
+            } else {
+                self.custody_quota_lock.unlock();
+                // Reserve strictly outside any spinlock or data-plane lock (lock-order law).
+                var res = q.reserve(triplet, caller_uid, self.block_size, 0) catch |e| return switch (e) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.QuotaExceeded,
+                };
+                self.custody_quota_lock.lock();
+                const gop = self.custody_quota.getOrPut(self.gpa, .{ .ino = ino, .block = blk }) catch {
+                    self.custody_quota_lock.unlock();
+                    res.release();
+                    return error.OutOfMemory;
+                };
+                if (gop.found_existing) {
+                    gop.value_ptr.active_writers += 1;
+                    self.custody_quota_lock.unlock();
+                    res.release();
+                } else {
+                    gop.value_ptr.* = .{ .res = res, .active_writers = 1 };
+                    self.custody_quota_lock.unlock();
+                }
+            }
+
+            if (stack_n < stack_blks.len) {
+                stack_blks[stack_n] = blk;
+                stack_n += 1;
+            } else {
+                try extra_blks.append(self.gpa, blk);
+            }
+        }
+    }
+
+    /// Decrement `active_writers` after `write` / `reserveBlocks` succeeded;
+    /// parked blocks keep their `custody_quota` entry until `mapMerge` or discard.
+    pub fn commitHoleWriters(self: *DataPlane, ino: u64, first_blk: u32, last_blk: u32) void {
+        if (self.qsd.load(.acquire) == null or first_blk > last_blk) return;
+        self.custody_quota_lock.lock();
+        defer self.custody_quota_lock.unlock();
+        if (self.custody_quota.count() == 0) return;
+        var b: u64 = first_blk;
+        while (b <= last_blk) : (b += 1) {
+            if (self.custody_quota.getPtr(.{ .ino = ino, .block = @intCast(b) })) |entry| {
+                entry.active_writers -|= 1;
+            }
+        }
+    }
+
+    /// Roll back `active_writers` after a failed `write` / `reserveBlocks`,
+    /// releasing any `(ino, blk)` entry that has no other writer and no parked custody.
+    pub fn abortHoleWriters(self: *DataPlane, ino: u64, first_blk: u32, last_blk: u32) void {
+        if (self.qsd.load(.acquire) == null or first_blk > last_blk) return;
+        var b: u64 = first_blk;
+        while (b <= last_blk) : (b += 1) {
+            self.abortOneHoleWriter(ino, @intCast(b));
+        }
+    }
+
+    fn abortOneHoleWriter(self: *DataPlane, ino: u64, blk: u32) void {
+        const has_cust = self.wp.hasBlockCustody(ino, blk);
+        var to_release: ?quota_qsd.QuotaReservation = null;
+        self.custody_quota_lock.lock();
+        if (self.custody_quota.getPtr(.{ .ino = ino, .block = blk })) |entry| {
+            entry.active_writers -|= 1;
+            if (entry.active_writers == 0 and !has_cust) {
+                if (self.custody_quota.fetchRemove(.{ .ino = ino, .block = blk })) |kv| {
+                    to_release = kv.value.res;
+                }
+            }
+        }
+        self.custody_quota_lock.unlock();
+        if (to_release) |*r| r.release();
+    }
+
+    fn popCustodyQuota(self: *DataPlane, ino: u64, blk: u32) ?quota_qsd.QuotaReservation {
+        self.custody_quota_lock.lock();
+        defer self.custody_quota_lock.unlock();
+        if (self.custody_quota.count() == 0) return null;
+        if (self.custody_quota.fetchRemove(.{ .ino = ino, .block = blk })) |kv| return kv.value.res;
+        return null;
+    }
+
+    /// Release un-merged `custody_quota` entries for `ino` (unconditionally on
+    /// `discardAtDestroy`, or only dropped entries when `only_unparked` is true).
+    pub fn releaseCustodyQuota(self: *DataPlane, ino: u64, only_unparked: bool) void {
+        var to_release: std.ArrayList(quota_qsd.QuotaReservation) = .empty;
+        defer to_release.deinit(self.gpa);
+        var keys_to_rm: std.ArrayList(CustodyQuotaKey) = .empty;
+        defer keys_to_rm.deinit(self.gpa);
+
+        self.custody_quota_lock.lock();
+        if (self.custody_quota.count() != 0) {
+            var it = self.custody_quota.iterator();
+            while (it.next()) |e| {
+                if (e.key_ptr.ino != ino) continue;
+                if (only_unparked and (e.value_ptr.active_writers != 0 or self.wp.hasBlockCustody(ino, e.key_ptr.block))) continue;
+                keys_to_rm.append(self.gpa, e.key_ptr.*) catch break;
+            }
+            for (keys_to_rm.items) |k| {
+                if (self.custody_quota.fetchRemove(k)) |kv| {
+                    to_release.append(self.gpa, kv.value.res) catch {
+                        var r = kv.value.res;
+                        r.release();
+                    };
+                }
+            }
+        }
+        self.custody_quota_lock.unlock();
+
+        for (to_release.items) |*r| r.release();
+    }
+
+    fn releaseAllCustodyQuota(self: *DataPlane) void {
+        var to_release: std.ArrayList(quota_qsd.QuotaReservation) = .empty;
+        defer to_release.deinit(self.gpa);
+        self.custody_quota_lock.lock();
+        var it = self.custody_quota.valueIterator();
+        while (it.next()) |v| {
+            to_release.append(self.gpa, v.res) catch {
+                var r = v.res;
+                r.release();
+            };
+        }
+        self.custody_quota.clearRetainingCapacity();
+        self.custody_quota_lock.unlock();
+        for (to_release.items) |*r| r.release();
+    }
+
+    fn settleMergedBlocks(
+        self: *DataPlane,
+        ino: u64,
+        triplet: ?quota_types.QuotaTriplet,
+        inserts: []const seams.MapInsert,
+        added_blocks: u64,
+        host_res: ?*quota_qsd.QuotaReservation,
+    ) void {
+        const q = self.qsd.load(.acquire) orelse return;
+        const added_bytes = added_blocks * self.block_size;
+        if (host_res) |hr| {
+            hr.finishActual(added_bytes, 0);
+            return;
+        }
+        var remaining: u64 = added_blocks;
+        for (inserts) |ins| {
+            if (self.popCustodyQuota(ino, ins.block)) |res_val| {
+                var res = res_val;
+                if (remaining > 0) {
+                    res.finishActual(self.block_size, 0);
+                    remaining -= 1;
+                } else {
+                    res.release();
+                }
+            }
+        }
+        if (remaining > 0 and q.anyEnforced()) {
+            if (triplet) |trip| {
+                q.recordBypassDebit(trip, remaining * self.block_size, 0) catch {};
+            }
+        }
+    }
+
+    fn inodeTriplet(self: *DataPlane, ino: u64) ?quota_types.QuotaTriplet {
+        const Getter = struct {
+            fn of(_: void, bytes: []const u8) ?quota_types.QuotaTriplet {
+                const v = record.InodeValue.decode(bytes) catch return null;
+                return .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+            }
+        };
+        return (self.backend.lookupView(self.gpa, key.TREE_INODES, &key.inodeKey(ino), ?quota_types.QuotaTriplet, {}, Getter.of) catch return null) orelse null;
+    }
 
     /// A foreign-slot layout record through the holder's token.
     pub const ForeignLayout = struct {
@@ -795,6 +1018,25 @@ pub const DataPlane = struct {
         // it before locking so the merge cleanly replaces it.
         if (has_full_custody) self.flushCustody(io, ino);
 
+        // Pre-reserve quota for foreign-slot `merge_blocks` strictly BEFORE
+        // acquiring level-3/level-3.7 locks (lock-order law).
+        var host_res: quota_qsd.QuotaReservation = .noop;
+        defer host_res.release();
+        if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+            if (self.inodeTriplet(ino)) |trip| {
+                var hole_count: u64 = 0;
+                for (inserts[0..n]) |ins| {
+                    if (self.boundAt(ino, ins.block) == .hole) hole_count += 1;
+                }
+                if (hole_count != 0) {
+                    host_res = q.reserve(trip, 1, hole_count * self.block_size, 0) catch |e| return switch (e) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.QuotaExceeded,
+                    };
+                }
+            }
+        };
+
         // Compute sorted, deduplicated level-3 block lock stripes (charter §1.2:
         // level 3 BEFORE level 3.7, ascending stripe order = zero deadlock).
         var stripes_buf: [seams.MergeOutcome.max_displaced]usize = undefined;
@@ -879,7 +1121,7 @@ pub const DataPlane = struct {
             if (clipped != 0) stats.layout_map_merge_clipped_blocks.add(clipped);
             if (kn == 0) return .{ .served = .{ .clipped = clipped, .new_size = cur_sz } };
         };
-        var out = self.mergeLocked(req) catch |e| return switch (e) {
+        var out = self.mergeLocked(req, if (host_res.active) &host_res else null) catch |e| return switch (e) {
             error.NotFound => error.Gone,
             error.OutOfMemory => error.OutOfMemory,
             error.BlockConflict => .conflict,
@@ -1748,6 +1990,8 @@ pub const DataPlane = struct {
         self.rt.deinit();
         self.windows.deinit();
         self.sweeps.deinit(self.gpa);
+        self.releaseAllCustodyQuota();
+        self.custody_quota.deinit(self.gpa);
         self.view.deinit();
         self.size_epochs.deinit();
         self.publish_scratch.deinit();
@@ -1974,7 +2218,7 @@ pub const DataPlane = struct {
             error.OutOfMemory => error.OutOfMemory,
             error.NotFound => error.FileNotFound,
             error.WriterGuardFenced => error.WriterGuardFenced,
-            error.FencingTokenExpired, error.Transient, error.BlockConflict => error.InputOutput,
+            error.FencingTokenExpired, error.Transient, error.BlockConflict, error.QuotaExceeded => error.InputOutput,
         };
     }
 
@@ -2359,8 +2603,12 @@ pub const DataPlane = struct {
     /// until its destroy.
     pub fn discardAtDelete(self: *DataPlane, ino: u64) void {
         // Nothing parked and no write cache: nothing to discard or decline.
-        if (self.stage == null and !self.wp.table.mayHoldIno(ino)) return;
+        if (self.stage == null and !self.wp.table.mayHoldIno(ino)) {
+            self.releaseCustodyQuota(ino, true);
+            return;
+        }
         self.wp.noteDeleted(self.io, ino);
+        self.releaseCustodyQuota(ino, true);
     }
 
     /// The destroy's settle of a deleted file (`kv_fs.destroyCorpses` (1),
@@ -2369,6 +2617,7 @@ pub const DataPlane = struct {
     /// claim on the store, never promoted — then the mark leaves.
     pub fn discardAtDestroy(self: *DataPlane, io: Io, ino: u64, striped: bool, staged: ?staging.StagingKey) void {
         defer self.wp.unmarkDeleted(ino);
+        defer self.releaseCustodyQuota(ino, false);
         if (!striped and staged == null) {
             self.wp.discardParked(io, ino, .blocking);
             return;
@@ -3642,6 +3891,9 @@ pub const DataPlane = struct {
     pub const CachedReadHead = struct {
         size: u64,
         flags: u32 = 0,
+        uid: u32 = 0,
+        gid: u32 = 0,
+        projid: u32 = 0,
         atime: u64 = 0,
         mtime: u64 = 0,
         ctime: u64 = 0,
@@ -3655,6 +3907,9 @@ pub const DataPlane = struct {
         return .{
             .size = v.size,
             .flags = v.flags,
+            .uid = v.uid,
+            .gid = v.gid,
+            .projid = v.projid,
             .atime = v.atime,
             .mtime = v.mtime,
             .ctime = v.ctime,
@@ -3728,7 +3983,7 @@ pub const DataPlane = struct {
         const Facts = struct {
             fn of(_: void, bytes: []const u8) ?read_view.InodeFacts {
                 const v = record.InodeValue.decode(bytes) catch return null;
-                return .{ .size = v.size, .flags = v.flags, .atime = v.atime, .mtime = v.mtime, .ctime = v.ctime };
+                return .{ .size = v.size, .flags = v.flags, .uid = v.uid, .gid = v.gid, .projid = v.projid, .atime = v.atime, .mtime = v.mtime, .ctime = v.ctime };
             }
         };
         const facts = (self.backend.lookupView(self.gpa, key.TREE_INODES, &key.inodeKey(ino), ?read_view.InodeFacts, {}, Facts.of) catch |e| return KvBackend.coreError(e)) orelse return null;
@@ -3973,19 +4228,25 @@ pub const DataPlane = struct {
                 if (@as(u64, ins.block) * self.block_size < cur) {
                     kept[n] = ins;
                     n += 1;
-                } else clipped += 1;
+                } else {
+                    clipped += 1;
+                    if (self.popCustodyQuota(req_in.ino, ins.block)) |res_val| {
+                        var res = res_val;
+                        res.release();
+                    }
+                }
             }
             req.inserts = kept[0..n];
             req.min_size = 0;
             if (clipped != 0) stats.layout_map_merge_clipped_blocks.add(clipped);
             if (n == 0) return .{ .clipped = clipped };
         };
-        var out = try self.mergeLocked(req);
+        var out = try self.mergeLocked(req, null);
         out.clipped = clipped;
         return out;
     }
 
-    fn mergeLocked(self: *DataPlane, req: seams.MergeRequest) seams.MergeError!seams.MergeOutcome {
+    fn mergeLocked(self: *DataPlane, req: seams.MergeRequest, host_res: ?*quota_qsd.QuotaReservation) seams.MergeError!seams.MergeOutcome {
         const gpa = self.gpa;
         // A FOREIGN-slot file (the record under its holder's token): the
         // merge is computed here and the publish SHIPS to the holder.
@@ -4022,7 +4283,7 @@ pub const DataPlane = struct {
             if (prev.?.kind != .striped) return error.NotFound;
             if (prev.?.isKvmap()) {
                 if (foreign) return self.refuseForeignKvmap(req.ino, "a tree-mapped head");
-                return self.kvmapMerge(req, prev.?, coll_seq);
+                return self.kvmapMerge(req, prev.?, coll_seq, host_res);
             }
         } else {
             // The inode must still exist: a destroyed ino takes no map.
@@ -4037,7 +4298,7 @@ pub const DataPlane = struct {
         };
         if (merged.items.len > self.inlineMapCap()) {
             if (foreign) return self.refuseForeignKvmap(req.ino, "the inline cap's crossing");
-            return self.crossing(req, prev.?, coll_seq, merged.items, &out);
+            return self.crossing(req, prev.?, coll_seq, merged.items, &out, host_res);
         }
         const size = @max(if (prev) |p| p.size else 0, req.min_size);
         const new = layout.Layout.stripedInline(size, merged.items);
@@ -4045,6 +4306,8 @@ pub const DataPlane = struct {
             try self.shipMerge(req, new);
             return out;
         }
+        const added_blocks: u64 = merged.items.len -| old_entries.len;
+        const trip_opt: ?quota_types.QuotaTriplet = if (self.qsd.load(.acquire)) |q| (if (added_blocks != 0 and q.anyEnforced()) self.inodeTriplet(req.ino) else null) else null;
         const t = self.backend.beginBacked(@src(), sa, slab.backing()) catch return error.OutOfMemory;
         slab_to_tx = true;
         slab.primeArena(&t.arena);
@@ -4055,6 +4318,12 @@ pub const DataPlane = struct {
             return switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.Transient,
+            };
+        };
+        if (added_blocks != 0) if (self.qsd.load(.acquire)) |q| if (trip_opt) |trip| {
+            q.stageDebit(trip, added_blocks * self.block_size, 0, t) catch {
+                self.backend.abandon(t);
+                return error.OutOfMemory;
             };
         };
         // The displaced bindings are live owners until the caller's frees
@@ -4072,6 +4341,7 @@ pub const DataPlane = struct {
                 else => error.Transient,
             };
         };
+        self.settleMergedBlocks(req.ino, trip_opt, req.inserts, added_blocks, host_res);
         out.holds = holds;
         stats.layout_map_merges.inc();
         stats.layout_map_merge_blocks.add(req.inserts.len);
@@ -4162,6 +4432,7 @@ pub const DataPlane = struct {
         };
         const out = fm.ship(fm.ctx, route_table.globalOfEffective(req.ino), wire_req) catch |e| {
             if (e == error.StaleHandle) return error.NotFound;
+            if (e == error.QuotaExceeded) return error.QuotaExceeded;
             stats.layout_map_merge_failures.inc();
             return switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -4224,12 +4495,24 @@ pub const DataPlane = struct {
                 self.backend.abandon(t);
                 return .{};
             }
+            var punch_credit_trip: ?quota_types.QuotaTriplet = null;
+            var punch_credit_bytes: u64 = 0;
             if (self.inodeRecord(ino) catch null) |v| {
                 const new_alloc = v.alloc_bytes -| (@as(u64, out.n_displaced) * self.block_size);
                 if (new_alloc != v.alloc_bytes) {
                     t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
                         self.backend.abandon(t);
                         return error.OutOfMemory;
+                    };
+                    if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+                        const trip: quota_types.QuotaTriplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                        const freed = v.alloc_bytes - new_alloc;
+                        q.stageCredit(trip, freed, 0, t) catch {
+                            self.backend.abandon(t);
+                            return error.OutOfMemory;
+                        };
+                        punch_credit_trip = trip;
+                        punch_credit_bytes = freed;
                     };
                 }
             }
@@ -4242,6 +4525,9 @@ pub const DataPlane = struct {
                     error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
                     else => error.Transient,
                 };
+            };
+            if (punch_credit_bytes != 0) if (punch_credit_trip) |trip| if (self.qsd.load(.acquire)) |q| {
+                q.credit(trip, punch_credit_bytes, 0, null) catch {};
             };
             out.holds = holds;
             stats.layout_map_punches.inc();
@@ -4276,6 +4562,17 @@ pub const DataPlane = struct {
                 else => error.Transient,
             };
         };
+        const inline_punch_freed: u64 = layout.quotaBytes(prev, self.block_size) -| layout.quotaBytes(new, self.block_size);
+        var inline_punch_trip: ?quota_types.QuotaTriplet = null;
+        if (inline_punch_freed != 0) if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+            if (self.inodeTriplet(ino)) |trip| {
+                q.stageCredit(trip, inline_punch_freed, 0, t) catch {
+                    self.backend.abandon(t);
+                    return error.OutOfMemory;
+                };
+                inline_punch_trip = trip;
+            }
+        };
         const holds = self.releaseHolds();
         holds.hold(out.slice());
         self.backend.commit(t) catch |e| {
@@ -4286,6 +4583,9 @@ pub const DataPlane = struct {
                 error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
                 else => error.Transient,
             };
+        };
+        if (inline_punch_freed != 0) if (inline_punch_trip) |trip| if (self.qsd.load(.acquire)) |q| {
+            q.credit(trip, inline_punch_freed, 0, null) catch {};
         };
         out.holds = holds;
         stats.layout_map_punches.inc();
@@ -4364,14 +4664,26 @@ pub const DataPlane = struct {
             .collapse => prev.size -| delta,
             .insert => prev.size + delta,
         };
+        const new_shifted = layout.Layout.stripedInline(size, entries);
+        const shift_freed: u64 = layout.quotaBytes(prev, self.block_size) -| layout.quotaBytes(new_shifted, self.block_size);
+        var shift_trip: ?quota_types.QuotaTriplet = null;
         const t = self.backend.begin(@src()) catch return error.OutOfMemory;
-        layout.publishLayout(t, .{ .ino = ino, .name_key = self.name_key, .coll_seq = rec.coll_seq, .prev = prev, .layout = layout.Layout.stripedInline(size, entries), .proofs = &.{}, .shift = true }, self.refsSeam(), self.geo) catch |e| {
+        layout.publishLayout(t, .{ .ino = ino, .name_key = self.name_key, .coll_seq = rec.coll_seq, .prev = prev, .layout = new_shifted, .proofs = &.{}, .shift = true }, self.refsSeam(), self.geo) catch |e| {
             self.backend.abandon(t);
             stats.layout_map_merge_failures.inc();
             return switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.Transient,
             };
+        };
+        if (shift_freed != 0) if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+            if (self.inodeTriplet(ino)) |trip| {
+                q.stageCredit(trip, shift_freed, 0, t) catch {
+                    self.backend.abandon(t);
+                    return error.OutOfMemory;
+                };
+                shift_trip = trip;
+            }
         };
         const holds = self.releaseHolds();
         holds.hold(out.slice());
@@ -4383,6 +4695,9 @@ pub const DataPlane = struct {
                 error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
                 else => error.Transient,
             };
+        };
+        if (shift_freed != 0) if (shift_trip) |trip| if (self.qsd.load(.acquire)) |q| {
+            q.credit(trip, shift_freed, 0, null) catch {};
         };
         out.holds = holds;
         stats.layout_shifts.inc();
@@ -4441,7 +4756,7 @@ pub const DataPlane = struct {
     /// window's own `±ref`. Every mid-train crash leaves records staged and
     /// the head not flipped: invisible after remount, reconciled by the
     /// next crossing's diff. The crossing counts, logs ONE INFO line.
-    fn crossing(self: *DataPlane, req: seams.MergeRequest, prev: layout.Layout, coll_seq: u8, merged: []const layout.MapEntryWire, out: *seams.MergeOutcome) seams.MergeError!seams.MergeOutcome {
+    fn crossing(self: *DataPlane, req: seams.MergeRequest, prev: layout.Layout, coll_seq: u8, merged: []const layout.MapEntryWire, out: *seams.MergeOutcome, host_res: ?*quota_qsd.QuotaReservation) seams.MergeError!seams.MergeOutcome {
         const gpa = self.gpa;
         const ino = req.ino;
         self.backend.stampBlockMapTree() catch |e| {
@@ -4488,12 +4803,38 @@ pub const DataPlane = struct {
                     return error.OutOfMemory;
                 };
                 const new_alloc = @as(u64, merged.len) * self.block_size;
-                if (new_alloc != @as(u64, prev.entries.len) * self.block_size) {
+                const old_alloc = @as(u64, prev.entries.len) * self.block_size;
+                const cross_added_blocks: u64 = merged.len -| prev.entries.len;
+                var cross_trip: ?quota_types.QuotaTriplet = null;
+                if (new_alloc != old_alloc) {
                     t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
                         self.backend.abandon(t);
                         return error.OutOfMemory;
                     };
+                    if (cross_added_blocks != 0) if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+                        if (self.inodeTriplet(ino)) |trip| {
+                            q.stageDebit(trip, cross_added_blocks * self.block_size, 0, t) catch {
+                                self.backend.abandon(t);
+                                return error.OutOfMemory;
+                            };
+                            cross_trip = trip;
+                        }
+                    };
                 }
+                self.backend.commit(t) catch |e| {
+                    stats.layout_map_merge_failures.inc();
+                    log.err("ino {d}: a block-map-tree crossing tx failed to commit ({s}) — the records so far are invisible residue the next crossing reconciles", .{ ino, @errorName(e) });
+                    return switch (e) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
+                        else => error.Transient,
+                    };
+                };
+                self.settleMergedBlocks(ino, cross_trip, req.inserts, cross_added_blocks, host_res);
+                pos += n;
+                kvmap.stats.map_migrate_records.add(n);
+                flipped = true;
+                continue;
             }
             self.backend.commit(t) catch |e| {
                 stats.layout_map_merge_failures.inc();
@@ -4544,7 +4885,7 @@ pub const DataPlane = struct {
     /// extend barrier when the size floor passes a live sweep cursor, then
     /// ONE tx = `kvmap.stageWindow` (the records + the window's `±ref`) and
     /// the head Put only when size or cursor moved. Tree reads are O(window).
-    fn kvmapMerge(self: *DataPlane, req: seams.MergeRequest, prev: layout.Layout, coll_seq: u8) seams.MergeError!seams.MergeOutcome {
+    fn kvmapMerge(self: *DataPlane, req: seams.MergeRequest, prev: layout.Layout, coll_seq: u8, host_res: ?*quota_qsd.QuotaReservation) seams.MergeError!seams.MergeOutcome {
         const gpa = self.gpa;
         const ino = req.ino;
         for (req.inserts) |ins| {
@@ -4589,12 +4930,22 @@ pub const DataPlane = struct {
             log.err("ino {d}: the window put of {d} binding(s) failed ({s}) — the upload keeps its custody and retries", .{ ino, window.len, @errorName(e) });
             return mapKvErr(e);
         };
+        var kv_trip: ?quota_types.QuotaTriplet = null;
         if (out.added_blocks != 0) {
             if (self.inodeRecord(ino) catch null) |v| {
-                const new_alloc = v.alloc_bytes + @as(u64, out.added_blocks) * self.block_size;
+                const added_bytes = @as(u64, out.added_blocks) * self.block_size;
+                const new_alloc = v.alloc_bytes + added_bytes;
                 t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
                     self.backend.abandon(t);
                     return error.OutOfMemory;
+                };
+                if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+                    const trip: quota_types.QuotaTriplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                    q.stageDebit(trip, added_bytes, 0, t) catch {
+                        self.backend.abandon(t);
+                        return error.OutOfMemory;
+                    };
+                    kv_trip = trip;
                 };
             }
         }
@@ -4623,6 +4974,7 @@ pub const DataPlane = struct {
                 else => error.Transient,
             };
         };
+        self.settleMergedBlocks(ino, kv_trip, window, out.added_blocks, host_res);
         out.holds = holds;
         stats.layout_map_merges.inc();
         stats.layout_map_merge_blocks.add(window.len);
@@ -4694,6 +5046,8 @@ pub const DataPlane = struct {
                 self.backend.abandon(t);
                 return error.Transient;
             };
+            var barrier_trip: ?quota_types.QuotaTriplet = null;
+            var barrier_freed_bytes: u64 = 0;
             if (page.freed.items.len != 0) {
                 if (self.inodeRecord(ino) catch null) |v| {
                     const new_alloc = v.alloc_bytes -| (@as(u64, page.freed.items.len) * self.block_size);
@@ -4701,6 +5055,16 @@ pub const DataPlane = struct {
                         t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
                             self.backend.abandon(t);
                             return error.OutOfMemory;
+                        };
+                        if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+                            const trip: quota_types.QuotaTriplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                            const freed = v.alloc_bytes - new_alloc;
+                            q.stageCredit(trip, freed, 0, t) catch {
+                                self.backend.abandon(t);
+                                return error.OutOfMemory;
+                            };
+                            barrier_trip = trip;
+                            barrier_freed_bytes = freed;
                         };
                     }
                 }
@@ -4722,6 +5086,9 @@ pub const DataPlane = struct {
                     error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
                     else => error.Transient,
                 };
+            };
+            if (barrier_freed_bytes != 0) if (barrier_trip) |trip| if (self.qsd.load(.acquire)) |q| {
+                q.credit(trip, barrier_freed_bytes, 0, null) catch {};
             };
             kvmap.stats.map_sweep_chunks.inc();
             self.windows.invalidate(ino);
@@ -4908,13 +5275,39 @@ pub const DataPlane = struct {
                     return e;
                 };
             }
-            if (!destroying_corpse and page.freed.items.len != 0) {
+            var sweep_trip: ?quota_types.QuotaTriplet = null;
+            var sweep_freed_bytes: u64 = 0;
+            var sweep_freed_inodes: u64 = 0;
+            if (destroying_corpse) {
+                if (inode) |v| {
+                    if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+                        const trip: quota_types.QuotaTriplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                        q.stageCredit(trip, v.alloc_bytes, 1, t) catch {
+                            self.backend.abandon(t);
+                            return error.OutOfMemory;
+                        };
+                        sweep_trip = trip;
+                        sweep_freed_bytes = v.alloc_bytes;
+                        sweep_freed_inodes = 1;
+                    };
+                }
+            } else if (page.freed.items.len != 0) {
                 if (inode) |v| {
                     const new_alloc = v.alloc_bytes -| (@as(u64, page.freed.items.len) * self.block_size);
                     if (new_alloc != v.alloc_bytes) {
                         t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
                             self.backend.abandon(t);
                             return error.OutOfMemory;
+                        };
+                        if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
+                            const trip: quota_types.QuotaTriplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                            const freed = v.alloc_bytes - new_alloc;
+                            q.stageCredit(trip, freed, 0, t) catch {
+                                self.backend.abandon(t);
+                                return error.OutOfMemory;
+                            };
+                            sweep_trip = trip;
+                            sweep_freed_bytes = freed;
                         };
                     }
                 }
@@ -4930,6 +5323,9 @@ pub const DataPlane = struct {
             self.backend.commit(t) catch |e| {
                 self.releaseHolds().drop(frees.items);
                 return KvBackend.coreError(e);
+            };
+            if (sweep_freed_bytes != 0 or sweep_freed_inodes != 0) if (sweep_trip) |trip| if (self.qsd.load(.acquire)) |q| {
+                q.credit(trip, sweep_freed_bytes, sweep_freed_inodes, null) catch {};
             };
             kvmap.stats.map_sweep_chunks.inc();
             if (outcome == .done and nlink == 0 and inode != null) kvmap.stats.kvmap_corpses_destroyed.inc();

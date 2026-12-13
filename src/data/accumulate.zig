@@ -1742,7 +1742,7 @@ pub fn uploadParkedBlock(table: *Table, deps: UploadDeps, io: Io, ino: u64, bloc
                             fenced = true;
                             return .fence_drop;
                         },
-                        error.NotFound, error.BlockConflict => {
+                        error.NotFound, error.BlockConflict, error.QuotaExceeded => {
                             fsck_guard.deinit();
                             dest.abandon();
                             table.retire(e);

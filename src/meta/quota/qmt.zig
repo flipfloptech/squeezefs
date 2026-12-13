@@ -103,8 +103,13 @@ pub const Qmt = struct {
     usage: std.AutoHashMapUnmanaged(types.QuotaKey, types.QuotaUsage) = .empty,
     ckpts: std.AutoHashMapUnmanaged(CkptKey, u64) = .empty,
 
-    // RAM-only grant ledger (rebuilt on failover via Peer Sync / Adoption).
+    // RAM-only grant ledger & un-checkpointed recall deltas (rebuilt on failover).
     grants: std.AutoHashMapUnmanaged(GrantKey, AppenderGrant) = .empty,
+    /// Signed deltas reported via RAM-only `QuotaRecall` / `QuotaReturn` that have
+    /// not yet been folded into durable `usage` via `QuotaSync` (`seq <= ckpt`).
+    /// Effective usage = `usage + Σ pending_deltas`. Dropped on dead-appender recovery
+    /// when journal replay (`seq > ckpt`) folds the durable truth exactly once.
+    pending_deltas: std.AutoHashMapUnmanaged(GrantKey, delta_codec.DeltaFold.NetDelta) = .empty,
     /// Known live peers (appender_ids) so recall can also reach a peer holding
     /// un-synced deletes even if its tracked grant is 0.
     live_peers: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -126,6 +131,7 @@ pub const Qmt = struct {
         self.usage.deinit(self.gpa);
         self.ckpts.deinit(self.gpa);
         self.grants.deinit(self.gpa);
+        self.pending_deltas.deinit(self.gpa);
         self.live_peers.deinit(self.gpa);
         self.* = undefined;
     }
@@ -188,7 +194,34 @@ pub const Qmt = struct {
     pub fn getUsage(self: *Qmt, qkey: types.QuotaKey) types.QuotaUsage {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        return self.usage.get(qkey) orelse types.QuotaUsage.zero;
+        return self.effectiveUsageLocked(qkey);
+    }
+
+    pub const KeySnapshot = struct {
+        usage: types.QuotaUsage,
+        limits: ?types.QuotaLimits,
+        config: types.QuotaConfig,
+    };
+
+    pub fn queryKey(self: *Qmt, qkey: types.QuotaKey) KeySnapshot {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return .{
+            .usage = self.effectiveUsageLocked(qkey),
+            .limits = self.limits.get(qkey),
+            .config = self.config,
+        };
+    }
+
+    /// Snapshot all known live peer appender IDs (caller frees with `gpa`).
+    pub fn livePeersSnapshot(self: *Qmt, gpa: Allocator) Allocator.Error![]u32 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var out: std.ArrayList(u32) = .empty;
+        errdefer out.deinit(gpa);
+        var it = self.live_peers.keyIterator();
+        while (it.next()) |pid| try out.append(gpa, pid.*);
+        return out.toOwnedSlice(gpa);
     }
 
     pub fn getLimit(self: *Qmt, qkey: types.QuotaKey) ?types.QuotaLimits {
@@ -273,6 +306,17 @@ pub const Qmt = struct {
         min_bytes: u64,
         min_inodes: u64,
     ) QmtError!qsd_mod.AcquireReply {
+        return self.acquireWithDeltas(appender_id, qkey, min_bytes, min_inodes, .{});
+    }
+
+    pub fn acquireWithDeltas(
+        self: *Qmt,
+        appender_id: u32,
+        qkey: types.QuotaKey,
+        min_bytes: u64,
+        min_inodes: u64,
+        deltas: qsd_mod.CellDeltas,
+    ) QmtError!qsd_mod.AcquireReply {
         // First attempt under lock.
         var peers_to_recall: std.ArrayList(u32) = .empty;
         defer peers_to_recall.deinit(self.gpa);
@@ -282,6 +326,17 @@ pub const Qmt = struct {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             try self.live_peers.put(self.gpa, appender_id, {});
+            if (!deltas.isZero()) {
+                try self.foldRecallLocked(appender_id, .{
+                    .qkey = qkey,
+                    .returned_bytes = 0,
+                    .returned_inodes = 0,
+                    .grant_dbytes = deltas.grant_dbytes,
+                    .grant_dinodes = deltas.grant_dinodes,
+                    .bypass_dbytes = deltas.bypass_dbytes,
+                    .bypass_dinodes = deltas.bypass_dinodes,
+                });
+            }
 
             if (try self.tryCarveLocked(appender_id, qkey, min_bytes, min_inodes)) |reply| {
                 return reply;
@@ -317,12 +372,9 @@ pub const Qmt = struct {
             if (replies.items.len > 0) {
                 self.mu.lockUncancelable(self.io);
                 defer self.mu.unlock(self.io);
-                var writes: std.ArrayList(ControlWrite) = .empty;
-                defer writes.deinit(self.gpa);
                 for (replies.items) |r| {
-                    try self.foldRecallLocked(r.peer, r.rep, &writes);
+                    try self.foldRecallLocked(r.peer, r.rep);
                 }
-                if (writes.items.len > 0) try self.commitControl(writes.items);
             }
         }
 
@@ -333,13 +385,17 @@ pub const Qmt = struct {
             return reply;
         }
         const lim = self.limits.get(qkey);
-        const u = self.usage.get(qkey) orelse types.QuotaUsage.zero;
+        const u = self.effectiveUsageLocked(qkey);
         return .{
             .limits = lim,
             .exhausted = true,
             .over_hard = if (lim) |l| l.overHard(u) else false,
             .over_soft = if (lim) |l| l.overSoft(u) else false,
+            .used_bytes = u.bytes,
+            .used_inodes = u.inodes,
             .config_gen = self.config.config_gen,
+            .enforced_mask = self.config.enforced_mask,
+            .statfs_project = self.config.statfs_project,
         };
     }
 
@@ -350,13 +406,17 @@ pub const Qmt = struct {
         min_bytes: u64,
         min_inodes: u64,
     ) Allocator.Error!?qsd_mod.AcquireReply {
+        const u = self.effectiveUsageLocked(qkey);
         const lim = self.limits.get(qkey) orelse {
             return .{
                 .limits = null,
+                .used_bytes = u.bytes,
+                .used_inodes = u.inodes,
                 .config_gen = self.config.config_gen,
+                .enforced_mask = self.config.enforced_mask,
+                .statfs_project = self.config.statfs_project,
             };
         };
-        const u = self.usage.get(qkey) orelse types.QuotaUsage.zero;
         const over_hard = lim.overHard(u);
         const over_soft = lim.overSoft(u);
 
@@ -367,7 +427,11 @@ pub const Qmt = struct {
                 .limits = lim,
                 .over_hard = over_hard,
                 .over_soft = over_soft,
+                .used_bytes = u.bytes,
+                .used_inodes = u.inodes,
                 .config_gen = self.config.config_gen,
+                .enforced_mask = self.config.enforced_mask,
+                .statfs_project = self.config.statfs_project,
             };
         }
 
@@ -410,34 +474,35 @@ pub const Qmt = struct {
             .exhausted = false,
             .over_hard = over_hard,
             .over_soft = over_soft,
+            .used_bytes = u.bytes,
+            .used_inodes = u.inodes,
             .config_gen = self.config.config_gen,
+            .enforced_mask = self.config.enforced_mask,
+            .statfs_project = self.config.statfs_project,
         };
     }
 
-    /// Fold one peer's `RecallReply` (or clean unmount `QuotaReturn`) into
-    /// usage + grant ledger and append durable `quota_usage` updates to `writes`.
+    /// Fold one peer's `RecallReply` (or clean unmount `QuotaReturn`) into RAM
+    /// pending deltas + grant ledger (zero `TREE_CONTROL` writes; durable usage
+    /// advances strictly via `applySync` with `quota_ckpt` for exact-once replay).
     pub fn applyReturn(self: *Qmt, appender_id: u32, replies: []const qsd_mod.RecallReply) QmtError!void {
         types.stats.quota_return_rpcs.inc();
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        var writes: std.ArrayList(ControlWrite) = .empty;
-        defer writes.deinit(self.gpa);
         for (replies) |rep| {
-            try self.foldRecallLocked(appender_id, rep, &writes);
+            try self.foldRecallLocked(appender_id, rep);
         }
-        if (writes.items.len > 0) try self.commitControl(writes.items);
     }
 
     fn foldRecallLocked(
         self: *Qmt,
         appender_id: u32,
         rep: qsd_mod.RecallReply,
-        writes: *std.ArrayList(ControlWrite),
     ) Allocator.Error!void {
         const net_b = rep.grant_dbytes + rep.bypass_dbytes;
         const net_i = rep.grant_dinodes + rep.bypass_dinodes;
         if (net_b != 0 or net_i != 0) {
-            try self.applyUsageDeltaLocked(rep.qkey, net_b, net_i, writes);
+            try self.adjustPendingDeltaLocked(rep.qkey, appender_id, net_b, net_i);
         }
         try self.updateAppenderGrantLocked(
             rep.qkey,
@@ -449,8 +514,9 @@ pub const Qmt = struct {
         );
     }
 
-    /// Idempotent `QuotaSync` handler: folds `items` and advances
-    /// `quota_ckpt:{appender_id, vol_idx} = safe_seq` in ONE atomic control tx.
+    /// Idempotent `QuotaSync` handler: folds journal-backed deltas into durable
+    /// `quota_usage` atomically with `quota_ckpt:{appender_id, vol_idx} = safe_seq`,
+    /// reconciles RAM `pending_deltas`, and updates `grants`.
     /// If `safe_seq != 0 and safe_seq <= current_ckpt`, returns `.already_applied`.
     pub fn applySync(
         self: *Qmt,
@@ -473,10 +539,15 @@ pub const Qmt = struct {
         defer writes.deinit(self.gpa);
 
         for (items) |it| {
-            const net_b = it.grant_dbytes + it.bypass_dbytes;
-            const net_i = it.grant_dinodes + it.bypass_dinodes;
-            if (net_b != 0 or net_i != 0) {
-                try self.applyUsageDeltaLocked(it.qkey, net_b, net_i, &writes);
+            const dur_b = it.durableBytes();
+            const dur_i = it.durableInodes();
+            if (dur_b != 0 or dur_i != 0) {
+                try self.applyUsageDeltaLocked(it.qkey, dur_b, dur_i, &writes);
+            }
+            const pend_adj_b = (it.grant_dbytes + it.bypass_dbytes) - dur_b;
+            const pend_adj_i = (it.grant_dinodes + it.bypass_dinodes) - dur_i;
+            if (pend_adj_b != 0 or pend_adj_i != 0) {
+                try self.adjustPendingDeltaLocked(it.qkey, appender_id, pend_adj_b, pend_adj_i);
             }
             try self.updateAppenderGrantLocked(
                 it.qkey,
@@ -537,7 +608,7 @@ pub const Qmt = struct {
         const gk: GrantKey = .{ .qkey = qkey, .appender_id = appender_id };
         try self.grants.put(self.gpa, gk, .{ .bytes = bytes_avail, .inodes = inodes_avail });
         if (self.limits.get(qkey)) |lim| {
-            const u = self.usage.get(qkey) orelse types.QuotaUsage.zero;
+            const u = self.effectiveUsageLocked(qkey);
             const tot = self.totalGrantedLocked(qkey);
             if (lim.hasHardBytes() and u.bytes + tot.bytes > lim.bytes_hard) {
                 types.stats.quota_hard_overage.fire("adopted peer byte grant exceeded hard_limit after failover");
@@ -563,11 +634,28 @@ pub const Qmt = struct {
         while (uit.next()) |e| {
             if (filter_type) |ft| if (e.key_ptr.qtype != ft) continue;
             try seen.put(gpa, e.key_ptr.*, {});
-            try out.append(gpa, .{
-                .key = e.key_ptr.*,
-                .usage = e.value_ptr.*,
-                .limits = self.limits.get(e.key_ptr.*),
-            });
+            const eff = self.effectiveUsageLocked(e.key_ptr.*);
+            if (!eff.isZero() or self.limits.contains(e.key_ptr.*)) {
+                try out.append(gpa, .{
+                    .key = e.key_ptr.*,
+                    .usage = eff,
+                    .limits = self.limits.get(e.key_ptr.*),
+                });
+            }
+        }
+        var pit = self.pending_deltas.keyIterator();
+        while (pit.next()) |gk| {
+            if (filter_type) |ft| if (gk.qkey.qtype != ft) continue;
+            if (seen.contains(gk.qkey)) continue;
+            try seen.put(gpa, gk.qkey, {});
+            const eff = self.effectiveUsageLocked(gk.qkey);
+            if (!eff.isZero() or self.limits.contains(gk.qkey)) {
+                try out.append(gpa, .{
+                    .key = gk.qkey,
+                    .usage = eff,
+                    .limits = self.limits.get(gk.qkey),
+                });
+            }
         }
         var lit = self.limits.iterator();
         while (lit.next()) |e| {
@@ -638,6 +726,34 @@ pub const Qmt = struct {
         for (to_remove.items) |k| _ = self.grants.remove(k);
     }
 
+    fn effectiveUsageLocked(self: *const Qmt, qkey: types.QuotaKey) types.QuotaUsage {
+        const base = self.usage.get(qkey) orelse types.QuotaUsage.zero;
+        var b: i128 = @intCast(base.bytes);
+        var i: i128 = @intCast(base.inodes);
+        var it = self.pending_deltas.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.qkey.qtype == qkey.qtype and e.key_ptr.qkey.id == qkey.id) {
+                b += e.value_ptr.dbytes;
+                i += e.value_ptr.dinodes;
+            }
+        }
+        return .{
+            .bytes = if (b > 0) @intCast(b) else 0,
+            .inodes = if (i > 0) @intCast(i) else 0,
+        };
+    }
+
+    fn adjustPendingDeltaLocked(self: *Qmt, qkey: types.QuotaKey, appender_id: u32, dbytes: i64, dinodes: i64) Allocator.Error!void {
+        const gk: GrantKey = .{ .qkey = qkey, .appender_id = appender_id };
+        const gop = try self.pending_deltas.getOrPut(self.gpa, gk);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.dbytes += dbytes;
+        gop.value_ptr.dinodes += dinodes;
+        if (gop.value_ptr.dbytes == 0 and gop.value_ptr.dinodes == 0) {
+            _ = self.pending_deltas.remove(gk);
+        }
+    }
+
     fn revokeAppenderGrantsLocked(self: *Qmt, appender_id: u32) void {
         var to_remove: std.ArrayList(GrantKey) = .empty;
         defer to_remove.deinit(self.gpa);
@@ -648,6 +764,15 @@ pub const Qmt = struct {
             }
         }
         for (to_remove.items) |k| _ = self.grants.remove(k);
+
+        to_remove.clearRetainingCapacity();
+        var pit = self.pending_deltas.keyIterator();
+        while (pit.next()) |k| {
+            if (k.appender_id == appender_id) {
+                to_remove.append(self.gpa, k.*) catch {};
+            }
+        }
+        for (to_remove.items) |k| _ = self.pending_deltas.remove(k);
     }
 
     fn commitControl(self: *Qmt, writes: []const ControlWrite) QmtError!void {
@@ -783,14 +908,14 @@ test "QMT + 2 QSDs: strict 0-overage, cross-node delete + on-demand recall with 
             return self.qsds[peer].handleRecall(qk, epoch);
         }
 
-        fn acquire0(ctx: *anyopaque, qk: types.QuotaKey, min_b: u64, min_i: u64) anyerror!qsd_mod.AcquireReply {
+        fn acquire0(ctx: *anyopaque, qk: types.QuotaKey, min_b: u64, min_i: u64, deltas: qsd_mod.CellDeltas) anyerror!qsd_mod.AcquireReply {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.qmt.acquire(0, qk, min_b, min_i);
+            return self.qmt.acquireWithDeltas(0, qk, min_b, min_i, deltas);
         }
 
-        fn acquire1(ctx: *anyopaque, qk: types.QuotaKey, min_b: u64, min_i: u64) anyerror!qsd_mod.AcquireReply {
+        fn acquire1(ctx: *anyopaque, qk: types.QuotaKey, min_b: u64, min_i: u64, deltas: qsd_mod.CellDeltas) anyerror!qsd_mod.AcquireReply {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.qmt.acquire(1, qk, min_b, min_i);
+            return self.qmt.acquireWithDeltas(1, qk, min_b, min_i, deltas);
         }
 
         fn kick0(ctx: *anyopaque) u64 {
@@ -845,7 +970,13 @@ test "QMT + 2 QSDs: strict 0-overage, cross-node delete + on-demand recall with 
     try r1.commit(8 * 1024 * 1024, 1, null);
     try testing.expectEqual(@as(u64, 0), h.corpse_pending_0);
 
-    // Delete the 8 MiB file on QSD 1 and sync -> zero-usage row is pruned!
+    // Sync QSD 1's +8 MiB durably to TREE_CONTROL, then delete & sync -> zero-usage row is pruned!
+    {
+        const items_add = try h.qsds[1].drainSyncItems(gpa);
+        defer gpa.free(items_add);
+        try testing.expectEqual(SyncVerdict.applied, try h.qmt.applySync(1, 0, 99, items_add));
+        try testing.expectEqual(@as(u64, 8 * 1024 * 1024), h.qmt.getUsage(types.QuotaKey.project(42)).bytes);
+    }
     try h.qsds[1].credit(tr, 8 * 1024 * 1024, 1, null);
     const items = try h.qsds[1].drainSyncItems(gpa);
     defer gpa.free(items);

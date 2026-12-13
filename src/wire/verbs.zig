@@ -33,6 +33,7 @@ const geometry = @import("../meta/geometry.zig");
 // @anchor:ops_jobs_verbs — the job fabric's payloads (decision 0003 §G).
 const job_frames = @import("../ops/jobs/frames.zig");
 const admin_frames = @import("../ops/jobs/admin_frames.zig");
+const quota_frames = @import("../meta/quota/frames.zig");
 
 pub const Error = codec.Error;
 pub const Builder = codec.Builder;
@@ -60,6 +61,8 @@ pub const TOKEN_SCHEMA: u32 = 2;
 pub const JOB_SCHEMA: u32 = job_frames.JOB_SCHEMA;
 /// The admin lane's block (`ops/jobs/admin_frames.zig`): ours, starts at 1.
 pub const ADMIN_SCHEMA: u32 = admin_frames.ADMIN_SCHEMA;
+/// The quota block (`meta/quota/frames.zig`, `0x08xx`): ours, starts at 1.
+pub const QUOTA_SCHEMA: u32 = quota_frames.QUOTA_SCHEMA;
 
 pub const Block = enum(u8) {
     wire,
@@ -71,6 +74,8 @@ pub const Block = enum(u8) {
     job,
     /// `0x07xx`: the operator's admin lane on the ONE listener (rung 8).
     admin,
+    /// `0x08xx`: distributed quota grant/recall/sync/config protocol.
+    quota,
 
     pub fn schema(self: Block) u32 {
         return switch (self) {
@@ -80,6 +85,7 @@ pub const Block = enum(u8) {
             .manager => MANAGER_SCHEMA,
             .job => JOB_SCHEMA,
             .admin => ADMIN_SCHEMA,
+            .quota => QUOTA_SCHEMA,
         };
     }
 };
@@ -154,6 +160,14 @@ pub const Verb = enum(u16) {
     admin_rekey = 0x0705,
     admin_fsck = 0x0706,
     admin_dismount_force = 0x0707,
+    admin_quota = 0x0708,
+    // ---- distributed quotas 0x0800 ----
+    quota_acquire = 0x0800,
+    quota_return = 0x0801,
+    quota_sync = 0x0802,
+    quota_recall = 0x0803,
+    quota_config_get = 0x0804,
+    quota_usage_get = 0x0805,
     // ---- the handshake 0xFFF0 (MAC-less, the handshake class cap) ----
     challenge = 0xFFF0,
     prove = 0xFFF1,
@@ -182,6 +196,7 @@ pub const Verb = enum(u16) {
             0x05 => .manager,
             0x06 => .job,
             0x07 => .admin,
+            0x08 => .quota,
             else => unreachable,
         };
     }
@@ -1650,7 +1665,9 @@ pub const SETATTR_ATIME_TOUCH: u32 = 1 << 9;
 pub const SETATTR_SIZE_CLAIM: u32 = 1 << 10;
 /// The inode's project id (`FS_IOC_FSSETXATTR` `fsx_projid`).
 pub const SETATTR_PROJID: u32 = 1 << 11;
-pub const SETATTR_KNOWN: u32 = 0xFFF;
+/// Caller of a shipped `chown`/`chproj` is root (`uid == 0`: bypasses quota hard limits, accounted).
+pub const SETATTR_CALLER_ROOT: u32 = 1 << 12;
+pub const SETATTR_KNOWN: u32 = 0x1FFF;
 
 pub const SetattrWire = extern struct {
     valid: u32,
@@ -1831,7 +1848,8 @@ pub const SHIP_WRITE_MAX: u32 = 1 << 20;
 pub const SHIP_WRITE_APPEND: u16 = 1 << 0;
 pub const SHIP_WRITE_SYNC: u16 = 1 << 1;
 pub const SHIP_WRITE_KILL_SUIDGID: u16 = 1 << 2;
-pub const SHIP_WRITE_KNOWN: u16 = SHIP_WRITE_APPEND | SHIP_WRITE_SYNC | SHIP_WRITE_KILL_SUIDGID;
+pub const SHIP_WRITE_CALLER_ROOT: u16 = 1 << 3;
+pub const SHIP_WRITE_KNOWN: u16 = SHIP_WRITE_APPEND | SHIP_WRITE_SYNC | SHIP_WRITE_KILL_SUIDGID | SHIP_WRITE_CALLER_ROOT;
 
 pub const ShipWriteHead = extern struct {
     volume: u16,
@@ -2085,6 +2103,13 @@ pub fn ReqType(comptime v: Verb) type {
         .admin_rekey => admin_frames.AdminRekeyReq,
         .admin_fsck => admin_frames.AdminFsckReq,
         .admin_dismount_force => admin_frames.AdminDismountForceReq,
+        .admin_quota => quota_frames.AdminQuotaReq,
+        .quota_acquire => quota_frames.QuotaAcquireReq,
+        .quota_return => quota_frames.QuotaReturnReq,
+        .quota_sync => quota_frames.QuotaSyncReq,
+        .quota_recall => quota_frames.QuotaRecallReq,
+        .quota_config_get => quota_frames.QuotaConfigReq,
+        .quota_usage_get => quota_frames.QuotaUsageGetReq,
         .challenge => Challenge,
         .prove => Prove,
         .admitted => Admitted,
@@ -2145,6 +2170,13 @@ pub fn RepType(comptime v: Verb) type {
         .admin_rekey => admin_frames.AdminRekeyReply,
         .admin_fsck => admin_frames.AdminJobSubmitted,
         .admin_dismount_force => admin_frames.AdminVerdictAck,
+        .admin_quota => quota_frames.AdminQuotaReply,
+        .quota_acquire => quota_frames.QuotaAcquireReply,
+        .quota_return => Ack,
+        .quota_sync => quota_frames.QuotaSyncReply,
+        .quota_recall => quota_frames.QuotaRecallReply,
+        .quota_config_get => quota_frames.QuotaConfigReply,
+        .quota_usage_get => quota_frames.QuotaUsageGetReply,
         // The handshake frames are not calls: no reply type.
         .challenge, .prove, .admitted, .refused => Empty,
     };
@@ -2214,7 +2246,13 @@ test "verb numbers: block-coded, unique, the handshake frames at 0xFFF0, every b
     try testing.expectEqual(@as(?Verb, null), Verb.fromWire(0x0200));
     try testing.expectEqual(@as(?Verb, null), Verb.fromWire(0x0606));
     try testing.expectEqual(Verb.admin_dismount_force, Verb.fromWire(0x0707).?);
-    try testing.expectEqual(@as(?Verb, null), Verb.fromWire(0x0708));
+    try testing.expectEqual(Verb.admin_quota, Verb.fromWire(0x0708).?);
+    try testing.expectEqual(@as(?Verb, null), Verb.fromWire(0x0709));
+    try testing.expectEqual(Verb.quota_acquire, Verb.fromWire(0x0800).?);
+    try testing.expectEqual(Verb.quota_usage_get, Verb.fromWire(0x0805).?);
+    try testing.expectEqual(@as(?Verb, null), Verb.fromWire(0x0806));
+    try testing.expectEqual(Block.quota, Verb.quota_acquire.block());
+    try testing.expectEqual(QUOTA_SCHEMA, Verb.quota_recall.schema());
     try testing.expectEqual(Block.admin, Verb.admin_job_list.block());
     try testing.expectEqual(ADMIN_SCHEMA, Verb.admin_volume.schema());
     try testing.expectEqual(frame.Class.control, Verb.admin_job_list.class());
@@ -2509,7 +2547,7 @@ test "cross-owner payloads: a step with a name, the exact lookup, travelling gua
     const claim_alone: SetattrWire = .{ .valid = SETATTR_SIZE_CLAIM, .mode = 0, .uid = 0, .gid = 0, .size = 4096, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0 };
     try testing.expect(!claim_alone.check());
     try testing.expect(!(SetattrWire{ .valid = 0, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0, .projid = 9 }).check());
-    try testing.expect(!(SetattrWire{ .valid = 1 << 12, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0 }).check());
+    try testing.expect(!(SetattrWire{ .valid = 1 << 13, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0 }).check());
     try testing.expect(!(RecordShipHead{ .volume = 0, .kind = 1, .reserved = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = claim_alone }).check());
     _ = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 1, .reserved = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = sa }, .name = "", .value = "" });
     const rs = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 2, .reserved = 0, .name_len = 6, .n_proofs = 0, .value_len = 3, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = .none }, .name = "user.a", .value = "xyz" });

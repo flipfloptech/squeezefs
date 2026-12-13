@@ -255,6 +255,13 @@ const FamilyEcho = struct {
             .admin_rekey => .{ .ok = .{ .admin_rekey = .refusal(.ok, .none) } },
             .admin_fsck => .{ .ok = .{ .admin_fsck = .{ .job_id = 1, .verdict = 0, .reserved = @splat(0) } } },
             .admin_dismount_force => .{ .ok = .{ .admin_dismount_force = .of(.ok) } },
+            .admin_quota => .{ .ok = .{ .admin_quota = .{ .head = .{ .verdict = 0, .enforced_mask = 0, .statfs_project = 1, .more = 0, .row_count = 0, .config_gen = 0, .grant_unit_bytes = 0, .grant_unit_inodes = 0, .sync_interval_ms = 0, .next_cursor = 0, .job_id = 0 }, .rows = &.{} } } },
+            .quota_acquire => .{ .ok = .{ .quota_acquire = .{ .granted_bytes = 0, .granted_inodes = 0, .bytes_soft = 0, .bytes_hard = 0, .inodes_soft = 0, .inodes_hard = 0, .used_bytes = 0, .used_inodes = 0, .config_gen = 0, .flags = 0, .enforced_mask = 0, .statfs_project = 1, .reserved = @splat(0) } } },
+            .quota_return => .{ .ok = .{ .quota_return = .fresh } },
+            .quota_sync => .{ .ok = .{ .quota_sync = .{ .verdict = 0, .enforced_mask = 0, .statfs_project = 1, .reserved = @splat(0), .config_gen = 0 } } },
+            .quota_recall => .{ .ok = .{ .quota_recall = .{ .returned_bytes = 0, .returned_inodes = 0, .grant_dbytes = 0, .grant_dinodes = 0, .bypass_dbytes = 0, .bypass_dinodes = 0, .recall_epoch = 0 } } },
+            .quota_config_get => .{ .ok = .{ .quota_config_get = .{ .enforced_mask = 0, .statfs_project = 1, .reserved = @splat(0), .config_gen = 0, .grant_unit_bytes = 0, .grant_unit_inodes = 0, .sync_interval_ms = 0, .reserved2 = 0 } } },
+            .quota_usage_get => .{ .ok = .{ .quota_usage_get = .{ .bytes_used = 0, .inodes_used = 0, .bytes_soft = 0, .bytes_hard = 0, .inodes_soft = 0, .inodes_hard = 0, .config_gen = 0, .has_limit = 0, .enforced_mask = 0, .statfs_project = 1, .reserved = @splat(0) } } },
             .ping, .challenge, .prove, .admitted, .refused => unreachable,
         };
     }
@@ -386,6 +393,13 @@ test "four in-process daemons exchange every verb family's shape over the hub: e
     _ = try c.call(.{ .admin_rekey = .{ .kdf_salt = @splat(1), .key_id = @splat(2), .throttle_pct = 0, .reserved = @splat(0) } });
     _ = try c.call(.{ .admin_fsck = .{ .flags = 0, .throttle_pct = 0, .reserved = @splat(0), .shard_k = 0, .shard_n = 0 } });
     _ = try c.call(.{ .admin_dismount_force = .{ .reserved = 0 } });
+    _ = try c.call(.{ .admin_quota = .{ .op = 0, .qtype = 0, .enforced_mask = 0xFF, .statfs_project = 0xFF, .id = 0, .bytes_soft = 0, .bytes_hard = 0, .inodes_soft = 0, .inodes_hard = 0, .grant_unit_bytes = 0, .grant_unit_inodes = 0, .sync_interval_ms = 0, .cursor = 0 } });
+    _ = try c.call(.{ .quota_acquire = .{ .appender_id = 1, .qtype = 0, .reserved = @splat(0), .id = 1000, .reserved2 = 0, .want_bytes = 4096, .want_inodes = 1 } });
+    _ = try c.call(.{ .quota_return = .{ .head = .{ .appender_id = 1, .count = 0 }, .items = &.{} } });
+    _ = try c.call(.{ .quota_sync = .{ .head = .{ .appender_id = 1, .vol_idx = 0, .reserved = 0, .safe_seq = 0, .count = 0, .reserved2 = 0 }, .items = &.{} } });
+    _ = try c.call(.{ .quota_recall = .{ .qtype = 0, .flags = 0, .enforced_mask = 0, .statfs_project = 1, .id = 1000, .recall_epoch = 1, .config_gen = 1 } });
+    _ = try c.call(.{ .quota_config_get = .{ .head = .{ .appender_id = 1, .adopt_count = 0 }, .adopt = &.{} } });
+    _ = try c.call(.{ .quota_usage_get = .{ .qtype = 2, .reserved = @splat(0), .id = 42 } });
     _ = try c.call(.{ .ping = .{} });
     // Every verb reached daemon 1 exactly once (ping is served before the table).
     var total: u32 = 0;

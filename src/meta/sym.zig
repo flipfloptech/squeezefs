@@ -36,6 +36,7 @@ pub const kvda_home = if (builtin.os.tag == .linux) @import("sym/kvda_home.zig")
 pub const tokens = @import("sym/tokens.zig");
 pub const membership = @import("sym/membership.zig");
 pub const xv = @import("sym/xv.zig");
+pub const quota_service = @import("sym/quota_service.zig");
 
 /// Process-wide appender instruments (the per-volume words — `appenders_
 /// live`, `appenders_capacity`, `manager_lease`, the ring bytes — ride the
@@ -105,4 +106,5 @@ test {
     _ = tokens;
     _ = membership;
     _ = xv;
+    _ = quota_service;
 }

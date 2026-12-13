@@ -108,6 +108,8 @@ const verbs = @import("../../wire/verbs.zig");
 const frame = @import("../../wire/frame.zig");
 const screen_mod = @import("../../wire/screen.zig");
 const proc = @import("../guard/proc.zig");
+const quota_service = @import("quota_service.zig");
+const quota_types = @import("../quota/types.zig");
 
 comptime {
     if (builtin.os.tag != .linux) @compileError("sym/wire_plane is Linux only (charter §1.2); gate the import on builtin.os.tag");
@@ -701,6 +703,8 @@ pub const WirePlane = struct {
     /// — never off this mount's cache. Bound into the filesystem by
     /// `mount`; its kernel-invalidation half joins once the session is up.
     divert: tokens.Divert,
+    /// Distributed quota plane (QSD on every writable mount; QMT also on Volume 0 manager).
+    quota: *quota_service.QuotaPlane,
     /// `SQUEEZEFS_TEST_MEMBERSHIP_LEAVE_LOST`: the clean stop sends no
     /// membership leave (a leave lost on the wire: the home shard keeps
     /// the row for its successor's roster).
@@ -782,11 +786,40 @@ pub const WirePlane = struct {
             .supply_svc = .{ .plane = xv_plane },
             .t_owner_ms = t_owner_ms,
             .divert = undefined,
+            .quota = undefined,
             .sink = .{},
         };
         errdefer self.peers.deinit();
         if (be0.sym != null) try self.startManagerHalf(t_owner_ms, identity) else try self.startJoinedHalfPre();
         errdefer self.stopHalf();
+        const quota_block_size: u64 = readQuotaBlockSize(gpa, be0);
+        const quota_appender_id: u32 = if (be0.joined) |js| js.appenderId() else 0;
+        self.quota = try quota_service.QuotaPlane.create(
+            gpa,
+            io,
+            quota_appender_id,
+            quota_block_size,
+            set.volumes.len,
+            be0.sym != null,
+            .{
+                .ctx = self,
+                .commitControl = if (be0.sym != null) &quotaCommitControlFn else null,
+                .callManager = if (be0.joined != null) &quotaCallManagerFn else null,
+                .callPeer = if (be0.sym != null) &quotaCallPeerFn else null,
+            },
+        );
+        errdefer self.quota.destroy();
+        if (be0.sym != null) {
+            self.loadQuotaFromControl() catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.Io,
+            };
+            if (self.mgr) |m| {
+                for (m.bindings) |b| b.quota_recovery = .{ .ctx = self, .recover = &quotaRecoverDeadFn };
+            }
+        }
+        for (set.volumes, 0..) |be, vi| be.cv.armQuotaTracker(&self.quota.trackers[vi]);
+        errdefer for (set.volumes) |be| be.cv.disarmQuotaTracker();
         // The parked guard scopes' sweep reads the owner's word on each
         // scope's client (the manager's roster; a joiner's census view);
         // the belt for a client it has no word on is the manager's
@@ -844,6 +877,7 @@ pub const WirePlane = struct {
         self.svc.register(.block_grant, .{ .ctx = self, .serve = &serveBlockGrant });
         self.svc.register(.return_blocks, .{ .ctx = self, .serve = &serveReturnBlocks });
         self.svc.register(.free_blocks, .{ .ctx = self, .serve = &serveFreeBlocks });
+        self.quota.register(&self.svc);
         self.listener = listener.Listener.start(gpa, io, bind, &self.svc, secret, .{ .env = env, .raw_cpus = raw_cpus, .nofile = listener.raiseNofile() }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BindOff => unreachable,
@@ -862,6 +896,7 @@ pub const WirePlane = struct {
         // durable record per managed volume; a joiner to the manager's
         // table over the wire, then its membership join with it.
         if (self.mgr != null) try self.publishEndpoints() else try self.startJoinedHalfPost();
+        self.quota.pullConfigAndAdopt();
         // The recall hook on every volume's pass (kept for a successor
         // incarnation).
         set.armTokens(&self.hook);
@@ -1200,6 +1235,8 @@ pub const WirePlane = struct {
         if (readmitted) |h| h.settleData(h.ctx, true);
         self.pusher.identity = js.appenderId();
         self.steps.plane.rebindOwner(js.appenderId());
+        for (self.set.volumes, 0..) |be, vi| if (vi < self.quota.trackers.len) be.cv.armQuotaTracker(&self.quota.trackers[vi]);
+        self.quota.onRejoin(js.appenderId());
         const host = self.rejoin_host.load(.acquire);
         if (host) |h| h.rebound(h.ctx);
         // The posture word is the successor gate's (running).
@@ -1388,6 +1425,10 @@ pub const WirePlane = struct {
 
     pub fn stop(self: *WirePlane) void {
         self.set.armTokens(null);
+        // Flush committed kind-10 quota deltas and return unused local grants
+        // while the manager link and peer connections are still live.
+        self.quota.flushAndReturnAll();
+        for (self.set.volumes) |be| be.cv.disarmQuotaTracker();
         // A joiner's pending shipped frees reach the holder while its link
         // and membership stand; then its clean leave of the shard FIRST
         // (the manager's owner deletes the member row; a leave over a park
@@ -1421,6 +1462,8 @@ pub const WirePlane = struct {
             if (j.js.resolution.snapshot().state == .pending) j.js.resolution.terminate();
         }
         self.listener.stop();
+        self.quota.unregister(&self.svc);
+        self.quota.destroy();
         stats.wire_listener_up.set(0);
         stats.wire_listener_connections.set(0);
         self.divert.deinit();
@@ -2033,6 +2076,7 @@ pub const WirePlane = struct {
         stats.wire_listener_connections.set(self.listener.liveConnections());
         if (self.writer_plane) |w| w.tick();
         if (self.holder_plane.load(.acquire)) |hp| hp.tick();
+        self.quota.tick();
         const m = self.mgr orelse return;
         const now = nowMs();
         const evicted = m.owner.expireDue(now);
@@ -2310,6 +2354,128 @@ pub const WirePlane = struct {
 
     fn set0(self: *WirePlane) *@import("bind.zig").AppenderSet {
         return self.set.volumes[0].sym.?;
+    }
+
+    // ---- QuotaPlane host seams & TREE_CONTROL boot loader ----
+
+    fn readQuotaBlockSize(gpa: Allocator, be0: *KvBackend) u64 {
+        const default_bs: u64 = @import("../../data/layout.zig").DEFAULT_CHUNK;
+        const raw = (be0.lookup(gpa, key.TREE_CONTROL, set_config.CONTROL_KEY) catch return default_bs) orelse return default_bs;
+        defer gpa.free(raw);
+        var cfg = set_config.decode(gpa, raw, null) catch return default_bs;
+        defer cfg.deinit(gpa);
+        return if (cfg.block_size != 0) cfg.block_size else default_bs;
+    }
+
+    fn loadQuotaFromControl(self: *WirePlane) !void {
+        const be0 = self.set.volumes[0];
+        const m = &(self.quota.qmt orelse return);
+
+        // 1. quota_config
+        if (try be0.lookup(self.gpa, key.TREE_CONTROL, cr.quotaConfigKey().slice())) |raw| {
+            defer self.gpa.free(raw);
+            if (cr.QuotaConfigRecord.decode(raw)) |rec| {
+                self.quota.applyLoadedConfig(.{
+                    .enforced_mask = rec.enforced_mask,
+                    .statfs_project = rec.statfs_project,
+                    .config_gen = rec.config_gen,
+                    .grant_unit_bytes = rec.grant_unit_bytes,
+                    .grant_unit_inodes = rec.grant_unit_inodes,
+                    .sync_interval_ms = rec.sync_interval_ms,
+                });
+            } else |_| {}
+        }
+
+        // 2. quota_limit
+        {
+            var kvs: std.ArrayList(tree.KeyValue) = .empty;
+            defer tree.deinitKeyValues(self.gpa, &kvs);
+            const r = cr.rangeOf(.quota_limit);
+            try be0.range(self.gpa, key.TREE_CONTROL, r.start.slice(), r.end.slice(), std.math.maxInt(usize), &kvs);
+            for (kvs.items) |kv| {
+                const dk = cr.quotaKeyOf(kv.key) orelse continue;
+                const qt = quota_types.QuotaType.fromU8(dk.qtype) orelse continue;
+                const rec = cr.QuotaLimitRecord.decode(kv.value) catch continue;
+                try m.loadLimit(.{ .qtype = qt, .id = dk.id }, .{
+                    .bytes_soft = rec.bytes_soft,
+                    .bytes_hard = rec.bytes_hard,
+                    .inodes_soft = rec.inodes_soft,
+                    .inodes_hard = rec.inodes_hard,
+                });
+            }
+        }
+
+        // 3. quota_usage
+        {
+            var kvs: std.ArrayList(tree.KeyValue) = .empty;
+            defer tree.deinitKeyValues(self.gpa, &kvs);
+            const r = cr.rangeOf(.quota_usage);
+            try be0.range(self.gpa, key.TREE_CONTROL, r.start.slice(), r.end.slice(), std.math.maxInt(usize), &kvs);
+            for (kvs.items) |kv| {
+                const dk = cr.quotaKeyOf(kv.key) orelse continue;
+                const qt = quota_types.QuotaType.fromU8(dk.qtype) orelse continue;
+                const rec = cr.QuotaUsageRecord.decode(kv.value) catch continue;
+                try m.loadUsage(.{ .qtype = qt, .id = dk.id }, .{
+                    .bytes = rec.bytes_used,
+                    .inodes = rec.inodes_used,
+                });
+            }
+        }
+
+        // 4. quota_ckpt
+        {
+            var kvs: std.ArrayList(tree.KeyValue) = .empty;
+            defer tree.deinitKeyValues(self.gpa, &kvs);
+            const r = cr.rangeOf(.quota_ckpt);
+            try be0.range(self.gpa, key.TREE_CONTROL, r.start.slice(), r.end.slice(), std.math.maxInt(usize), &kvs);
+            for (kvs.items) |kv| {
+                const ck = cr.quotaCkptOf(kv.key) orelse continue;
+                const rec = cr.QuotaCkptRecord.decode(kv.value) catch continue;
+                try m.loadCkpt(ck.appender_id, ck.vol_idx, rec.last_seq);
+            }
+        }
+
+        // 5. Fold any kind-10 journal deltas retained across mount bring-up replay strictly above ckpt.
+        for (self.set.volumes) |be| {
+            const kept = be.keptQuotaDeltas();
+            if (kept.len == 0) continue;
+            const df = try self.gpa.alloc(quota_service.DeadQuotaFrame, kept.len);
+            defer self.gpa.free(df);
+            for (kept, df) |*k, *out| {
+                out.* = .{ .seq = k.seq, .key = &k.key, .value = k.valueSlice() };
+            }
+            try self.quota.foldReplayedFrames(0, be.index, df);
+        }
+    }
+
+    fn quotaCommitControlFn(ctx: *anyopaque, ops: []const quota_service.ControlOp) anyerror!void {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        const recs = try self.gpa.alloc(manager.ControlRecord, ops.len);
+        defer self.gpa.free(recs);
+        for (ops, recs) |op, *dst| {
+            dst.* = switch (op) {
+                .put => |p| .{ .put = .{ .key = p.key, .value = p.value } },
+                .delete => |dk| .{ .delete = dk },
+            };
+        }
+        try WirePlane.controlEntry(self.set0(), recs, .parking);
+    }
+
+    fn quotaCallManagerFn(ctx: *anyopaque, req: verbs.Request) errors.Error!verbs.Reply {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        const j = self.joined orelse return error.NotManager;
+        return j.js.link.call(req);
+    }
+
+    fn quotaCallPeerFn(ctx: *anyopaque, appender_id: u32, req: verbs.Request) errors.Error!verbs.Reply {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        const link = self.peers.linkForHolder(appender_id) orelse return error.HolderUnreachable;
+        return link.call(link.ctx, req);
+    }
+
+    fn quotaRecoverDeadFn(ctx: *anyopaque, appender_id: u32, vol_idx: u16, dead_frames: []const quota_service.DeadQuotaFrame) void {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        self.quota.recoverDeadAppender(appender_id, vol_idx, dead_frames);
     }
 
     // ---- clocks ----

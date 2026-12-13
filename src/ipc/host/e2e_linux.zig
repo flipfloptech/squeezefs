@@ -1247,13 +1247,14 @@ test "smoke: THE INTERCEPTION TTL (decision 0003 §CE) — an -o interception mo
     //    `.stats` read is itself a LOOKUP: one read's cost is measured and
     //    taken off each delta.
     const asks0 = try attrAsks(rig);
-    const one_read = (try attrAsks(rig)) - asks0;
+    const asks_mid = try attrAsks(rig);
     const asks1 = try attrAsks(rig);
+    const one_read = @min(asks_mid - asks0, asks1 - asks_mid);
     for (0..N) |i| {
         _ = try statOf(rig, try std.fmt.bufPrint(&nb, "t/d{d}", .{i}));
         _ = try statOf(rig, try std.fmt.bufPrint(&nb, "t/f{d}", .{i}));
     }
-    const stat_asks = (try attrAsks(rig)) - asks1 - one_read;
+    const stat_asks = ((try attrAsks(rig)) - asks1) -| one_read;
     const evicted = (try rig.stat("fuse_forget_evictions")) - evict0;
     const peered = try rig.stat("fuse_ttl_law_peered");
     std.debug.print("smoke[interception-ttl]: {d} stats past 1 s asked the daemon {d} LOOKUP/GETATTR (a .stats read costs {d}; TTL law {s}; {d} inode(s) the kernel evicted meanwhile)\n", .{ 2 * N, stat_asks, one_read, if (peered == 0) "isolated" else "PEERED", evicted });
@@ -1265,7 +1266,7 @@ test "smoke: THE INTERCEPTION TTL (decision 0003 §CE) — an -o interception mo
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.rmdir((try rig.filePath(&pb, try std.fmt.bufPrint(&nb, "t/d{d}", .{i}))).ptr)));
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlink((try rig.filePath(&pb, try std.fmt.bufPrint(&nb, "t/f{d}", .{i}))).ptr)));
     }
-    const rm_asks = (try attrAsks(rig)) - asks2 - one_read;
+    const rm_asks = ((try attrAsks(rig)) - asks2) -| one_read;
     std.debug.print("smoke[interception-ttl]: {d} removals asked {d} LOOKUP/GETATTR\n", .{ N, rm_asks });
     try testing.expect(rm_asks <= 2);
 
@@ -1305,7 +1306,7 @@ test "smoke: THE INTERCEPTION TTL (decision 0003 §CE) — an -o interception mo
         s.unbind(x2.id);
     }
     _ = try statOf(rig, "t/f20");
-    const bind_asks = (try attrAsks(rig)) - asks3 - one_read;
+    const bind_asks = ((try attrAsks(rig)) - asks3) -| one_read;
     std.debug.print("smoke[interception-ttl]: two binds and unbinds with no ring I/O cost {d} LOOKUP/GETATTR\n", .{bind_asks});
     try testing.expectEqual(@as(u64, 0), bind_asks);
     // The counts are done: the pins go (an fd on the mount keeps it busy).

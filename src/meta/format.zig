@@ -6,14 +6,13 @@
 //! (O_DIRECT from the first byte) and executes the steps; nothing here
 //! touches a device or randomness (`uuid` and the set identity are inputs).
 //!
-//! Every volume is a one-member forest (decision 0003 Q2): the control tree
-//! (kind 8: the caller's format-time control records — the `set_config`
-//! record on the set's member 0, empty elsewhere) and the native slot tree
-//! holding the description's records under their kind-carrying keys. The
-//! SYMMETRIC class (the default, charter §5.5) also stamps `SYMMETRIC_PLANE`
-//! and `META_PR_ALL_REGISTRANTS` and writes the appender directory's first link (heap extent 0, zeroed,
-//! its `KVAD` header FIRST) and appender 0's `Free` page at the fixed ring's
-//! slot 1; `--single-writer` is the flat opt-out with no appender region.
+//! Every volume is a symmetric forest (decision 0003 Q2; charter §5.5):
+//! `SYMMETRIC_PLANE` and `META_PR_ALL_REGISTRANTS` stamped, the appender
+//! directory's first link at heap extent 0 (zeroed, its `KVAD` header
+//! FIRST), appender 0's `Free` page at the fixed ring's slot 1, the
+//! control tree (kind 8: the caller's format-time control records — the
+//! `set_config` record on member 0, empty elsewhere) and the native slot
+//! tree holding the description's records under their kind-carrying keys.
 //!
 //! The order is `geometry.buildPlan`'s: zero `[0, heap.start)` (quick-format
 //! hygiene — the heap is NOT wiped; dead frames fail the uuid-namespaced seq
@@ -50,8 +49,6 @@ pub const zero_chunk: usize = 1 << 20;
 /// The format options plus the identities the CLI mints (random in
 /// production; fixed for deterministic images).
 pub const FormatOptions = struct {
-    /// The symmetric plane by default; `--single-writer` is the opt-out.
-    class: geometry.Class = .symmetric,
     node_size: u64 = superblock.default_node_size,
     /// `--meta-journal-mb` in bytes; null = the clamp.
     journal_len_override: ?u64 = null,
@@ -146,23 +143,19 @@ pub fn planFormatWith(gpa: Allocator, volume_len: u64, opts: FormatOptions, desc
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const sb = try geometry.plan(volume_len, opts.node_size, opts.journal_len_override, opts.uuid, opts.set, opts.class, diag);
+    const sb = try geometry.plan(volume_len, opts.node_size, opts.journal_len_override, opts.uuid, opts.set, diag);
     const build_plan = geometry.buildPlan(sb);
 
     // The allocator over the planned heap; the layout (frames stamped
-    // `(0, 0)`: the one-member forest's stamp); the writer from the uuid
-    // base.
+    // `(0, 0)`: the format's stamp); the writer from the uuid base.
     const total = sb.totalExtents();
     var alloc = try alloc_ext.ExtentAllocator.format(gpa, total, alloc_core.compactionReserveExtents(total), alloc_ext.builder_pending_cap);
     defer alloc.deinit();
     // The directory link is heap extent 0, claimed BEFORE any tree so the
     // trees pack behind it.
-    var dir_extents: u64 = 0;
-    if (sb.symmetricPlaneStamped()) {
-        const e = alloc.claimInternal() catch return error.VolumeTooSmall;
-        assert(e == 0 and sb.appender_dir.start == sb.heap.start);
-        dir_extents = 1;
-    }
+    const dir_ext = alloc.claimInternal() catch return error.VolumeTooSmall;
+    assert(dir_ext == 0 and sb.appender_dir.start == sb.heap.start);
+    const dir_extents: u64 = 1;
     const layout = try node.NodeLayout.new(@intCast(opts.node_size), null);
     var images: std.ArrayList(node.WrittenNode) = .empty;
     defer images.deinit(a);
@@ -260,8 +253,7 @@ pub fn planFormatWith(gpa: Allocator, volume_len: u64, opts: FormatOptions, desc
     };
 }
 
-/// `zero_range` in ≤ 1 MiB chunks, every chunk a view of ONE zero buffer
-/// (the format's and `enable-symmetric`'s).
+/// `zero_range` in ≤ 1 MiB chunks, every chunk a view of ONE zero buffer.
 pub fn pushZero(a: Allocator, steps: *std.ArrayList(Step), zeros: []const u8, start: u64, len: u64) Allocator.Error!void {
     var off = start;
     const end = start + len;
@@ -294,10 +286,6 @@ const test_uuid: [16]u8 = "kv-backend-test!".*;
 const test_set: geometry.SetIdentity = .{ .set_uuid = "set-uuid-fixture".*, .hash_seed = 0x5EED_CAFE_F00D_D00D };
 
 fn testOpts() FormatOptions {
-    return .{ .class = .single_writer, .node_size = 65536, .journal_len_override = MiB, .uuid = test_uuid, .set = test_set };
-}
-
-fn symOpts() FormatOptions {
     return .{ .node_size = 65536, .journal_len_override = MiB, .uuid = test_uuid, .set = test_set };
 }
 
@@ -306,9 +294,9 @@ fn expectMounts(gpa: Allocator, image: []const u8, volume_len: u64, extents_allo
     const fmt = try superblock.classifyVolumeImages(image[0..4096], image[@intCast(superblock.backupOffsetFor(volume_len).?)..][0..4096], volume_len, null);
     try testing.expectEqual(superblock.SuperblockSlot.primary, fmt.slot);
     const sb = fmt.format.v5;
-    try testing.expectEqual(sb.symmetricPlaneStamped(), !sb.appender_dir.isNone());
-    try testing.expectEqual(sb.metaPrAllRegistrantsStamped(), sb.symmetricPlaneStamped());
-    try testing.expectEqual(sb.features_incompat & ~(superblock.symmetric_plane | superblock.meta_pr_all_registrants), 0);
+    try testing.expect(sb.symmetricPlaneStamped() and !sb.appender_dir.isNone());
+    try testing.expect(sb.metaPrAllRegistrantsStamped());
+    try testing.expectEqual(superblock.features_incompat_required, sb.features_incompat);
     const layout = try node.NodeLayout.new(sb.node_size, null);
     var record = (try ledger.newestValid(gpa, image[@intCast(sb.root_ledger.start)..][0..@intCast(sb.root_ledger.len)])) orelse return error.TestUnexpectedResult;
     defer record.deinit(gpa);
@@ -335,19 +323,67 @@ fn expectMounts(gpa: Allocator, image: []const u8, volume_len: u64, extents_allo
     try testing.expect(std.mem.allEqual(u8, image[@intCast(ring.start)..][0..@intCast(ring.len)], 0));
 }
 
-test "the default format is the symmetric class: the bit stamped, the directory link at heap extent 0 zeroed with its KVAD header first, appender 0's Free page at the fixed ring's slot 1 naming the ring proper, the other three slots zero, the trees packed behind the link; mounts" {
+test "format builds the symmetric forest: required bits stamped, directory link at heap extent 0 with KVAD header first, appender 0 Free page at fixed ring slot 1, trees packed behind the link; mounts" {
     const gpa = testing.allocator;
     const len = 64 * MiB;
-    var plan = try planFormat(gpa, len, symOpts(), null);
+    var opts = testOpts();
+    opts.root_uid = 1000;
+    opts.root_gid = 1001;
+    var plan = try planFormat(gpa, len, opts, null);
     defer plan.deinit();
     const sb = plan.superblock;
-    try testing.expect(sb.symmetricPlaneStamped());
+    try testing.expectEqual(superblock.features_incompat_required, sb.features_incompat);
     try testing.expectEqual(ExtentRef{ .start = sb.heap.start, .len = 65536 }, sb.appender_dir);
     try testing.expectEqual(@as(u64, 3), plan.extents_allocated);
     try testing.expectEqual(@as(u64, 2), plan.nodes_written);
+    try testing.expectEqual(@as(u64, 2), plan.next_ino);
+    try testing.expectEqual(@as(u64, 1), plan.ledger_seq);
+    const base = node_seq.nodeSeqBase(test_uuid);
+    try testing.expectEqual(base + 2, plan.node_seq_watermark);
+    try testing.expectEqual(@as(usize, 2), plan.tree_roots.len);
+    try testing.expectEqual(ledger.RootId.control, plan.tree_roots[0].id);
+    try testing.expectEqual(ledger.RootId.native_slot, plan.tree_roots[1].id);
     // The trees sit behind the directory link.
-    try testing.expectEqual(sb.heap.start + 65536, plan.tree_roots[0].node_addr);
-    try testing.expectEqual(sb.heap.start + 2 * 65536, plan.tree_roots[1].node_addr);
+    for (plan.tree_roots, 1..) |r, i| {
+        try testing.expectEqual(base + i, r.node_seq);
+        try testing.expectEqual(sb.heap.start + i * 65536, r.node_addr);
+    }
+    // Steps: 2 zero chunks, 2 dir steps (zero + KVAD header), 1 appender0
+    // page, 2 tree nodes, 1 bitmap page, 1 ledger slot (barrier), tail SB
+    // (barrier), sector 0 (barrier).
+    const s = plan.steps;
+    try testing.expectEqual(@as(usize, 2 + 2 + 1 + 2 + 1 + 1 + 2), s.len);
+    try testing.expectEqual(@as(u64, 0), s[0].offset);
+    try testing.expectEqual(zero_chunk, s[0].bytes.len);
+    try testing.expectEqual(@as(u64, MiB), s[1].offset);
+    try testing.expectEqual(@as(usize, 1_245_184 - (1 << 20)), s[1].bytes.len);
+    try testing.expect(std.mem.allEqual(u8, s[1].bytes, 0));
+    try testing.expectEqual(sb.heap.start + 65536, s[5].offset);
+    try testing.expectEqualStrings("KVND", s[5].bytes[0..4]);
+    try testing.expectEqual(@as(usize, 4096), s[5].bytes.len); // the empty control tree
+    try testing.expectEqual(key.TREE_CONTROL, s[5].bytes[6]);
+    try testing.expectEqual(@as(usize, 8192), s[6].bytes.len); // header + base frame (ino 1)
+    try testing.expectEqual(key.KIND_INTERIOR, s[6].bytes[6]);
+    try testing.expectEqualStrings("KBSF", s[6].bytes[4096..4100]);
+    try testing.expectEqualStrings("BSET", s[6].bytes[4096 + bset.BSET_FRAME_LEN ..][0..4]);
+    try testing.expect(std.mem.allEqual(u8, s[6].bytes[4096 + @offsetOf(bset.FrameHeaderWire, "appender_id_le") ..][0..8], 0)); // stamp (0, 0)
+    try testing.expectEqual(sb.alloc_bitmap.start, s[7].offset);
+    try testing.expectEqual(alloc_ext.page_magic, std.mem.readInt(u32, s[7].bytes[0..4], .little));
+    try testing.expectEqual(@as(u8, 0b111), s[7].bytes[24]);
+    try testing.expectEqual(sb.root_ledger.start + 4096, s[8].offset);
+    try testing.expectEqual(ledger.ROOT_LEDGER_MAGIC, std.mem.readInt(u32, s[8].bytes[0..4], .little));
+    try testing.expect(s[8].barrier_after);
+    try testing.expectEqual(sb.backupOffset(), s[9].offset);
+    try testing.expect(s[9].barrier_after);
+    try testing.expectEqual(@as(u64, 0), s[10].offset);
+    try testing.expect(s[10].barrier_after);
+    try testing.expectEqualSlices(u8, s[9].bytes, s[10].bytes);
+    try testing.expectEqual(@as(u64, 1), superblock.sectorGeneration(s[10].bytes));
+    try testing.expectEqual(@as(usize, 3), plan.barrierCount());
+    // Sector 0 is written exactly twice: zeroed first, stamped last.
+    var sector0_writes: usize = 0;
+    for (s) |st| sector0_writes += @intFromBool(st.offset == 0);
+    try testing.expectEqual(@as(usize, 2), sector0_writes);
     const image = try gpa.alloc(u8, len);
     defer gpa.free(image);
     @memset(image, 0xA5);
@@ -370,74 +406,6 @@ test "the default format is the symmetric class: the bit stamped, the directory 
     @memset(image, 0);
     plan.apply(image);
     try expectMounts(gpa, image, len, 3);
-    // Determinism holds for the class too, and the two classes differ only
-    // by the plane (same set identity, same stamp).
-    const again = try formatImage(gpa, len, symOpts());
-    defer gpa.free(again);
-    try testing.expectEqualSlices(u8, image, again);
-}
-
-test "the one-member forest plan: features 0, the control tree (empty) then the native slot tree as real leaves at base+1..2 stamped (0,0), bitmap slot A gen 1, ledger seq 1 in slot 1 with the stamp, SB tail copy then sector 0, 3 barriers; mounts" {
-    const gpa = testing.allocator;
-    const len = 64 * MiB;
-    var opts = testOpts();
-    opts.root_uid = 1000;
-    opts.root_gid = 1001;
-    var plan = try planFormat(gpa, len, opts, null);
-    defer plan.deinit();
-    try testing.expectEqual(@as(u64, 0), plan.superblock.features_incompat);
-    try testing.expectEqual(@as(u64, 2), plan.nodes_written);
-    try testing.expectEqual(@as(u64, 2), plan.next_ino);
-    try testing.expectEqual(@as(u64, 1), plan.ledger_seq);
-    const base = node_seq.nodeSeqBase(test_uuid);
-    try testing.expectEqual(base + 2, plan.node_seq_watermark);
-    try testing.expectEqual(@as(usize, 2), plan.tree_roots.len);
-    try testing.expectEqual(ledger.RootId.control, plan.tree_roots[0].id);
-    try testing.expectEqual(ledger.RootId.native_slot, plan.tree_roots[1].id);
-    for (plan.tree_roots, 1..) |r, i| {
-        try testing.expectEqual(base + i, r.node_seq);
-        try testing.expectEqual(plan.superblock.heap.start + (i - 1) * 65536, r.node_addr);
-    }
-    try testing.expect(plan.superblock.appender_dir.isNone());
-    // Steps: 2 zero chunks (heap.start = 1,245,184 < 2 MiB), 2 nodes, 1
-    // bitmap page, 1 ledger slot (barrier), tail SB (barrier), sector 0
-    // (barrier).
-    const s = plan.steps;
-    try testing.expectEqual(@as(usize, 2 + 2 + 1 + 1 + 2), s.len);
-    try testing.expectEqual(@as(u64, 0), s[0].offset);
-    try testing.expectEqual(zero_chunk, s[0].bytes.len);
-    try testing.expectEqual(@as(u64, MiB), s[1].offset);
-    try testing.expectEqual(@as(usize, 1_245_184 - (1 << 20)), s[1].bytes.len);
-    try testing.expect(std.mem.allEqual(u8, s[1].bytes, 0));
-    try testing.expectEqual(plan.superblock.heap.start, s[2].offset);
-    try testing.expectEqualStrings("KVND", s[2].bytes[0..4]);
-    try testing.expectEqual(@as(usize, 4096), s[2].bytes.len); // the empty control tree
-    try testing.expectEqual(key.TREE_CONTROL, s[2].bytes[6]);
-    try testing.expectEqual(@as(usize, 8192), s[3].bytes.len); // header + base frame (ino 1)
-    try testing.expectEqual(key.KIND_INTERIOR, s[3].bytes[6]);
-    try testing.expectEqualStrings("KBSF", s[3].bytes[4096..4100]);
-    try testing.expectEqualStrings("BSET", s[3].bytes[4096 + bset.BSET_FRAME_LEN ..][0..4]);
-    try testing.expect(std.mem.allEqual(u8, s[3].bytes[4096 + @offsetOf(bset.FrameHeaderWire, "appender_id_le") ..][0..8], 0)); // stamp (0, 0)
-    try testing.expectEqual(plan.superblock.alloc_bitmap.start, s[4].offset);
-    try testing.expectEqual(alloc_ext.page_magic, std.mem.readInt(u32, s[4].bytes[0..4], .little));
-    try testing.expectEqual(@as(u8, 0b11), s[4].bytes[24]);
-    try testing.expectEqual(plan.superblock.root_ledger.start + 4096, s[5].offset);
-    try testing.expectEqual(ledger.ROOT_LEDGER_MAGIC, std.mem.readInt(u32, s[5].bytes[0..4], .little));
-    try testing.expect(s[5].barrier_after);
-    try testing.expectEqual(plan.superblock.backupOffset(), s[6].offset);
-    try testing.expect(s[6].barrier_after);
-    try testing.expectEqual(@as(u64, 0), s[7].offset);
-    try testing.expect(s[7].barrier_after);
-    try testing.expectEqualSlices(u8, s[6].bytes, s[7].bytes);
-    try testing.expectEqual(@as(u64, 1), superblock.sectorGeneration(s[7].bytes));
-    try testing.expectEqual(@as(usize, 3), plan.barrierCount());
-    // Sector 0 is written exactly twice: zeroed first, stamped last.
-    var sector0_writes: usize = 0;
-    for (s) |st| sector0_writes += @intFromBool(st.offset == 0);
-    try testing.expectEqual(@as(usize, 2), sector0_writes);
-    const image = try formatImage(gpa, len, opts);
-    defer gpa.free(image);
-    try expectMounts(gpa, image, len, 2);
     // The native tree holds ino 1 (owner stamped) under its kind-carrying key.
     const layout = try node.NodeLayout.new(65536, null);
     var native = try node.verifyNodeExtent(gpa, image[@intCast(plan.tree_roots[1].node_addr)..][0..65536], layout, plan.tree_roots[1].node_addr, 0, null);
@@ -450,6 +418,9 @@ test "the one-member forest plan: features 0, the control tree (empty) then the 
     try testing.expectEqual(@as(u32, 1000), iv.uid);
     try testing.expectEqual(@as(u32, 1001), iv.gid);
     try testing.expectEqual(builder.S_IFDIR | 0o755, iv.mode);
+    const again = try formatImage(gpa, len, opts);
+    defer gpa.free(again);
+    try testing.expectEqualSlices(u8, image, again);
 }
 
 test "the control tree carries the caller's format-time records: a set_config-shaped record lands in tree 0 as a seq-0 Put the mount-side lookup path finds; a member with none still has one real empty leaf" {
@@ -465,7 +436,7 @@ test "the control tree carries the caller's format-time records: a set_config-sh
     defer gpa.free(image);
     @memset(image, 0);
     plan.apply(image);
-    try expectMounts(gpa, image, len, 2);
+    try expectMounts(gpa, image, len, 3);
     const layout = try node.NodeLayout.new(65536, null);
     var control = try node.verifyNodeExtent(gpa, image[@intCast(plan.tree_roots[0].node_addr)..][0..65536], layout, plan.tree_roots[0].node_addr, 0, null);
     defer control.deinit(gpa);
@@ -485,8 +456,8 @@ test "the control tree carries the caller's format-time records: a set_config-sh
     // Without control records the control leaf is header-only (4096 B).
     var bare = try planFormat(gpa, len, testOpts(), null);
     defer bare.deinit();
-    try testing.expectEqual(@as(usize, 4096), bare.steps[2].bytes.len);
-    try testing.expect(plan.steps[2].bytes.len > 4096);
+    try testing.expectEqual(@as(usize, 4096), bare.steps[5].bytes.len);
+    try testing.expect(plan.steps[5].bytes.len > 4096);
 }
 
 test "determinism: one description + uuid + set identity ⇒ byte-identical images; a different uuid moves every node seq and the superblock; the hash_seed is the set identity's, never derived from a uuid" {
@@ -545,7 +516,7 @@ test "a populated description packs a multi-level native tree; the ledger and bi
     defer gpa.free(full);
     @memset(full, 0);
     plan.apply(full);
-    try expectMounts(gpa, full, len, plan.nodes_written);
+    try expectMounts(gpa, full, len, plan.extents_allocated);
     // The native root is interior and routes to every leaf; the leaves hold
     // every record of the description, ino-major.
     const layout = try node.NodeLayout.new(65536, null);

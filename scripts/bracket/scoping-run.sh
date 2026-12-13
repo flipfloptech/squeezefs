@@ -40,7 +40,6 @@ run nvmet-loop fsync-4k
 run nvmet-loop creates-mdtest
 run nvmet-loop rename-unlink
 run nvmet-loop tar-x
-run nvmet-loop creates-mdtest --lever posture
 # The /build baseline (file-backed, shared disk).
 run file seq-write-1m-direct
 run file rand-4k-write

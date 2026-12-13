@@ -553,7 +553,7 @@ pub fn writeMetaEntry(w: *Io.Writer, index: usize, e: MetaEntry) Io.Writer.Error
     try w.print(" [{s}] {s}\n", .{ if (e.mounted) "mounted" else "not mounted", e.path });
 
     try entryField(w, "device");
-    try w.print("{s}, v{d}, {d} MiB ({d} B), node {d} B, {s}, features 0x{x} ro 0x{x}\n", .{ copyVerdict(e.snap.slot == .backup), superblock.version_v5, sb.volume_len >> 20, sb.volume_len, sb.node_size, if (sb.symmetricPlaneStamped()) "symmetric" else "single-writer", sb.features_incompat, sb.features_ro });
+    try w.print("{s}, v{d}, {d} MiB ({d} B), node {d} B, {s}, features 0x{x} ro 0x{x}\n", .{ copyVerdict(e.snap.slot == .backup), superblock.version_v5, sb.volume_len >> 20, sb.volume_len, sb.node_size, if (sb.symmetricPlaneStamped()) "symmetric" else "unsupported (no SYMMETRIC_PLANE)", sb.features_incompat, sb.features_ro });
 
     try entryField(w, "identity");
     try w.writeAll("set ");

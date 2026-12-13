@@ -184,9 +184,9 @@ pub const Plane = struct {
         self.door = .{ .table = table, .io = io, .armed = false, .hosted = .{ .ctx = self, .hosts = hostsFn }, .foreign_touch = .{ .ctx = self, .note = foreignTouchFn }, .t_idle_ns = t_idle_ns };
         self.cache = resolve.SlotHolderCache.init(gpa, table, self, ownsFn);
         // The priming law (charter §5.5 "Every writer's open primes its
-        // frame stamps at its FIRST frame writer"): on a symmetric volume
-        // the seam is in the cache before the preflight can flush a frame.
-        if (be.sb.symmetricPlaneStamped()) try self.primeFrames();
+        // frame stamps at its FIRST frame writer"): the seam is in the cache
+        // before the preflight can flush a frame.
+        try self.primeFrames();
         return self;
     }
 

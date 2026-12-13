@@ -6,9 +6,9 @@
 //! ONE OR MORE metadata volumes as a v5 set (decision 0003 Q2, §M; charter
 //! §5.4: member `p` of `n` stamps the stride run `{p, n, ceil((W − p)/n)}`
 //! — the identity distribution, one run per member; member 0 hosts slot
-//! 0's native keyspace and the `set_config` record; the SYMMETRIC plane is
-//! stamped by default — the appender directory and appender 0's page —
-//! and `--single-writer` is the flat opt-out, charter §5.5) plus ZERO OR
+//! 0's native keyspace and the `set_config` record; every volume carries
+//! the SYMMETRIC plane — the appender directory and appender 0's page —
+//! charter §5.5) plus ZERO OR
 //! MORE data volumes, each given
 //! its identity (`data/data_superblock.zig`), and the set's ONE
 //! `set_config` control record written by the format transaction into
@@ -361,7 +361,6 @@ pub fn run(p: cli.Process, f: args.Format) u8 {
         backend.formatVolume(p.gpa, mp, .{
             .env = p.env,
             .pool = pool,
-            .class = if (f.single_writer) .single_writer else .symmetric,
             .node_size = node_size,
             .journal_len_override = f.journal_len,
             .uuid = vol_uuids[i],
@@ -384,10 +383,9 @@ pub fn run(p: cli.Process, f: args.Format) u8 {
 
     // The summary.
     const vlen = device_loader.volumeLength(path) catch 0;
-    p.stdout.print("formatted {s}: " ++ format_banner ++ ", {d}-member set ({s}), member 0 {d} B, node {d} B, journal {s}, root owner {d}:{d}\n", .{
+    p.stdout.print("formatted {s}: " ++ format_banner ++ ", {d}-member set (symmetric: SYMMETRIC_PLANE + META_PR_ALL_REGISTRANTS), member 0 {d} B, node {d} B, journal {s}, root owner {d}:{d}\n", .{
         f.meta_uri,
         meta.paths.len,
-        if (f.single_writer) "--single-writer: the flat class, no appender region" else "the symmetric plane: SYMMETRIC_PLANE stamped, the appender directory and appender 0's page written",
         vlen,
         node_size,
         if (f.journal_len != null) "explicit" else "derived clamp(volume/64, 8 MiB, 32 MiB)",

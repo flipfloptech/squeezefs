@@ -171,7 +171,7 @@ pub fn noteRefusal(r: RungRefusal) void {
 pub fn writeRefusal(w: *std.Io.Writer, r: RungRefusal) std.Io.Writer.Error!void {
     switch (r) {
         .declaration => try w.writeAll("rung 1: SQUEEZEFS_SYMMETRIC_META=0 on a volume stamped with the symmetric plane — once armed, stays armed (`-o ro` is the read posture)"),
-        .bits => |b| try w.print("rung 2: volume {d} lacks incompat bit {d} (the forest + appender directory) — `squeezefs volume enable-symmetric` stamps it", .{ b.volume, b.bit }),
+        .bits => |b| try w.print("rung 2: volume {d} lacks incompat bit {d} (the forest + appender directory) — flat `--single-writer` volumes are retired; reformat the set", .{ b.volume, b.bit }),
         .membership_off => try w.writeAll("rung 3: SQUEEZEFS_MW_BIND=off on a writable mount — a writer that cannot be SEEN cannot be EVICTED, and the S6 eviction is what records a death"),
         .registrant => |e| try w.print("rung 4: the registrant join refused: {s}", .{@errorName(e)}),
         .join => |e| try w.print("rung 5: JoinAppender refused: {s}", .{@errorName(e)}),

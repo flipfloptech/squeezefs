@@ -31,7 +31,7 @@ trap cleanup EXIT
 SZ=$(blockdev --getsz "$LD")
 dmsetup create "$DM" --table "0 $SZ log-writes $LD $LL" || { echo "direct_cut: SKIP (dmsetup create failed)"; exit 0; }
 ln -sfn "/dev/mapper/$DM" "$W/ost0"
-"$BIN" format --force --single-writer "sqmeta://$LM" "sqdata://$W/ost0" > "$W/format.log" 2>&1 || { cat "$W/format.log"; echo "direct_cut: FAIL (format)"; exit 1; }
+"$BIN" format --force "sqmeta://$LM" "sqdata://$W/ost0" > "$W/format.log" 2>&1 || { cat "$W/format.log"; echo "direct_cut: FAIL (format)"; exit 1; }
 SQUEEZEFS_TEST_IPC_ALLOW_DIRTY=1 "$BIN" mount --daemon --supervise --log-file "$LOG" -o default_permissions,allow_other,interception=direct "sqmeta://$LM" "$W/mnt" || { tail -20 "$LOG"; echo "direct_cut: FAIL (mount)"; exit 1; }
 pid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mount"]["pid"])' "$W/mnt/.stats")
 # A resident striped file: 8 MiB laid down through the kernel, synced.

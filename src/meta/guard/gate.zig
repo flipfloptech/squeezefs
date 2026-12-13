@@ -254,14 +254,13 @@ pub const Guard = struct {
     }
 
     /// The grace's early end (decision 0003 §DL): every live member's host
-    /// key the census lists is registered on this namespace. A flat volume
-    /// has no member: true at once. False on a symmetric one without a
+    /// key the census lists is registered on this namespace. False without a
     /// census (no wire plane yet; its owner still re-asserting) or a report.
     fn everyLiveMemberRegistered(g: *Guard, c: *pr.Client) bool {
         const keys = blk: {
             g.hooks_lock.lock();
             defer g.hooks_lock.unlock();
-            const census = g.census orelse return !g.be.sb.symmetricPlaneStamped();
+            const census = g.census orelse return false;
             break :blk census.keys(census.ctx, g.gpa) catch return false;
         };
         defer g.gpa.free(keys);
@@ -712,17 +711,16 @@ pub const Guard = struct {
 
     /// §2.4's B1 half, on the blocking pool (a passthru command parks the
     /// issuing thread in its ring).
-    fn arbitrate(g: *Guard, c: *pr.Client, evidence: claim.Evidence) backend.OpenError!void {
+    fn arbitrate(g: *Guard, c: *pr.Client, _: claim.Evidence) backend.OpenError!void {
         const sqz = exec.SqzIo.fromIo(g.io);
-        const r = sqz.runBlocking(arbitrateBlocking, .{ g, c, evidence }) catch return error.ThreadSpawnFailed;
+        const r = sqz.runBlocking(arbitrateBlocking, .{ g, c }) catch return error.ThreadSpawnFailed;
         return r;
     }
 
-    fn arbitrateBlocking(g: *Guard, c: *pr.Client, evidence: claim.Evidence) backend.OpenError!void {
-        // A symmetric set's manager holds WEAR. Single-manager exclusion is
-        // the successor's preempt-all (decision 0004 §4.4): it unregisters
-        // every other host. A flat volume's single writer holds Write Exclusive.
-        c.rtype = if (g.be.sb.symmetricPlaneStamped()) nvme.RTYPE_WEAR else nvme.RTYPE_WRITE_EXCLUSIVE;
+    fn arbitrateBlocking(g: *Guard, c: *pr.Client) backend.OpenError!void {
+        // The manager holds WEAR. Single-manager exclusion is the successor's
+        // preempt-all (decision 0004 §4.4): it unregisters every other host.
+        c.rtype = nvme.RTYPE_WEAR;
         if (g.early_fresh) |f| {
             // Registered and holding before the first device write (the
             // backend's step 3b): only the counters here.
@@ -737,7 +735,7 @@ pub const Guard = struct {
             // Enrolled under the register's lock: a co-located departure
             // sees this process (B3).
             if (g.fence_reg) |*reg| try g.enrolLocked(reg, .pending);
-            try g.hold(c, evidence);
+            try g.hold(c);
             if (locked) {
                 if (fresh) guard.stats.pr_host_registrations.inc() else guard.stats.pr_host_adoptions.inc();
             }
@@ -746,31 +744,13 @@ pub const Guard = struct {
         if (c.identityShared() catch false) log.warn("{s}: another registration shares this mount's wire host id — fencing between the two is PROCESS-LOCAL (co-located mounts on one registrant)", .{g.be.path});
     }
 
-    /// The hold. Symmetric volumes take the preempt-all (`c.rtype` is WEAR).
-    /// A flat volume acquires Write Exclusive, or preempts the one holder.
-    fn hold(g: *Guard, c: *pr.Client, evidence: claim.Evidence) backend.OpenError!void {
-        if (c.rtype == nvme.RTYPE_WEAR) {
-            const outcome = host_fence.takeSuccession(c, g.be.path, g.be.env) catch return error.Busy;
-            g.keep_hold = outcome.kept();
-            // A first manager acquires an unreserved namespace. A successor's
-            // preempt-all is what opens the window (decision 0004 §4.6).
-            if (outcome == .preempted) g.succession = .{ .since_ns = clock.monotonicNs() };
-            return;
-        }
-        c.acquire() catch |e| switch (e) {
-            error.ReservationConflict => {
-                const victim = (c.holder() catch |re| return g.prErrorLog(c, "report", re)) orelse {
-                    log.err("{s}: reservation acquire conflicted but the report names no holder — refusing to arbitrate blind (single-writer guard)", .{g.be.path});
-                    return error.Busy;
-                };
-                g.keep_hold = true;
-                if (victim == c.key) return;
-                c.preempt(victim) catch |pe| return g.prErrorLog(c, "preempt", pe);
-                guard.stats.preempts.inc();
-                log.warn("{s}: preempted stale reservation holder key {x:0>16} (device-fenced takeover; writer_claim evidence was {s})", .{ g.be.path, victim, @tagName(evidence.standing()) });
-            },
-            else => return g.prErrorLog(c, "acquire", e),
-        };
+    /// The hold: WEAR preempt-all (decision 0004 §4.4).
+    fn hold(g: *Guard, c: *pr.Client) backend.OpenError!void {
+        const outcome = host_fence.takeSuccession(c, g.be.path, g.be.env) catch return error.Busy;
+        g.keep_hold = outcome.kept();
+        // A first manager acquires an unreserved namespace. A successor's
+        // preempt-all is what opens the window (decision 0004 §4.6).
+        if (outcome == .preempted) g.succession = .{ .since_ns = clock.monotonicNs() };
     }
 
     // ---- the claim record through the conveyor ----
@@ -818,7 +798,7 @@ pub const Guard = struct {
     /// guessing would drop a key the next open can no longer see. A chain
     /// past 64 keys refuses the takeover.
     fn stageFenceDebt(g: *Guard, t: *backend.KvTx) backend.OpenError!void {
-        if (g.be.index != 0 or !g.be.sb.symmetricPlaneStamped()) return;
+        if (g.be.index != 0) return;
         const own: u64 = if (g.prClient()) |c| c.key else 0;
         const add = g.livePage0HostKey() catch |e| {
             log.err("meta volume {s}: appender 0's page could not be read ({s}) — the fence debt would drop the predecessor's host key, refusing the mount", .{ g.be.path, @errorName(e) });
@@ -1079,7 +1059,6 @@ pub const Guard = struct {
     /// volume's judged markers are removed (decision 0004 §4.4.2). A lapse
     /// owns the namespace instead. The claim refresh stays outside this.
     fn considerMarkers(g: *Guard) void {
-        if (!g.be.sb.symmetricPlaneStamped()) return;
         const reg = &(g.fence_reg orelse return);
         if (g.lapse_since_ns != 0) return;
         if (!marker.survey(reg.dir(), false).needsCheck()) return;
@@ -1803,10 +1782,6 @@ const Vol = struct {
     }
 
     fn create(gpa: Allocator, name: []const u8, flush_ms: ?[]const u8) !*Vol {
-        return createClassed(gpa, name, flush_ms, .symmetric);
-    }
-
-    fn createClassed(gpa: Allocator, name: []const u8, flush_ms: ?[]const u8, class: geometry.Class) !*Vol {
         const self = try gpa.create(Vol);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .env = std.process.Environ.Map.init(gpa), .sqz = undefined, .pool = undefined };
@@ -1825,7 +1800,7 @@ const Vol = struct {
         const fd: linux.fd_t = @intCast(rc);
         defer _ = linux.close(fd);
         if (linux.errno(linux.ftruncate(fd, @intCast(test_volume_len))) != .SUCCESS) return error.CannotSizeDevice;
-        try backend.formatVolume(gpa, self.path(), .{ .env = &self.env, .pool = self.pool, .node_size = 65536, .journal_len_override = 1 << 20, .uuid = "guard-vol-uuid!!".*, .set = .{ .set_uuid = "guard-set-uuid!!".*, .hash_seed = 0x6A6A_6A6A_1234_5678 }, .class = class });
+        try backend.formatVolume(gpa, self.path(), .{ .env = &self.env, .pool = self.pool, .node_size = 65536, .journal_len_override = 1 << 20, .uuid = "guard-vol-uuid!!".*, .set = .{ .set_uuid = "guard-set-uuid!!".*, .hash_seed = 0x6A6A_6A6A_1234_5678 } });
         return self;
     }
 
@@ -2226,16 +2201,14 @@ test "review (the lapse claim window, decision 0003 §DG.13(h)): a lapse's re-ac
     try log.testing.expectAllFired();
 }
 
-test "the recovery ladder step 2 on PR: a TTL-stale foreign claim with a foreign reservation holder is PREEMPTED (one preempt, holder transferred); a FRESH foreign claim is refused BEFORE any PR arbitration; a conflict with no holder in the report refuses blind" {
+test "the recovery ladder step 2 on PR (WEAR): a TTL-stale foreign claim with a foreign WEAR holder is PREEMPTED (preempt-all, holder transferred); a FRESH foreign claim is refused BEFORE any PR arbitration; a non-WEAR reservation refuses loud" {
     const gpa = testing.allocator;
-    // Flat (`--single-writer`). A symmetric hold refuses a reservation that
-    // is not WEAR (decision 0004 §6.4) instead of preempting its one holder.
-    const v = try Vol.createClassed(gpa, "preempt", null, .single_writer);
+    const v = try Vol.create(gpa, "preempt", null);
     defer v.destroy();
     var ns = fake.Namespace.init(gpa);
     defer ns.deinit();
     var host: fake.Host = .{ .ns = &ns, .host_id = host_a_id };
-    // The stale foreign claim + the foreign holder on the device.
+    // The stale foreign claim + the foreign WEAR holder on the device.
     {
         const be = try v.open(.{ .test_identity = ident(boot_b, 900, 9), .test_pid_probe = PidTable.probe }, 0);
         var old = be.guard.?.ourClaim();
@@ -2247,12 +2220,12 @@ test "the recovery ladder step 2 on PR: a TTL-stale foreign claim with a foreign
         be.close();
     }
     try ns.seedHolder(0xdead_beef);
-    const preempts0 = guard.stats.preempts.load();
+    ns.rtype = nvme.RTYPE_WEAR;
+    const preempt_alls0 = guard.stats.preempt_alls.load();
     {
         const me = ident(boot_a, 4000, 777);
         const be = try v.open(.{ .test_identity = me, .test_namespace = host.face(), .test_pid_probe = PidTable.probe }, 0);
-        try testing.expectEqual(@as(u32, 1), ns.preempts);
-        try testing.expectEqual(preempts0 + 1, guard.stats.preempts.load());
+        try testing.expectEqual(preempt_alls0 + 1, guard.stats.preempt_alls.load());
         try testing.expectEqual(@as(?u64, claim.prKey(me.writerId(0), boot_a)), ns.holder);
         try testing.expect(!ns.isRegistered(0xdead_beef));
         be.close();
@@ -2264,6 +2237,7 @@ test "the recovery ladder step 2 on PR: a TTL-stale foreign claim with a foreign
         be.close();
     }
     try ns.seedHolder(0xdead_beef);
+    ns.rtype = nvme.RTYPE_WEAR;
     const cmds = ns.commands;
     log.testing.expectErrorLogs(1);
     try testing.expectError(error.Busy, v.open(.{ .test_identity = ident(boot_a, 4000, 777), .test_namespace = host.face(), .test_pid_probe = PidTable.probe }, 0));
@@ -2271,15 +2245,11 @@ test "the recovery ladder step 2 on PR: a TTL-stale foreign claim with a foreign
     // Only the RESCAP probe ran (the posture), never a register/acquire.
     try testing.expectEqual(cmds + 1, ns.commands);
     try testing.expectEqual(@as(?u64, 0xdead_beef), ns.holder);
-    // Clear the claim through the verb, then a conflict whose report has
-    // no holder: a reservation held with rtype 0 cannot exist, so forge an
-    // acquire conflict by an UNREGISTERED foreign host… the fake conflicts
-    // an acquire only for registration reasons; make the report blind by
-    // seeding the holder under rtype 0.
+    // Clear the claim through the verb, then a non-WEAR reservation refuses
+    // loud (decision 0004 §6.4).
     var uri_buf: [160]u8 = undefined;
     const meta_uri = try std.fmt.bufPrint(&uri_buf, "sqmeta://{s}", .{v.path()});
     {
-        // The planted claim is fresh: age it past the TTL first.
         const be = try v.open(.{ .test_identity = ident(boot_b, 900, 9), .test_pid_probe = PidTable.probe }, 0);
         var old = be.guard.?.ourClaim();
         old.ts_ns -= 100 * std.time.ns_per_s;
@@ -2292,7 +2262,7 @@ test "the recovery ladder step 2 on PR: a TTL-stale foreign claim with a foreign
         defer r.deinit();
         try testing.expect(!r.refused());
     }
-    ns.rtype = 0;
+    ns.rtype = nvme.RTYPE_WRITE_EXCLUSIVE;
     log.testing.expectErrorLogs(1);
     try testing.expectError(error.Busy, v.open(.{ .test_identity = ident(boot_a, 4000, 777), .test_namespace = host.face(), .test_pid_probe = PidTable.probe }, 0));
     try log.testing.expectAllFired();
@@ -2804,29 +2774,6 @@ test "pr5 debt record: the claim transaction on volume 0 unions the predecessor'
         try storeFenceDebt(be, &.{});
         try expectDebt(be, &.{});
     }
-}
-
-test "decision 0003 §DL: a flat (single-writer) volume has no member to wait for — its lapse grace ends at the first lapse beat" {
-    const gpa = testing.allocator;
-    const v = try Vol.createClassed(gpa, "lapse-flat", "600000", .single_writer);
-    defer v.destroy();
-    var ns = fake.Namespace.init(gpa);
-    defer ns.deinit();
-    var host: fake.Host = .{ .ns = &ns, .host_id = host_a_id };
-    const me = ident(boot_a, 4000, 779);
-    const be = try v.open(.{ .test_identity = me, .test_namespace = host.face(), .test_pid_probe = PidTable.probe }, 0);
-    defer be.close();
-    const g = be.guard.?;
-    g.lapse_grace_ns = 600 * std.time.ns_per_s;
-    try testing.expect(!be.sb.symmetricPlaneStamped());
-    const re0 = guard.stats.pr_reacquires.load();
-    const early0 = guard.stats.lapse_early_ends.load();
-    ns.powerCycle();
-    g.beat();
-    try testing.expectEqual(re0 + 1, guard.stats.pr_reacquires.load());
-    try testing.expectEqual(early0 + 1, guard.stats.lapse_early_ends.load());
-    try testing.expectEqual(@as(?u64, claim.prKey(me.writerId(0), boot_a)), ns.holder);
-    try testing.expect(!be.isFailed());
 }
 
 fn readAppender0(be: *KvBackend) !appender_page.Page {

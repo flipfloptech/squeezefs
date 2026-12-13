@@ -349,8 +349,6 @@ pub const JoinOptions = struct {
 pub const FormatOptions = struct {
     env: *const std.process.Environ.Map,
     pool: ?*uring_fs.Pool = null,
-    /// The symmetric plane by default; `--single-writer` is the opt-out.
-    class: geometry.Class = .symmetric,
     node_size: u64 = superblock.default_node_size,
     journal_len_override: ?u64 = null,
     /// Per-volume identity (the CLI mints it from `Io.randomSecure`).
@@ -387,7 +385,6 @@ pub fn formatVolume(gpa: Allocator, path: []const u8, opts: FormatOptions) Forma
     var dev: device_loader.DeviceLoader = .{ .gpa = gpa, .pool = pool, .path = path, .mode = mode, .ledger_base = 0, .bitmap_base = 0 };
     var diag: geometry.PlanRefusal = undefined;
     var plan = format.planFormat(gpa, volume_len, .{
-        .class = opts.class,
         .node_size = opts.node_size,
         .journal_len_override = opts.journal_len_override,
         .uuid = opts.uuid,
@@ -404,17 +401,17 @@ pub fn formatVolume(gpa: Allocator, path: []const u8, opts: FormatOptions) Forma
     };
     defer plan.deinit();
     try dev.writeSteps(plan.steps);
-    log.info("formatted {s}: format v4 ({s}), member {d} of {d}, {d} B, node {d} B, journal {d} B, {d} extents", .{ path, @tagName(opts.class), opts.member_position, opts.member_count, volume_len, opts.node_size, plan.superblock.journal.len, plan.superblock.totalExtents() });
+    log.info("formatted {s}: format v5 (symmetric), member {d} of {d}, {d} B, node {d} B, journal {d} B, {d} extents", .{ path, opts.member_position, opts.member_count, volume_len, opts.node_size, plan.superblock.journal.len, plan.superblock.totalExtents() });
 }
 
-/// The writer-open refusal for a symmetric volume with no bit 4. The log
-/// seam does not keep the text; tests assert this writer.
+/// The writer-open refusal for a volume with no bit 4. The log seam does not
+/// keep the text; tests assert this writer.
 pub fn writeUnconvertedMetaPr(w: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
     try w.print("meta volume {s}: this symmetric volume has no META_PR_ALL_REGISTRANTS (incompat bit 4) — pre-WEAR volumes are unsupported (decision 0004 PR-8); reformat the set", .{path});
 }
 
 fn refuseUnconvertedMetaPr(path: []const u8, sb: superblock.Superblock) OpenError!void {
-    if (!sb.symmetricPlaneStamped() or sb.metaPrAllRegistrantsStamped()) return;
+    if (sb.metaPrAllRegistrantsStamped()) return;
     var buf: [linux.PATH_MAX * 2 + 512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     writeUnconvertedMetaPr(&w, path) catch {};
@@ -600,7 +597,7 @@ pub const KvBackend = struct {
         var dev: device_loader.DeviceLoader = .{ .gpa = gpa, .pool = pool, .path = owned_path, .mode = mode, .ledger_base = 0, .bitmap_base = 0 };
 
         // 3. The superblock, both copies.
-        const classified = try readSuperblock(gpa, &dev, path, opts.env, volume_len);
+        const classified = try readSuperblock(gpa, &dev, path, volume_len);
         const sb = classified.sb;
         if (opts.guard.mode == .writer) try refuseUnconvertedMetaPr(path, sb);
 
@@ -633,7 +630,7 @@ pub const KvBackend = struct {
                 // manager, never preempted: the open refuses.
                 if (try guard.gate.Guard.freshClaimEarly(gpa, io, opts.env, pool, path, local, probe)) |c| return guard.gate.Guard.refuseFresh(path, c);
                 holdEarlyIfArmed(io, opts.env, path, "SQUEEZEFS_TEST_EARLY_HOLD_PARK", "the claim probed again, the hold not taken");
-                e.takeHold(opts.env, sb.symmetricPlaneStamped(), path) catch return error.Busy;
+                e.takeHold(opts.env, path) catch return error.Busy;
                 // Once more under the hold: a writer that committed its claim
                 // in the instant between that probe and the hold held the
                 // reservation then, so this hold preempted its host — fenced,
@@ -823,7 +820,7 @@ pub const KvBackend = struct {
         // unmount). Installed before the first reservation — the guard's
         // claim, the bring-up cover — so no record of this incarnation
         // sorts below the old one's.
-        if (sb.symmetricPlaneStamped()) be.reg.recoverSeqOffset(try sym.bind.AppenderSet.page0SeqOffset(be));
+        be.reg.recoverSeqOffset(try sym.bind.AppenderSet.page0SeqOffset(be));
         try be.alignRingHead();
         be.cache.installApplyFloor(be.applyFloorSource());
 
@@ -874,7 +871,7 @@ pub const KvBackend = struct {
             .barrier = be.dev.barrierSink(),
             .ledger = .{ .ctx = be, .writeSlot = ledgerSlotHook },
             .pages = .{ .ctx = be, .writePage = bitmapPageHook },
-            .record = .{ .ctx = be, .treeRoots = treeRootsFn, .next_ino = &be.ino, .node_seq = &be.seq, .membershipStamp = stampForLedger, .publishGuestRoots = publishGuestRootsHook, .unpublishedGuestFloor = unpublishedGuestFloor, .appenderPages = if (sb.symmetricPlaneStamped()) appenderPagesHook else null, .dataPages = if (sb.symmetricPlaneStamped()) dataPagesHook else null },
+            .record = .{ .ctx = be, .treeRoots = treeRootsFn, .next_ino = &be.ino, .node_seq = &be.seq, .membershipStamp = stampForLedger, .publishGuestRoots = publishGuestRootsHook, .unpublishedGuestFloor = unpublishedGuestFloor, .appenderPages = appenderPagesHook, .dataPages = dataPagesHook },
             .smo = be.ckpt_seam.seam(),
             .maintenance = .{ .ctx = be, .pop = popMaintenance, .pending = maintenancePending, .depth = maintenanceDepth, .requeue = requeueMaintenance },
         });
@@ -964,21 +961,19 @@ pub const KvBackend = struct {
         // — region 0 goes Live with `is_manager` under this identity, the
         // directory census runs, the lease is held; one barriered cycle
         // makes the join durable.
-        if (sb.symmetricPlaneStamped()) {
-            be.sym = try sym.bind.AppenderSet.open(be);
-            errdefer {
-                be.sym.?.deinit();
-                be.sym = null;
-            }
-            be.smo_lock.lockUncancelable(io);
-            const joined = be.cp.checkpointNow();
-            be.smo_lock.unlock(io);
-            joined catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Io => return error.Io,
-                else => |other| return be.bringUpRefused("the checkpoint that makes the manager's join durable", other),
-            };
+        be.sym = try sym.bind.AppenderSet.open(be);
+        errdefer {
+            be.sym.?.deinit();
+            be.sym = null;
         }
+        be.smo_lock.lockUncancelable(io);
+        const joined = be.cp.checkpointNow();
+        be.smo_lock.unlock(io);
+        joined catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Io => return error.Io,
+            else => |other| return be.bringUpRefused("the checkpoint that makes the manager's join durable", other),
+        };
         // The role is durable: this process enters the host's registry of
         // the set (the stale-sibling rule's candidates, decision 0003 §DF).
         try be.guard.?.enrollManager();
@@ -1007,10 +1002,10 @@ pub const KvBackend = struct {
 
     const ClassifiedSuperblock = struct { sb: superblock.Superblock, next_generation: u64 };
 
-    /// Step 3 of both opens: both copies read and classified (DUR-5), the
-    /// format and capability gates, the "once armed, stays armed" knob
-    /// gate; the loader's bases set.
-    fn readSuperblock(gpa: Allocator, dev: *device_loader.DeviceLoader, path: []const u8, env: *const std.process.Environ.Map, volume_len: u64) OpenError!ClassifiedSuperblock {
+    /// Step 3 of every open: both copies read and classified (DUR-5), the
+    /// format and capability gates (including SYMMETRIC_PLANE); the loader's
+    /// bases set.
+    fn readSuperblock(gpa: Allocator, dev: *device_loader.DeviceLoader, path: []const u8, volume_len: u64) OpenError!ClassifiedSuperblock {
         const sector0 = try dev.readRange(gpa, 0, superblock.sector_len);
         defer gpa.free(sector0);
         const backup: ?[]u8 = if (superblock.backupOffsetFor(volume_len)) |off| try dev.readRange(gpa, off, superblock.sector_len) else null;
@@ -1046,8 +1041,8 @@ pub const KvBackend = struct {
             log.err("{s}: capability bits {x} name mechanisms this rung does not implement — refusing the mount", .{ path, sb.features_incompat & ~superblock.features_incompat_implemented });
             return error.UnsupportedFormat;
         }
-        if (sb.symmetricPlaneStamped() and !knobs.boolKnob("SQUEEZEFS_SYMMETRIC_META", env)) {
-            log.err("{s}: SQUEEZEFS_SYMMETRIC_META=0 but the superblock carries SYMMETRIC_PLANE — once armed, stays armed; the writable open is refused (`-o ro` is the read posture, never a knob value)", .{path});
+        if (!sb.symmetricPlaneStamped()) {
+            log.err("meta volume {s}: lacks SYMMETRIC_PLANE (incompat bit 0) — flat `--single-writer` volumes are retired; reformat the set", .{path});
             return error.UnsupportedFormat;
         }
         dev.ledger_base = sb.root_ledger.start;
@@ -1121,12 +1116,8 @@ pub const KvBackend = struct {
         var dev: device_loader.DeviceLoader = .{ .gpa = gpa, .pool = pool, .path = owned_path, .mode = mode, .ledger_base = 0, .bitmap_base = 0 };
 
         // 2. The superblock and the projection's record.
-        const classified = try readSuperblock(gpa, &dev, path, opts.env, volume_len);
+        const classified = try readSuperblock(gpa, &dev, path, volume_len);
         const sb = classified.sb;
-        if (!sb.symmetricPlaneStamped()) {
-            log.err("meta volume {s}: another writer holds it and the volume is `--single-writer` (no symmetric plane) — there is no join door; EBUSY", .{path});
-            return error.Busy;
-        }
         try refuseUnconvertedMetaPr(path, sb);
         var mounted = try readNewestLedger(gpa, &dev, path, sb);
         var mounted_in_be = false;
@@ -1396,12 +1387,8 @@ pub const KvBackend = struct {
         const owned_path = try gpa.dupe(u8, path);
         errdefer gpa.free(owned_path);
         var dev: device_loader.DeviceLoader = .{ .gpa = gpa, .pool = pool, .path = owned_path, .mode = mode, .ledger_base = 0, .bitmap_base = 0 };
-        const classified = try readSuperblock(gpa, &dev, path, opts.env, volume_len);
+        const classified = try readSuperblock(gpa, &dev, path, volume_len);
         const sb = classified.sb;
-        if (!sb.symmetricPlaneStamped()) {
-            log.err("meta volume {s}: a `-o ro` reader of a `--single-writer` volume has no token plane to read under — mount it writable or format the set symmetric", .{path});
-            return error.UnsupportedFormat;
-        }
         var mounted = try readNewestLedger(gpa, &dev, path, sb);
         var mounted_in_be = false;
         errdefer if (!mounted_in_be) mounted.deinit(gpa);
@@ -2076,7 +2063,7 @@ pub const KvBackend = struct {
         // cursors (spec §2.5, §9 Q6: a FLAT budget as the home of an
         // unbounded population fail-stopped a manager at 281 leases); the
         // cursor's homes are the page entry and tree 0.
-        if (be.sb.symmetricPlaneStamped()) st.slot_cursors = &.{};
+        st.slot_cursors = &.{};
         return st;
     }
 
@@ -2657,11 +2644,9 @@ pub const KvBackend = struct {
         alloc_ext.meta_kv_mount_reach_walk_ns.set(clock.monotonicNs() - t0);
     }
 
-    /// Appender 0's newest valid page (null on a flat volume or a blank
-    /// rotation): read at open BEFORE the symmetric plane binds, for the
-    /// slot roots it names.
+    /// Appender 0's newest valid page (null on a blank rotation): read at
+    /// open BEFORE the symmetric plane binds, for the slot roots it names.
     fn readAppender0Page(be: *KvBackend) OpenError!?sym.appender_page.Page {
-        if (!be.sb.symmetricPlaneStamped()) return null;
         const offs = sym.appender_page.appender0PageOffsets(be.sb.journal.start);
         var bufs: [4][sym.appender_page.PAGE_LEN]u8 = undefined;
         var imgs: [4]?[]const u8 = .{ null, null, null, null };
@@ -2727,7 +2712,6 @@ pub const KvBackend = struct {
     fn readLivePages(be: *KvBackend, out: *std.ArrayList(sym.appender_page.Page)) OpenError!void {
         const gpa = be.gpa;
         if (try be.readAppender0Page()) |p0| try out.append(gpa, p0);
-        if (!be.sb.symmetricPlaneStamped()) return;
         const Reader = struct {
             be: *KvBackend,
             fn read(ctx: *anyopaque, offset: u64, buf: *[sym.appender_page.PAGE_LEN]u8) error{Io}!void {
@@ -3741,16 +3725,6 @@ const TestVol = struct {
     }
 
     fn createSized(gpa: Allocator, name: []const u8, flush_ms: ?[]const u8, journal_len: u64, volume_len: u64) !*TestVol {
-        return createClassed(gpa, name, flush_ms, journal_len, volume_len, .symmetric);
-    }
-
-    /// A flat single-writer volume: no lease plane, so every guest root
-    /// publishes through `publishGuestRoots` (the class `ops.fsck.scale` runs).
-    fn createSingleWriter(gpa: Allocator, name: []const u8, flush_ms: ?[]const u8) !*TestVol {
-        return createClassed(gpa, name, flush_ms, 1 << 20, test_volume_len, .single_writer);
-    }
-
-    fn createClassed(gpa: Allocator, name: []const u8, flush_ms: ?[]const u8, journal_len: u64, volume_len: u64, class: geometry.Class) !*TestVol {
         const self = try gpa.create(TestVol);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .env = std.process.Environ.Map.init(gpa), .sqz = undefined };
@@ -3768,7 +3742,6 @@ const TestVol = struct {
             .journal_len_override = journal_len,
             .uuid = "kv-backend-uuid!".*,
             .set = test_set,
-            .class = class,
         });
         return self;
     }
@@ -5667,7 +5640,7 @@ test "kill matrix: mid-C4b — two guest trees minted on first touch (each root 
 
 test "a guest root the cycle cannot publish (the checkpoint class full) defers instead of failing the cycle: the tail stays under the root's floor, a cut taken then still recovers the guest record from the window, and the next cycle with room publishes it (the ops.fsck.scale wedge: every tick failed Corrupt and the ring never drained)" {
     const gpa = testing.allocator;
-    const v = try TestVol.createSingleWriter(gpa, "guest-full", "600000");
+    const v = try TestVol.create(gpa, "guest-full", "600000");
     defer v.destroy();
     defer test_seams = .{};
     var dst_buf: [160]u8 = undefined;
@@ -5677,6 +5650,9 @@ test "a guest root the cycle cannot publish (the checkpoint class full) defers i
     {
         const be = try v.open();
         defer be.close();
+        // Exercise the unleased-slot `publishGuestRoots` arm directly.
+        be.slots.armed = false;
+        be.slots.door.armed = false;
         var slot: u16 = 1;
         if (be.stamp.native_slot) |ns| if (ns == slot) {
             slot += 1;

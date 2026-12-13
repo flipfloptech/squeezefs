@@ -27,10 +27,8 @@
 #   --substrate S          file | nvmet-loop | nvmet-tcp (default file)
 #   --duration S           measured span per leg (default 60; < 60 needs --scoping)
 #   --warmup S             warm-up span excluded from the record (default 10)
-#   --lever binary|posture what A and B differ in: the binary (default) or the
-#                          FORMAT posture (A = symmetric default, B = --single-writer,
-#                          two sets, each aging across its own legs; one binary)
-#   --posture P            symmetric | single-writer for the whole row (lever binary)
+#   --lever binary         what A and B differ in: the binary (default; symmetric only)
+#   --posture P            symmetric (the only format posture)
 #   --mount-opts O         extra `-o` options for every leg (e.g. direct_device_true)
 #   --format-opts O        extra `format` flags for the set (e.g. "--compress zstd",
 #                          "--encrypt aes-256-gcm --encrypt-key KEY"; `@KEY` expands to a
@@ -122,7 +120,7 @@ if [ "$DURATION" -lt 60 ] && [ "$SCOPING" = 0 ]; then
   echo "bracket: a measured span under 60 s is scoping only (charter §11); pass --scoping" >&2; exit 1
 fi
 if [ "$LEGS" != 4 ] && [ "$SCOPING" = 0 ]; then echo "bracket: fewer than 4 legs is scoping only; pass --scoping" >&2; exit 1; fi
-case "$LEVER" in binary|posture) ;; *) echo "bracket: --lever binary|posture" >&2; exit 1 ;; esac
+case "$LEVER" in binary) ;; *) echo "bracket: --lever binary (posture lever retired with --single-writer)" >&2; exit 1 ;; esac
 case "$SUBSTRATE" in file|nvmet-loop|nvmet-tcp) ;; *) echo "bracket: --substrate file|nvmet-loop|nvmet-tcp" >&2; exit 1 ;; esac
 [ -n "$NUMJOBS" ] || NUMJOBS=$(( $(nproc) / 2 )); [ "$NUMJOBS" -ge 2 ] || NUMJOBS=2
 export BRK_NUMJOBS=$NUMJOBS BRK_IODEPTH=$IODEPTH BRK_DURATION=$DURATION
@@ -203,9 +201,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # ---- the store(s) -------------------------------------------------------
-# Lever binary: one set, posture POSTURE. Lever posture: set A symmetric, set B
-# single-writer, each formatted once with the one binary.
-NSETS=1; [ "$LEVER" = posture ] && NSETS=2
+NSETS=1
 # Sets META_DEV[set], DATA_DEVS_BY_SET[set] (comma list), META_DISK_DEVS_BY_SET[set],
 # DATA_DISK_DEVS_BY_SET[set] (diskstats names), DISK_DEVS (every name to sample), SUBSTRATE_DESC.
 substrate_up "$BIN_A" "$NSETS"
@@ -226,19 +222,13 @@ fi
 format_set() {  # $1 = set index, $2 = posture
   set_uris "$1"
   local flags=()
-  [ "$2" = single-writer ] && flags+=(--single-writer)
   # shellcheck disable=SC2206
   [ -n "$FORMAT_OPTS" ] && flags+=($FORMAT_OPTS)
   log "format set $1 ($2): ${flags[*]} $META_URI $DATA_URI"
   "$BIN_A" format "${flags[@]}" "$META_URI" "$DATA_URI" > "$SCRATCH/format-$1.log" 2>&1 || { cat "$SCRATCH/format-$1.log" >&2; exit 1; }
   substrate_after_format "$BIN_A" "$1"
 }
-if [ "$LEVER" = posture ]; then
-  format_set 0 symmetric
-  format_set 1 single-writer
-else
-  format_set 0 "$POSTURE"
-fi
+format_set 0 "$POSTURE"
 
 # A daemon that dies mid-leg (the venue's other agents sweep `pkill -9 -x
 # squeezefs`; a crash) makes the leg INVALID with the reason — recorded, never
@@ -264,13 +254,8 @@ for arm in "${ORDER[@]}"; do
   leg_n=$((leg_n + 1))
   LEG_DIR="$SCRATCH/leg$leg_n-$arm"; mkdir -p "$LEG_DIR"
   export BRK_LEG_DIR="$LEG_DIR" BRK_LEG=$leg_n BRK_ARM=$arm
-  if [ "$LEVER" = posture ]; then
-    BIN=$BIN_A; BUILD=$BUILD_A
-    if [ "$arm" = A ]; then set_idx=0; leg_posture=symmetric; else set_idx=1; leg_posture=single-writer; fi
-  else
-    set_idx=0; leg_posture=$POSTURE
-    if [ "$arm" = A ]; then BIN=$BIN_A; BUILD=$BUILD_A; else BIN=$BIN_B; BUILD=$BUILD_B; fi
-  fi
+  set_idx=0; leg_posture=$POSTURE
+  if [ "$arm" = A ]; then BIN=$BIN_A; BUILD=$BUILD_A; else BIN=$BIN_B; BUILD=$BUILD_B; fi
   set_uris $set_idx
   export BRK_BIN="$BIN"
   opts="$MOUNT_OPTS"

@@ -6,13 +6,11 @@
 //! Pure: no device I/O, no randomness (production randomness lives only in
 //! `uuid`, `set_uuid` and `hash_seed`, all inputs here).
 //!
-//! Format v4 builds two classes of ONE forest (decision 0003 Q2; charter
-//! §5.5): the SYMMETRIC class — the default, `SYMMETRIC_PLANE` stamped,
-//! the appender directory's first link at heap extent 0 and appender 0's
-//! `Free` page at the fixed ring's slot 1 — and the `--single-writer`
-//! opt-out, the same control tree (kind 8: the set's control records,
-//! `set_config` on member 0) and native slot tree with no appender region.
-//! The class changes no byte of any tree.
+//! Format v5 builds ONE symmetric forest (decision 0003 Q2; charter §5.5):
+//! `SYMMETRIC_PLANE` and `META_PR_ALL_REGISTRANTS` stamped, the appender
+//! directory's first link at heap extent 0, appender 0's `Free` page at
+//! the fixed ring's slot 1, the control tree (kind 8: the set's control
+//! records, `set_config` on member 0) and the native slot tree.
 
 const std = @import("std");
 const checksum = @import("../core/checksum.zig");
@@ -51,14 +49,11 @@ pub fn journalRingLen(volume_len: u64) u64 {
 
 pub const PlanError = error{ InvalidNodeSize, InvalidJournalOverride, VolumeTooSmall };
 
-/// The format class (charter §5.5): the symmetric plane by default;
-/// `--single-writer` is the one flat opt-out.
-pub const Class = enum { symmetric, single_writer };
-
 /// Appender 0's four page slots are the fixed journal extent's first four
 /// pages (charter §5.5); the ring proper begins behind them. The journal
 /// extent must hold them AND the override floor's ring.
 pub const appender0_reserved_bytes: u64 = 4 * journal_page_len;
+pub const journal_symmetric_override_floor: u64 = journal_override_floor + appender0_reserved_bytes;
 
 pub const PlanRefusal = union(enum) {
     invalid_node_size: u64,
@@ -68,7 +63,7 @@ pub const PlanRefusal = union(enum) {
     pub fn write(self: PlanRefusal, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .invalid_node_size => |n| try w.print("invalid node_size {d}: must be a 4 KiB multiple in [65536, 1048576]", .{n}),
-            .invalid_journal_override => |o| try w.print("journal ring override {d} bytes is invalid: must be a 4 KiB multiple of at least {d} bytes (reserve + one max entry{s})", .{ o.len, o.floor, if (o.floor != journal_override_floor) " + appender 0's four page slots" else "" }),
+            .invalid_journal_override => |o| try w.print("journal ring override {d} bytes is invalid: must be a 4 KiB multiple of at least {d} bytes (reserve + one max entry + appender 0's four page slots)", .{ o.len, o.floor }),
             .volume_too_small => |v| try w.print("metadata volume too small for format v{d}: {d} bytes leaves {d} heap extents of {d} bytes after the fixed structures (superblock + ledger + {d}-byte journal + bitmap end at {d}); at least {d} extents are required — grow the volume or pass a smaller --meta-journal-mb / --meta-node-kib", .{ superblock.version_v5, v.volume_len, v.total, v.node_size, v.journal_len, v.heap_start, v.min }),
         }
     }
@@ -97,20 +92,18 @@ pub fn mintSetIdentity(io: std.Io) std.Io.RandomSecureError!SetIdentity {
 /// or the override, bitmap over-reserved for `volume_len / node_size`
 /// extents (deliberate: it breaks the bitmap↔heap circularity), heap start
 /// aligned to `node_size`, the LAST sector held back for the DUR-5 copy
-/// (`usable = volume_len − 4096`), and the floor `reserve + 4` (two roots
-/// and growth) — plus one extent for the appender directory on the
-/// symmetric class, which also stamps `SYMMETRIC_PLANE` and
-/// `META_PR_ALL_REGISTRANTS`, and names the directory at heap extent 0.
-/// v4's always-on mechanisms are the version.
-pub fn plan(volume_len: u64, node_size: u64, journal_len_override: ?u64, uuid: [16]u8, set: SetIdentity, class: Class, diag: ?*PlanRefusal) PlanError!Superblock {
+/// (`usable = volume_len − 4096`), and the floor `reserve + 5` (appender
+/// directory + two roots + growth). Always stamps `SYMMETRIC_PLANE` and
+/// `META_PR_ALL_REGISTRANTS` and names the directory at heap extent 0.
+pub fn plan(volume_len: u64, node_size: u64, journal_len_override: ?u64, uuid: [16]u8, set: SetIdentity, diag: ?*PlanRefusal) PlanError!Superblock {
     if (!superblock.nodeSizeValid(node_size)) {
         if (diag) |d| d.* = .{ .invalid_node_size = node_size };
         return error.InvalidNodeSize;
     }
     const root_ledger: ExtentRef = .{ .start = superblock.sector_len, .len = superblock.root_ledger_len };
-    // The symmetric class's ring proper sits behind appender 0's four page
-    // slots, so the override must leave the floor behind them.
-    const override_floor = journal_override_floor + (if (class == .symmetric) appender0_reserved_bytes else 0);
+    // The ring proper sits behind appender 0's four page slots, so the
+    // override must leave the floor behind them.
+    const override_floor = journal_symmetric_override_floor;
     const journal_len = if (journal_len_override) |len| blk: {
         if (len % journal_page_len != 0 or len < override_floor) {
             if (diag) |d| d.* = .{ .invalid_journal_override = .{ .len = len, .floor = override_floor } };
@@ -124,8 +117,7 @@ pub fn plan(volume_len: u64, node_size: u64, journal_len_override: ?u64, uuid: [
     const heap_start = ((alloc_bitmap.end() + node_size - 1) / node_size) * node_size;
     const usable = volume_len -| superblock.sector_len;
     const total = (usable -| heap_start) / node_size;
-    const dir_extents: u64 = if (class == .symmetric) 1 else 0;
-    const min_extents = alloc_core.compactionReserveExtents(total) + 4 + dir_extents;
+    const min_extents = alloc_core.compactionReserveExtents(total) + 5;
     if (total < min_extents) {
         if (diag) |d| d.* = .{ .volume_too_small = .{ .volume_len = volume_len, .total = total, .node_size = node_size, .journal_len = journal_len, .heap_start = heap_start, .min = min_extents } };
         return error.VolumeTooSmall;
@@ -133,24 +125,22 @@ pub fn plan(volume_len: u64, node_size: u64, journal_len_override: ?u64, uuid: [
     return .{
         .node_size = @intCast(node_size),
         .volume_len = volume_len,
-        .features_incompat = if (class == .symmetric) superblock.symmetric_plane | superblock.meta_pr_all_registrants else 0,
+        .features_incompat = superblock.features_incompat_required,
         .features_ro = 0,
         .root_ledger = root_ledger,
         .journal = journal,
         .alloc_bitmap = alloc_bitmap,
         .heap = .{ .start = heap_start, .len = total * node_size },
-        .appender_dir = if (class == .symmetric) .{ .start = heap_start, .len = node_size } else .none,
+        .appender_dir = .{ .start = heap_start, .len = node_size },
         .uuid = uuid,
         .set_uuid = set.set_uuid,
         .hash_seed = set.hash_seed,
     };
 }
 
-/// The ring proper of the fixed journal extent: the whole extent on the
-/// single-writer class, the extent behind appender 0's four page slots on
-/// the symmetric class.
+/// The ring proper of the fixed journal extent: the extent behind appender
+/// 0's four page slots.
 pub fn fixedRingExtent(sb: Superblock) ExtentRef {
-    if (!sb.symmetricPlaneStamped()) return sb.journal;
     return .{ .start = sb.journal.start + appender0_reserved_bytes, .len = sb.journal.len - appender0_reserved_bytes };
 }
 
@@ -281,10 +271,8 @@ pub fn buildPlan(sb: Superblock) BuildPlan {
     var p: BuildPlan = .{ .steps = undefined, .len = 0 };
     p.push(.register_device);
     p.push(.{ .zero_range = .{ .offset = 0, .len = sb.heap.start } });
-    if (sb.symmetricPlaneStamped()) {
-        p.push(.{ .write_dir_header = .{ .extent = sb.appender_dir } });
-        p.push(.{ .write_appender0_page = .{ .offset = sb.journal.start + journal_page_len, .ring = fixedRingExtent(sb) } });
-    }
+    p.push(.{ .write_dir_header = .{ .extent = sb.appender_dir } });
+    p.push(.{ .write_appender0_page = .{ .offset = sb.journal.start + journal_page_len, .ring = fixedRingExtent(sb) } });
     for (forest_trees) |t| p.push(.{ .tree_image = t });
     p.push(.{ .write_bitmap_pages = .{ .base = sb.alloc_bitmap.start, .generation = bitmap_format_generation } });
     p.push(.{ .write_ledger_record = .{
@@ -337,8 +325,8 @@ test "journal ring clamp math: 256 MiB → 8 MiB, 1 GiB → 16 MiB, 4 GiB → 32
     try testing.expectEqual(@as(u64, 393_216), journal_override_floor);
 }
 
-test "plan (single-writer class): the four worked examples tie (64 MiB/64 KiB/1 MiB override, 256 MiB, 1 GiB, 1 TiB); volume_len stored; no capability bit" {
-    const a = try plan(64 * MiB, 65536, MiB, test_uuid, test_set, .single_writer, null);
+test "plan: the four worked examples tie (64 MiB/64 KiB/1 MiB override, 256 MiB, 1 GiB, 1 TiB); volume_len stored; SYMMETRIC_PLANE and META_PR_ALL_REGISTRANTS stamped" {
+    const a = try plan(64 * MiB, 65536, MiB, test_uuid, test_set, null);
     try testing.expectEqual(ExtentRef{ .start = 4096, .len = 131072 }, a.root_ledger);
     try testing.expectEqual(ExtentRef{ .start = 135168, .len = 1048576 }, a.journal);
     try testing.expectEqual(ExtentRef{ .start = 1183744, .len = 8192 }, a.alloc_bitmap);
@@ -347,28 +335,28 @@ test "plan (single-writer class): the four worked examples tie (64 MiB/64 KiB/1 
     try testing.expectEqual(@as(u64, 20), alloc_core.compactionReserveExtents(a.totalExtents()));
     try testing.expectEqual(64 * MiB, a.volume_len);
     try testing.expectEqual(@as(u64, 67104768), a.backupOffset());
-    try testing.expectEqual(@as(u64, 0), a.features_incompat);
+    try testing.expectEqual(superblock.features_incompat_required, a.features_incompat);
     try testing.expectEqual(@as(u64, 0), a.features_ro);
-    try testing.expect(a.appender_dir.isNone());
+    try testing.expectEqual(ExtentRef{ .start = a.heap.start, .len = 65536 }, a.appender_dir);
     try testing.expectEqual(test_uuid, a.uuid);
     try testing.expectEqual(test_set.set_uuid, a.set_uuid);
     try testing.expectEqual(test_set.hash_seed, a.hash_seed);
     try a.validateGeometry(null);
 
-    const b = try plan(256 * MiB, 262144, null, test_uuid, test_set, .single_writer, null);
+    const b = try plan(256 * MiB, 262144, null, test_uuid, test_set, null);
     try testing.expectEqual(ExtentRef{ .start = 135168, .len = 8388608 }, b.journal);
     try testing.expectEqual(ExtentRef{ .start = 8523776, .len = 8192 }, b.alloc_bitmap);
     try testing.expectEqual(ExtentRef{ .start = 8650752, .len = 990 * 262144 }, b.heap);
     try testing.expectEqual(@as(u64, 19), alloc_core.compactionReserveExtents(b.totalExtents()));
     try testing.expectEqual(@as(u64, 268431360), b.backupOffset());
 
-    const c = try plan(GiB, 262144, null, test_uuid, test_set, .single_writer, null);
+    const c = try plan(GiB, 262144, null, test_uuid, test_set, null);
     try testing.expectEqual(ExtentRef{ .start = 135168, .len = 16777216 }, c.journal);
     try testing.expectEqual(ExtentRef{ .start = 16912384, .len = 8192 }, c.alloc_bitmap);
     try testing.expectEqual(ExtentRef{ .start = 17039360, .len = 4030 * 262144 }, c.heap);
     try testing.expectEqual(@as(u64, 80), alloc_core.compactionReserveExtents(c.totalExtents()));
 
-    const d = try plan(TiB, 262144, null, test_uuid, test_set, .single_writer, null);
+    const d = try plan(TiB, 262144, null, test_uuid, test_set, null);
     try testing.expectEqual(ExtentRef{ .start = 135168, .len = 33554432 }, d.journal);
     try testing.expectEqual(ExtentRef{ .start = 33689600, .len = 1056768 }, d.alloc_bitmap);
     try testing.expectEqual(ExtentRef{ .start = 34865152, .len = 4194170 * 262144 }, d.heap);
@@ -381,9 +369,9 @@ test "plan (single-writer class): the four worked examples tie (64 MiB/64 KiB/1 
 }
 
 test "plan: default = the clamp (8 MiB on 64 MiB); an override is honoured; SB|ledger|ring|bitmap|heap ascend; a 4 MiB volume fails with the exact message" {
-    const def = try plan(64 * MiB, 65536, null, test_uuid, test_set, .single_writer, null);
+    const def = try plan(64 * MiB, 65536, null, test_uuid, test_set, null);
     try testing.expectEqual(8 * MiB, def.journal.len);
-    const ov = try plan(64 * MiB, 65536, 2 * MiB, test_uuid, test_set, .single_writer, null);
+    const ov = try plan(64 * MiB, 65536, 2 * MiB, test_uuid, test_set, null);
     try testing.expectEqual(2 * MiB, ov.journal.len);
     try testing.expect(ov.root_ledger.start >= 4096);
     try testing.expect(ov.journal.start >= ov.root_ledger.end());
@@ -391,42 +379,34 @@ test "plan: default = the clamp (8 MiB on 64 MiB); an override is honoured; SB|l
     try testing.expect(ov.heap.start >= ov.alloc_bitmap.end());
     var diag: PlanRefusal = undefined;
     var buf: [512]u8 = undefined;
-    try testing.expectError(error.VolumeTooSmall, plan(4 * MiB, 65536, null, test_uuid, test_set, .single_writer, &diag));
-    // 4 MiB: journal 8 MiB already exceeds the volume ⇒ 0 extents, min 12.
-    try testing.expectEqualStrings("metadata volume too small for format v5: 4194304 bytes leaves 0 heap extents of 65536 bytes after the fixed structures (superblock + ledger + 8388608-byte journal + bitmap end at 8585216); at least 12 extents are required — grow the volume or pass a smaller --meta-journal-mb / --meta-node-kib", planMsg(&buf, diag));
+    try testing.expectError(error.VolumeTooSmall, plan(4 * MiB, 65536, null, test_uuid, test_set, &diag));
+    // 4 MiB: journal 8 MiB already exceeds the volume ⇒ 0 extents, min 13.
+    try testing.expectEqualStrings("metadata volume too small for format v5: 4194304 bytes leaves 0 heap extents of 65536 bytes after the fixed structures (superblock + ledger + 8388608-byte journal + bitmap end at 8585216); at least 13 extents are required — grow the volume or pass a smaller --meta-journal-mb / --meta-node-kib", planMsg(&buf, diag));
     // The override floor and alignment.
-    _ = try plan(64 * MiB, 65536, journal_override_floor, test_uuid, test_set, .single_writer, &diag);
-    _ = try plan(64 * MiB, 65536, journal_override_floor + appender0_reserved_bytes, test_uuid, test_set, .symmetric, &diag);
-    try testing.expectError(error.InvalidJournalOverride, plan(64 * MiB, 65536, journal_override_floor, test_uuid, test_set, .symmetric, &diag));
+    _ = try plan(64 * MiB, 65536, journal_symmetric_override_floor, test_uuid, test_set, &diag);
+    try testing.expectError(error.InvalidJournalOverride, plan(64 * MiB, 65536, journal_override_floor, test_uuid, test_set, &diag));
     try testing.expectEqualStrings("journal ring override 393216 bytes is invalid: must be a 4 KiB multiple of at least 409600 bytes (reserve + one max entry + appender 0's four page slots)", planMsg(&buf, diag));
-    try testing.expectError(error.InvalidJournalOverride, plan(64 * MiB, 65536, journal_override_floor - 4096, test_uuid, test_set, .single_writer, &diag));
-    try testing.expectEqualStrings("journal ring override 389120 bytes is invalid: must be a 4 KiB multiple of at least 393216 bytes (reserve + one max entry)", planMsg(&buf, diag));
-    try testing.expectError(error.InvalidJournalOverride, plan(64 * MiB, 65536, journal_override_floor + 1, test_uuid, test_set, .single_writer, &diag));
-    try testing.expectError(error.InvalidNodeSize, plan(64 * MiB, 4096, null, test_uuid, test_set, .single_writer, &diag));
+    try testing.expectError(error.InvalidJournalOverride, plan(64 * MiB, 65536, journal_symmetric_override_floor + 1, test_uuid, test_set, &diag));
+    try testing.expectError(error.InvalidNodeSize, plan(64 * MiB, 4096, null, test_uuid, test_set, &diag));
     try testing.expectEqualStrings("invalid node_size 4096: must be a 4 KiB multiple in [65536, 1048576]", planMsg(&buf, diag));
     // The DUR-5 tail: the last sector is never inside the heap.
     try testing.expect(def.heap.end() <= 64 * MiB - 4096);
-    // Exactly the floor: reserve 8 + 4 = 12 extents on a 64 KiB node.
-    const tiny_len: u64 = 1245184 + 12 * 65536 + 4096;
-    const tiny = try plan(tiny_len, 65536, MiB, test_uuid, test_set, .single_writer, null);
-    try testing.expectEqual(@as(u64, 12), tiny.totalExtents());
-    try testing.expectError(error.VolumeTooSmall, plan(tiny_len - 1, 65536, MiB, test_uuid, test_set, .single_writer, null));
-    // The symmetric class needs ONE more extent (the directory) and refuses
-    // one short; it stamps the bit and names heap extent 0.
-    try testing.expectError(error.VolumeTooSmall, plan(tiny_len, 65536, MiB, test_uuid, test_set, .symmetric, &diag));
+    // Floor: reserve 8 + 4 + 1 (appender dir) = 13 extents on a 64 KiB node.
+    const short_len: u64 = 1245184 + 12 * 65536 + 4096;
+    try testing.expectError(error.VolumeTooSmall, plan(short_len, 65536, MiB, test_uuid, test_set, &diag));
     try testing.expectEqual(@as(u64, 13), diag.volume_too_small.min);
-    const sym = try plan(tiny_len + 65536, 65536, MiB, test_uuid, test_set, .symmetric, null);
+    const sym = try plan(short_len + 65536, 65536, MiB, test_uuid, test_set, null);
+    try testing.expectEqual(@as(u64, 13), sym.totalExtents());
     try testing.expect(sym.symmetricPlaneStamped() and sym.metaPrAllRegistrantsStamped());
     try testing.expectEqual(ExtentRef{ .start = sym.heap.start, .len = 65536 }, sym.appender_dir);
     try sym.validateGeometry(null);
     try testing.expectEqual(ExtentRef{ .start = sym.journal.start + 16_384, .len = MiB - 16_384 }, fixedRingExtent(sym));
-    try testing.expectEqual(def.journal, fixedRingExtent(def));
     // The planned superblock decodes through its own gate.
     var img: [4096]u8 = undefined;
     try def.encodeSector(0, &img, null);
     const back = try Superblock.decodeSector(&img, null);
     try testing.expectEqual(def, back);
-    try testing.expect(!back.symmetricPlaneStamped());
+    try testing.expect(back.symmetricPlaneStamped() and back.metaPrAllRegistrantsStamped());
 }
 
 test "--meta-node-kib: allowed {64,128,256,512,1024}; < 256 warns naming record_value_cap; 32/0/100/2048 refused" {
@@ -455,31 +435,26 @@ test "node_seq_base = uuid[0..8] LE with the top bit clear; W = 2^16" {
     try testing.expectEqual(@as(u32, 65536), routing_width);
 }
 
-test "build plan: the single-writer class's 9 steps — zero the fixed region, tree 0 (the control records) then the native slot tree, the bitmap, the ledger record in slot 1, barrier, superblock, barrier; the symmetric class adds the directory header and appender 0's Free page right after the zero" {
-    const sym = try plan(64 * MiB, 65536, MiB, test_uuid, test_set, .symmetric, null);
+test "build plan: 11 steps — zero the fixed region, directory header + appender 0 Free page, tree 0 (control) then native slot tree, bitmap, ledger slot 1, barrier, superblock, barrier" {
+    const sym = try plan(64 * MiB, 65536, MiB, test_uuid, test_set, null);
     const sbp = buildPlan(sym);
-    const ss = sbp.slice();
-    try testing.expectEqual(@as(usize, 11), ss.len);
-    try testing.expectEqual(sym.appender_dir, ss[2].write_dir_header.extent);
-    try testing.expectEqual(sym.journal.start + 4096, ss[3].write_appender0_page.offset);
-    try testing.expectEqual(fixedRingExtent(sym), ss[3].write_appender0_page.ring);
-    try testing.expectEqual(TreeSpec{ .records = .control }, ss[4].tree_image);
-    const sb = try plan(64 * MiB, 65536, MiB, test_uuid, test_set, .single_writer, null);
-    const bp = buildPlan(sb);
-    const s = bp.slice();
-    try testing.expectEqual(@as(usize, 9), s.len);
+    const s = sbp.slice();
+    try testing.expectEqual(@as(usize, 11), s.len);
     try testing.expect(s[0] == .register_device);
     try testing.expectEqual(@as(u64, 0), s[1].zero_range.offset);
-    try testing.expectEqual(sb.heap.start, s[1].zero_range.len);
-    try testing.expectEqual(TreeSpec{ .records = .control }, s[2].tree_image);
-    try testing.expectEqual(TreeSpec{ .records = .native }, s[3].tree_image);
-    try testing.expectEqual(sb.alloc_bitmap.start, s[4].write_bitmap_pages.base);
-    try testing.expectEqual(@as(u64, 1), s[4].write_bitmap_pages.generation);
-    try testing.expectEqual(@as(u64, 4096 + 4096), s[5].write_ledger_record.offset);
-    try testing.expectEqual(@as(u64, 1), s[5].write_ledger_record.seq);
-    try testing.expectEqual(@as(u64, 0), s[5].write_ledger_record.journal_tail_seq);
-    try testing.expectEqual(@as(u64, 1), s[5].write_ledger_record.alloc_bitmap_generation);
-    try testing.expect(s[6] == .barrier);
-    try testing.expect(s[7] == .write_superblock);
+    try testing.expectEqual(sym.heap.start, s[1].zero_range.len);
+    try testing.expectEqual(sym.appender_dir, s[2].write_dir_header.extent);
+    try testing.expectEqual(sym.journal.start + 4096, s[3].write_appender0_page.offset);
+    try testing.expectEqual(fixedRingExtent(sym), s[3].write_appender0_page.ring);
+    try testing.expectEqual(TreeSpec{ .records = .control }, s[4].tree_image);
+    try testing.expectEqual(TreeSpec{ .records = .native }, s[5].tree_image);
+    try testing.expectEqual(sym.alloc_bitmap.start, s[6].write_bitmap_pages.base);
+    try testing.expectEqual(@as(u64, 1), s[6].write_bitmap_pages.generation);
+    try testing.expectEqual(@as(u64, 4096 + 4096), s[7].write_ledger_record.offset);
+    try testing.expectEqual(@as(u64, 1), s[7].write_ledger_record.seq);
+    try testing.expectEqual(@as(u64, 0), s[7].write_ledger_record.journal_tail_seq);
+    try testing.expectEqual(@as(u64, 1), s[7].write_ledger_record.alloc_bitmap_generation);
     try testing.expect(s[8] == .barrier);
+    try testing.expect(s[9] == .write_superblock);
+    try testing.expect(s[10] == .barrier);
 }

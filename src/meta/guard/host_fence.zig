@@ -1747,14 +1747,12 @@ pub const Early = struct {
     /// by this open's preempt (the gate takes it over).
     fenced_writer: ?u64 = null,
 
-    /// The hold under the early registration (WEAR on a symmetric volume,
-    /// Write Exclusive on a flat one) — the caller read the claim right
-    /// before it (review 5 major 1). A symmetric hold is a preempt-all
-    /// (decision 0004 §4.4).
-    pub fn takeHold(self: *Early, env: *const std.process.Environ.Map, symmetric: bool, path: []const u8) error{Refused}!void {
+    /// The hold under the early registration (WEAR preempt-all, decision 0004
+    /// §4.4) — the caller read the claim right before it (review 5 major 1).
+    pub fn takeHold(self: *Early, env: *const std.process.Environ.Map, path: []const u8) error{Refused}!void {
         const c = self.posture.active;
-        c.rtype = if (symmetric) nvme.RTYPE_WEAR else nvme.RTYPE_WRITE_EXCLUSIVE;
-        self.hold = if (symmetric) try takeSuccession(c, path, env) else try holdReservation(c, path);
+        c.rtype = nvme.RTYPE_WEAR;
+        self.hold = try takeSuccession(c, path, env);
         self.keep_hold = self.hold.kept();
     }
 
@@ -2021,47 +2019,6 @@ pub fn takeSuccession(c: *pr.Client, path: []const u8, env: *const std.process.E
     // generation bump (a plain acquire bumps nothing, P16).
     if (r0.rtype == 0 and others == 0 and gap == 1) return .acquired;
     return .preempted;
-}
-
-/// The hold under `c.rtype`: inherited (the report names our key), acquired,
-/// or the report's ONE holder preempted (the superseded writer's host
-/// unregistered, its writes refused from here). Symmetric volumes use
-/// `takeSuccession` instead.
-pub fn holdReservation(c: *pr.Client, path: []const u8) error{Refused}!HoldOutcome {
-    const here = c.admittedHere() catch {
-        log.err("{s}: the reservation report failed before the hold — refusing to arbitrate blind", .{path});
-        return error.Refused;
-    };
-    if (here) return .inherited;
-    c.acquire() catch |e| switch (e) {
-        error.ReservationConflict => {
-            const victim = (c.holder() catch {
-                log.err("{s}: the reservation report failed after an acquire conflict — refusing to arbitrate blind", .{path});
-                return error.Refused;
-            }) orelse {
-                log.err("{s}: reservation acquire conflicted but the report names no holder — refusing to arbitrate blind (single-writer guard)", .{path});
-                return error.Refused;
-            };
-            // Our own key under another host id: a preempt of it would
-            // unregister this host.
-            if (victim == c.key) {
-                log.err("{s}: the reservation is held under this host's key by another host id — refusing the hold (a preempt of our own key would unregister this host)", .{path});
-                return error.Refused;
-            }
-            c.preempt(victim) catch {
-                log.err("{s}: the preempt of the stale reservation holder key {x:0>16} failed — refusing the mount", .{ path, victim });
-                return error.Refused;
-            };
-            guard.stats.preempts.inc();
-            log.warn("{s}: preempted stale reservation holder key {x:0>16} (device-fenced takeover)", .{ path, victim });
-            return .preempted;
-        },
-        else => {
-            log.err("{s}: reservation acquire failed on the PR-capable namespace — refusing the mount", .{path});
-            return error.Refused;
-        },
-    };
-    return .acquired;
 }
 
 fn joinRegisterFn(ctx: *anyopaque, c: *pr.Client) anyerror!void {

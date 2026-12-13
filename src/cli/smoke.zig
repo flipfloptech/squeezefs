@@ -1013,8 +1013,9 @@ test "smoke: format → mount → the POSIX pass through the shell → umount �
         try f.setLength(io, volume_len);
     }
     // format; a second format without --force refuses naming the flag.
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
     {
-        const r = try rig.squeezefs(&.{ "format", "--single-writer", rig.meta_uri });
+        const r = try rig.squeezefs(&.{ "format", rig.meta_uri });
         defer rig.freeRun(r);
         if (!r.term.success()) std.debug.print("\nformat: {s}\n", .{r.stderr});
         try testing.expect(r.term.success());
@@ -1053,23 +1054,18 @@ test "smoke: format → mount → the POSIX pass through the shell → umount �
     try rig.spawnMount(&.{});
     const ready_at = try rig.awaitReady(0);
     try testing.expectEqual(@as(usize, 1), try fuseMountsOf(gpa, io, rig.mp));
-    // A second mount of the same volume beside a LIVE mount is refused by
-    // layer A (EBUSY) AT ONCE — never the orderly-exit wait an exiting
-    // holder gets (`guard/proc.zig`'s law; the bound is half that ceiling,
-    // so a wait would be seen and a loaded venue never is).
+    // An offline mutation beside a LIVE mount is refused by layer A (EBUSY)
+    // AT ONCE — never the orderly-exit wait an exiting holder gets
+    // (`guard/proc.zig`'s law; the bound is half that ceiling, so a wait
+    // would be seen and a loaded venue never is).
     {
-        var pb: [128:0]u8 = undefined;
-        const mp2 = try std.fmt.bufPrintSentinel(&pb, "{s}-second", .{rig.mp}, 0);
-        _ = linux.mkdir(mp2.ptr, 0o755);
-        defer _ = linux.rmdir(mp2.ptr);
         const t0 = clock.monotonicNs();
-        const r = try rig.squeezefs(&.{ "mount", rig.meta_uri, mp2 });
+        const r = try rig.squeezefs(&.{ "config", "set-dir-spread-depth", "3", rig.meta_uri });
         defer rig.freeRun(r);
         const refused_ns = clock.monotonicNs() - t0;
         try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
         try testing.expect(std.mem.indexOf(u8, r.stderr, "single-writer guard") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stderr, "BUSY") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stderr, "holds the writer lock") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stderr, "live-mounted") != null);
         try testing.expect(std.mem.indexOf(u8, r.stderr, "is exiting") == null);
         try testing.expect(refused_ns < proc.EXITING_HOLDER_WAIT_NS / 2);
     }
@@ -1117,26 +1113,12 @@ test "smoke: format → mount → the POSIX pass through the shell → umount �
         const ops = numberAfter(tail, "\"fuse_ops\":") orelse 0;
         try testing.expect(reqs > 0 and ops > 0);
         std.debug.print("smoke: POSIX pass: {d} fuse ops, {d} ring requests, {d} enters ({d}.{d:0>2} per request), wake writes {d} / elided {d}\n", .{ ops, reqs, enters, enters / @max(reqs, 1), (enters * 100 / @max(reqs, 1)) % 100, wakes, elided });
-        // THE DEFAULT FLIP's other half (charter §5.5): this stage mounted
-        // the `--single-writer` opt-out, so every symmetric family — the
-        // process-wide `meta.sym` (appenders, manager, join, slots,
-        // tokens, membership, xv), the per-volume `sym` words and the
-        // data planes' `sym_planes` — reads 0 / `solo` after a full POSIX
-        // pass; the mount's own posture names no wire endpoint.
-        const meta_line = tail[(std.mem.indexOf(u8, tail, "stats meta: ") orelse return error.MetaFamilyMissing)..];
-        var sym_seen: usize = 0;
-        var pos: usize = 0;
-        while (std.mem.indexOfPos(u8, meta_line, pos, "\"sym\":")) |at| {
-            const obj = objectAfter(meta_line[at..], "\"sym\":") orelse return error.SymFamilyMalformed;
-            try expectSoloPosture(if (sym_seen == 0) "meta.sym" else "meta.set.volumes[].sym", obj);
-            sym_seen += 1;
-            pos = at + "\"sym\":".len;
-        }
-        try testing.expectEqual(@as(usize, 2), sym_seen);
-        const data_line = tail[(std.mem.indexOf(u8, tail, "stats data: ") orelse return error.DataFamilyMissing)..];
-        try expectSoloPosture("data.sym_planes", objectAfter(data_line, "\"sym_planes\":") orelse return error.SymPlanesFamilyMissing);
-        try testing.expect(std.mem.indexOf(u8, tail, "\"wire_endpoint\":\"\"") != null);
-        try testing.expect(std.mem.indexOf(u8, tail, "\"manager_lease\":\"solo\"") != null);
+        // Solo symmetric mount (charter §5.5): manager lease held, zero
+        // wire/token/cross-owner RPCs across a full POSIX pass.
+        try testing.expect(std.mem.indexOf(u8, tail, "\"manager_lease\":\"held\"") != null);
+        try testing.expectEqual(@as(?u64, 1), numberAfter(tail, "\"symmetric_meta\":"));
+        try testing.expectEqual(@as(?u64, 0), numberAfter(tail, "\"dlm_token_grants\":"));
+        try testing.expectEqual(@as(?u64, 0), numberAfter(tail, "\"xv_cross_owner_steps_shipped\":"));
     }
     // umount → the verb SIGNALS the daemon (charter §4 "Teardown": an
     // external unmount sends no DESTROY) → the daemon's own orderly close
@@ -2846,153 +2828,6 @@ test "smoke: THE ONLINE VOLUME ROW ACROSS DAEMONS — mount A (the manager) + B 
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try b.waitExit());
     try rig.umount();
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
-}
-
-// ---------------------------------------------------------------------------
-// `volume enable-symmetric` (charter §5.4, §8): the flat class converted in
-// place, then the ordinary symmetric posture over it.
-// ---------------------------------------------------------------------------
-
-/// The flat tree the conversion must carry over: 4 directories × 50 files.
-const convert_dirs: usize = 4;
-const convert_files_per_dir: usize = 50;
-
-fn convertTreeScript(gpa: std.mem.Allocator) ![]u8 {
-    var w: std.Io.Writer.Allocating = .init(gpa);
-    defer w.deinit();
-    try w.writer.print("for d in $(seq 0 {d}); do mkdir f$d; for i in $(seq 0 {d}); do printf 'f%s-%s\\n' $d $i > f$d/n$i; done; done; printf 'inline\\n' > top; find . -path ./.stats -prune -o -type f -print | wc -l", .{ convert_dirs - 1, convert_files_per_dir - 1 });
-    return w.toOwnedSlice();
-}
-
-fn convertVerifyScript(gpa: std.mem.Allocator) ![]u8 {
-    var w: std.Io.Writer.Allocating = .init(gpa);
-    defer w.deinit();
-    try w.writer.print("for d in $(seq 0 {d}); do for i in $(seq 0 {d}); do test \"$(cat f$d/n$i)\" = \"f$d-$i\"; done; done; cat top; find . -path ./.stats -prune -o -type f -print | wc -l", .{ convert_dirs - 1, convert_files_per_dir - 1 });
-    return w.toOwnedSlice();
-}
-
-test "smoke: `volume enable-symmetric` — format --single-writer (meta + 2 data) → mount, a tree of 201 files, the verb REFUSES the mounted volume (exit 1, MOUNTED) → clean umount → the verb converts (the link claimed, the ring re-based, the stamp) → a second run refuses (already symmetric) → mount A: the MANAGER posture (manager_lease held, symmetric_meta 1, appenders 1 page mgr), every file intact → B JOINS as a second process (appender 1), creates in its own slots, A reads B's files under tokens → umount B, umount A → `fsck --offline --scrub` 0 findings" {
-    const io = testing.io;
-    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
-    const gpa = testing.allocator;
-    const rig = try Rig.init(gpa, io);
-    defer rig.deinit();
-    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
-    var t_owner_text: [8]u8 = undefined;
-    try rig.env.put("SQUEEZEFS_TEST_MEMBERSHIP_T_OWNER_MS", try std.fmt.bufPrint(&t_owner_text, "{d}", .{smoke_t_owner_ms}));
-    try rig.formatSetWith(true, &.{"--single-writer"});
-    // The flat mount and its tree.
-    try rig.spawnMount(&.{});
-    _ = try rig.awaitReady(0);
-    {
-        const script = try convertTreeScript(gpa);
-        defer gpa.free(script);
-        const out = try rig.onMount(script);
-        defer gpa.free(out);
-        try testing.expectEqualStrings("201\n", out);
-        const tail = try rig.stats();
-        defer gpa.free(tail);
-        try testing.expect(std.mem.indexOf(u8, tail, "\"manager_lease\":\"solo\"") != null);
-    }
-    // The verb against the MOUNTED volume: the flock refuses, nothing written.
-    {
-        const r = try rig.squeezefs(&.{ "volume", "enable-symmetric", rig.meta_uri });
-        defer rig.freeRun(r);
-        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
-        try testing.expect(std.mem.indexOf(u8, r.stderr, "MOUNTED") != null);
-        std.debug.print("\nsmoke: enable-symmetric on the mounted volume: {s}", .{r.stderr});
-    }
-    try rig.umount();
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
-    // The conversion, then its idempotent refusal.
-    {
-        const r = try rig.squeezefs(&.{ "volume", "enable-symmetric", rig.meta_uri });
-        defer rig.freeRun(r);
-        if (!r.term.success()) std.debug.print("\nenable-symmetric: {s}\n{s}\n", .{ r.stdout, r.stderr });
-        try testing.expect(r.term.success());
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "SYMMETRIC_PLANE enabled") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "1 member(s) converted, 0 already symmetric") != null);
-        std.debug.print("smoke: {s}", .{r.stdout});
-    }
-    {
-        const r = try rig.squeezefs(&.{ "volume", "enable-symmetric", rig.meta_uri });
-        defer rig.freeRun(r);
-        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "already carries SYMMETRIC_PLANE") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "0 member(s) converted, 1 already symmetric") != null);
-    }
-    // `appenders` offline: appender 0's Free page on the converted slots.
-    {
-        const r = try rig.squeezefs(&.{ "appenders", rig.meta_uri });
-        defer rig.freeRun(r);
-        try testing.expect(r.term.success());
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "1 appender page(s)") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "free") != null);
-    }
-    // Mount A: the symmetric manager; the tree intact; the clean-unmount
-    // verdict on the re-based ring.
-    const mark = try rig.logLen();
-    try rig.spawnMount(&.{});
-    const ready = try rig.awaitReady(mark);
-    {
-        const text = try rig.readLog();
-        defer gpa.free(text);
-        try testing.expect(std.mem.indexOf(u8, text[mark..ready], ", clean unmount") != null);
-        try testing.expect(std.mem.indexOf(u8, text[mark..ready], "appender 0 Live as the manager (term 1") != null);
-        const script = try convertVerifyScript(gpa);
-        defer gpa.free(script);
-        const out = try rig.onMount(script);
-        defer gpa.free(out);
-        try testing.expectEqualStrings("inline\n201\n", out);
-        const tail = try rig.stats();
-        defer gpa.free(tail);
-        try testing.expect(std.mem.indexOf(u8, tail, "\"manager_lease\":\"held\"") != null);
-        try testing.expectEqual(@as(?u64, 1), numberAfter(tail, "\"symmetric_meta\":"));
-        try testing.expect(std.mem.indexOf(u8, tail, "\"wire_listener_up\":1") != null);
-    }
-    // B joins over the wire and writes into its own slots; A reads them.
-    const b = try Peer.init(rig, "b");
-    defer b.deinit();
-    try b.spawn(&.{});
-    _ = try b.awaitReady();
-    {
-        const text = try b.readLog();
-        defer gpa.free(text);
-        try testing.expect(std.mem.indexOf(u8, text, "mounted JOINED as appender 1") != null);
-        const out = try b.onMount("mkdir bj && for i in $(seq 0 99); do printf 'bj-%s\\n' $i > bj/f$i; done; ls bj | wc -l");
-        defer gpa.free(out);
-        try testing.expectEqualStrings("100\n", out);
-        const from_a = try rig.onMount("ls bj | wc -l; cat bj/f42; cat f2/n7");
-        defer gpa.free(from_a);
-        try testing.expectEqualStrings("100\nbj-42\nf2-7\n", from_a);
-        const tb = try b.stats();
-        defer gpa.free(tb);
-        try testing.expectEqual(@as(?u64, 0), numberAfter(tb, "\"slot_lease_conflicts\":"));
-        try testing.expect((numberAfter(tb, "\"dlm_token_grants\":") orelse 0) > 0);
-        try expectMustStayZero(tb);
-        const r = try rig.squeezefs(&.{ "appenders", rig.meta_uri });
-        defer rig.freeRun(r);
-        try testing.expect(r.term.success());
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "2 appender page(s)") != null);
-        try testing.expect(std.mem.indexOf(u8, r.stdout, "mgr") != null);
-        std.debug.print("smoke: enable-symmetric: B joined the converted volume — token grants on B {d}, rotor mints {d}\n", .{ numberAfter(tb, "\"dlm_token_grants\":") orelse 0, numberAfter(tb, "\"rotor_mints\":") orelse 0 });
-    }
-    {
-        const ta = try rig.stats();
-        defer gpa.free(ta);
-        try expectMustStayZero(ta);
-        try testing.expectEqual(@as(?u64, 1), numberAfter(ta, "\"membership_members\":"));
-    }
-    try b.umount();
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try b.waitExit());
-    {
-        const after = try rig.onMount("ls bj | wc -l; cat bj/f42");
-        defer gpa.free(after);
-        try testing.expectEqualStrings("100\nbj-42\n", after);
-    }
-    try rig.umount();
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
-    _ = try fsckClean(rig, "the conversion and the two-daemon pass");
 }
 
 /// THE NO-EAGAIN ROW's width: past a joined member's floor-ring bounds as
@@ -10093,7 +9928,7 @@ fn umountDaemon(rig: *Rig, pid: linux.pid_t) !void {
     try testing.expectEqual(@as(usize, 0), try fuseMountsOf(rig.gpa, rig.io, rig.mp));
 }
 
-test "smoke: A MOUNT THAT RACES THE PREVIOUS UNMOUNT WAITS, THEN SERVES (xfstests generic/604) — a `--daemon --supervise` mount, 501 staged 8 KiB files (never fsync'd) → `squeezefs umount` in the BACKGROUND and a second `--daemon --supervise` mount of the same set at once, the first daemon's dismount pass held on SQUEEZEFS_TEST_PROMOTION_HOLD (its mount already off the table, its writer lock held): the second mount meets the exiting holder's lock and WAITS — its log names the holder and why, it is alive and unmounted while the hold stands, never BUSY → released: the umount exits 0 (`clean unmount`, `exited (wait status 0x0)`), the second mount returns 0 within the orderly-exit ceiling as the set's MANAGER with `guard_exiting_holder_waits` ≥ 1, every file whole, exactly one daemon of the set alive, the supervisors silent → clean umount → `fsck --offline --scrub` 0 findings; the same cycle on a `--single-writer` set (the suites' posture) and on the SYMMETRIC default (where the join door must not be taken against an exiting manager) (red: `another writer holds the single-writer guard … (BUSY, refusal)` at once on the single-writer set — the release run's `-g auto` stopped at generic/604 — and `device I/O failed` from a join of the exiting manager on the symmetric one)" {
+test "smoke: A MOUNT THAT RACES THE PREVIOUS UNMOUNT WAITS, THEN SERVES (xfstests generic/604) — a `--daemon --supervise` mount, 501 staged 8 KiB files (never fsync'd) → `squeezefs umount` in the BACKGROUND and a second `--daemon --supervise` mount of the same set at once, the first daemon's dismount pass held on SQUEEZEFS_TEST_PROMOTION_HOLD (its mount already off the table, its writer lock held): the second mount meets the exiting holder's lock and WAITS — its log names the holder and why, it is alive and unmounted while the hold stands, never BUSY → released: the umount exits 0 (`clean unmount`, `exited (wait status 0x0)`), the second mount returns 0 within the orderly-exit ceiling as the set's MANAGER with `guard_exiting_holder_waits` ≥ 1, every file whole, exactly one daemon of the set alive, the supervisors silent → clean umount → `fsck --offline --scrub` 0 findings" {
     const io = testing.io;
     if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
     const gpa = testing.allocator;
@@ -10105,17 +9940,6 @@ test "smoke: A MOUNT THAT RACES THE PREVIOUS UNMOUNT WAITS, THEN SERVES (xfstest
     try rig.env.put("SQUEEZEFS_TEST_PROMOTION_HOLD", fifo);
     if (rig.log_file == null) rig.log_file = try openLogAppend(rig.log_path);
     const log_file = rig.log_file.?;
-    // Arm 1: the suites' posture.
-    try rig.formatSetWith(true, &.{"--single-writer"});
-    {
-        const pid_a = try daemonMountReady(rig, 0);
-        const pid_b = try racedUnmountCycle(rig, fifo, log_file, pid_a, "single-writer");
-        try umountDaemon(rig, pid_b);
-    }
-    try rig.env.put("SQUEEZEFS_TEST_PROMOTION_HOLD", "off");
-    _ = try fsckClean(rig, "the raced unmount cycle (single-writer)");
-    // Arm 2: the symmetric default — a fresh set.
-    try rig.env.put("SQUEEZEFS_TEST_PROMOTION_HOLD", fifo);
     try rig.formatSet(true);
     {
         const mark = try rig.logLen();
@@ -11726,7 +11550,7 @@ test "smoke: THE WRITE CACHE'S HANDOVER IS ACKED (decision 0003 §CV) — a supe
     _ = try fsckClean(rig, "handover ack");
 }
 
-test "smoke: A FREED BLOCK IS NOT REUSED BEFORE THE RECORD THAT FREED IT IS DURABLE (charter §6.2 block reclaim, §5.2 the ack point; decision 0003 §BT) — a --single-writer set (the flat allocator: a mint takes the free list first) over device-mapper slices, cache-less: three one-block files of 0xa1, 0xa2, 0xa3 written O_DIRECT, fsync'd and synced, eight empty files beside them; the metadata slice slowed 12 s (dm-delay on writes and flushes: every journal window and barrier issued from here is in flight, as one inside the ≤ 50 ms flush span is); `fpunch 0 4m` of the second (answered once its window landed — its barrier still in flight), then `truncate 0` of the first and `rm` of the third (each answered at its RAM apply), then eight O_DIRECT one-block writes of 0xbb; the power cut inside the delay (dm-flakey drop_writes, kill -9 of the foreground daemon: no supervisor, no tail replay), the slices back: the three freed blocks still hold 0xa1, 0xa2, 0xa3 on the device — none was written, nor discarded, before its record was durable; fsck --offline --scrub clean; after the remount the truncate and the unlink were never durable and the two files read their OWN bytes, the landed punch reads its hole (red on 2d44c33: the frees ran right after the answer, the writers' mints took the freed blocks off the free list — the truncated file read 4 MiB of 0xbb, the unlinked one zeros: its block discarded by the debt drainer; fsck found nothing)" {
+test "smoke: A FREED BLOCK IS NOT REUSED BEFORE THE RECORD THAT FREED IT IS DURABLE (charter §6.2 block reclaim, §5.2 the ack point; decision 0003 §BT) — over device-mapper slices, cache-less: three one-block files of 0xa1, 0xa2, 0xa3 written O_DIRECT, fsync'd and synced, eight empty files beside them; the metadata slice slowed 12 s (dm-delay on writes and flushes: every journal window and barrier issued from here is in flight, as one inside the ≤ 50 ms flush span is); `fpunch 0 4m` of the second (answered once its window landed — its barrier still in flight), then `truncate 0` of the first and `rm` of the third (each answered at its RAM apply), then eight O_DIRECT one-block writes of 0xbb; the power cut inside the delay (dm-flakey drop_writes, kill -9 of the foreground daemon: no supervisor, no tail replay), the slices back: the three freed blocks still hold 0xa1, 0xa2, 0xa3 on the device — none was written, nor discarded, before its record was durable; fsck --offline --scrub clean; after the remount the truncate and the unlink were never durable and the two files read their OWN bytes, the landed punch reads its hole" {
     const io = testing.io;
     if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
     if (DmErrorSet.venueMissing()) |why| return testkit.skipWhy(@src(), why);
@@ -11741,10 +11565,11 @@ test "smoke: A FREED BLOCK IS NOT REUSED BEFORE THE RECORD THAT FREED IT IS DURA
     // answered at its apply as it would be inside the flush span.
     try rig.env.put("SQUEEZEFS_WRITE_CACHE_PCT", "0");
     try rig.env.put("SQUEEZEFS_META_WINDOW_HOLD", "none");
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
     var dm = try DmErrorSet.up(rig);
     defer dm.deinit();
     {
-        const r = try rig.squeezefs(&.{ "format", "--single-writer", dm.meta_uri, dm.data_uri });
+        const r = try rig.squeezefs(&.{ "format", dm.meta_uri, dm.data_uri });
         defer rig.freeRun(r);
         if (!r.term.success()) std.debug.print("\nformat: {s}\n", .{r.stderr});
         try testing.expect(r.term.success());
@@ -12850,83 +12675,6 @@ const must_stay_zero = [_][]const u8{
     "\"writeback_errors_latched\":",
     "\"fsync_promote_failures\":",
 };
-
-/// The JSON object that follows `key` in `text` (brace-balanced, strings
-/// skipped), or null.
-fn objectAfter(text: []const u8, key: []const u8) ?[]const u8 {
-    const at = (std.mem.indexOf(u8, text, key) orelse return null) + key.len;
-    if (at >= text.len or text[at] != '{') return null;
-    var depth: usize = 0;
-    var in_str = false;
-    var i = at;
-    while (i < text.len) : (i += 1) {
-        const c = text[i];
-        if (in_str) {
-            if (c == '\\') i += 1 else if (c == '"') in_str = false;
-            continue;
-        }
-        switch (c) {
-            '"' => in_str = true,
-            '{', '[' => depth += 1,
-            '}', ']' => {
-                depth -= 1;
-                if (depth == 0) return text[at .. i + 1];
-            },
-            else => {},
-        }
-    }
-    return null;
-}
-
-/// The words a symmetric gauge may read on a `--single-writer` mount.
-const solo_words = [_][]const u8{ "solo", "off", "none", "vacant", "" };
-
-/// Charter §5.5 "Every one reads 0/`solo` on a `--single-writer`
-/// mount": every `"key":value` pair of `family` (recursively) is a number
-/// reading 0, a boolean reading false, or a string from `solo_words`;
-/// the first offender is named.
-fn expectSoloPosture(family_name: []const u8, family: []const u8) !void {
-    var bad: usize = 0;
-    var i: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, family, i, '"')) |q| {
-        const end = std.mem.indexOfScalarPos(u8, family, q + 1, '"') orelse break;
-        const k = family[q + 1 .. end];
-        i = end + 1;
-        if (i >= family.len or family[i] != ':') continue;
-        const v = std.mem.trimStart(u8, family[i + 1 ..], " ");
-        if (v.len == 0) break;
-        switch (v[0]) {
-            '{', '[' => {},
-            '"' => {
-                const se = std.mem.indexOfScalarPos(u8, v, 1, '"') orelse break;
-                const s = v[1..se];
-                var ok = false;
-                for (solo_words) |w| ok = ok or std.mem.eql(u8, w, s);
-                if (!ok) {
-                    std.debug.print("\n--- {s}: {s} = \"{s}\" on a --single-writer mount (expected a solo word) ---\n", .{ family_name, k, s });
-                    bad += 1;
-                }
-                i += 1 + se + 1;
-            },
-            't' => {
-                std.debug.print("\n--- {s}: {s} = true on a --single-writer mount ---\n", .{ family_name, k });
-                bad += 1;
-            },
-            'f', 'n' => {},
-            else => {
-                var e: usize = 0;
-                while (e < v.len and (std.ascii.isDigit(v[e]) or v[e] == '-' or v[e] == '.')) : (e += 1) {}
-                const n = v[0..e];
-                if (n.len == 0) continue;
-                if (!std.mem.allEqual(u8, n, '0') and !std.mem.eql(u8, n, "0.0")) {
-                    std.debug.print("\n--- {s}: {s} = {s} on a --single-writer mount (expected 0) ---\n", .{ family_name, k, n });
-                    bad += 1;
-                }
-            },
-        }
-    }
-    try testing.expectEqual(@as(usize, 0), bad);
-}
 
 fn expectMustStayZero(tail: []const u8) !void {
     var bad = false;

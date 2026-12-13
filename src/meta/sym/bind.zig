@@ -914,10 +914,8 @@ pub const AppenderSet = struct {
         self_(ctx).be.task.kick(.ring_park);
     }
 
-    /// The per-volume words of a `--single-writer` volume (no appender
-    /// set): every gauge 0 and the lease word `solo` — charter §5.5
-    /// "Every one reads 0/`solo` on a `--single-writer` mount" — so an
-    /// operator keys on the same names on both classes.
+    /// The per-volume words of a volume with no appender set (a `-o ro`
+    /// reader): every gauge 0 and the lease word `solo`.
     pub fn writeSoloStatsJson(be: *KvBackend, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll("{\"manager_lease\":\"solo\",\"appenders_live\":0,\"appenders_known\":0,\"appenders_capacity\":0,\"appender_ring_budget_remaining_bytes\":0,\"appender_live_pages_at_mount\":0,\"appender_unrecovered\":0,\"regions\":[],\"slots\":");
         try be.slots.writeStatsJson(w);
@@ -968,7 +966,7 @@ const TestVol = struct {
         return self.path_buf[0..self.path_len];
     }
 
-    fn create(gpa: Allocator, name: []const u8, class: geometry.Class) !*TestVol {
+    fn create(gpa: Allocator, name: []const u8) !*TestVol {
         const self = try gpa.create(TestVol);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .env = std.process.Environ.Map.init(gpa), .sqz = undefined };
@@ -979,7 +977,7 @@ const TestVol = struct {
         _ = linux.mkdirat(linux.AT.FDCWD, try align_probe.pathZ(&zbuf, test_dir), 0o755);
         self.path_len = (try std.fmt.bufPrint(&self.path_buf, "{s}/sqz-sym-{d}-{s}.img", .{ test_dir, linux.getpid(), name })).len;
         try truncateFile(self.path(), test_volume_len);
-        try backend.formatVolume(gpa, self.path(), .{ .env = &self.env, .class = class, .node_size = 65536, .journal_len_override = 1 << 20, .uuid = "sym-bind-uuid!!!".*, .set = test_set });
+        try backend.formatVolume(gpa, self.path(), .{ .env = &self.env, .node_size = 65536, .journal_len_override = 1 << 20, .uuid = "sym-bind-uuid!!!".*, .set = test_set });
         return self;
     }
 
@@ -1050,7 +1048,7 @@ fn putInodeInSlot(be: *KvBackend, slot: u16, local: u64) ![]const u8 {
 
 test "symmetric default: format → mount A (the manager: region 0 Live with is_manager, term 1, the lease held) → an in-process second region joins (page Live, ring carved + zeroed, grant, incarnation) → both append to their own rings → checkpoint → close → remount: every record present, term 2, the second page Free, the ring's extents back" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "e2e", .symmetric);
+    const v = try TestVol.create(gpa, "e2e");
     defer v.destroy();
     const iv: record.InodeValue = .{ .mode = 0o100644, .nlink = 1 };
     const value = iv.encode();
@@ -1153,7 +1151,7 @@ test "symmetric default: format → mount A (the manager: region 0 Live with is_
 
 test "kill -9 with two regions live (the image copied mid-life): the remount recovers its own ring and every record region 0 acked; the second region's page shows Live under another mount slot — unrecovered, loud, counted" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "kill", .symmetric);
+    const v = try TestVol.create(gpa, "kill");
     defer v.destroy();
     var dst_buf: [160]u8 = undefined;
     const dst = try std.fmt.bufPrint(&dst_buf, "{s}.cut", .{v.path()});
@@ -1212,7 +1210,7 @@ test "kill -9 with two regions live (the image copied mid-life): the remount rec
 
 test "failed symmetric open after collecting a Live page: a later foreign directory layout refuses the mount without leaking its census snapshot" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "census-fail", .symmetric);
+    const v = try TestVol.create(gpa, "census-fail");
     defer v.destroy();
     var dst_buf: [160]u8 = undefined;
     const dst = try std.fmt.bufPrint(&dst_buf, "{s}.cut", .{v.path()});
@@ -1241,38 +1239,43 @@ test "failed symmetric open after collecting a Live page: a later foreign direct
     try log.testing.expectAllFired();
 }
 
-test "the single-writer class still mounts: no appender set, no lease, a flat ring" {
+test "a flat volume lacking SYMMETRIC_PLANE is refused UnsupportedFormat at open; SQUEEZEFS_SYMMETRIC_META is retired" {
+    try testing.expectEqual(knobs.Class.retired, knobs.row("SQUEEZEFS_SYMMETRIC_META").class);
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "flat", .single_writer);
+    const v = try TestVol.create(gpa, "flat-refused");
     defer v.destroy();
-    const be = try v.open();
-    defer be.close();
-    try testing.expect(!be.sb.symmetricPlaneStamped());
-    try testing.expect(be.sym == null);
-    try testing.expectEqual(be.sb.journal.start, be.ring_layout.base);
-}
-
-test "THE DEFAULT FLIP: SQUEEZEFS_SYMMETRIC_META defaults 1 (an empty environment reads the writer door OPEN) and `format` stamps the symmetric class unless --single-writer opts out" {
-    try testing.expectEqualStrings("1", knobs.row("SQUEEZEFS_SYMMETRIC_META").default);
-    var env = std.process.Environ.Map.init(testing.allocator);
-    defer env.deinit();
-    try testing.expect(knobs.boolKnob("SQUEEZEFS_SYMMETRIC_META", &env));
-    try testing.expectEqual(geometry.Class.symmetric, (backend.FormatOptions{ .env = &env, .uuid = @splat(0), .set = test_set }).class);
-}
-
-test "SQUEEZEFS_SYMMETRIC_META=0 on a stamped volume refuses the writable open (once armed, stays armed)" {
-    const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "armed", .symmetric);
-    defer v.destroy();
-    try v.env.put("SQUEEZEFS_SYMMETRIC_META", "0");
+    // Clear SYMMETRIC_PLANE and appender_dir on both superblock copies.
+    var zbuf: [linux.PATH_MAX]u8 = undefined;
+    const z = try align_probe.pathZ(&zbuf, v.path());
+    const rc = linux.open(z, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    try testing.expect(linux.errno(rc) == .SUCCESS);
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var sec: [superblock.sector_len]u8 = undefined;
+    try testing.expectEqual(@as(usize, sec.len), linux.pread(fd, &sec, sec.len, 0));
+    var sb = try superblock.Superblock.decodeSector(&sec, null);
+    sb.features_incompat = 0;
+    sb.appender_dir = .none;
+    var plan = try superblock.planWrite(sb, 2, null);
+    for (plan.slice()) |s| try testing.expectEqual(@as(usize, sec.len), linux.pwrite(fd, plan.bytes().ptr, sec.len, @intCast(s.offset)));
     log.testing.expectErrorLogs(1);
     try testing.expectError(error.UnsupportedFormat, v.open());
     try log.testing.expectAllFired();
 }
 
+test "SQUEEZEFS_SYMMETRIC_META is retired: setting it refuses startup validation" {
+    const gpa = testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("SQUEEZEFS_SYMMETRIC_META", "0");
+    var r = try knobs.validateVars(gpa, &env);
+    defer r.deinit(gpa);
+    try testing.expect(r.errors.items.len > 0);
+}
+
 test "handover in one process: region 0 holds slot 3 and writes it; region 1 hammers the slot — each refusal is a foreign touch on the window — until region 0 OFFERS (dominated), region 1's next touch ACCEPTS (flush-then-transfer: page Releasing, tree 0 Unleased, page drop, then the grant at g + 1), region 1 writes; nothing acked is lost, both homes agree, conflicts stay 0; a remount sees everything" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "handover", .symmetric);
+    const v = try TestVol.create(gpa, "handover");
     defer v.destroy();
     try v.env.put("SQUEEZEFS_SYM_T_IDLE_MS", "1000");
     const iv: record.InodeValue = .{ .mode = 0o100644, .nlink = 1 };
@@ -1369,7 +1372,7 @@ test "handover in one process: region 0 holds slot 3 and writes it; region 1 ham
 
 test "the handover's kill matrix: a death after the page named the slot Releasing (row 5) and a death after tree 0 went Unleased (row 6) each remount to exactly ONE holder with both homes agreeing; the acked records survive; no conflict" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "hand-kill", .symmetric);
+    const v = try TestVol.create(gpa, "hand-kill");
     defer v.destroy();
     var dst_buf: [160]u8 = undefined;
     const dst = try std.fmt.bufPrint(&dst_buf, "{s}.cut", .{v.path()});
@@ -1467,7 +1470,7 @@ test "the handover's kill matrix: a death after the page named the slot Releasin
 
 test "the handover's step 0 drains the departing slot's parked stamps (rung 10 item 4): the plane calls the filesystem's TimesDrain for exactly the slot handed over while the door STILL ADMITS the holder's commits (before the gate), and credits what it drained to meta_kv_times_handover_drained; a plane without a filesystem drains nothing" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "hand-times", .symmetric);
+    const v = try TestVol.create(gpa, "hand-times");
     defer v.destroy();
     const iv: record.InodeValue = .{ .mode = 0o100644, .nlink = 1 };
     const value = iv.encode();
@@ -1530,7 +1533,7 @@ test "the handover's step 0 drains the departing slot's parked stamps (rung 10 i
 
 test "the page-budget overflow law: region 0 leasing 109 slots names 108 on its page and publishes the overflow root into tree 0 (publish-before-drop, counted); a remount opens every tree from the home that names it" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "overflow", .symmetric);
+    const v = try TestVol.create(gpa, "overflow");
     defer v.destroy();
     // A 1 s window: the first touches fall idle within the test's wait.
     try v.env.put("SQUEEZEFS_SYM_T_IDLE_MS", "1000");
@@ -1601,7 +1604,7 @@ test "the page-budget overflow law: region 0 leasing 109 slots names 108 on its 
 
 test "cursors travel as floors: a death after a page-named slot's mints were checkpointed (the page refreshed before barrier #1) remounts with the cursor above every minted ino — never a re-mint" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "cursor", .symmetric);
+    const v = try TestVol.create(gpa, "cursor");
     defer v.destroy();
     var dst_buf: [160]u8 = undefined;
     const dst = try std.fmt.bufPrint(&dst_buf, "{s}.cut", .{v.path()});
@@ -1639,7 +1642,7 @@ test "cursors travel as floors: a death after a page-named slot's mints were che
 
 test "kill -9 after cycles moved a page-homed slot's root: records committed before the cycles, between them (the pre-barrier refresh names the moved root) and after the last cycle (the window) all survive the remount" {
     const gpa = testing.allocator;
-    const v = try TestVol.create(gpa, "page-home-kill", .symmetric);
+    const v = try TestVol.create(gpa, "page-home-kill");
     defer v.destroy();
     var dst_buf: [160]u8 = undefined;
     const dst = try std.fmt.bufPrint(&dst_buf, "{s}.cut", .{v.path()});

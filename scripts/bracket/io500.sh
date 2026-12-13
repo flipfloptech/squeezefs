@@ -72,8 +72,7 @@ trap cleanup EXIT INT TERM
 
 substrate_up "$BIN" 1
 META_URI="sqmeta://${META_DEV[0]}"; DATA_URI="sqdata://${DATA_DEVS_BY_SET[0]}"
-flags=(); [ "$POSTURE" = single-writer ] && flags+=(--single-writer)
-"$BIN" format "${flags[@]}" "$META_URI" "$DATA_URI" > "$SCRATCH/format.log" 2>&1 || { cat "$SCRATCH/format.log" >&2; exit 1; }
+"$BIN" format "$META_URI" "$DATA_URI" > "$SCRATCH/format.log" 2>&1 || { cat "$SCRATCH/format.log" >&2; exit 1; }
 MNT="$SCRATCH/mnt"; mkdir -p "$MNT"
 leg_mount "$BIN" "$META_URI" "$MNT" "$SCRATCH/daemon.log" "$MOUNT_OPTS"
 

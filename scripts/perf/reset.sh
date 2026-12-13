@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # reset.sh <posture> [bin] — umount /mnt/sqz, reformat the raw targets and mount again.
-#   posture: sym2   = 2 MDT + 2 OST symmetric (dev_mount's set)
-#            single = 1 MDT (mdt0) --single-writer + 2 OST
-#            sym1   = 1 MDT (mdt0) symmetric + 2 OST
+#   posture: sym2 = 2 MDT + 2 OST symmetric (dev_mount's set)
+#            sym1 = 1 MDT (mdt0) symmetric + 2 OST
 #   SQZ_NOCACHE=1 mounts without the write cache (SQUEEZEFS_WRITE_CACHE_PCT=0: every write
 #   past inline striped — the data plane's drains reach the OSTs).
 set -euo pipefail
@@ -18,7 +17,6 @@ while pgrep -x squeezefs >/dev/null; do sleep 0.2; done
 mkdir -p $SET
 case $P in
   sym2) META="sqmeta://$T/mdt0,$T/mdt1"; F=() ;;
-  single) META="sqmeta://$T/mdt0"; F=(--single-writer) ;;
   sym1) META="sqmeta://$T/mdt0"; F=() ;;
 esac
 $B format --force ${F[@]+"${F[@]}"} "$META" "sqdata://$T/ost0,$T/ost1" > $SET/format-$P.log 2>&1 || { tail -5 $SET/format-$P.log; exit 1; }

@@ -132,29 +132,24 @@ pub const ExtentRef = struct {
 // ---------------------------------------------------------------------------
 
 pub const Presence = enum {
-    /// Set by the builder of a format class that includes the mechanism;
-    /// never a mount gate on its own.
-    format_time,
     /// Stamped bit-before-record by the backend; never at format.
     stamped_later,
-    /// Set by format and by enable-symmetric when it builds the plane;
-    /// never by a mount (decision 0004 §6.4 / PR-8).
+    /// Set by format; required on every mountable volume (never by a mount).
     required,
 };
 
 pub const IncompatBit = struct { bit: u6, name: []const u8, presence: Presence };
 
 pub const incompat_bits = [_]IncompatBit{
-    .{ .bit = 0, .name = "SYMMETRIC_PLANE", .presence = .format_time },
+    .{ .bit = 0, .name = "SYMMETRIC_PLANE", .presence = .required },
     .{ .bit = 1, .name = "LAYOUT_DELTAS", .presence = .stamped_later },
     .{ .bit = 2, .name = "BLOCK_MAP_TREE", .presence = .stamped_later },
     .{ .bit = 3, .name = "VOLUME_LIFECYCLE", .presence = .stamped_later },
     .{ .bit = 4, .name = "META_PR_ALL_REGISTRANTS", .presence = .required }, // decision 0004 §6.4: metadata reservation type
 };
 
-/// The appender region + manager plane (charter §5.5): the appender
-/// directory and appender-0 page exist iff this bit is set. Absent on the
-/// one-member forest `--single-writer` builds (rung 6 lands the plane).
+/// The appender region + manager plane (charter §5.5): required on every
+/// volume (`--single-writer` flat volumes are retired).
 pub const symmetric_plane: u64 = 1 << 0;
 /// The volume may carry layout `Delta` records; stamped before the first.
 pub const layout_deltas: u64 = 1 << 1;
@@ -163,13 +158,15 @@ pub const block_map_tree: u64 = 1 << 2;
 /// The set has lifecycle history; stamped at the first lifecycle commit.
 pub const volume_lifecycle: u64 = 1 << 3;
 /// The metadata reservation is Write Exclusive — All Registrants. Set by
-/// format and enable-symmetric; never by a mount.
+/// format; never by a mount.
 pub const meta_pr_all_registrants: u64 = 1 << 4;
 
 /// Bits 0..=4; anything above refuses.
 pub const features_incompat_known: u64 = (1 << 5) - 1;
 /// What this binary mounts. Layout deltas and the volume lifecycle stay refused.
 pub const features_incompat_implemented: u64 = symmetric_plane | block_map_tree | meta_pr_all_registrants;
+/// Every bit required on a mountable volume.
+pub const features_incompat_required: u64 = symmetric_plane | meta_pr_all_registrants;
 /// No ro bits yet: any set ro bit is unknown ⇒ the mount is read-only.
 pub const features_ro_known: u64 = 0;
 
@@ -341,19 +338,6 @@ pub const Superblock = struct {
         self.features_incompat |= bit;
         return true;
     }
-
-    /// `SYMMETRIC_PLANE` + its directory in ONE act; a different directory
-    /// already stamped is a refusal.
-    pub fn setSymmetricPlane(self: *Superblock, dir: ExtentRef, diag: ?*Refusal) error{SymmetricPlaneRepoint}!bool {
-        if (self.symmetricPlaneStamped()) {
-            if (self.appender_dir.start == dir.start and self.appender_dir.len == dir.len) return false;
-            if (diag) |d| d.* = .{ .symmetric_plane_repoint = .{ .have = self.appender_dir, .want = dir } };
-            return error.SymmetricPlaneRepoint;
-        }
-        self.features_incompat |= symmetric_plane;
-        self.appender_dir = dir;
-        return true;
-    }
 };
 
 fn extentWire(ext: ExtentRef) ExtentWire {
@@ -417,7 +401,6 @@ pub const Refusal = union(enum) {
     sector0_bad_length: usize,
     invalid_magic: [8]u8,
     unsupported_version: u16,
-    symmetric_plane_repoint: struct { have: ExtentRef, want: ExtentRef },
 
     pub fn err(self: Refusal) DecodeError {
         return switch (self) {
@@ -442,7 +425,6 @@ pub const Refusal = union(enum) {
             .sector0_bad_length => error.Sector0BadLength,
             .invalid_magic => error.InvalidMagic,
             .unsupported_version => error.UnsupportedVersion,
-            .symmetric_plane_repoint => unreachable,
         };
     }
 
@@ -489,7 +471,6 @@ pub const Refusal = union(enum) {
                 try w.writeAll(") — corrupted or foreign volume");
             },
             .unsupported_version => |v| try w.print("unsupported metadata format version {d} (this binary supports exactly {d}) — upgrade squeezefs", .{ v, version_v5 }),
-            .symmetric_plane_repoint => |r| try w.print("SYMMETRIC_PLANE is already stamped with appender directory 0x{x}+{d} — refusing to re-point it at 0x{x}+{d}", .{ r.have.start, r.have.len, r.want.start, r.want.len }),
         }
     }
 };
@@ -698,7 +679,7 @@ fn msg(buf: []u8, r: Refusal) []const u8 {
     return w.buffered();
 }
 
-test "incompat table: five capability bits, pairwise disjoint, union == KNOWN; plane is format-time, bits 1..3 stamped-later, bit 4 required; ro known is 0" {
+test "incompat table: five capability bits, pairwise disjoint, union == KNOWN; bits 0 and 4 required, bits 1..3 stamped-later; ro known is 0" {
     var acc: u64 = 0;
     for (incompat_bits, 0..) |b, i| {
         try testing.expectEqual(@as(u6, @intCast(i)), b.bit);
@@ -711,7 +692,7 @@ test "incompat table: five capability bits, pairwise disjoint, union == KNOWN; p
     try testing.expectEqual(@as(u64, 0x1F), features_incompat_known);
     try testing.expectEqual(features_incompat_implemented | layout_deltas | volume_lifecycle, features_incompat_known);
     try testing.expectEqual(@as(u64, 0), features_ro_known);
-    try testing.expectEqual(Presence.format_time, incompat_bits[0].presence);
+    try testing.expectEqual(Presence.required, incompat_bits[0].presence);
     try testing.expectEqualStrings("SYMMETRIC_PLANE", incompat_bits[0].name);
     for (incompat_bits[1..4]) |b| try testing.expectEqual(Presence.stamped_later, b.presence);
     try testing.expectEqual(Presence.required, incompat_bits[4].presence);
@@ -1108,24 +1089,12 @@ test "write plan: backup → barrier → sector 0 → barrier, one image at one 
     try testing.expectError(error.HeapBelowReserve, planWrite(bad, 1, &diag));
 }
 
-test "stampers: a set bit is a no-op; the plane rides with its directory and refuses a re-point" {
+test "stampers: a set bit is a no-op; stamping a new bit flips it once" {
     var sb = testFixture();
     try testing.expect(!sb.stampBit(symmetric_plane));
     try testing.expect(sb.stampBit(block_map_tree));
+    try testing.expect(!sb.stampBit(block_map_tree));
     try testing.expect(sb.blockMapTreeStamped());
-    var diag: Refusal = undefined;
-    const dir = sb.appender_dir;
-    try testing.expect(!try sb.setSymmetricPlane(dir, &diag));
-    try testing.expectError(error.SymmetricPlaneRepoint, sb.setSymmetricPlane(.{ .start = dir.start + 65536, .len = 65536 }, &diag));
-    var buf: [256]u8 = undefined;
-    try testing.expectEqualStrings("SYMMETRIC_PLANE is already stamped with appender directory 0x150000+65536 — refusing to re-point it at 0x160000+65536", msg(&buf, diag));
-    var flat = testFixture();
-    flat.features_incompat = 0;
-    flat.appender_dir = .none;
-    try testing.expect(try flat.setSymmetricPlane(dir, &diag));
-    try testing.expect(flat.symmetricPlaneStamped());
-    try testing.expectEqual(dir, flat.appender_dir);
-    try flat.validateGeometry(null);
 }
 
 test "property: the sector decoder is total on arbitrary and restamped bytes; a decoded superblock re-encodes to its image" {

@@ -4,11 +4,9 @@
 # (`setpaths.sh`: dm-linear slices for the metadata volume and two data
 # volumes, all over the device xfstests hands over — its TEST_DEV/SCRATCH_DEV
 # loop, a dm target the test put over it, or a device of the test's own such
-# as generic/620's 17 TB dm-hugedisk) with `squeezefs format`, in the
-# class the harness chose (`SUITE_SINGLE_WRITER` off the env file: the
-# shipped symmetric default — a test's second mount of one device JOINS
-# the first daemon, charter §5.7 — or `--single-writer` under
-# `SUITE_SINGLE_WRITER=1`); the write cache is RAM, nothing to format.
+# as generic/620's 17 TB dm-hugedisk) with `squeezefs format` (symmetric: a
+# test's second mount of one device JOINS the first daemon, charter §5.7);
+# the write cache is RAM, nothing to format.
 # xfstests' `_scratch_mkfs` runs `yes | mkfs -t fuse.squeezefs --
 # $SCRATCH_DEV` before every scratch test. Installed as
 # /sbin/mkfs.fuse.squeezefs.
@@ -20,7 +18,6 @@ ENV_FILE=${SQZ_SUITES_ENV:-/run/squeezefs-suites.env}
 [ -f "$ENV_FILE" ] && source "$ENV_FILE"
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/setpaths.sh"
 SQZ_BIN=${SQZ_BIN:-squeezefs}
-SUITE_SINGLE_WRITER=${SUITE_SINGLE_WRITER:-0}
 
 die() { echo "mkfs.squeezefs: $*" >&2; exit 1; }
 
@@ -49,7 +46,6 @@ trap suite_slices_down EXIT
 # the set's own ledger (a test that runs `_scratch_mkfs` bare captures them
 # into its golden output — generic/631, 634, 732, 754, 800); a refusal is
 # the diagnosis and goes to stderr with the exit code.
-[ "$SUITE_SINGLE_WRITER" = 1 ] && extra+=(--single-writer)
 rc=0
 out=$("$SQZ_BIN" format "${extra[@]}" "$SLICE_META_URI" "sqdata://$SLICE_D0,$SLICE_D1" 2>&1) || rc=$?
 if [ "$rc" = 0 ]; then

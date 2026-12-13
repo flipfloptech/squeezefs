@@ -256,17 +256,15 @@ pub const MetaSet = struct {
         // winner is the manager of every volume it opens; a loser whose
         // volume carries the symmetric plane JOINS the live manager — of
         // every volume, through the same door (a set is never half-joined).
-        // A `-o ro` mount of a symmetric set is the READER of every volume
-        // (charter §5.5: a member-reader + token client, or the quiescent
-        // reader of the projection — never a writer claim); of a
-        // `--single-writer` set it is the writer door with the FUSE layer
-        // read-only (the single-writer class has no token plane).
-        var posture: backend.Posture = if (opts.read_only and owned[disc.order[0]].symmetric) .reader else .manager;
+        // A `-o ro` mount is the READER of every volume (charter §5.5: a
+        // member-reader + token client, or the quiescent reader of the
+        // projection — never a writer claim).
+        var posture: backend.Posture = if (opts.read_only) .reader else .manager;
         for (disc.order, 0..) |oi, vi| {
-            // The join door stands at volume 0 of a symmetric set opened
-            // with a join posture: its held flock is a normal join, not a
-            // refusal, and the open logs it so.
-            const join_door = vi == 0 and !opts.read_only and owned[oi].symmetric and opts.join != null;
+            // The join door stands at volume 0 when opened with a join
+            // posture: its held flock is a normal join, not a refusal, and
+            // the open logs it so.
+            const join_door = vi == 0 and !opts.read_only and opts.join != null;
             const be_opts: backend.OpenOptions = .{
                 .env = opts.env,
                 .pool = pool,
@@ -1224,12 +1222,6 @@ pub const TestSet = struct {
     pub const secret: wire_auth.Secret = @splat(0x5C);
 
     pub fn create(gpa: Allocator, name: []const u8, members: u16) !*TestSet {
-        return createClass(gpa, name, members, .symmetric);
-    }
-
-    /// `create` with the format class: `.single_writer` is the flat class
-    /// (`--single-writer`: no appender region, no SYMMETRIC_PLANE bit).
-    pub fn createClass(gpa: Allocator, name: []const u8, members: u16, class: geometry.Class) !*TestSet {
         const self = try gpa.create(TestSet);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .env = std.process.Environ.Map.init(gpa), .sqz = undefined, .n = members };
@@ -1246,7 +1238,6 @@ pub const TestSet = struct {
             const enroll = wire_auth.encodeEnroll(secret);
             try backend.formatVolume(gpa, self.paths[i], .{
                 .env = &self.env,
-                .class = class,
                 .node_size = 65536,
                 .journal_len_override = 1 << 20,
                 .uuid = uuid,
@@ -1923,7 +1914,7 @@ test "a tx spanning two members never reaches a member: refused EIO on the tripw
 
 test "the try-only read contract through the SET face (decision 0003 §AB.1): a lookup, a view and a range whose leaf the cache does not hold answer WouldBlock — never Corrupt (the same answer a try-only descent gives from an SMO's swap window, which it never waits out) — so a caller that keys on WouldBlock defers instead of failing (the FORGET corpse judgement: WouldBlock ⇒ gathered for the cadence; Corrupt → InputOutput was judged 'live' and the corpse dropped — the mdtest row: ONE unlinked inode of 640,033 never destroyed by the live daemon under 4,882 compactions, found by the next mount's sweep)" {
     const gpa = testing.allocator;
-    const s = try TestSet.createClass(gpa, "try-only", 1, .single_writer);
+    const s = try TestSet.create(gpa, "try-only", 1);
     defer s.destroy();
     // 64 records of 4000 B: several 64 KiB leaves under an interior root,
     // so after the reopen the root (pinned at open) is resident and no

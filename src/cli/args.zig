@@ -38,7 +38,6 @@ pub const Format = struct {
     meta_uri: []const u8,
     /// Raw `sqdata://` words, in order.
     data_uris: []const []const u8,
-    single_writer: bool = false,
     /// Bytes; null = the shipped default node.
     node_size: ?u64 = null,
     /// Bytes; null = the derived clamp.
@@ -246,18 +245,15 @@ pub const TakeSlots = union(enum) {
     list: []const u8,
 };
 
-/// `volume {list, add-meta, remove-meta, repair-set, enable-symmetric,
-/// migrate-meta-slot}` (charter §8; `docs/porting/dynamic_routing.md` §3,
-/// §4; §5.4): every verb takes the set's `sqmeta://` URI (`add-meta`/
-/// `remove-meta` name the device too); the online engine's verb takes the
-/// slot and the target member.
+/// `volume {list, add-meta, remove-meta, repair-set, migrate-meta-slot}`
+/// (charter §8; `docs/porting/dynamic_routing.md` §3, §4; §5.4): every verb
+/// takes the set's `sqmeta://` URI (`add-meta`/`remove-meta` name the device
+/// too); the online engine's verb takes the slot and the target member.
 pub const Volume = union(enum) {
     list: struct { meta_uri: []const u8 },
     add_meta: struct { meta_uri: []const u8, device: []const u8, take: TakeSlots },
     remove_meta: struct { meta_uri: []const u8, victim: []const u8 },
     repair_set: struct { meta_uri: []const u8 },
-    /// The flat `--single-writer` class → the symmetric plane, offline.
-    enable_symmetric: struct { meta_uri: []const u8 },
     migrate_meta_slot: struct { meta_uri: []const u8, slot: u16, target: u16 },
     // @anchor:ops_jobs_volume_verbs — the data-volume lifecycle (rung 8).
     add_data: struct { meta_uri: []const u8, device: []const u8, no_rebalance: bool },
@@ -540,7 +536,7 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
         \\  squeezefs defrag [--data] [--pack] [--volume vol-<16 hex>] [--meta] [--fold] [--rebalance] [--report-only] [--throttle PCT] [--json] sqmeta://<path>|<mountpoint>
         \\  squeezefs defrag --rekey --encrypt-key <path|-> [--throttle PCT] <mountpoint>
         \\  squeezefs df [--json] sqmeta://<path>|<mountpoint>
-        \\  squeezefs format [--single-writer] [--meta-node-kib N] [--meta-journal-mb N] [--dir-spread-depth N] [--block-size BYTES] [--compress none|lz4|zstd] [--encrypt none|aes-256-gcm|chacha20-poly1305 --encrypt-key PATH|-] [--force] sqmeta://<path> [sqdata://<path>…]
+        \\  squeezefs format [--meta-node-kib N] [--meta-journal-mb N] [--dir-spread-depth N] [--block-size BYTES] [--compress none|lz4|zstd] [--encrypt none|aes-256-gcm|chacha20-poly1305 --encrypt-key PATH|-] [--force] sqmeta://<path> [sqdata://<path>…]
         \\  squeezefs fsck [--online|--offline] [--json] [--scrub] [--throttle PCT] [--shards k/N] [--repair [--apply] [--quarantine-dir DIR]] sqmeta://<path>|<mountpoint>
         \\  squeezefs fsck merge-reports [--json] <report.json>…
         \\  squeezefs job list [--json] sqmeta://<path>|<mountpoint>
@@ -572,7 +568,6 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
         \\  squeezefs umount [--lazy|-l] [--force] <mountpoint>
         \\  squeezefs volume add-data [--no-rebalance] sqmeta://<path>[,…]|<mountpoint> <device>
         \\  squeezefs volume add-meta --take-slots K|s1,s2,… sqmeta://<path>[,…] <device>
-        \\  squeezefs volume enable-symmetric sqmeta://<path>[,…]
         \\  squeezefs volume list sqmeta://<path>[,…]
         \\  squeezefs volume migrate-meta-slot sqmeta://<path>[,…] <slot> <target member index>
         \\  squeezefs volume remove-data sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>
@@ -585,7 +580,7 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
     ;
     const v = verb orelse return all;
     return switch (v) {
-        .format => "usage: squeezefs format [--single-writer] [--meta-node-kib 64|128|256|512|1024] [--meta-journal-mb N] [--dir-spread-depth 0…254] [--block-size BYTES] [--compress none|lz4|zstd] [--encrypt none|aes-256-gcm|chacha20-poly1305 --encrypt-key PATH|-] [--force] sqmeta://<path> [sqdata://<path>…]\n",
+        .format => "usage: squeezefs format [--meta-node-kib 64|128|256|512|1024] [--meta-journal-mb N] [--dir-spread-depth 0…254] [--block-size BYTES] [--compress none|lz4|zstd] [--encrypt none|aes-256-gcm|chacha20-poly1305 --encrypt-key PATH|-] [--force] sqmeta://<path> [sqdata://<path>…]\n",
         .mount => "usage: squeezefs mount [-o opt[,opt…]] [--daemon --log-file PATH [--supervise]] [--join host:port] [--encrypt-key PATH|-] sqmeta://<path> <mountpoint>\n",
         .nvmeof => "usage: squeezefs nvmeof adopt <subnqn>\n       squeezefs nvmeof connect [--transport tcp|loop] [--ip ADDR] [--port N] [--hostnqn NQN --hostid UUID] [--host-traddr ADDR] [--host-iface IF] [--nr-io-queues N] [--ns-uuid UUID] <subnqn>\n       squeezefs nvmeof disconnect [--identity-only [--hostnqn NQN --hostid UUID]] <subnqn>\n       squeezefs nvmeof list [--json]\n       squeezefs nvmeof restore\n       squeezefs nvmeof resv-report [--json] [--pr-matrix --peer <dev> [--force]] <dev>\n       squeezefs nvmeof share [--subnqn NQN] [--transport tcp|loop] [--ip ADDR]… [--port N] [--allow-host NQN]… [--create-size SIZE] [--ns-uuid UUID] <backing>\n       squeezefs nvmeof status [--json]\n       squeezefs nvmeof target status [--json] | setup | systemd-unit | stop\n       squeezefs nvmeof unshare <subnqn>\n",
         .storage => "usage: squeezefs storage list [--json]\n       squeezefs storage validate <path>\n",
@@ -603,7 +598,7 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
         .appender_clear => "usage: squeezefs appender clear sqmeta://<path> <id>   (the set must be unmounted; the next mount's recovery fences the cleared page's host with its registration key: every live mount of the set on that host is fenced with it and fail-stops)\n",
         .fsck => "usage: squeezefs fsck [--online|--offline] [--json] [--scrub] [--throttle PCT] [--shards k/N] [--repair [--apply] [--quarantine-dir DIR]] sqmeta://<path>|<mountpoint>\n       squeezefs scrub [--online|--offline] [--json] [--throttle PCT] sqmeta://<path>|<mountpoint>\n",
         .fsck_merge => "usage: squeezefs fsck merge-reports [--json] <report.json>…\n",
-        .volume => "usage: squeezefs volume add-data [--no-rebalance] sqmeta://<path>[,…]|<mountpoint> <device>\n       squeezefs volume add-meta --take-slots K|s1,s2,… sqmeta://<path>[,…] <device>\n       squeezefs volume enable-symmetric sqmeta://<path>[,…]\n       squeezefs volume list sqmeta://<path>[,…]\n       squeezefs volume migrate-meta-slot sqmeta://<path>[,…] <slot> <target member index>\n       squeezefs volume remove-data sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>\n       squeezefs volume remove-meta sqmeta://<path>[,…] <victim device>\n       squeezefs volume repair-set sqmeta://<path>[,…]\n       squeezefs volume undrain sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>\n       squeezefs volume waive-data-fence <mountpoint> vol-<16 hex>\n",
+        .volume => "usage: squeezefs volume add-data [--no-rebalance] sqmeta://<path>[,…]|<mountpoint> <device>\n       squeezefs volume add-meta --take-slots K|s1,s2,… sqmeta://<path>[,…] <device>\n       squeezefs volume list sqmeta://<path>[,…]\n       squeezefs volume migrate-meta-slot sqmeta://<path>[,…] <slot> <target member index>\n       squeezefs volume remove-data sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>\n       squeezefs volume remove-meta sqmeta://<path>[,…] <victim device>\n       squeezefs volume repair-set sqmeta://<path>[,…]\n       squeezefs volume undrain sqmeta://<path>[,…]|<mountpoint> vol-<16 hex>\n       squeezefs volume waive-data-fence <mountpoint> vol-<16 hex>\n",
         .job => "usage: squeezefs job list [--json] sqmeta://<path>|<mountpoint>\n       squeezefs job rotate-enroll sqmeta://<path>\n       squeezefs job status|pause|resume|cancel sqmeta://<path>|<mountpoint> job-<16 hex>\n       squeezefs job throttle <mountpoint> job-<16 hex> <pct>\n       squeezefs job worker sqmeta://<path>\n",
         .defrag => "usage: squeezefs defrag [--data] [--pack] [--volume vol-<16 hex>] [--meta] [--fold] [--rebalance] [--report-only] [--throttle PCT] [--json] sqmeta://<path>|<mountpoint>\n       squeezefs defrag --rekey --encrypt-key <path|-> [--throttle PCT] <mountpoint>\n",
         .bench => "usage: squeezefs bench [-w] [-r] [--stat] [--del] [-t THREADS] [-n FILES] [-s SIZE] [-b BLOCK] [--rand] [--direct] [--time SECS] [-i ITERATIONS] [--abba] [--json] [--smoke] <mountpoint>\n       squeezefs bench --hash [--json]\n",
@@ -1482,15 +1477,13 @@ pub fn parseShards(raw: []const u8) ?FsckShard {
 fn parseVolume(words: []const []const u8, diag: *Refusal) Error!Verb {
     const sub = try subverb("volume", words, diag);
     const rest = words[1..];
-    if (std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "repair-set") or std.mem.eql(u8, sub, "enable-symmetric")) {
+    if (std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "repair-set")) {
         const is_list = std.mem.eql(u8, sub, "list");
-        const is_enable = std.mem.eql(u8, sub, "enable-symmetric");
-        var c: Cursor = .{ .verb = if (is_list) "volume list" else if (is_enable) "volume enable-symmetric" else "volume repair-set", .words = rest, .diag = diag };
+        var c: Cursor = .{ .verb = if (is_list) "volume list" else "volume repair-set", .words = rest, .diag = diag };
         while (try c.step()) |f| return c.unknown(f);
         const target = try exactlyOne(&c, "the sqmeta:// set");
         try checkUri(.meta, target, diag);
         if (is_list) return .{ .volume = .{ .list = .{ .meta_uri = target } } };
-        if (is_enable) return .{ .volume = .{ .enable_symmetric = .{ .meta_uri = target } } };
         return .{ .volume = .{ .repair_set = .{ .meta_uri = target } } };
     }
     if (std.mem.eql(u8, sub, "add-meta")) {
@@ -1892,9 +1885,7 @@ fn parseFormat(words: []const []const u8, diag: *Refusal) Error!Verb {
     var c: Cursor = .{ .verb = "format", .words = words, .diag = diag };
     var out: Format = .{ .meta_uri = undefined, .data_uris = &.{} };
     while (try c.step()) |f| {
-        if (std.mem.eql(u8, f.name, "--single-writer")) {
-            out.single_writer = true;
-        } else if (std.mem.eql(u8, f.name, "--force")) {
+        if (std.mem.eql(u8, f.name, "--force")) {
             out.force = true;
         } else if (std.mem.eql(u8, f.name, "--meta-node-kib")) {
             const kib = try parseIntFlag(&c, f, u32, NODE_KIB_MIN, NODE_KIB_MAX);
@@ -2097,9 +2088,9 @@ test "version and help" {
 
 test "format: flags in any order, --k=v and --k v, --meta-node-kib validated against the five, journal MiB → bytes, data URIs are the argv tail" {
     var d: Refusal = undefined;
-    const v = try parse(av(&.{ "format", "--force", "--meta-node-kib=64", "--meta-journal-mb", "4", "--single-writer", "sqmeta:///build/tmp/m.img", "sqdata:///dev/a", "sqdata:///dev/b,/dev/c" }), &d);
+    const v = try parse(av(&.{ "format", "--force", "--meta-node-kib=64", "--meta-journal-mb", "4", "sqmeta:///build/tmp/m.img", "sqdata:///dev/a", "sqdata:///dev/b,/dev/c" }), &d);
     try testing.expectEqualStrings("sqmeta:///build/tmp/m.img", v.format.meta_uri);
-    try testing.expect(v.format.force and v.format.single_writer);
+    try testing.expect(v.format.force);
     try testing.expectEqual(@as(?u64, 65536), v.format.node_size);
     try testing.expectEqual(@as(?u64, 4 << 20), v.format.journal_len);
     try testing.expectEqual(@as(usize, 2), v.format.data_uris.len);

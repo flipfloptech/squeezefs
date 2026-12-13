@@ -2453,31 +2453,25 @@ const DaemonSet = struct {
     }
 };
 
-fn daemonSet(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16, format_extra: []const []const u8) !DaemonSet {
-    return daemonSetFormat(rig, prefix, transport, ports, &.{"--single-writer"}, format_extra);
-}
-
-/// The same set, formatted SYMMETRIC (the default format): every later
-/// mount of it joins the manager.
 fn symmetricSet(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16) !DaemonSet {
-    return daemonSetFormat(rig, prefix, transport, ports, &.{}, &.{});
+    return daemonSetFormat(rig, prefix, transport, ports, &.{});
 }
 
-fn daemonSetFormat(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16, mode: []const []const u8, format_extra: []const []const u8) !DaemonSet {
-    return daemonSetSized(rig, prefix, transport, ports, mode, format_extra, data_len);
+fn daemonSetFormat(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16, format_extra: []const []const u8) !DaemonSet {
+    return daemonSetSized(rig, prefix, transport, ports, format_extra, data_len);
 }
 
-fn daemonSetSized(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16, mode: []const []const u8, format_extra: []const []const u8, data_size: u64) !DaemonSet {
-    return daemonSetKeepingData(rig, prefix, transport, ports, mode, format_extra, data_size, meta_len, false);
+fn daemonSetSized(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16, format_extra: []const []const u8, data_size: u64) !DaemonSet {
+    return daemonSetKeepingData(rig, prefix, transport, ports, format_extra, data_size, meta_len, false);
 }
 
 fn daemonSetFormatMeta(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16, format_extra: []const []const u8, meta_size: u64) !DaemonSet {
-    return daemonSetKeepingData(rig, prefix, transport, ports, &.{}, format_extra, data_len, meta_size, false);
+    return daemonSetKeepingData(rig, prefix, transport, ports, format_extra, data_len, meta_size, false);
 }
 
 /// `keep_data` leaves the formatting connect up, so the device path stored
 /// in the set config still names that namespace (fsck opens it by path).
-fn daemonSetKeepingData(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16, mode: []const []const u8, format_extra: []const []const u8, data_size: u64, meta_size: u64, keep_data: bool) !DaemonSet {
+fn daemonSetKeepingData(rig: *Rig, prefix: []const u8, transport: configfs.Trtype, ports: [2]u16, format_extra: []const []const u8, data_size: u64, meta_size: u64, keep_data: bool) !DaemonSet {
     var mb: [64]u8 = undefined;
     var db: [64]u8 = undefined;
     const meta_nqn = try rig.share(try std.fmt.bufPrint(&mb, "{s}meta", .{prefix}), meta_size, transport, ports[0]);
@@ -2492,10 +2486,6 @@ fn daemonSetKeepingData(rig: *Rig, prefix: []const u8, transport: configfs.Trtyp
     var n: usize = 0;
     argv[n] = "format";
     n += 1;
-    for (mode) |e| {
-        argv[n] = e;
-        n += 1;
-    }
     for (format_extra) |e| {
         argv[n] = e;
         n += 1;
@@ -2546,7 +2536,7 @@ fn mountLeg(transport: configfs.Trtype) !void {
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
     const ports = try rig.servicePorts(transport);
-    const set = try daemonSet(rig, "", transport, ports, &.{});
+    const set = try symmetricSet(rig, "", transport, ports);
     const meta_nqn = set.meta_nqn;
     const data_nqn = set.data_nqn;
     const cm = set.cm;
@@ -2558,7 +2548,7 @@ fn mountLeg(transport: configfs.Trtype) !void {
     defer gpa.free(st);
     try testing.expectEqualStrings("flock+pr", json_scan.string(st, "writer_guard_mode").?);
     try testing.expect(json_scan.number(st, "pr_rescap").? != 0);
-    try testing.expectEqual(@as(?u64, 1), json_scan.number(st, "pr_rtype"));
+    try testing.expectEqual(@as(?u64, nvme.RTYPE_WEAR), json_scan.number(st, "pr_rtype"));
     try testing.expectEqual(@as(?u64, 1), json_scan.number(st, "pr_registrants_per_namespace"));
     try testing.expectEqual(@as(?u64, 0), json_scan.number(st, "pr_own_stale_recoveries"));
     try testing.expectEqual(@as(?u64, 1), json_scan.number(st, "fabric_daemon_connects"));
@@ -2577,23 +2567,16 @@ fn mountLeg(transport: configfs.Trtype) !void {
     // decision 0003 §DB.3); its checksum.
     const sum = try rig.onMount(a, "head -c 8388608 /dev/urandom > payload && sync -d payload && cksum payload | cut -d' ' -f1");
     defer gpa.free(sum);
-    // A second mount under a SECOND identity pair (its own connect of the
-    // meta share): refused — the claim is fresh (the ladder's first rung).
+    // An offline writer open under a SECOND identity pair (its own connect of
+    // the meta share): refused — the claim is fresh (the ladder's first rung).
     const cm_b = try rig.connect(meta_nqn, transport, ports[0], ident_b, &.{});
     var mu_b: [64]u8 = undefined;
     const meta_uri_b = try std.fmt.bufPrint(&mu_b, "sqmeta://{s}", .{cm_b.dev()});
-    const b = try rig.spawnMount("b", meta_uri_b, ident_b, &.{});
     {
-        const dm = &rig.daemons.items[b];
-        const deadline = clock.monotonicNs() + ready_wait_ns;
-        while (alive(dm.pid) and clock.monotonicNs() < deadline) sleepMs(20);
-        try testing.expect(!alive(dm.pid));
-        const term = try dm.child.wait(rig.io);
-        dm.reaped = true;
-        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
-        const text = try rig.readLog(b);
-        defer gpa.free(text);
-        try testing.expect(std.mem.indexOf(u8, text, "single-writer guard") != null);
+        const r = try rig.sqz(&.{ "config", "set-dir-spread-depth", "3", meta_uri_b });
+        defer rig.freeRun(r);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+        try testing.expect(std.mem.indexOf(u8, r.stderr, "single-writer guard") != null);
     }
     try rig.disconnect(&cm_b);
     // kill -9 → remount under the same identity: the SAME host key (one per
@@ -2629,7 +2612,7 @@ fn mountLeg(transport: configfs.Trtype) !void {
     const rr2 = try rig.resvReportJson(cm.dev());
     defer gpa.free(rr2);
     try testing.expectEqual(@as(?u64, 1), json_scan.number(rr2, "regctl"));
-    try testing.expectEqual(@as(?u64, nvme.RTYPE_WRITE_EXCLUSIVE), json_scan.number(rr2, "rtype"));
+    try testing.expectEqual(@as(?u64, nvme.RTYPE_WEAR), json_scan.number(rr2, "rtype"));
     try testing.expectEqual(@as(u32, 0), try rig.controllersOf(data_nqn, null));
     const log2 = try rig.readLog(a2);
     defer gpa.free(log2);
@@ -2659,7 +2642,7 @@ fn daemonConnectLeg(transport: configfs.Trtype) !void {
     var du: [64]u8 = undefined;
     const meta_uri = try std.fmt.bufPrint(&mu, "sqmeta://{s}", .{cm.dev()});
     const data_uri = try std.fmt.bufPrint(&du, "sqdata://{s}", .{cd.dev()});
-    const fmt_out = try rig.sqzOk(&.{ "format", "--single-writer", meta_uri, data_uri });
+    const fmt_out = try rig.sqzOk(&.{ "format", meta_uri, data_uri });
     gpa.free(fmt_out);
     // RED: an explicit pair, a data volume with NO record — the ladder
     // refuses UNIFORMLY (the operator's controller under the SAME pair
@@ -2834,7 +2817,7 @@ test "nvmet fidelity: multipath-tcp — RAM-backed metadata and data shares with
     var du: [64]u8 = undefined;
     const meta_uri = try std.fmt.bufPrint(&mu, "sqmeta://{s}", .{cm.dev()});
     const data_uri = try std.fmt.bufPrint(&du, "sqdata://{s}", .{cd.dev()});
-    const fmt_out = try rig.sqzOk(&.{ "format", "--single-writer", meta_uri, data_uri });
+    const fmt_out = try rig.sqzOk(&.{ "format", meta_uri, data_uri });
     gpa.free(fmt_out);
     // The record: both live paths and a dead one, one subsystem.
     {
@@ -3032,7 +3015,7 @@ test "nvmet fidelity: sigstop-preempt — a SIGSTOPped holder is preempted by a 
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
     const transport: configfs.Trtype = .loop;
-    const set = try daemonSet(rig, "s", transport, try rig.servicePorts(transport), &.{});
+    const set = try symmetricSet(rig, "s", transport, try rig.servicePorts(transport));
     const meta_nqn = set.meta_nqn;
     const data_nqn = set.data_nqn;
     const cm = set.cm;
@@ -3054,7 +3037,8 @@ test "nvmet fidelity: sigstop-preempt — a SIGSTOPped holder is preempted by a 
     try rig.awaitLog(b, "ready: ", ready_wait_ns);
     const stb = try rig.stats(b);
     defer gpa.free(stb);
-    try testing.expectEqual(@as(?u64, 1), json_scan.number(stb, "writer_guard_preempts"));
+    try testing.expectEqual(@as(?u64, 1), json_scan.number(stb, "writer_guard_preempt_alls"));
+    try testing.expectEqual(@as(?u64, 1), json_scan.number(stb, "writer_guard_preempt_all_victims"));
     const wb = try rig.onMount(b, "echo after > g && sync -f . && cat f");
     defer gpa.free(wb);
     try testing.expectEqualStrings("before\n", wb);
@@ -3104,7 +3088,7 @@ test "nvmet fidelity: g2-restore-tcp — the PTPL lapse: the subsystem wiped by 
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
     const ports = try rig.servicePorts(.tcp);
-    const set = try daemonSet(rig, "g", .tcp, ports, &.{});
+    const set = try symmetricSet(rig, "g", .tcp, ports);
     const meta_nqn = set.meta_nqn;
     const data_nqn = set.data_nqn;
     const cm = set.cm;
@@ -3695,7 +3679,7 @@ test "nvmet fidelity: the early claim probes' cost on a large ring, as counter d
     const transport: configfs.Trtype = .loop;
     var jb: [16]u8 = undefined;
     const ring_mib = try std.fmt.bufPrint(&jb, "{d}", .{probe_cost_ring_mib});
-    const set = try daemonSetFormat(rig, "pc", transport, try rig.servicePorts(transport), &.{}, &.{ "--meta-journal-mb", ring_mib });
+    const set = try daemonSetFormat(rig, "pc", transport, try rig.servicePorts(transport), &.{ "--meta-journal-mb", ring_mib });
     const cm = set.cm;
     const ring_bytes = probe_cost_ring_mib << 20;
     const a = try rig.spawnMount("pc-a", set.metaUri(), null, &.{});
@@ -3844,7 +3828,7 @@ test "nvmet fidelity: a member's death fences its host on the DATA namespace bef
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
     const transport: configfs.Trtype = .loop;
-    const set = try daemonSetSized(rig, "df", transport, try rig.servicePorts(transport), &.{}, &.{ "--block-size", "65536" }, data_fence_volume);
+    const set = try daemonSetSized(rig, "df", transport, try rig.servicePorts(transport), &.{ "--block-size", "65536" }, data_fence_volume);
     const cm = set.cm;
     var tb: [16]u8 = undefined;
     const t_owner = try std.fmt.bufPrint(&tb, "{d}", .{member_t_owner_ms});
@@ -5547,7 +5531,7 @@ test "nvmet fidelity: F10 — a busy co-located joiner of the superseded manager
     var rig = try venue(gpa, testing.io);
     defer rig.deinit();
     const transport: configfs.Trtype = .loop;
-    const set = try daemonSetSized(rig, "f10", transport, try rig.servicePorts(transport), &.{}, &.{ "--block-size", "65536" }, 256 << 20);
+    const set = try daemonSetSized(rig, "f10", transport, try rig.servicePorts(transport), &.{ "--block-size", "65536" }, 256 << 20);
     const cm = set.cm;
     const cm_b = try rig.connect(set.meta_nqn, transport, 0, ident_b, &.{});
     var mu_b: [64]u8 = undefined;
@@ -5715,7 +5699,7 @@ test "nvmet fidelity: a PTPL-less target restart under a running set (review MAJ
     defer rig.deinit();
     const transport: configfs.Trtype = .tcp;
     const ports = try rig.servicePorts(transport);
-    const set = try daemonSetSized(rig, "lp", transport, ports, &.{}, &.{ "--block-size", "65536" }, data_fence_volume);
+    const set = try daemonSetSized(rig, "lp", transport, ports, &.{ "--block-size", "65536" }, data_fence_volume);
     const cm = set.cm;
     var tb: [16]u8 = undefined;
     const t_owner = try std.fmt.bufPrint(&tb, "{d}", .{member_t_owner_ms});
@@ -5860,7 +5844,7 @@ test "nvmet fidelity: the lapse grace ends early once every live host is back (d
     defer rig.deinit();
     const transport: configfs.Trtype = .tcp;
     const ports = try rig.servicePorts(transport);
-    const set = try daemonSetSized(rig, "le", transport, ports, &.{}, &.{ "--block-size", "65536" }, data_fence_volume);
+    const set = try daemonSetSized(rig, "le", transport, ports, &.{ "--block-size", "65536" }, data_fence_volume);
     const cm = set.cm;
     const cm_b = try rig.connect(set.meta_nqn, transport, ports[0], ident_b, &.{});
     const cm_c = try rig.connect(set.meta_nqn, transport, ports[0], ident_c, &.{});
@@ -5926,7 +5910,7 @@ test "nvmet fidelity: a member slow on data past the lapse's re-reservation is r
     defer rig.deinit();
     const transport: configfs.Trtype = .tcp;
     const ports = try rig.servicePorts(transport);
-    const set = try daemonSetSized(rig, "ls", transport, ports, &.{}, &.{ "--block-size", "65536" }, data_fence_volume);
+    const set = try daemonSetSized(rig, "ls", transport, ports, &.{ "--block-size", "65536" }, data_fence_volume);
     const cm = set.cm;
     const cm_b = try rig.connect(set.meta_nqn, transport, ports[0], ident_b, &.{});
     const cm_c = try rig.connect(set.meta_nqn, transport, ports[0], ident_c, &.{});
@@ -6466,7 +6450,7 @@ test "nvmet fidelity: loudfail + storage-list — the binary's refusals name the
     const c = try rig.connect(nqn, .loop, 0, null, &.{});
     var mu: [64]u8 = undefined;
     const meta_uri = try std.fmt.bufPrint(&mu, "sqmeta://{s}", .{c.dev()});
-    const fo = try rig.sqzOk(&.{ "format", "--single-writer", meta_uri });
+    const fo = try rig.sqzOk(&.{ "format", meta_uri });
     gpa.free(fo);
     const sl = try rig.sqzOk(&.{ "storage", "list", "--json" });
     defer gpa.free(sl);

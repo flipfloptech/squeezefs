@@ -8,8 +8,8 @@
 //! credential every member proves) — dial the ONE listener, and run the
 //! verb's typed calls (`ops/jobs/admin.zig`'s `Client`). Linux only.
 //!
-//! A mount with no wire (`--single-writer`, a `-o ro` reader) publishes no
-//! endpoint: the lane refuses BY NAME and points at the offline verb.
+//! A `-o ro` reader mount publishes no wire endpoint: the lane refuses BY
+//! NAME and points at the offline verb.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -68,7 +68,7 @@ pub const Refusal = enum {
     pub fn text(self: Refusal) []const u8 {
         return switch (self) {
             .stats_unreadable => "its .stats inode is unreadable (no squeezefs daemon serves it)",
-            .no_endpoint => "the daemon publishes no wire endpoint (a `--single-writer` set or a `-o ro` reader runs no admin lane; use the offline verb on the unmounted set)",
+            .no_endpoint => "the daemon publishes no wire endpoint (a `-o ro` reader runs no admin lane; use the offline verb on the unmounted set)",
             .no_sqmeta => "its .stats names no sqmeta:// set",
             .bad_endpoint => "the daemon's wire endpoint does not parse",
             .set_unopenable => "the set could not be opened read-only for the storage-trust proof",

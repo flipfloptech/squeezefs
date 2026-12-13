@@ -251,17 +251,9 @@ suite_set_paths() {
   SUITE_META[$tag]="sqmeta://${SUITE_SETDIR[$tag]}/meta.img"
 }
 
-# The format class: the SHIPPED default — symmetric (charter §5.7: the D0
-# winner is the manager, a later RW mount of the same set JOINS it), the
-# posture every suite judges (owner ruling 2026-10-23; until then the
-# suites formatted `--single-writer`, a 2026-10-10 harness choice under
-# which xfstests' `mount` group only ever confirmed the guard's BUSY
-# refusal of a second mount). `SUITE_SINGLE_WRITER=1` formats the
-# `--single-writer` class instead (one writer, no wire) for a run that
-# wants it. `suite_mount_pair`'s set (tarx.sh's A-B-B-A row) is symmetric
-# whatever the variable says. The write cache is every mount's (RAM; the
-# production shape of a client).
-SUITE_SINGLE_WRITER=${SUITE_SINGLE_WRITER:-0}
+# The format is symmetric (charter §5.7: the D0 winner is the manager, a
+# later RW mount of the same set JOINS it). The write cache is every mount's
+# (RAM; the production shape of a client).
 
 suite_format() {
   local tag=$1; shift
@@ -270,11 +262,9 @@ suite_format() {
   rm -rf "$d"; mkdir -p "$d"
   truncate -s "${SUITE_META_MIB}M" "$d/meta.img"
   truncate -s "${SUITE_DATA_GIB}G" "$d/d0.img" "$d/d1.img"
-  local writers=()
-  [ "$SUITE_SINGLE_WRITER" = 1 ] && writers=(--single-writer)
-  "$SQZ_BIN" format "${writers[@]}" "$@" "${SUITE_META[$tag]}" "sqdata://$d/d0.img,$d/d1.img" \
+  "$SQZ_BIN" format "$@" "${SUITE_META[$tag]}" "sqdata://$d/d0.img,$d/d1.img" \
     >"$d/format.out" 2>&1 || { cat "$d/format.out" >&2; suite_die "format failed ($tag)"; }
-  suite_log "formatted $tag${writers[0]:+ (single writer)}: $(head -1 "$d/format.out")"
+  suite_log "formatted $tag: $(head -1 "$d/format.out")"
 }
 
 # One daemon of set `set_tag`'s metadata, mounted at `mnt`, logging to

@@ -160,7 +160,6 @@ want="$layout $(for m in "${metas[@]}" "${datas[@]}"; do printf '%s=%s ' "$(base
 if [ "$FRESH" = 1 ] || [ ! -f "$STATE/formatted" ] || [ "$(cat "$STATE/formatted")" != "$want" ]; then
   [ -f "$STATE/formatted" ] && [ "$FRESH" != 1 ] && die "the targets changed since the set was formatted ($(cat "$STATE/formatted") → $want); run with --fresh to reformat"
   force=(); [ "$FRESH" = 1 ] && force=(--force)
-  [ "${#metas[@]}" = 1 ] && force+=(--single-writer)
   echo "perf_mount: formatting $layout …"
   "$BIN" format ${force[@]+"${force[@]}"} "$META" "$DATA" > "$STATE/format.log" 2>&1 \
     || { cat "$STATE/format.log" >&2; die "format failed"; }

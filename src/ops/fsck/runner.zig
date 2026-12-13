@@ -362,14 +362,11 @@ pub const linux = if (builtin.os.tag == .linux) struct {
     /// slot-tree frames name (a dentry's child from the frame's value, a
     /// DELETE's child through the tree) scoped out of C9/C10. A ring that
     /// cannot be read makes the WHOLE inode plane abstain
-    /// (`window_unknown`). On a flat set every slot stays this open's.
+    /// (`window_unknown`).
     pub fn refreshLiveScope(b: *Bound) Allocator.Error!void {
         try refreshScope(b);
         const gpa = b.gpa;
         const set = b.be;
-        var symmetric = false;
-        for (set.volumes) |be| symmetric = symmetric or be.sb.symmetricPlaneStamped();
-        if (!symmetric) return;
         // The probe (an offline open) keeps its posture: every judged slot
         // is prior-era there; the lessee classes below still apply.
         if (b.scope.posture != .probe) b.scope.posture = if (set.posture == .joined) .member else .manager;
@@ -387,7 +384,6 @@ pub const linux = if (builtin.os.tag == .linux) struct {
         defer vol_of_page.deinit(gpa);
         var tree0: std.ArrayList(classes.Tree0Row) = .empty;
         for (set.volumes, 0..) |be, vi| {
-            if (!be.sb.symmetricPlaneStamped()) continue;
             const before = pages.items.len;
             ForestBind.readPages(gpa, be, &pages) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -438,7 +434,6 @@ pub const linux = if (builtin.os.tag == .linux) struct {
         var held: std.ArrayList(u16) = .empty;
         defer held.deinit(gpa);
         for (set.volumes) |be| {
-            if (!be.sb.symmetricPlaneStamped()) continue;
             try be.slots.table.heldBy(be.slots.me, &held);
         }
         for (held.items) |slot| {
@@ -690,13 +685,6 @@ pub const linux = if (builtin.os.tag == .linux) struct {
             var grants: std.ArrayList(classes.GrantView) = .empty;
             for (self.be.volumes, 0..) |be, vi| {
                 const vol: u16 = @intCast(vi);
-                // The flat class (`--single-writer`): no SYMMETRIC_PLANE bit,
-                // no appender directory, appender 0's page slots never
-                // written (the journal ring begins at the extent's first
-                // page) and no tree-0 slot rows — C13–C15 have no domain on
-                // this volume. Reading the slots as pages would judge the
-                // ring's bytes as a torn page census (`Corrupt`).
-                if (!be.sb.symmetricPlaneStamped()) continue;
                 var raw: std.ArrayList(page.Page) = .empty;
                 defer raw.deinit(self.gpa);
                 try readPages(self.gpa, be, &raw);
@@ -1121,13 +1109,13 @@ pub const linux = if (builtin.os.tag == .linux) struct {
 
     const testing = std.testing;
 
-    test "fsck --offline over a `--single-writer` (flat) set is CLEAN: no appender region and no tree-0 slot rows exist, so the forest census reads nothing (repro-port: the pjdfstest harness's first fsck of a fresh flat format answered `Corrupt`)" {
+    test "fsck --offline over a freshly formatted symmetric set is CLEAN" {
         const gpa = testing.allocator;
-        const s = try meta_set.TestSet.createClass(gpa, "flat-fsck", 1, .single_writer);
+        const s = try meta_set.TestSet.create(gpa, "fresh-fsck", 1);
         defer s.destroy();
         const be = try s.open();
         defer be.close();
-        try testing.expect(!be.volumes[0].sb.symmetricPlaneStamped());
+        try testing.expect(be.volumes[0].sb.symmetricPlaneStamped());
         const bound = try bind(gpa, s.io(), be, null, .{ .env = &s.env, .mode = .offline, .mem_budget = 256 << 20 });
         defer destroy(bound);
         var report = try run(&bound.host, .{}, null);

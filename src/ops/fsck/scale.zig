@@ -155,7 +155,7 @@ fn expectWithinBounds(shape: Shape, n: usize, row: Row) !void {
 
 fn scalingRow(comptime shape: Shape) !void {
     const gpa = testing.allocator;
-    const s = try meta_set.TestSet.createClass(gpa, "fsck-scale-" ++ @tagName(shape), 1, .single_writer);
+    const s = try meta_set.TestSet.create(gpa, "fsck-scale-" ++ @tagName(shape), 1);
     defer s.destroy();
     const set = try s.open();
     defer set.close();

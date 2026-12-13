@@ -49,9 +49,19 @@ pub const TREE_BLOCK_MAP: u8 = 7;
 pub const TREE_CONTROL: u8 = 8;
 /// Reserved; its own tree, never a slot-tree kind.
 pub const TREE_SHARED_INDEX: u8 = 9;
-/// The journal tag's low nibble bounds tree ids at 15; 9 is the last one
+/// Journal-only quota usage deltas (`meta/quota/delta_codec.zig`; capability
+/// `QUOTAS`). Rides inside the inode/layout `KvTx` journal entry; never applied
+/// to a B-tree leaf.
+pub const TREE_QUOTA_DELTA: u8 = 10;
+/// The journal tag's low nibble bounds tree ids at 15; 10 is the last one
 /// assigned.
-pub const TREE_ID_MAX: u8 = TREE_SHARED_INDEX;
+pub const TREE_ID_MAX: u8 = TREE_QUOTA_DELTA;
+
+/// Journal-only record kinds (written into the journal entry for crash replay,
+/// never routed to or applied onto a mounted B-tree leaf).
+pub fn isJournalOnlyKind(kind: u8) bool {
+    return kind == TREE_ALLOC_RESERVED or kind == TREE_DATA_ALLOC_RESERVED or kind == TREE_QUOTA_DELTA;
+}
 
 comptime {
     // The tag byte packs `tree_id | level << 4`: ids must fit the nibble.
@@ -919,7 +929,13 @@ test "tree ids pin the on-disk format and fit the journal tag nibble" {
     try testing.expectEqual(@as(u8, 7), TREE_BLOCK_MAP);
     try testing.expectEqual(@as(u8, 8), TREE_CONTROL);
     try testing.expectEqual(@as(u8, 9), TREE_SHARED_INDEX);
-    try testing.expectEqual(TREE_SHARED_INDEX, TREE_ID_MAX);
+    try testing.expectEqual(@as(u8, 10), TREE_QUOTA_DELTA);
+    try testing.expectEqual(TREE_QUOTA_DELTA, TREE_ID_MAX);
+    try testing.expect(isJournalOnlyKind(TREE_ALLOC_RESERVED));
+    try testing.expect(isJournalOnlyKind(TREE_DATA_ALLOC_RESERVED));
+    try testing.expect(isJournalOnlyKind(TREE_QUOTA_DELTA));
+    try testing.expect(!isJournalOnlyKind(TREE_INODES));
+    try testing.expect(!isJournalOnlyKind(TREE_CONTROL));
     for (0..256) |k| {
         const kind: u8 = @intCast(k);
         const in_set = kind == 1 or kind == 2 or kind == 3 or kind == 6 or kind == 7;
@@ -932,9 +948,10 @@ test "journal tag packs tree_id | level << 4 and untag inverts it; admissibility
     try testing.expectEqual(@as(u8, 0x10), tagFor(KIND_INTERIOR, 1));
     try testing.expectEqual(Tag{ .tree_id = 7, .level = 3 }, untag(0x37));
     try testing.expect(tagTreeIdAdmissible(TREE_SHARED_INDEX, 0));
+    try testing.expect(tagTreeIdAdmissible(TREE_QUOTA_DELTA, 0));
     try testing.expect(tagTreeIdAdmissible(KIND_INTERIOR, 1));
     try testing.expect(!tagTreeIdAdmissible(KIND_INTERIOR, 0));
-    try testing.expect(!tagTreeIdAdmissible(10, 0));
+    try testing.expect(!tagTreeIdAdmissible(11, 0));
     try testing.expect(!tagTreeIdAdmissible(0x0F, 2));
 }
 

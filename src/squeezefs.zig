@@ -101,6 +101,7 @@ pub const meta = struct {
     pub const node_state_core = @import("meta/node_state_core.zig");
     pub const epoch_core = @import("meta/epoch_core.zig");
     pub const conveyor_core = @import("meta/conveyor_core.zig");
+    pub const quota = @import("meta/quota/quota.zig");
 };
 
 // ---- sync primitives (charter §9), written over std.Io's futex ops ----
@@ -357,6 +358,7 @@ test {
     _ = meta.node_state_core;
     _ = meta.epoch_core;
     _ = meta.conveyor_core;
+    _ = meta.quota;
     _ = core_sort;
     _ = mem_budget;
     _ = mem_cache;

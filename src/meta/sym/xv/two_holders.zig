@@ -103,6 +103,7 @@ pub const HolderStore = struct {
             return error.Io;
         }
         for (t.staged.items) |s| {
+            if (key.isJournalOnlyKind(s.tree_id)) continue;
             const fs = key.slotTreeKeySlot(s.key) catch return error.Io;
             const slot = route_table.slotOfForestSlot(fs);
             if (!self.leases(slot)) {

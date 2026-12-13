@@ -304,7 +304,7 @@ pub fn parsePageHeader(page: []const u8) ?PageHeader {
 /// The tree ids a record tag may carry (charter §5.1 keys: the kind byte IS
 /// the historical tree id).
 pub const TREE_INODES: u8 = 1;
-pub const TREE_ID_MAX: u8 = 9;
+pub const TREE_ID_MAX: u8 = 10; // matches key.TREE_QUOTA_DELTA (fits 4-bit tag nibble)
 /// Interior records of a slot tree: legal only at `level >= 1`.
 pub const KIND_INTERIOR: u8 = 0;
 
@@ -1765,13 +1765,14 @@ test "tags: tree | level << 4; admissibility; untag" {
     try testing.expectEqual(@as(u8, 0x10), tagFor(KIND_INTERIOR, 1));
     try testing.expectEqual(Tag{ .tree_id = 1, .level = 2 }, untag(0x21));
     try testing.expect(tagTreeIdAdmissible(9, 0));
+    try testing.expect(tagTreeIdAdmissible(10, 0));
     try testing.expect(tagTreeIdAdmissible(1, 15));
     try testing.expect(!tagTreeIdAdmissible(0, 0));
-    try testing.expect(!tagTreeIdAdmissible(10, 0));
+    try testing.expect(!tagTreeIdAdmissible(11, 0));
     try testing.expect(!tagTreeIdAdmissible(15, 15));
 }
 
-test "entry payload round trip; truncations, tag 0 / tag 10, empty key, bad kind, tombstone with value are errors; cap enforced writer-side" {
+test "entry payload round trip; truncations, tag 0 / tag 11, empty key, bad kind, tombstone with value are errors; cap enforced writer-side" {
     const recs = [_]RecordFrame{
         .{ .tag = tagFor(1, 0), .key = "k1", .kind = .put, .seq = 7, .value = "hello" },
         .{ .tag = tagFor(2, 0), .key = "key-two", .kind = .delete, .seq = 8, .value = "" },
@@ -1796,11 +1797,13 @@ test "entry payload round trip; truncations, tag 0 / tag 10, empty key, bad kind
     // Truncations.
     try testing.expectError(error.Corrupt, validateEntryPayload(buf[0 .. @as(usize, @intCast(n)) - 1]));
     try testing.expectError(error.Corrupt, validateEntryPayload(buf[0..10]));
-    // Tag 0 at level 0, tag 10.
+    // Tag 0 at level 0, tag 11 (above TREE_ID_MAX=10). Tag 10 (TREE_QUOTA_DELTA) is valid.
     var bad = buf;
     bad[0] = 0;
     try testing.expectError(error.Corrupt, validateEntryPayload(bad[0..@intCast(n)]));
     bad[0] = 10;
+    try testing.expectEqual(@as(u32, 3), try validateEntryPayload(bad[0..@intCast(n)]));
+    bad[0] = 11;
     try testing.expectError(error.Corrupt, validateEntryPayload(bad[0..@intCast(n)]));
     // Empty key.
     bad = buf;

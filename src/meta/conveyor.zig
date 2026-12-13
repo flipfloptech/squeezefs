@@ -1195,9 +1195,10 @@ pub const Queued = struct {
     done: *Done,
     enqueued_ns: u64,
     /// Per record, the leaf the committer's heap admission resolved it to
-    /// (a retained reference; in `q`'s arena): the applier's resolve starts
-    /// here and descends only for a leaf superseded, split or moved since.
-    seeds: []*CachedNode = &.{},
+    /// (a retained reference; in `q`'s arena; `null` for journal-only records
+    /// such as `TREE_QUOTA_DELTA`): the applier's resolve starts here and
+    /// descends only for a leaf superseded, split or moved since.
+    seeds: []?*CachedNode = &.{},
     /// A `commitGroup` member: its committer parks on its siblings in
     /// turn, so it never applies itself (§BC).
     grouped: bool = false,
@@ -1206,7 +1207,7 @@ pub const Queued = struct {
     chain: bool = false,
     /// The terminal outcome's teardown: the seeds' references, then the tx.
     fn deinit(self: *Queued) void {
-        for (self.seeds) |n| n.release();
+        for (self.seeds) |maybe_n| if (maybe_n) |n| n.release();
         self.q.deinit();
     }
 };
@@ -2145,7 +2146,7 @@ pub const Conveyor = struct {
     /// leaf is re-resolved; the budget's exhaustion is the SMO protocol's
     /// bug as it was. Answers the admitted tx's leaves per record — the
     /// references kept, in `q`'s arena — as the applier's seeds.
-    fn admitHeapPreQueue(self: *Conveyor, q: *QueuedTx) Error![]*CachedNode {
+    fn admitHeapPreQueue(self: *Conveyor, q: *QueuedTx) Error![]?*CachedNode {
         var arena_state = std.heap.ArenaAllocator.init(self.deps.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -2159,7 +2160,7 @@ pub const Conveyor = struct {
         if (heap_law.fastPathRoom(self.deps.alloc.freeExtents(), self.deps.alloc.reserveExtents(), self.deps.caps.max_txs) and !self.deps.checkpoint.posture.isFull()) {
             var r = try self.resolve(arena, &one, .admission);
             self.stats.heap_admit_fast.inc();
-            return q.arena.allocator().dupe(*CachedNode, r.leaves[0]) catch {
+            return q.arena.allocator().dupe(?*CachedNode, r.leaves[0]) catch {
                 r.releaseRefs();
                 return error.OutOfMemory;
             };
@@ -2207,7 +2208,7 @@ pub const Conveyor = struct {
             if (refused.items.len == 0) {
                 // Admitted: the resolved leaves are the applier's seeds (the
                 // references move; a copy that fails leaves none).
-                return q.arena.allocator().dupe(*CachedNode, r.leaves[0]) catch {
+                return q.arena.allocator().dupe(?*CachedNode, r.leaves[0]) catch {
                     r.releaseRefs();
                     return &.{};
                 };
@@ -2748,15 +2749,17 @@ pub const Conveyor = struct {
     }
 
     const Resolved = struct {
-        /// Per member, per record: the leaf (a retained reference).
-        leaves: [][]*CachedNode,
+        /// Per member, per record: the leaf (a retained reference, or `null`
+        /// for journal-only records such as `TREE_QUOTA_DELTA`).
+        leaves: [][]?*CachedNode,
         /// The union, ascending by address, deduped.
         lock_set: []*CachedNode,
-        /// Per member, per record: the index into `lock_set`.
+        /// Per member, per record: the index into `lock_set` (or
+        /// `heap_law.NO_LEAF` for journal-only records).
         leaf_of: [][]usize,
 
         fn releaseRefs(self: *Resolved) void {
-            for (self.leaves) |ls| for (ls) |n| n.release();
+            for (self.leaves) |ls| for (ls) |maybe_n| if (maybe_n) |n| n.release();
         }
     };
 
@@ -2769,7 +2772,7 @@ pub const Conveyor = struct {
     /// records; the committer's admission resolve (no seeds yet) is not a
     /// measure of the seed.
     fn resolve(self: *Conveyor, arena: Allocator, members: []const Queued, comptime phase: enum { admission, apply }) Error!Resolved {
-        var leaves = try arena.alloc([]*CachedNode, members.len);
+        var leaves = try arena.alloc([]?*CachedNode, members.len);
         var leaf_of = try arena.alloc([]usize, members.len);
         var total: usize = 0;
         for (members) |m| total += m.q.recs.len;
@@ -2777,15 +2780,20 @@ pub const Conveyor = struct {
         var n: usize = 0;
         errdefer for (all[0..n]) |l| l.release();
         for (members, 0..) |m, qi| {
-            leaves[qi] = try arena.alloc(*CachedNode, m.q.recs.len);
+            leaves[qi] = try arena.alloc(?*CachedNode, m.q.recs.len);
             leaf_of[qi] = try arena.alloc(usize, m.q.recs.len);
             for (m.q.recs, 0..) |r, ri| {
+                if (key.isJournalOnlyKind(r.tree_id)) {
+                    leaves[qi][ri] = null;
+                    continue;
+                }
                 const leaf = blk: {
                     if (ri < m.seeds.len) {
-                        const seed = m.seeds[ri];
-                        if (!seed.state.isSuperseded() and !key.lessThan(r.key, seed.min_key) and !key.lessThan(seed.max_key, r.key)) {
-                            if (phase == .apply) self.stats.resolve_seeded.inc();
-                            break :blk seed.retain();
+                        if (m.seeds[ri]) |seed| {
+                            if (!seed.state.isSuperseded() and !key.lessThan(r.key, seed.min_key) and !key.lessThan(seed.max_key, r.key)) {
+                                if (phase == .apply) self.stats.resolve_seeded.inc();
+                                break :blk seed.retain();
+                            }
                         }
                     }
                     if (phase == .apply) self.stats.resolve_descended.inc();
@@ -2797,7 +2805,7 @@ pub const Conveyor = struct {
                 n += 1;
             }
         }
-        const lock_set = try arena.dupe(*CachedNode, all);
+        const lock_set = try arena.dupe(*CachedNode, all[0..n]);
         core_sort.stable(*CachedNode, lock_set, {}, addrLess);
         var out: usize = 0;
         for (lock_set) |l| {
@@ -2808,7 +2816,11 @@ pub const Conveyor = struct {
         const set = lock_set[0..out];
         for (members, 0..) |m, qi| {
             for (m.q.recs, 0..) |_, ri| {
-                const addr = leaves[qi][ri].addr;
+                const leaf = leaves[qi][ri] orelse {
+                    leaf_of[qi][ri] = heap_law.NO_LEAF;
+                    continue;
+                };
+                const addr = leaf.addr;
                 leaf_of[qi][ri] = for (set, 0..) |l, gi| {
                     if (l.addr == addr) break gi;
                 } else unreachable;
@@ -2821,7 +2833,7 @@ pub const Conveyor = struct {
     fn stale(members: []const Queued, r: *const Resolved) bool {
         for (members, 0..) |m, qi| {
             for (m.q.recs, 0..) |rec, ri| {
-                const leaf = r.leaves[qi][ri];
+                const leaf = r.leaves[qi][ri] orelse continue;
                 if (leaf.state.isSuperseded() or key.lessThan(rec.key, leaf.min_key) or key.lessThan(leaf.max_key, rec.key)) return true;
             }
         }
@@ -3117,10 +3129,15 @@ pub const Conveyor = struct {
         w.failed = failed;
         w.res = reg.res;
         w.seq_base = reg.seq_base;
-        if (window_members[0].q.recs.len != 0) {
-            const last = window_members[0].q.recs[window_members[0].q.recs.len - 1];
+        var ri: usize = window_members[0].q.recs.len;
+        while (ri > 0) {
+            ri -= 1;
+            const last = window_members[0].q.recs[ri];
             // Fibonacci hashing: neighbouring tree objects spread over the lanes.
-            if (self.treeFor(last.tree_id, last.key)) |t| w.affinity = (@intFromPtr(t) *% 0x9E3779B97F4A7C15) >> 32;
+            if (self.treeFor(last.tree_id, last.key)) |t| {
+                w.affinity = (@intFromPtr(t) *% 0x9E3779B97F4A7C15) >> 32;
+                break;
+            }
         }
         // From here every exit finishes the window: the union is its.
         union_settled = true;
@@ -3602,17 +3619,25 @@ pub const Conveyor = struct {
         self.stats.leafwise_applies.inc();
         const t0 = clock.monotonicNs();
         defer self.stats.leafwise_apply.record(clock.monotonicNs() -| t0);
-        // A retained leaf per record, seeded by the committer's admission.
-        const leaves = a.alloc(*CachedNode, recs.len) catch return error.OutOfMemory;
+        // A retained leaf per record, seeded by the committer's admission
+        // (`null` for journal-only records such as `TREE_QUOTA_DELTA`).
+        const leaves = a.alloc(?*CachedNode, recs.len) catch return error.OutOfMemory;
         var resolved: usize = 0;
-        defer for (leaves[0..resolved]) |l| l.release();
+        defer for (leaves[0..resolved]) |maybe_l| if (maybe_l) |l| l.release();
+        var applied_n: usize = 0;
         for (recs, 0..) |r, ri| {
+            if (key.isJournalOnlyKind(r.tree_id)) {
+                leaves[ri] = null;
+                resolved += 1;
+                continue;
+            }
             leaves[ri] = blk: {
                 if (ri < m.seeds.len) {
-                    const seed = m.seeds[ri];
-                    if (!seed.state.isSuperseded() and !key.lessThan(r.key, seed.min_key) and !key.lessThan(seed.max_key, r.key)) {
-                        self.stats.resolve_seeded.inc();
-                        break :blk seed.retain();
+                    if (m.seeds[ri]) |seed| {
+                        if (!seed.state.isSuperseded() and !key.lessThan(r.key, seed.min_key) and !key.lessThan(seed.max_key, r.key)) {
+                            self.stats.resolve_seeded.inc();
+                            break :blk seed.retain();
+                        }
                     }
                 }
                 self.stats.resolve_descended.inc();
@@ -3620,16 +3645,23 @@ pub const Conveyor = struct {
                 break :blk try t.resolveLeaf(r.key);
             };
             resolved += 1;
+            applied_n += 1;
         }
         // The records still to apply, by leaf address (record order kept
         // within a leaf), re-sorted only after a re-resolve.
-        const order = a.alloc(u32, recs.len) catch return error.OutOfMemory;
-        for (order, 0..) |*o, i| o.* = @intCast(i);
+        const order = a.alloc(u32, applied_n) catch return error.OutOfMemory;
+        var oi: usize = 0;
+        for (leaves, 0..) |maybe_l, i| {
+            if (maybe_l != null) {
+                order[oi] = @intCast(i);
+                oi += 1;
+            }
+        }
         const ByLeaf = struct {
-            leaves: []*CachedNode,
+            leaves: []?*CachedNode,
             fn lessThan(ctx: @This(), x: u32, y: u32) bool {
-                const ax = ctx.leaves[x].addr;
-                const ay = ctx.leaves[y].addr;
+                const ax = ctx.leaves[x].?.addr;
+                const ay = ctx.leaves[y].?.addr;
                 return ax < ay or (ax == ay and x < y);
             }
         };
@@ -3641,9 +3673,9 @@ pub const Conveyor = struct {
         var group: std.ArrayList(RecordRef) = .empty;
         var attempt: u32 = 0;
         const err: ?Error = while (rest.len != 0) {
-            const leaf = leaves[rest[0]];
+            const leaf = leaves[rest[0]].?;
             var end: usize = 1;
-            while (end < rest.len and leaves[rest[end]].addr == leaf.addr) end += 1;
+            while (end < rest.len and leaves[rest[end]].?.addr == leaf.addr) end += 1;
             const run = rest[0..end];
             const t_take = clock.monotonicNs();
             const dirty = leaf.lockWrite(io);
@@ -3663,7 +3695,7 @@ pub const Conveyor = struct {
                 const fresh_err: ?Error = for (run) |i| {
                     const t = self.treeFor(recs[i].tree_id, recs[i].key) orelse break error.Corrupt;
                     const fresh = t.resolveLeaf(recs[i].key) catch |e| break e;
-                    leaves[i].release();
+                    leaves[i].?.release();
                     leaves[i] = fresh;
                 } else null;
                 if (fresh_err) |e| break e;
@@ -4190,6 +4222,7 @@ pub const Conveyor = struct {
         var undo: std.ArrayList(tx.UndoKey) = .empty;
         for (members) |m| {
             recs: for (m.q.recs) |rec| {
+                if (key.isJournalOnlyKind(rec.tree_id)) continue;
                 for (undo.items) |u| {
                     if (u.tree_id == rec.tree_id and std.mem.eql(u8, u.key, rec.key)) continue :recs;
                 }
@@ -4247,6 +4280,7 @@ pub const Conveyor = struct {
             if (apply_err == null and poison != 0 and namesInode(m.q.recs, poison)) apply_err = error.Corrupt;
             if (apply_err) |e| {
                 for (m.q.recs, r.leaf_of[qi]) |rec, g| {
+                    if (g == heap_law.NO_LEAF) continue;
                     _ = r.lock_set[g].removeOverlayRecordsLocked(dirties[g], rec.key, member_span) catch {
                         self.divergedFromReplay(&self.stats.divergence_rollout, "a failed member's record could not be removed from its leaf in-window (out of memory); its entry is never written");
                     };
@@ -5546,6 +5580,70 @@ test "a single commit: the pass drains one, the lane lands it and acks after the
     var n: usize = 0;
     while (it.next()) |_| n += 1;
     try testing.expectEqual(@as(usize, 3), n);
+}
+
+test "kind-10 TREE_QUOTA_DELTA journal-only record rides both normal and leafwise commits into the journal without touching any B-tree leaf" {
+    const qtypes = @import("quota/types.zig");
+    const qcodec = @import("quota/delta_codec.zig");
+    const h = try Harness.create(.{}, null, false);
+    defer h.destroy();
+    const led0 = try h.checkpoint();
+
+    // Commit 1: normal commit carrying create + kind-10 quota delta.
+    const ino1 = blk: {
+        const t = try h.gpa.create(tx.KvTx);
+        defer h.gpa.destroy(t);
+        t.* = tx.KvTx.init(h.gpa, @src());
+        const ino = try h.stageCreate(t, "q1");
+        const batch = qtypes.QuotaDeltaBatch.forTriplet(.{ .uid = 1000, .gid = 100, .projid = 42 }, 4096, 1);
+        const k = qcodec.encodeKey(7, 1);
+        const v = qcodec.encodeBatch(&batch);
+        try t.stagePut(key.TREE_QUOTA_DELTA, &k, v.slice());
+        try h.cv.commit(t);
+        break :blk ino;
+    };
+
+    // Commit 2: leafwise commit (corpse destroy shape) carrying delete + negative kind-10 quota delta.
+    {
+        const t = try h.gpa.create(tx.KvTx);
+        defer h.gpa.destroy(t);
+        t.* = tx.KvTx.init(h.gpa, @src());
+        t.leafwise = true;
+        try t.stageDelete(key.TREE_INODES, &key.inodeKey(ino1));
+        const batch = qtypes.QuotaDeltaBatch.forTriplet(.{ .uid = 1000, .gid = 100, .projid = 42 }, -4096, -1);
+        const k = qcodec.encodeKey(7, 2);
+        const v = qcodec.encodeBatch(&batch);
+        try t.stagePut(key.TREE_QUOTA_DELTA, &k, v.slice());
+        try h.cv.commit(t);
+    }
+
+    try testing.expect(!(try h.present(ino1)));
+    var rec = try journal.replayScanImage(h.gpa, h.vol.ring_image, h.vol.journal.geo, led0.tail, 0);
+    defer rec.deinit();
+    try testing.expectEqual(@as(usize, 2), rec.entries.len);
+
+    var fold: qcodec.DeltaFold = .{};
+    defer fold.deinit(h.gpa);
+    for (rec.entries) |e| {
+        var it = e.records();
+        while (it.next()) |f| {
+            const tag = journal.untag(f.tag);
+            if (tag.level == 0 and tag.tree_id == key.TREE_QUOTA_DELTA) {
+                try fold.applyFrame(h.gpa, f.seq, 0, f.key, f.value);
+            }
+        }
+    }
+    try testing.expectEqual(@as(u64, 2), fold.frames_applied);
+    // +4096/-4096 and +1/-1 net to 0 for all three keys.
+    try testing.expectEqual(@as(i64, 0), fold.get(.{ .qtype = .user, .id = 1000 }).dbytes);
+    try testing.expectEqual(@as(i64, 0), fold.get(.{ .qtype = .user, .id = 1000 }).dinodes);
+    try testing.expectEqual(@as(i64, 0), fold.get(.{ .qtype = .project, .id = 42 }).dbytes);
+
+    // Crash reopen replays the B-trees cleanly (ignoring kind-10 frames), and a subsequent checkpoint succeeds.
+    var reopened = try h.reopen();
+    defer reopened.deinit();
+    try testing.expect(!(try Harness.replayedPresent(&reopened, ino1)));
+    _ = try h.checkpoint();
 }
 
 test "the kernel view (decision 0003 §AB.2): a change this mount's kernel did not ask for — a peer's served step, a job, a tool — is invalidated in it by name and by object after the RAM apply and BEFORE its ack; the kernel's own change is its reply's to tell (nothing invalidated); a dentry change no note names drops the whole dentry cache" {

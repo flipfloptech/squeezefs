@@ -292,8 +292,13 @@ pub const LeafView = struct {
     }
 };
 
+/// Sentinel in `Member.leaf_of` for journal-only records (`TREE_QUOTA_DELTA`,
+/// etc.) that ride the journal entry without touching any B-tree leaf.
+pub const NO_LEAF: usize = std.math.maxInt(usize);
+
 /// One batch member for the admission: its records and, per record, the
-/// index of its resolved leaf in the union `lock_set`.
+/// index of its resolved leaf in the union `lock_set` (`NO_LEAF` for
+/// journal-only records).
 pub const Member = struct {
     recs: []const tx.Rec,
     leaf_of: []const usize,
@@ -378,7 +383,10 @@ pub fn admitHeapLocked(
     defer if (lock_set.len > totals_buf.len) gpa.free(totals);
     for (members) |m| {
         assert(m.recs.len == m.leaf_of.len);
-        for (m.recs, m.leaf_of) |r, gi| totals[gi] += encodedLen(r);
+        for (m.recs, m.leaf_of) |r, gi| {
+            if (gi == NO_LEAF) continue;
+            totals[gi] += encodedLen(r);
+        }
     }
     var any_overflow = false;
     for (totals, 0..) |t, gi| {
@@ -404,6 +412,7 @@ pub fn admitHeapLocked(
         member_leaves.clearRetainingCapacity();
         taken.clearRetainingCapacity();
         for (m.recs, m.leaf_of) |r, gi| {
+            if (gi == NO_LEAF) continue;
             const bytes = encodedLen(r);
             for (member_leaves.items) |*lb| {
                 if (lb.gi == gi) {

@@ -76,6 +76,17 @@ pub const Tag = enum(u8) {
     /// Superseded managers' host keys not yet proven fenced on data
     /// (decision 0004 §6.3). One record, on volume 0 only.
     meta_fence_debt = 16,
+    /// Cluster-wide quota configuration singleton (volume 0 only).
+    quota_config = 17,
+    /// Explicit per-ID quota limit rule: keyed by `qtype u8 ‖ id u32 BE`
+    /// (volume 0 only; physically deleted on `quota delete`).
+    quota_limit = 18,
+    /// Committed quota usage: keyed by `qtype u8 ‖ id u32 BE`
+    /// (volume 0 only; pruned when usage reaches 0/0).
+    quota_usage = 19,
+    /// Per-(appender, metadata-volume) synced kind-10 journal watermark:
+    /// keyed by `appender_id u32 BE ‖ vol_idx u16 BE` (volume 0 only).
+    quota_ckpt = 20,
 
     /// The id bytes behind the two-byte prefix.
     pub fn idLen(self: Tag) usize {
@@ -83,10 +94,12 @@ pub const Tag = enum(u8) {
             .slot_state, .slot_tails, .custody_quarantine => 2,
             .extent_grant => @sizeOf(u32) + @sizeOf(u64),
             .endpoint => 4,
+            .quota_limit, .quota_usage => 5, // qtype u8 + id u32 BE
+            .quota_ckpt => 6, // appender_id u32 BE + vol_idx u16 BE
             .appender_hint, .dead_member, .member, .job_shard => 12,
             .recovered => 14,
             .alloc_lease, .job => 8,
-            .dir_rename, .node_seq_incarnations, .writer_claim, .meta_fence_debt => 0,
+            .dir_rename, .node_seq_incarnations, .writer_claim, .meta_fence_debt, .quota_config => 0,
         };
     }
 
@@ -215,6 +228,59 @@ pub fn writerClaimKey() ControlKey {
 
 pub fn metaFenceDebtKey() ControlKey {
     return ControlKey.prefix(.meta_fence_debt);
+}
+
+pub fn quotaConfigKey() ControlKey {
+    return ControlKey.prefix(.quota_config);
+}
+
+pub fn quotaLimitKey(qtype: u8, id: u32) ControlKey {
+    var k = ControlKey.prefix(.quota_limit);
+    k.putBe(u8, qtype);
+    k.putBe(u32, id);
+    return k;
+}
+
+pub fn quotaUsageKey(qtype: u8, id: u32) ControlKey {
+    var k = ControlKey.prefix(.quota_usage);
+    k.putBe(u8, qtype);
+    k.putBe(u32, id);
+    return k;
+}
+
+pub fn quotaCkptKey(appender_id: u32, vol_idx: u16) ControlKey {
+    var k = ControlKey.prefix(.quota_ckpt);
+    k.putBe(u32, appender_id);
+    k.putBe(u16, vol_idx);
+    return k;
+}
+
+/// Inclusive range of all `quota_limit` or `quota_usage` keys for one `qtype`.
+pub fn rangeOfQuotaType(tag: Tag, qtype: u8) KeyRange {
+    assert(tag == .quota_limit or tag == .quota_usage);
+    return .{
+        .start = if (tag == .quota_limit) quotaLimitKey(qtype, 0) else quotaUsageKey(qtype, 0),
+        .end = if (tag == .quota_limit) quotaLimitKey(qtype, std.math.maxInt(u32)) else quotaUsageKey(qtype, std.math.maxInt(u32)),
+    };
+}
+
+pub const QuotaKeyId = struct { qtype: u8, id: u32 };
+
+/// Decode `(qtype, id)` from a `quota_limit` or `quota_usage` key.
+pub fn quotaKeyOf(k: []const u8) ?QuotaKeyId {
+    const tag = tagOfKey(k) orelse return null;
+    return switch (tag) {
+        .quota_limit, .quota_usage => .{ .qtype = k[KEY_PREFIX_LEN], .id = idBe(u32, k, 1) },
+        else => null,
+    };
+}
+
+pub const QuotaCkptId = struct { appender_id: u32, vol_idx: u16 };
+
+/// Decode `(appender_id, vol_idx)` from a `quota_ckpt` key.
+pub fn quotaCkptOf(k: []const u8) ?QuotaCkptId {
+    const tag = tagOfKey(k) orelse return null;
+    return if (tag == .quota_ckpt) .{ .appender_id = idBe(u32, k, 0), .vol_idx = idBe(u16, k, @sizeOf(u32)) } else null;
 }
 
 /// The tag of a tree-0 key, or null for a key that is not a control key
@@ -1614,6 +1680,197 @@ test "endpoint: a v4 and a v6 listener round-trip at 32 B keyed by appender id; 
     try testing.expect(!std.mem.eql(u8, endpointKey(1).slice()[0..2], extentGrantKey(1, 0).slice()[0..2]));
 }
 
+// ---------------------------------------------------------------------------
+// Quota control records (tags 17..20; volume 0 only).
+// ---------------------------------------------------------------------------
+
+const QUOTA_REC_VERSION: u16 = 1;
+const QUOTA_TYPE_MAX: u8 = 2; // 0=user, 1=group, 2=project
+const QUOTA_ENFORCE_MASK_ALL: u8 = 0x07; // bits 0..=2 (user/group/project)
+const QUOTA_CFG_FLAG_STATFS_PROJECT: u16 = 1 << 0;
+const QUOTA_CFG_FLAGS_KNOWN: u16 = QUOTA_CFG_FLAG_STATFS_PROJECT;
+
+pub const QuotaConfigWire = extern struct {
+    version_le: [2]u8,
+    flags_le: [2]u8,
+    enforced_mask: u8,
+    reserved0: [3]u8,
+    config_gen_le: [8]u8,
+    grant_unit_bytes_le: [8]u8,
+    grant_unit_inodes_le: [8]u8,
+    sync_interval_ms_le: [4]u8,
+    reserved1_le: [4]u8,
+};
+
+comptime {
+    assert(@sizeOf(QuotaConfigWire) == 40);
+}
+
+pub const QuotaConfigRecord = struct {
+    enforced_mask: u8,
+    statfs_project: bool,
+    config_gen: u64,
+    grant_unit_bytes: u64,
+    grant_unit_inodes: u64,
+    sync_interval_ms: u32,
+
+    pub const LEN: usize = @sizeOf(QuotaConfigWire);
+
+    pub fn encode(self: QuotaConfigRecord) [LEN]u8 {
+        assert(self.enforced_mask & ~QUOTA_ENFORCE_MASK_ALL == 0);
+        var w: QuotaConfigWire = std.mem.zeroes(QuotaConfigWire);
+        wr(u16, &w.version_le, QUOTA_REC_VERSION);
+        wr(u16, &w.flags_le, if (self.statfs_project) QUOTA_CFG_FLAG_STATFS_PROJECT else 0);
+        w.enforced_mask = self.enforced_mask;
+        wr(u64, &w.config_gen_le, self.config_gen);
+        wr(u64, &w.grant_unit_bytes_le, self.grant_unit_bytes);
+        wr(u64, &w.grant_unit_inodes_le, self.grant_unit_inodes);
+        wr(u32, &w.sync_interval_ms_le, self.sync_interval_ms);
+        return std.mem.toBytes(w);
+    }
+
+    pub fn decode(bytes: []const u8) DecodeError!QuotaConfigRecord {
+        const w = try exact(QuotaConfigWire, bytes);
+        if (rd(u16, &w.version_le) != QUOTA_REC_VERSION) return error.Corrupt;
+        const flags = rd(u16, &w.flags_le);
+        if (flags & ~QUOTA_CFG_FLAGS_KNOWN != 0) return error.Corrupt;
+        if (w.enforced_mask & ~QUOTA_ENFORCE_MASK_ALL != 0) return error.Corrupt;
+        if (w.reserved0[0] != 0 or w.reserved0[1] != 0 or w.reserved0[2] != 0) return error.Corrupt;
+        if (rd(u32, &w.reserved1_le) != 0) return error.Corrupt;
+        return .{
+            .enforced_mask = w.enforced_mask,
+            .statfs_project = (flags & QUOTA_CFG_FLAG_STATFS_PROJECT) != 0,
+            .config_gen = rd(u64, &w.config_gen_le),
+            .grant_unit_bytes = rd(u64, &w.grant_unit_bytes_le),
+            .grant_unit_inodes = rd(u64, &w.grant_unit_inodes_le),
+            .sync_interval_ms = rd(u32, &w.sync_interval_ms_le),
+        };
+    }
+};
+
+pub const QuotaLimitWire = extern struct {
+    version_le: [2]u8,
+    flags_le: [2]u8,
+    reserved_le: [4]u8,
+    bytes_soft_le: [8]u8,
+    bytes_hard_le: [8]u8,
+    inodes_soft_le: [8]u8,
+    inodes_hard_le: [8]u8,
+};
+
+comptime {
+    assert(@sizeOf(QuotaLimitWire) == 40);
+}
+
+pub const QuotaLimitRecord = struct {
+    bytes_soft: u64,
+    bytes_hard: u64,
+    inodes_soft: u64,
+    inodes_hard: u64,
+
+    pub const LEN: usize = @sizeOf(QuotaLimitWire);
+
+    pub fn encode(self: QuotaLimitRecord) [LEN]u8 {
+        var w: QuotaLimitWire = std.mem.zeroes(QuotaLimitWire);
+        wr(u16, &w.version_le, QUOTA_REC_VERSION);
+        wr(u64, &w.bytes_soft_le, self.bytes_soft);
+        wr(u64, &w.bytes_hard_le, self.bytes_hard);
+        wr(u64, &w.inodes_soft_le, self.inodes_soft);
+        wr(u64, &w.inodes_hard_le, self.inodes_hard);
+        return std.mem.toBytes(w);
+    }
+
+    pub fn decode(bytes: []const u8) DecodeError!QuotaLimitRecord {
+        const w = try exact(QuotaLimitWire, bytes);
+        if (rd(u16, &w.version_le) != QUOTA_REC_VERSION) return error.Corrupt;
+        if (rd(u16, &w.flags_le) != 0 or rd(u32, &w.reserved_le) != 0) return error.Corrupt;
+        const r: QuotaLimitRecord = .{
+            .bytes_soft = rd(u64, &w.bytes_soft_le),
+            .bytes_hard = rd(u64, &w.bytes_hard_le),
+            .inodes_soft = rd(u64, &w.inodes_soft_le),
+            .inodes_hard = rd(u64, &w.inodes_hard_le),
+        };
+        // Reject ghost all-zero records and soft > hard when hard > 0.
+        if (r.bytes_soft == 0 and r.bytes_hard == 0 and r.inodes_soft == 0 and r.inodes_hard == 0) return error.Corrupt;
+        if (r.bytes_hard != 0 and r.bytes_soft > r.bytes_hard) return error.Corrupt;
+        if (r.inodes_hard != 0 and r.inodes_soft > r.inodes_hard) return error.Corrupt;
+        return r;
+    }
+};
+
+pub const QuotaUsageWire = extern struct {
+    version_le: [2]u8,
+    flags_le: [2]u8,
+    reserved_le: [4]u8,
+    bytes_used_le: [8]u8,
+    inodes_used_le: [8]u8,
+};
+
+comptime {
+    assert(@sizeOf(QuotaUsageWire) == 24);
+}
+
+pub const QuotaUsageRecord = struct {
+    bytes_used: u64,
+    inodes_used: u64,
+
+    pub const LEN: usize = @sizeOf(QuotaUsageWire);
+
+    pub fn encode(self: QuotaUsageRecord) [LEN]u8 {
+        var w: QuotaUsageWire = std.mem.zeroes(QuotaUsageWire);
+        wr(u16, &w.version_le, QUOTA_REC_VERSION);
+        wr(u64, &w.bytes_used_le, self.bytes_used);
+        wr(u64, &w.inodes_used_le, self.inodes_used);
+        return std.mem.toBytes(w);
+    }
+
+    pub fn decode(bytes: []const u8) DecodeError!QuotaUsageRecord {
+        const w = try exact(QuotaUsageWire, bytes);
+        if (rd(u16, &w.version_le) != QUOTA_REC_VERSION) return error.Corrupt;
+        if (rd(u16, &w.flags_le) != 0 or rd(u32, &w.reserved_le) != 0) return error.Corrupt;
+        return .{
+            .bytes_used = rd(u64, &w.bytes_used_le),
+            .inodes_used = rd(u64, &w.inodes_used_le),
+        };
+    }
+};
+
+pub const QuotaCkptWire = extern struct {
+    version_le: [2]u8,
+    flags_le: [2]u8,
+    reserved_le: [4]u8,
+    last_seq_le: [8]u8,
+};
+
+comptime {
+    assert(@sizeOf(QuotaCkptWire) == 16);
+}
+
+pub const QuotaCkptRecord = struct {
+    last_seq: u64,
+
+    pub const LEN: usize = @sizeOf(QuotaCkptWire);
+
+    pub fn encode(self: QuotaCkptRecord) [LEN]u8 {
+        var w: QuotaCkptWire = std.mem.zeroes(QuotaCkptWire);
+        wr(u16, &w.version_le, QUOTA_REC_VERSION);
+        wr(u64, &w.last_seq_le, self.last_seq);
+        return std.mem.toBytes(w);
+    }
+
+    pub fn decode(bytes: []const u8) DecodeError!QuotaCkptRecord {
+        const w = try exact(QuotaCkptWire, bytes);
+        if (rd(u16, &w.version_le) != QUOTA_REC_VERSION) return error.Corrupt;
+        if (rd(u16, &w.flags_le) != 0 or rd(u32, &w.reserved_le) != 0) return error.Corrupt;
+        return .{ .last_seq = rd(u64, &w.last_seq_le) };
+    }
+};
+
+/// True iff `qtype` is a valid quota axis byte (`0..=2`).
+pub fn quotaTypeValid(qtype: u8) bool {
+    return qtype <= QUOTA_TYPE_MAX;
+}
+
 fn checkDecodersTotal(bytes: []const u8) !void {
     _ = tagOfKey(bytes);
     _ = slotOfKey(bytes);
@@ -1658,6 +1915,12 @@ fn checkDecodersTotal(bytes: []const u8) !void {
         } else |_| {}
     }
     _ = decodeNodeSeqIncarnations(bytes) catch {};
+    _ = quotaKeyOf(bytes);
+    _ = quotaCkptOf(bytes);
+    if (QuotaConfigRecord.decode(bytes)) |q| try testing.expectEqualSlices(u8, bytes, &q.encode()) else |_| {}
+    if (QuotaLimitRecord.decode(bytes)) |q| try testing.expectEqualSlices(u8, bytes, &q.encode()) else |_| {}
+    if (QuotaUsageRecord.decode(bytes)) |q| try testing.expectEqualSlices(u8, bytes, &q.encode()) else |_| {}
+    if (QuotaCkptRecord.decode(bytes)) |q| try testing.expectEqualSlices(u8, bytes, &q.encode()) else |_| {}
 }
 
 fn decodersTotalFuzz(_: void, smith: *std.testing.Smith) !void {
@@ -1707,6 +1970,42 @@ test "fence debt (decision 0004 §6.3): magic MFDB, version 1, n keys, xxh3-64; 
     for (&full, 0..) |*k, i| k.* = @intCast(i + 1);
     try testing.expectError(error.ChainTooLong, mergeFenceDebt(&full, 1000, 0, &out));
     try testing.expectEqual(@as(usize, FenceDebt.MAX_KEYS), (try mergeFenceDebt(&full, 1, 0, &out)).len);
+}
+
+test "quota control records (tags 17..20): keys sort by (qtype, id BE), fixed codecs round-trip, ghost 0/0/0/0 limits and soft > hard refuse" {
+    try testing.expectEqual(@as(?Tag, .quota_config), tagOfKey(quotaConfigKey().slice()));
+    try testing.expectEqual(@as(?Tag, .quota_limit), tagOfKey(quotaLimitKey(2, 42).slice()));
+    try testing.expectEqual(@as(?Tag, .quota_usage), tagOfKey(quotaUsageKey(0, 1000).slice()));
+    try testing.expectEqual(@as(?Tag, .quota_ckpt), tagOfKey(quotaCkptKey(3, 1).slice()));
+    try testing.expectEqual(QuotaKeyId{ .qtype = 2, .id = 42 }, quotaKeyOf(quotaLimitKey(2, 42).slice()).?);
+    try testing.expectEqual(QuotaCkptId{ .appender_id = 3, .vol_idx = 1 }, quotaCkptOf(quotaCkptKey(3, 1).slice()).?);
+    try testing.expect(key.lessThan(quotaLimitKey(0, 2).slice(), quotaLimitKey(0, 10).slice()));
+    try testing.expect(key.lessThan(quotaLimitKey(0, 9999).slice(), quotaLimitKey(1, 0).slice()));
+    const r2 = rangeOfQuotaType(.quota_limit, 2);
+    try testing.expect(!key.lessThan(quotaLimitKey(2, 42).slice(), r2.start.slice()));
+    try testing.expect(!key.lessThan(r2.end.slice(), quotaLimitKey(2, 42).slice()));
+    try testing.expect(key.lessThan(quotaLimitKey(1, 42).slice(), r2.start.slice()));
+
+    const cfg: QuotaConfigRecord = .{ .enforced_mask = 0x05, .statfs_project = true, .config_gen = 9, .grant_unit_bytes = 16 << 20, .grant_unit_inodes = 256, .sync_interval_ms = 1000 };
+    try testing.expectEqual(cfg, try QuotaConfigRecord.decode(&cfg.encode()));
+    var bad_cfg = cfg.encode();
+    bad_cfg[4] = 0x08; // unknown enforce bit
+    try testing.expectError(error.Corrupt, QuotaConfigRecord.decode(&bad_cfg));
+
+    const lim: QuotaLimitRecord = .{ .bytes_soft = 4096, .bytes_hard = 8192, .inodes_soft = 10, .inodes_hard = 20 };
+    try testing.expectEqual(lim, try QuotaLimitRecord.decode(&lim.encode()));
+    // Ghost 0/0/0/0 limit refuses decode.
+    const ghost: QuotaLimitRecord = .{ .bytes_soft = 0, .bytes_hard = 0, .inodes_soft = 0, .inodes_hard = 0 };
+    try testing.expectError(error.Corrupt, QuotaLimitRecord.decode(&ghost.encode()));
+    // soft > hard refuses decode.
+    const bad_sh: QuotaLimitRecord = .{ .bytes_soft = 16384, .bytes_hard = 8192, .inodes_soft = 0, .inodes_hard = 0 };
+    try testing.expectError(error.Corrupt, QuotaLimitRecord.decode(&bad_sh.encode()));
+
+    const usg: QuotaUsageRecord = .{ .bytes_used = 123_456, .inodes_used = 7 };
+    try testing.expectEqual(usg, try QuotaUsageRecord.decode(&usg.encode()));
+
+    const ck: QuotaCkptRecord = .{ .last_seq = 987_654 };
+    try testing.expectEqual(ck, try QuotaCkptRecord.decode(&ck.encode()));
 }
 
 test "fuzz: every tree-0 decoder is total on arbitrary bytes and canonical where it accepts" {

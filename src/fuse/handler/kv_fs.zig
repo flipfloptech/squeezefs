@@ -8034,6 +8034,7 @@ pub const MemStore = struct {
         self.lock.lock();
         defer self.lock.unlock();
         for (t.staged.items) |s| {
+            if (key.isJournalOnlyKind(s.tree_id)) continue;
             switch (s.kind) {
                 .put => try self.upsert(s.tree_id, s.key, s.value),
                 .delete => self.remove(s.tree_id, s.key),

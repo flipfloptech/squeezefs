@@ -106,6 +106,7 @@ const nvmet_stats = @import("../ops/nvmet/stats.zig");
 const nvmet_initiator = if (is_linux) @import("../ops/nvmet/initiator.zig") else struct {};
 const nvmet_mount_fabric = if (is_linux) @import("../ops/nvmet/mount_fabric.zig") else struct {};
 const zcrx_stats = @import("../ops/zcrx/stats.zig");
+const quota_types = @import("../meta/quota/types.zig");
 
 pub const Error = Writer.Error;
 
@@ -293,6 +294,7 @@ pub const families = [_]Family{
     .{ .name = "ipc", .write = writeIpc },
     .{ .name = "ipc_host", .write = writeIpcHost },
     .{ .name = "stats", .write = writeSelf },
+    .{ .name = "quota", .write = writeQuota },
     .{ .name = "daemon", .write = writeDaemon },
 };
 
@@ -365,6 +367,7 @@ pub const sources = [_]Source{
     .{ .path = "src/meta/guard/marker.zig", .family = "nvmet" },
     .{ .path = "src/meta/guard/member_fence.zig", .family = "nvmet" },
     .{ .path = "src/ops/zcrx/stats.zig", .family = "zcrx" },
+    .{ .path = "src/meta/quota/types.zig", .family = "quota" },
 };
 
 /// A counter-bearing module whose instruments another module's writer
@@ -798,6 +801,10 @@ fn writeIpcHost(_: *Sources, w: *Writer) Error!void {
 
 fn writeSelf(_: *Sources, w: *Writer) Error!void {
     try counters.writeNamespaceJson(stats, w);
+}
+
+fn writeQuota(_: *Sources, w: *Writer) Error!void {
+    try quota_types.stats.writeJson(w);
 }
 
 /// The headline: the op count, the in-flight count, the volume latch, the

@@ -133,6 +133,7 @@ const sym = @import("sym.zig");
 const member_fence = @import("guard/member_fence.zig");
 const data_bitmap = @import("../data/sym_planes/data_bitmap.zig");
 const sym_records = @import("../data/sym_planes/records.zig");
+const quota_delta_codec = @import("quota/delta_codec.zig");
 const slots_plane = @import("sym/slots/plane.zig");
 const manager = @import("sym/manager.zig");
 const endpoint = @import("../wire/endpoint.zig");
@@ -555,6 +556,10 @@ pub const KvBackend = struct {
     /// dead manager folds them onto its predecessor's `KVDA` pages. Owned
     /// copies; consumed by the data planes' arm or dropped at `close`.
     kept_data_deltas: std.ArrayList(KeptDelta) = .empty,
+    /// Kind-10 (`TREE_QUOTA_DELTA`) journal frames seen during mount replay,
+    /// retained across the bring-up checkpoint so the QMT can fold any deltas
+    /// strictly above `quota_ckpt` into `quota_usage` on recovery.
+    kept_quota_deltas: std.ArrayList(KeptQuotaDelta) = .empty,
     /// The data allocation bitmaps' page sink (the holder plane's), run at
     /// the cycle's C6 before barrier #1; installed and cleared under
     /// `smo_lock` (the cycle runs under it), so the task never reads a
@@ -566,6 +571,17 @@ pub const KvBackend = struct {
     closed: bool = false,
 
     pub const KeptDelta = struct { seq: u64, key: [sym_records.DELTA_KEY_LEN]u8, value: [sym_records.DELTA_LEN]u8 };
+
+    pub const KeptQuotaDelta = struct {
+        seq: u64,
+        key: [quota_delta_codec.QUOTA_DELTA_KEY_LEN]u8,
+        value: [quota_delta_codec.WIRE_MAX_LEN]u8,
+        value_len: u8,
+
+        pub fn valueSlice(self: *const KeptQuotaDelta) []const u8 {
+            return self.value[0..self.value_len];
+        }
+    };
 
     /// `checkpoint_cycle.RecordSource.dataPages`' target: every held
     /// bitmap's dirty pages written through its refs at `generation`.
@@ -778,6 +794,8 @@ pub const KvBackend = struct {
         be.kvda_pages_skipped = knobs.boolKnob("SQUEEZEFS_TEST_KVDA_PAGE_SKIP", opts.env);
         try be.keepDataDeltas(recovery.entries);
         errdefer be.kept_data_deltas.deinit(gpa);
+        try be.keepQuotaDeltas(recovery.entries);
+        errdefer be.kept_quota_deltas.deinit(gpa);
         {
             var roots_buf: std.ArrayList(u64) = .empty;
             defer roots_buf.deinit(gpa);
@@ -2130,6 +2148,33 @@ pub const KvBackend = struct {
         const out = try gpa.alloc(data_bitmap.DataBitmap.ReplayRecord, be.kept_data_deltas.items.len);
         for (be.kept_data_deltas.items, out) |*k, *o| o.* = .{ .seq = k.seq, .key = &k.key, .value = &k.value };
         return out;
+    }
+
+    /// Retain kind-10 (`TREE_QUOTA_DELTA`) frames from the replay window so
+    /// QMT crash recovery can fold entries with `seq > quota_ckpt.last_seq`.
+    fn keepQuotaDeltas(be: *KvBackend, entries: []const journal.ReplayedEntry) Allocator.Error!void {
+        for (entries) |e| {
+            var it = e.records();
+            while (it.next()) |f| {
+                const t = journal.untag(f.tag);
+                if (t.level != 0 or t.tree_id != key.TREE_QUOTA_DELTA) continue;
+                if (f.key.len != quota_delta_codec.QUOTA_DELTA_KEY_LEN) continue;
+                if (f.value.len == 0 or f.value.len > quota_delta_codec.WIRE_MAX_LEN) continue;
+                var row: KeptQuotaDelta = .{
+                    .seq = f.seq,
+                    .key = f.key[0..quota_delta_codec.QUOTA_DELTA_KEY_LEN].*,
+                    .value = undefined,
+                    .value_len = @intCast(f.value.len),
+                };
+                @memcpy(row.value[0..f.value.len], f.value);
+                try be.kept_quota_deltas.append(be.gpa, row);
+            }
+        }
+    }
+
+    /// Borrowed view of the kind-10 quota delta frames retained from mount replay.
+    pub fn keptQuotaDeltas(be: *const KvBackend) []const KeptQuotaDelta {
+        return be.kept_quota_deltas.items;
     }
 
     /// The threshold drain's source: the trees' queues, round-robin from
@@ -3657,6 +3702,7 @@ pub const KvBackend = struct {
         be.guest_published.deinit(gpa);
         be.guest_cursor_floors.deinit(gpa);
         be.kept_data_deltas.deinit(gpa);
+        be.kept_quota_deltas.deinit(gpa);
         be.cache.deinit();
         be.alloc.deinit();
         be.reg.deinit();

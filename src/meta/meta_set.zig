@@ -578,6 +578,9 @@ pub const MetaSet = struct {
     pub fn commit(self: *MetaSet, t: *KvTx) Error!void {
         var home: ?route_table.VolumeIndex = null;
         for (t.staged.items) |s| {
+            // Journal-only records (`TREE_QUOTA_DELTA`) ride the same volume
+            // as the tx's content records and have no routing slot of their own.
+            if (key.isJournalOnlyKind(s.tree_id)) continue;
             const h = self.homeOfKey(s.tree_id, s.key) catch |e| {
                 self.abandon(t);
                 return e;

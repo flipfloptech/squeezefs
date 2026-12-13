@@ -81,7 +81,6 @@ Format-time choices, all optional:
 | `--dir-spread-depth N` | how many directory levels round-robin over the metadata volumes, default 3 (section 4) |
 | `--compress none\|lz4\|zstd` | transparent compression of data blocks |
 | `--encrypt aes-256-gcm\|chacha20-poly1305 --encrypt-key PATH\|-` | encryption at rest; the key is a file of ≥ 32 bytes, mode 0600 |
-| `--single-writer` | one writer at a time; skips the multi-writer plane |
 
 ## 3. Mount options and the caches
 

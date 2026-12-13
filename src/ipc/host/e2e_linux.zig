@@ -1246,10 +1246,16 @@ test "smoke: THE INTERCEPTION TTL (decision 0003 §CE) — an -o interception mo
     //    answers (a peered mount re-asks every name: ≥ 2N LOOKUPs). A
     //    `.stats` read is itself a LOOKUP: one read's cost is measured and
     //    taken off each delta.
+    // Measure a `.stats` read's LOOKUP+GETATTR cost across 4 consecutive reads
+    // so ±1 post-reply histogram recording jitter on adjacent reads cancels
+    // (taking a single delta can overestimate and underflow; taking @min can
+    // underestimate by 1 under concurrent shard load).
     const asks0 = try attrAsks(rig);
-    const asks_mid = try attrAsks(rig);
+    _ = try attrAsks(rig);
+    _ = try attrAsks(rig);
+    _ = try attrAsks(rig);
     const asks1 = try attrAsks(rig);
-    const one_read = @min(asks_mid - asks0, asks1 - asks_mid);
+    const one_read = (asks1 - asks0 + 2) / 4;
     for (0..N) |i| {
         _ = try statOf(rig, try std.fmt.bufPrint(&nb, "t/d{d}", .{i}));
         _ = try statOf(rig, try std.fmt.bufPrint(&nb, "t/f{d}", .{i}));

@@ -293,12 +293,12 @@ pub const Windows = struct {
 const testing = std.testing;
 
 test "window derivations: one node of inode records per window (half a fold capacity — the midpoint split's refill — over the record's bytes), one checkpoint age per window" {
-    // A leaf's inode record: 16 B header + 9 B key + 68 B inode = 93 B.
-    try testing.expectEqual(@as(usize, 93), INODE_RECORD_LEN);
+    // A leaf's inode record: 16 B header + 9 B key + 76 B inode = 101 B.
+    try testing.expectEqual(@as(usize, 101), INODE_RECORD_LEN);
     const fold256 = 256 * 1024 - 4096 - node.FRAME_LEN - 32;
     try testing.expectEqual(fold256, (node.NodeLayout{ .node_size = 256 * 1024 }).foldCapacity());
-    try testing.expectEqual(@as(u32, @intCast(fold256 / 2 / 93)), windowMints(256 * 1024));
-    try testing.expect(windowMints(256 * 1024) > 1300 and windowMints(256 * 1024) < 1400);
+    try testing.expectEqual(@as(u32, @intCast(fold256 / 2 / 101)), windowMints(256 * 1024));
+    try testing.expect(windowMints(256 * 1024) > 1200 and windowMints(256 * 1024) < 1300);
     // The format's node range scales it linearly (64 KiB … 1 MiB).
     try testing.expect(windowMints(64 * 1024) < windowMints(256 * 1024));
     try testing.expect(windowMints(1024 * 1024) > 4 * windowMints(256 * 1024) - 64);

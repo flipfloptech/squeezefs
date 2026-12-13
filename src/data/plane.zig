@@ -942,7 +942,7 @@ pub const DataPlane = struct {
             .block_size = cfg.block_size,
             .chunk = cfg.chunk_size,
             .inline_max = inline_max,
-            .geo = .{ .chunk = cfg.chunk_size, .inline_ceiling = layout.inlineMaxCeiling(node_size) },
+            .geo = .{ .chunk = cfg.chunk_size, .block_size = cfg.block_size, .inline_ceiling = layout.inlineMaxCeiling(node_size) },
             .name_key = be.nameKey(),
             .passthrough = tcfg.isPassthrough(),
             .rt = undefined,
@@ -2633,7 +2633,7 @@ pub const DataPlane = struct {
             stats.staged_point_misses.inc();
             return null;
         };
-        if (p.kind != .staged or v.flags & record.INODE_FLAGS_ATTR != 0) {
+        if (p.kind != .staged or v.flags & record.INODE_FLAGS_RESTRICT != 0) {
             stats.staged_point_misses.inc();
             return null;
         }
@@ -4224,6 +4224,15 @@ pub const DataPlane = struct {
                 self.backend.abandon(t);
                 return .{};
             }
+            if (self.inodeRecord(ino) catch null) |v| {
+                const new_alloc = v.alloc_bytes -| (@as(u64, out.n_displaced) * self.block_size);
+                if (new_alloc != v.alloc_bytes) {
+                    t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
+                        self.backend.abandon(t);
+                        return error.OutOfMemory;
+                    };
+                }
+            }
             const holds = self.releaseHolds();
             holds.hold(out.slice());
             self.backend.commit(t) catch |e| {
@@ -4478,6 +4487,13 @@ pub const DataPlane = struct {
                     self.backend.abandon(t);
                     return error.OutOfMemory;
                 };
+                const new_alloc = @as(u64, merged.len) * self.block_size;
+                if (new_alloc != @as(u64, prev.entries.len) * self.block_size) {
+                    t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
+                        self.backend.abandon(t);
+                        return error.OutOfMemory;
+                    };
+                }
             }
             self.backend.commit(t) catch |e| {
                 stats.layout_map_merge_failures.inc();
@@ -4573,6 +4589,15 @@ pub const DataPlane = struct {
             log.err("ino {d}: the window put of {d} binding(s) failed ({s}) — the upload keeps its custody and retries", .{ ino, window.len, @errorName(e) });
             return mapKvErr(e);
         };
+        if (out.added_blocks != 0) {
+            if (self.inodeRecord(ino) catch null) |v| {
+                const new_alloc = v.alloc_bytes + @as(u64, out.added_blocks) * self.block_size;
+                t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
+                    self.backend.abandon(t);
+                    return error.OutOfMemory;
+                };
+            }
+        }
         if (size != prev.size or !std.meta.eql(cursor, head.sweep)) {
             layout.publishLayout(t, .{ .ino = ino, .name_key = self.name_key, .coll_seq = coll_seq, .prev = prev, .layout = layout.Layout.stripedKvmap(size, cursor, head.gen orelse kvmap.FIRST_MAP_GEN), .proofs = &.{} }, self.refsSeam(), self.geo) catch |e| {
                 self.backend.abandon(t);
@@ -4669,6 +4694,17 @@ pub const DataPlane = struct {
                 self.backend.abandon(t);
                 return error.Transient;
             };
+            if (page.freed.items.len != 0) {
+                if (self.inodeRecord(ino) catch null) |v| {
+                    const new_alloc = v.alloc_bytes -| (@as(u64, page.freed.items.len) * self.block_size);
+                    if (new_alloc != v.alloc_bytes) {
+                        t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
+                            self.backend.abandon(t);
+                            return error.OutOfMemory;
+                        };
+                    }
+                }
+            }
             // The page's freed bindings join the caller's list (held) before
             // the commit releases them (decision 0003 §AH.1).
             const before = frees.items.len;
@@ -4854,13 +4890,14 @@ pub const DataPlane = struct {
                 };
             };
             const gen = head.gen orelse kvmap.FIRST_MAP_GEN;
+            const destroying_corpse = page.next_cursor == null and nlink == 0 and inode != null;
             if (page.next_cursor) |next| {
                 if (next != k) self.publishHead(t, ino, rec.coll_seq, prev, layout.Layout.stripedKvmap(prev.size, next, gen)) catch |e| {
                     self.backend.abandon(t);
                     return e;
                 };
                 outcome = .more;
-            } else if (nlink == 0 and inode != null) {
+            } else if (destroying_corpse) {
                 self.stageDestroyCorpse(t, ino) catch |e| {
                     self.backend.abandon(t);
                     return e;
@@ -4870,6 +4907,17 @@ pub const DataPlane = struct {
                     self.backend.abandon(t);
                     return e;
                 };
+            }
+            if (!destroying_corpse and page.freed.items.len != 0) {
+                if (inode) |v| {
+                    const new_alloc = v.alloc_bytes -| (@as(u64, page.freed.items.len) * self.block_size);
+                    if (new_alloc != v.alloc_bytes) {
+                        t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } }) catch {
+                            self.backend.abandon(t);
+                            return error.OutOfMemory;
+                        };
+                    }
+                }
             }
             // The page's freed bindings are live owners from before the
             // commit until after their frees (decision 0003 §AH.1).
@@ -5242,7 +5290,7 @@ pub const DataPlane = struct {
     pub fn writeHoldEligible(self: *DataPlane, hint: fsv.HoldHint) bool {
         if (self.held_store == null) return declineHold();
         const s = self.view.lookupShapeHint(hint.ino) orelse return declineHold();
-        if (s.flags & record.INODE_FLAGS_ATTR != 0) return declineHold();
+        if (s.flags & record.INODE_FLAGS_RESTRICT != 0) return declineHold();
         const snap: HoldShape = .{ .size = self.claimedSize(hint.ino, s.size), .striped_passthrough = s.kind == .striped and self.passthrough };
         const class = holdVerdict(hint, snap, .{
             .block_size = self.block_size,
@@ -5304,7 +5352,7 @@ pub const DataPlane = struct {
         _ = offset;
         const ino = shapeProbeKey(nodeid) orelse return null;
         const s = self.view.lookupShape(ino) orelse return null;
-        if (s.flags & record.INODE_FLAGS_ATTR != 0) return null;
+        if (s.flags & record.INODE_FLAGS_RESTRICT != 0) return null;
         if (s.kind != .striped) return null;
         const size = self.claimedSize(ino, s.size);
         return .{ .size_floor = size, .meta_size = size, .block_size = self.block_size, .range_fully_mapped = null, .narrow = end <= size, .striped_passthrough = self.passthrough };

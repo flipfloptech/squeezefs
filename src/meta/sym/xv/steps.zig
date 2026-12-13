@@ -42,8 +42,8 @@ pub const Step = union(Kind) {
     insert_dentry: struct { parent: u64, name: []const u8, child: u64, ft_bits: u32, parent_update: ParentUpdate },
     set_nlink: struct { ino: u64, pre: u32, post: u32, ctime: ?u64 },
     touch_ctime: struct { ino: u64, ctime: u64 },
-    mint_inode: struct { ino: u64, mode: u32, uid: u32, gid: u32, rdev: u32 },
-    create_inode: struct { ino: u64, mode: u32, uid: u32, gid: u32, rdev: u32, size: u64, ts_ns: u64, flags2: u32 = 0 },
+    mint_inode: struct { ino: u64, mode: u32, uid: u32, gid: u32, rdev: u32, projid: u32 = 0 },
+    create_inode: struct { ino: u64, mode: u32, uid: u32, gid: u32, rdev: u32, size: u64, ts_ns: u64, flags2: u32 = 0, projid: u32 = 0, projinherit: bool = false },
 
     /// The GLOBAL ino whose slot HOMES the step (the key ino of every
     /// record it stages): the parent of a dentry step, the inode else.
@@ -103,6 +103,7 @@ pub const Step = union(Kind) {
                 w.w1 = s.uid;
                 w.w2 = s.gid;
                 w.w3 = s.rdev;
+                w.w4 = s.projid;
             },
             .create_inode => |s| {
                 w.a = s.ino;
@@ -112,7 +113,9 @@ pub const Step = union(Kind) {
                 w.w1 = s.uid;
                 w.w2 = s.gid;
                 w.w3 = s.rdev;
+                w.w4 = s.projid;
                 w.ft_bits = s.flags2;
+                if (s.projinherit) w.flags = verbs.STEP_FLAG_PROJINHERIT;
             },
         }
         assert(w.check() and intent.stepWordsAdmissible(w));
@@ -128,8 +131,8 @@ pub const Step = union(Kind) {
             .insert_dentry => .{ .insert_dentry = .{ .parent = w.a, .name = r.name, .child = w.b, .ft_bits = w.ft_bits, .parent_update = @fromBackingInt(w.parent_update) } },
             .set_nlink => .{ .set_nlink = .{ .ino = w.a, .pre = w.w0, .post = w.w1, .ctime = if (w.flags & verbs.STEP_FLAG_HAS_CTIME != 0) w.c else null } },
             .touch_ctime => .{ .touch_ctime = .{ .ino = w.a, .ctime = w.c } },
-            .mint_inode => .{ .mint_inode = .{ .ino = w.a, .mode = w.w0, .uid = w.w1, .gid = w.w2, .rdev = w.w3 } },
-            .create_inode => .{ .create_inode = .{ .ino = w.a, .mode = w.w0, .uid = w.w1, .gid = w.w2, .rdev = w.w3, .size = w.b, .ts_ns = w.c, .flags2 = w.ft_bits } },
+            .mint_inode => .{ .mint_inode = .{ .ino = w.a, .mode = w.w0, .uid = w.w1, .gid = w.w2, .rdev = w.w3, .projid = w.w4 } },
+            .create_inode => .{ .create_inode = .{ .ino = w.a, .mode = w.w0, .uid = w.w1, .gid = w.w2, .rdev = w.w3, .size = w.b, .ts_ns = w.c, .flags2 = w.ft_bits, .projid = w.w4, .projinherit = w.flags & verbs.STEP_FLAG_PROJINHERIT != 0 } },
         };
     }
 
@@ -207,6 +210,10 @@ pub const CreateArgs = struct {
     now: u64,
     /// The child's `flags2` (a directory's depth byte; 0 for a file).
     flags2: u32 = 0,
+    /// Inherited project id (0 = unassigned).
+    projid: u32 = 0,
+    /// Directory child inherits `INODE_FLAG_PROJINHERIT`.
+    projinherit: bool = false,
 };
 
 /// `create`/`mkdir`/`mknod`/`symlink` under a FOREIGN directory: the
@@ -214,7 +221,7 @@ pub const CreateArgs = struct {
 /// ring), the shipped insert second.
 pub fn planCreate(a: CreateArgs) Plan {
     var p: Plan = .{ .op = .create };
-    p.push(.{ .create_inode = .{ .ino = a.child, .mode = a.mode, .uid = a.uid, .gid = a.gid, .rdev = a.rdev, .size = a.size, .ts_ns = a.now, .flags2 = a.flags2 } });
+    p.push(.{ .create_inode = .{ .ino = a.child, .mode = a.mode, .uid = a.uid, .gid = a.gid, .rdev = a.rdev, .size = a.size, .ts_ns = a.now, .flags2 = a.flags2, .projid = a.projid, .projinherit = a.projinherit } });
     p.push(.{ .insert_dentry = .{ .parent = a.parent, .name = a.name, .child = a.child, .ft_bits = a.mode & S.IFMT, .parent_update = parentUpdateFor(a.mode) } });
     return p;
 }
@@ -275,6 +282,8 @@ pub const RenameArgs = struct {
     /// `RENAME_WHITEOUT`: the char-0:0 minted at the old name, in the old
     /// parent's mint slot.
     whiteout: ?u64 = null,
+    /// Inherited project id for the whiteout inode (0 if old parent has no PROJINHERIT).
+    whiteout_projid: u32 = 0,
     now: u64,
 };
 
@@ -300,7 +309,7 @@ pub fn planRename(a: RenameArgs) Plan {
     p.push(.{ .insert_dentry = .{ .parent = a.new_parent, .name = a.new_name, .child = a.child, .ft_bits = a.child_mode & S.IFMT, .parent_update = pu_new } });
     p.push(.{ .touch_ctime = .{ .ino = a.child, .ctime = a.now } });
     if (a.whiteout) |w| {
-        p.push(.{ .mint_inode = .{ .ino = w, .mode = S.IFCHR, .uid = 0, .gid = 0, .rdev = 0 } });
+        p.push(.{ .mint_inode = .{ .ino = w, .mode = S.IFCHR, .uid = 0, .gid = 0, .rdev = 0, .projid = a.whiteout_projid } });
         p.push(.{ .insert_dentry = .{ .parent = a.old_parent, .name = a.old_name, .child = w, .ft_bits = S.IFCHR, .parent_update = .none } });
     }
     return p;

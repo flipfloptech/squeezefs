@@ -1045,6 +1045,10 @@ pub const KvBackend = struct {
             log.err("meta volume {s}: lacks SYMMETRIC_PLANE (incompat bit 0) — flat `--single-writer` volumes are retired; reformat the set", .{path});
             return error.UnsupportedFormat;
         }
+        if (!sb.quotasStamped()) {
+            log.err("meta volume {s}: lacks QUOTAS (incompat bit 5) — pre-quota 68 B inode records are unsupported; reformat the set", .{path});
+            return error.UnsupportedFormat;
+        }
         dev.ledger_base = sb.root_ledger.start;
         dev.bitmap_base = sb.alloc_bitmap.start;
         return .{ .sb = sb, .next_generation = superblock.nextSuperblockGeneration(sector0, backup) };
@@ -3864,7 +3868,7 @@ test "the block-map-tree ratchet: a fresh format carries no BLOCK_MAP_TREE bit; 
     {
         const be = try v.open();
         try testing.expect(be.sb.blockMapTreeStamped());
-        try testing.expectEqual(superblock.block_map_tree | superblock.symmetric_plane | superblock.meta_pr_all_registrants, be.sb.features_incompat);
+        try testing.expectEqual(superblock.block_map_tree | superblock.features_incompat_required, be.sb.features_incompat);
         try testing.expectEqual(gen + 1, be.sb_generation);
         be.close();
     }
@@ -4003,7 +4007,7 @@ test "format (device path) → open → N creates (singles + a group of 8) → l
         try testing.expect(be.treeOf(.control) != null);
         try testing.expect(be.treeOf(.native) != null);
         // The default format is the symmetric class (charter §5.5).
-        try testing.expectEqual(superblock.symmetric_plane | superblock.meta_pr_all_registrants, be.sb.features_incompat);
+        try testing.expectEqual(superblock.features_incompat_required, be.sb.features_incompat);
         try testing.expectEqualSlices(u8, &test_set.set_uuid, &be.mounted.membership_stamp.set_uuid);
         try testing.expectEqual(test_set.hash_seed, be.sb.hash_seed);
         try testing.expectEqual(@as(?u16, 0), be.mounted.membership_stamp.native_slot);

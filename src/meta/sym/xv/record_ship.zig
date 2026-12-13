@@ -117,6 +117,8 @@ pub const Setattr = struct {
     /// The attribute flags (`record.INODE_FLAGS_ATTR`) to carry: a shipped
     /// FS_IOC_SETFLAGS/FSSETXATTR of a foreign-slot inode.
     flags: ?u32 = null,
+    /// The project id (`FS_IOC_FSSETXATTR` `fsx_projid`) to carry.
+    projid: ?u32 = null,
     /// KILLPRIV_V2 (`verbs.SETATTR_KILL_SUIDGID`): the holder strips the
     /// setid bits and drops `security.capability` in the same tx.
     kill_suidgid: bool = false,
@@ -171,6 +173,10 @@ pub const Setattr = struct {
             w.valid |= verbs.SETATTR_FLAGS;
             w.flags = v;
         }
+        if (self.projid) |v| {
+            w.valid |= verbs.SETATTR_PROJID;
+            w.projid = v;
+        }
         return w;
     }
 
@@ -184,6 +190,7 @@ pub const Setattr = struct {
             .mtime = if (w.valid & verbs.SETATTR_MTIME != 0) @bitCast(w.mtime) else null,
             .ctime = if (w.valid & verbs.SETATTR_CTIME != 0) @bitCast(w.ctime) else null,
             .flags = if (w.valid & verbs.SETATTR_FLAGS != 0) w.flags else null,
+            .projid = if (w.valid & verbs.SETATTR_PROJID != 0) w.projid else null,
             .kill_suidgid = w.valid & verbs.SETATTR_KILL_SUIDGID != 0,
             .atime_touch = w.valid & verbs.SETATTR_ATIME_TOUCH != 0,
             .size_claim = w.valid & verbs.SETATTR_SIZE_CLAIM != 0,
@@ -944,9 +951,19 @@ pub fn RecordShipService(comptime Store: type) type {
                     v.atime = x;
                     stats.record_atime_touches.inc();
                 } else {
-                    if (s.mode) |m| v.mode = (v.mode & S.IFMT) | (m & ~@as(u32, S.IFMT));
-                    if (s.uid) |u| v.uid = u;
-                    if (s.gid) |g| v.gid = g;
+                    var mask: u16 = record.DELTA_CTIME;
+                    if (s.mode) |m| {
+                        v.mode = (v.mode & S.IFMT) | (m & ~@as(u32, S.IFMT));
+                        mask |= record.DELTA_MODE;
+                    }
+                    if (s.uid) |u| {
+                        v.uid = u;
+                        mask |= record.DELTA_UID;
+                    }
+                    if (s.gid) |g| {
+                        v.gid = g;
+                        mask |= record.DELTA_GID;
+                    }
                     // THE CLAIM LAW: a non-holder write's bytes and their
                     // binding reached this layout through its publish
                     // before its claim, so the claim raises the size and
@@ -954,29 +971,46 @@ pub fn RecordShipService(comptime Store: type) type {
                     // zeros would land over [size, claim), the claimer's own
                     // bytes (a joiner's `>>` read back zeros on both
                     // mounts); a claim at or below the size moves nothing.
-                    if (s.size) |sz| v.size = if (!s.size_claim) sz else if (claim_refused) v.size else @max(v.size, sz);
+                    if (s.size) |sz| {
+                        v.size = if (!s.size_claim) sz else if (claim_refused) v.size else @max(v.size, sz);
+                        mask |= record.DELTA_SIZE;
+                    }
                     if (s.size_claim) stats.record_size_claims.inc();
                     if (claim_refused) stats.record_size_claims_refused.inc();
-                    if (s.atime) |x| v.atime = x;
-                    if (s.mtime) |x| v.mtime = x;
+                    if (s.atime) |x| {
+                        v.atime = x;
+                        mask |= record.DELTA_ATIME;
+                    }
+                    if (s.mtime) |x| {
+                        v.mtime = x;
+                        mask |= record.DELTA_MTIME;
+                    }
                     // The attribute bits alone: STRIPE is the format's.
-                    if (s.flags) |f| v.flags = (v.flags & ~record.INODE_FLAGS_ATTR) | (f & record.INODE_FLAGS_ATTR);
+                    if (s.flags) |f| {
+                        v.flags = (v.flags & ~record.INODE_FLAGS_ATTR) | (f & record.INODE_FLAGS_ATTR);
+                        mask |= record.DELTA_FLAGS;
+                    }
+                    if (s.projid) |p| {
+                        v.projid = p;
+                        mask |= record.DELTA_PROJID;
+                    }
                     // KILLPRIV_V2 at the holder: the mode strip and the
                     // caps xattr's Delete ride this tx, as the local
                     // truncate's `killpriv` (the writer's kernel told the
                     // writer; the holder never sees the flag otherwise).
                     if (s.kill_suidgid) {
                         v.mode = economy.killSuidgidMode(v.mode);
+                        mask |= record.DELTA_MODE;
                         if (try self.findXattr(k, CAPS_XATTR)) |hit| t.stageDelete(key.TREE_XATTRS, &hit.k) catch return error.OutOfMemory;
                         stats.record_killpriv_strips.inc();
                     }
                     v.ctime = s.ctime orelse now;
-                    t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode()) catch return error.OutOfMemory;
+                    t.stageDelta(key.TREE_INODES, &key.inodeKey(k), .{ .mask = mask, .fields = v }) catch return error.OutOfMemory;
                 },
                 .setxattr => |x| {
                     try self.stageXattr(t, k, x.name, x.value);
                     v.ctime = now;
-                    t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode()) catch return error.OutOfMemory;
+                    t.stageDelta(key.TREE_INODES, &key.inodeKey(k), record.InodeDelta.ctime(now)) catch return error.OutOfMemory;
                 },
                 .removexattr => |x| {
                     const hit = (try self.findXattr(k, x.name)) orelse {
@@ -986,7 +1020,7 @@ pub fn RecordShipService(comptime Store: type) type {
                     };
                     t.stageDelete(key.TREE_XATTRS, &hit.k) catch return error.OutOfMemory;
                     v.ctime = now;
-                    t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode()) catch return error.OutOfMemory;
+                    t.stageDelta(key.TREE_INODES, &key.inodeKey(k), record.InodeDelta.ctime(now)) catch return error.OutOfMemory;
                 },
                 .publish_layout => |p| {
                     // The layout record AND its `±ref` diff through the data

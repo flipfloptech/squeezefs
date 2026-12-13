@@ -350,6 +350,9 @@ pub const MergeOutcome = struct {
     /// guard drops (RES-1).
     displaced: [max_displaced]Binding = undefined,
     n_displaced: u8 = 0,
+    /// Newly mapped blocks (holes filled) in a `kvmap.stageWindow` merge; 0 on
+    /// overwrites, unwritten→written flips, or rekey rewrites.
+    added_blocks: u8 = 0,
     /// Inserts of a STALE unit (`MergeRequest.size_epoch`) the authority
     /// dropped as at or past the ino's current EOF: the caller frees their
     /// fresh bindings (nothing names them). 0 for a current unit.

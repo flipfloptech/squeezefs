@@ -1966,7 +1966,7 @@ test "compact folds into a fresh extent, old untouched: in-place refused; durabl
     try testing.expectEqual(@as(usize, 3), again.bsetCount());
     // f(N): the fold's encoded bytes under the same rule.
     const fb = try foldBytes(gpa, &src, &.{}, 6);
-    try testing.expectEqual(@as(usize, (16 + 9 + 68) + (16 + 9)), fb);
+    try testing.expectEqual(@as(usize, (16 + 9 + rec.INODE_VALUE_LEN) + (16 + 9)), fb);
 }
 
 test "split partitions the key space into two fresh nodes: left == right and dst == src refused; folds concatenate; right.min == key_successor(left.max); bounds inclusive; < 2 records refused" {

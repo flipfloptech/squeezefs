@@ -57,9 +57,13 @@ pub const FS_IOC_FSSETXATTR: u32 = linux.IOCTL.IOW('X', 32, Fsxattr);
 /// The `FS_*_FL` word's bits (`include/uapi/linux/fs.h`).
 pub const FS_IMMUTABLE_FL: u32 = 0x00000010;
 pub const FS_APPEND_FL: u32 = 0x00000020;
+pub const FS_PROJINHERIT_FL: u32 = 0x20000000;
+const FS_FL_SUPPORTED: u32 = FS_IMMUTABLE_FL | FS_APPEND_FL | FS_PROJINHERIT_FL;
 /// The `FS_XFLAG_*` word's bits (`struct fsxattr.fsx_xflags`).
 pub const FS_XFLAG_IMMUTABLE: u32 = 0x00000008;
 pub const FS_XFLAG_APPEND: u32 = 0x00000010;
+pub const FS_XFLAG_PROJINHERIT: u32 = 0x00000200;
+const FS_XFLAG_SUPPORTED: u32 = FS_XFLAG_IMMUTABLE | FS_XFLAG_APPEND | FS_XFLAG_PROJINHERIT;
 
 /// `struct fsxattr` (28 B): the second pair's argument.
 pub const Fsxattr = extern struct {
@@ -116,6 +120,7 @@ pub fn flWord(record_flags: u32) u32 {
     var w: u32 = 0;
     if (record_flags & record.INODE_FLAG_IMMUTABLE != 0) w |= FS_IMMUTABLE_FL;
     if (record_flags & record.INODE_FLAG_APPEND != 0) w |= FS_APPEND_FL;
+    if (record_flags & record.INODE_FLAG_PROJINHERIT != 0) w |= FS_PROJINHERIT_FL;
     return w;
 }
 
@@ -124,14 +129,16 @@ pub fn xflagsWord(record_flags: u32) u32 {
     var w: u32 = 0;
     if (record_flags & record.INODE_FLAG_IMMUTABLE != 0) w |= FS_XFLAG_IMMUTABLE;
     if (record_flags & record.INODE_FLAG_APPEND != 0) w |= FS_XFLAG_APPEND;
+    if (record_flags & record.INODE_FLAG_PROJINHERIT != 0) w |= FS_XFLAG_PROJINHERIT;
     return w;
 }
 
-/// The `struct fsxattr` a GET answers: the flags, nothing else (no project
-/// quota, no extent-size hints, no extent count).
-pub fn fsxattrOf(record_flags: u32) Fsxattr {
+/// The `struct fsxattr` a GET answers: the attribute flags and `fsx_projid`
+/// (no extent-size hints, no extent count).
+pub fn fsxattrOf(record_flags: u32, projid: u32) Fsxattr {
     var x = Fsxattr.zero;
     x.fsx_xflags = xflagsWord(record_flags);
+    x.fsx_projid = projid;
     return x;
 }
 
@@ -142,7 +149,7 @@ pub const GetError = error{
 
 /// Encode a GET's reply bytes into `out` (the reply window): exactly
 /// `out_size` bytes, the command's argument.
-pub fn encodeGet(cmd: Command, record_flags: u32, out_size: u32, out: []u8) GetError!usize {
+pub fn encodeGet(cmd: Command, record_flags: u32, projid: u32, out_size: u32, out: []u8) GetError!usize {
     switch (cmd) {
         .get_flags => {
             if (out_size != FLAGS_WORD_LEN or out.len < FLAGS_WORD_LEN) return error.InvalidArgument;
@@ -151,7 +158,7 @@ pub fn encodeGet(cmd: Command, record_flags: u32, out_size: u32, out: []u8) GetE
         },
         .get_xattr => {
             if (out_size != @sizeOf(Fsxattr) or out.len < @sizeOf(Fsxattr)) return error.InvalidArgument;
-            out[0..@sizeOf(Fsxattr)].* = std.mem.toBytes(fsxattrOf(record_flags));
+            out[0..@sizeOf(Fsxattr)].* = std.mem.toBytes(fsxattrOf(record_flags, projid));
             return @sizeOf(Fsxattr);
         },
         .set_flags, .set_xattr => return error.InvalidArgument,
@@ -161,37 +168,56 @@ pub fn encodeGet(cmd: Command, record_flags: u32, out_size: u32, out: []u8) GetE
 pub const SetError = error{
     /// The in bytes are not the command's argument.
     InvalidArgument,
-    /// A bit the record cannot hold (or a project id / extent-size hint)
-    /// asked for: EOPNOTSUPP, the kernel's answer for a flag a filesystem
-    /// does not implement.
+    /// A bit the record cannot hold (or an extent-size hint) asked for:
+    /// EOPNOTSUPP, the kernel's answer for a flag a filesystem does not
+    /// implement.
     NotSupported,
 };
 
-/// The record flags a SET asks for, over the current ones: the attribute
-/// bits replaced by the request's, the format's bits (STRIPE) untouched.
-/// A bit outside IMMUTABLE/APPEND that the request SETS refuses; one it
-/// leaves clear is nothing (a `chattr -i` sends the word it read back).
-pub fn resolveSet(cmd: Command, current_record_flags: u32, in: []const u8) SetError!u32 {
+pub const Resolved = struct {
+    flags: u32,
+    projid: u32,
+};
+
+/// The record flags and project id a SET asks for, over the current ones:
+/// the attribute bits (IMMUTABLE, APPEND, PROJINHERIT) replaced by the
+/// request's, the format's bits (STRIPE) untouched; `set_flags` keeps
+/// `current_projid`, `set_xattr` replaces it with `fsx_projid`.
+pub fn resolveSet(cmd: Command, current_record_flags: u32, current_projid: u32, in: []const u8) SetError!Resolved {
     var want: u32 = 0;
+    var projid: u32 = current_projid;
     switch (cmd) {
         .set_flags => {
             if (in.len != FLAGS_WORD_LEN) return error.InvalidArgument;
             const fl = std.mem.readInt(u32, in[0..FLAGS_WORD_LEN], .little);
-            if (fl & ~(FS_IMMUTABLE_FL | FS_APPEND_FL) != 0) return error.NotSupported;
+            if (fl & ~FS_FL_SUPPORTED != 0) return error.NotSupported;
             if (fl & FS_IMMUTABLE_FL != 0) want |= record.INODE_FLAG_IMMUTABLE;
             if (fl & FS_APPEND_FL != 0) want |= record.INODE_FLAG_APPEND;
+            if (fl & FS_PROJINHERIT_FL != 0) want |= record.INODE_FLAG_PROJINHERIT;
         },
         .set_xattr => {
             if (in.len != @sizeOf(Fsxattr)) return error.InvalidArgument;
             const x = std.mem.bytesToValue(Fsxattr, in[0..@sizeOf(Fsxattr)]);
-            if (x.fsx_xflags & ~(FS_XFLAG_IMMUTABLE | FS_XFLAG_APPEND) != 0) return error.NotSupported;
-            if (x.fsx_extsize != 0 or x.fsx_projid != 0 or x.fsx_cowextsize != 0) return error.NotSupported;
+            if (x.fsx_xflags & ~FS_XFLAG_SUPPORTED != 0) return error.NotSupported;
+            if (x.fsx_extsize != 0 or x.fsx_cowextsize != 0) return error.NotSupported;
             if (x.fsx_xflags & FS_XFLAG_IMMUTABLE != 0) want |= record.INODE_FLAG_IMMUTABLE;
             if (x.fsx_xflags & FS_XFLAG_APPEND != 0) want |= record.INODE_FLAG_APPEND;
+            if (x.fsx_xflags & FS_XFLAG_PROJINHERIT != 0) want |= record.INODE_FLAG_PROJINHERIT;
+            projid = x.fsx_projid;
         },
         .get_flags, .get_xattr => return error.InvalidArgument,
     }
-    return (current_record_flags & ~record.INODE_FLAGS_ATTR) | want;
+    return .{ .flags = (current_record_flags & ~record.INODE_FLAGS_ATTR) | want, .projid = projid };
+}
+
+/// Changing `projid` or toggling `INODE_FLAG_PROJINHERIT` is refused (EPERM)
+/// on an immutable/append-only inode, or by any non-root caller (prevents
+/// unprivileged users from escaping project quotas).
+pub fn projectChangeRefused(v: record.InodeValue, want: Resolved, caller_uid: u32) bool {
+    const proj_changed = want.projid != v.projid;
+    const inherit_changed = ((want.flags ^ v.flags) & record.INODE_FLAG_PROJINHERIT) != 0;
+    if (!proj_changed and !inherit_changed) return false;
+    return v.isRestricted() or caller_uid != 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -278,53 +304,61 @@ test "the four commands are the kernel's numbers (fs.h: 'f'/1 and 2 with a long,
     try testing.expect(isSetCommand(FS_IOC_SETFLAGS) and isSetCommand(FS_IOC_FSSETXATTR) and !isSetCommand(FS_IOC_GETFLAGS) and !isSetCommand(0));
 }
 
-test "GET: the record's two bits as the FS_*_FL word (4 B LE) and as fsxattr (28 B, xflags alone); the reply is exactly out_size bytes or EINVAL; the STRIPE bit is never reported" {
+test "GET: the record's three attribute bits as the FS_*_FL word (4 B LE) and as fsxattr (28 B, xflags + projid); the reply is exactly out_size bytes or EINVAL; the STRIPE bit is never reported" {
     var buf: [64]u8 = undefined;
-    const both = record.INODE_FLAG_IMMUTABLE | record.INODE_FLAG_APPEND | record.INODE_FLAG_STRIPE;
-    try testing.expectEqual(@as(usize, 4), try encodeGet(.get_flags, both, 4, &buf));
-    try testing.expectEqual(FS_IMMUTABLE_FL | FS_APPEND_FL, std.mem.readInt(u32, buf[0..4], .little));
-    try testing.expectEqual(@as(usize, 4), try encodeGet(.get_flags, record.INODE_FLAG_APPEND, 4, &buf));
+    const all = record.INODE_FLAG_IMMUTABLE | record.INODE_FLAG_APPEND | record.INODE_FLAG_PROJINHERIT | record.INODE_FLAG_STRIPE;
+    try testing.expectEqual(@as(usize, 4), try encodeGet(.get_flags, all, 42, 4, &buf));
+    try testing.expectEqual(FS_IMMUTABLE_FL | FS_APPEND_FL | FS_PROJINHERIT_FL, std.mem.readInt(u32, buf[0..4], .little));
+    try testing.expectEqual(@as(usize, 4), try encodeGet(.get_flags, record.INODE_FLAG_APPEND, 0, 4, &buf));
     try testing.expectEqual(FS_APPEND_FL, std.mem.readInt(u32, buf[0..4], .little));
-    try testing.expectEqual(@as(usize, 4), try encodeGet(.get_flags, 0, 4, &buf));
+    try testing.expectEqual(@as(usize, 4), try encodeGet(.get_flags, 0, 0, 4, &buf));
     try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, buf[0..4], .little));
-    try testing.expectEqual(@as(usize, 28), try encodeGet(.get_xattr, record.INODE_FLAG_IMMUTABLE, 28, &buf));
+    try testing.expectEqual(@as(usize, 28), try encodeGet(.get_xattr, record.INODE_FLAG_IMMUTABLE | record.INODE_FLAG_PROJINHERIT, 42, 28, &buf));
     const x = std.mem.bytesToValue(Fsxattr, buf[0..28]);
-    try testing.expectEqual(FS_XFLAG_IMMUTABLE, x.fsx_xflags);
-    try testing.expectEqual(@as(u32, 0), x.fsx_projid | x.fsx_extsize | x.fsx_nextents | x.fsx_cowextsize);
-    try testing.expectError(error.InvalidArgument, encodeGet(.get_flags, 0, 8, &buf));
-    try testing.expectError(error.InvalidArgument, encodeGet(.get_xattr, 0, 4, &buf));
-    try testing.expectError(error.InvalidArgument, encodeGet(.set_flags, 0, 0, &buf));
+    try testing.expectEqual(FS_XFLAG_IMMUTABLE | FS_XFLAG_PROJINHERIT, x.fsx_xflags);
+    try testing.expectEqual(@as(u32, 42), x.fsx_projid);
+    try testing.expectEqual(@as(u32, 0), x.fsx_extsize | x.fsx_nextents | x.fsx_cowextsize);
+    try testing.expectError(error.InvalidArgument, encodeGet(.get_flags, 0, 0, 8, &buf));
+    try testing.expectError(error.InvalidArgument, encodeGet(.get_xattr, 0, 0, 4, &buf));
+    try testing.expectError(error.InvalidArgument, encodeGet(.set_flags, 0, 0, 0, &buf));
 }
 
-test "SET: the attribute bits replaced, STRIPE kept; a bit outside IMMUTABLE/APPEND, a project id or an extent-size hint asked for is EOPNOTSUPP; a wrong argument length EINVAL; the word read back unchanged is a no-op" {
+test "SET: IMMUTABLE/APPEND/PROJINHERIT and fsx_projid replaced, STRIPE kept; unsupported bits or extent-size hints refuse EOPNOTSUPP; non-root or restricted project changes refused" {
     var w: [4]u8 = undefined;
-    std.mem.writeInt(u32, &w, FS_IMMUTABLE_FL, .little);
-    try testing.expectEqual(record.INODE_FLAG_STRIPE | record.INODE_FLAG_IMMUTABLE, try resolveSet(.set_flags, record.INODE_FLAG_STRIPE, &w));
+    std.mem.writeInt(u32, &w, FS_IMMUTABLE_FL | FS_PROJINHERIT_FL, .little);
+    try testing.expectEqual(Resolved{ .flags = record.INODE_FLAG_STRIPE | record.INODE_FLAG_IMMUTABLE | record.INODE_FLAG_PROJINHERIT, .projid = 9 }, try resolveSet(.set_flags, record.INODE_FLAG_STRIPE, 9, &w));
     std.mem.writeInt(u32, &w, FS_APPEND_FL, .little);
-    try testing.expectEqual(record.INODE_FLAG_APPEND, try resolveSet(.set_flags, record.INODE_FLAG_IMMUTABLE, &w));
+    try testing.expectEqual(Resolved{ .flags = record.INODE_FLAG_APPEND, .projid = 9 }, try resolveSet(.set_flags, record.INODE_FLAG_IMMUTABLE, 9, &w));
     std.mem.writeInt(u32, &w, 0, .little);
-    try testing.expectEqual(@as(u32, 0), try resolveSet(.set_flags, record.INODE_FLAG_IMMUTABLE | record.INODE_FLAG_APPEND, &w));
+    try testing.expectEqual(Resolved{ .flags = 0, .projid = 0 }, try resolveSet(.set_flags, record.INODE_FLAG_IMMUTABLE | record.INODE_FLAG_APPEND, 0, &w));
     std.mem.writeInt(u32, &w, FS_IMMUTABLE_FL | 0x00000040, .little); // + FS_NODUMP_FL
-    try testing.expectError(error.NotSupported, resolveSet(.set_flags, 0, &w));
+    try testing.expectError(error.NotSupported, resolveSet(.set_flags, 0, 0, &w));
     std.mem.writeInt(u32, &w, 0x00000080, .little); // FS_NOATIME_FL alone
-    try testing.expectError(error.NotSupported, resolveSet(.set_flags, 0, &w));
-    try testing.expectError(error.InvalidArgument, resolveSet(.set_flags, 0, w[0..2]));
+    try testing.expectError(error.NotSupported, resolveSet(.set_flags, 0, 0, &w));
+    try testing.expectError(error.InvalidArgument, resolveSet(.set_flags, 0, 0, w[0..2]));
     var x = Fsxattr.zero;
-    x.fsx_xflags = FS_XFLAG_APPEND;
-    try testing.expectEqual(record.INODE_FLAG_APPEND, try resolveSet(.set_xattr, 0, &std.mem.toBytes(x)));
-    x.fsx_xflags = FS_XFLAG_IMMUTABLE | 0x00000800; // + FS_XFLAG_NODUMP
-    try testing.expectError(error.NotSupported, resolveSet(.set_xattr, 0, &std.mem.toBytes(x)));
-    x.fsx_xflags = 0;
+    x.fsx_xflags = FS_XFLAG_APPEND | FS_XFLAG_PROJINHERIT;
     x.fsx_projid = 7;
-    try testing.expectError(error.NotSupported, resolveSet(.set_xattr, 0, &std.mem.toBytes(x)));
+    try testing.expectEqual(Resolved{ .flags = record.INODE_FLAG_APPEND | record.INODE_FLAG_PROJINHERIT, .projid = 7 }, try resolveSet(.set_xattr, 0, 0, &std.mem.toBytes(x)));
+    x.fsx_xflags = FS_XFLAG_IMMUTABLE | 0x00000800; // + FS_XFLAG_NODUMP
+    try testing.expectError(error.NotSupported, resolveSet(.set_xattr, 0, 0, &std.mem.toBytes(x)));
+    x.fsx_xflags = 0;
     x.fsx_projid = 0;
     x.fsx_extsize = 4096;
-    try testing.expectError(error.NotSupported, resolveSet(.set_xattr, 0, &std.mem.toBytes(x)));
+    try testing.expectError(error.NotSupported, resolveSet(.set_xattr, 0, 0, &std.mem.toBytes(x)));
     x.fsx_extsize = 0;
     x.fsx_nextents = 3; // get-only: ignored on a set, as the kernel does
-    try testing.expectEqual(@as(u32, 0), try resolveSet(.set_xattr, record.INODE_FLAG_IMMUTABLE, &std.mem.toBytes(x)));
-    try testing.expectError(error.InvalidArgument, resolveSet(.set_xattr, 0, &w));
-    try testing.expectError(error.InvalidArgument, resolveSet(.get_flags, 0, &w));
+    try testing.expectEqual(Resolved{ .flags = 0, .projid = 0 }, try resolveSet(.set_xattr, record.INODE_FLAG_IMMUTABLE, 5, &std.mem.toBytes(x)));
+    try testing.expectError(error.InvalidArgument, resolveSet(.set_xattr, 0, 0, &w));
+    try testing.expectError(error.InvalidArgument, resolveSet(.get_flags, 0, 0, &w));
+    // Privilege & restriction check for projid / PROJINHERIT changes.
+    const plain: record.InodeValue = .{ .mode = 0o040755, .projid = 1 };
+    const imm: record.InodeValue = .{ .mode = 0o040755, .flags = record.INODE_FLAG_IMMUTABLE, .projid = 1 };
+    try testing.expect(!projectChangeRefused(plain, .{ .flags = record.INODE_FLAG_PROJINHERIT, .projid = 2 }, 0));
+    try testing.expect(projectChangeRefused(plain, .{ .flags = 0, .projid = 2 }, 1000));
+    try testing.expect(projectChangeRefused(plain, .{ .flags = record.INODE_FLAG_PROJINHERIT, .projid = 1 }, 1000));
+    try testing.expect(projectChangeRefused(imm, .{ .flags = record.INODE_FLAG_IMMUTABLE, .projid = 2 }, 0));
+    try testing.expect(!projectChangeRefused(imm, .{ .flags = 0, .projid = 1 }, 0)); // chattr -i keeps projid
 }
 
 test "the law: immutable refuses every write, write-intent open, setattr, fallocate; append-only admits only O_APPEND writes at EOF, NOW-times and a ctime echo, space preallocation; a directory's law by the kernel's may_create/may_delete" {

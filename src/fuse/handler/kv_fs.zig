@@ -1587,14 +1587,17 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             try self.stageXattrPut(t, &k.k, LAYOUT_XATTR, enc);
         }
 
-        /// Update `dest`'s inode size, mtime, and ctime in `t`.
-        fn stageDestSizeAndTimes(self: *Self, t: *tx.KvTx, dest: u64, final_size: u64) Error!void {
-            var dv = try self.readInode(dest);
-            dv.size = final_size;
+        /// Update `dest`'s inode size, times, and optional `alloc_bytes` via
+        /// delta (never clobbering unrelated fields).
+        fn stageDestSizeAndTimes(t: *tx.KvTx, dest: u64, final_size: u64, new_alloc_bytes: ?u64) Error!void {
             const stamp = now();
-            dv.mtime = stamp;
-            dv.ctime = stamp;
-            try t.stagePut(key.TREE_INODES, &key.inodeKey(dest), &dv.encode());
+            var mask: u16 = record.DELTA_SIZE | record.DELTA_TIMES;
+            var fields: InodeValue = .{ .size = final_size, .mtime = stamp, .ctime = stamp };
+            if (new_alloc_bytes) |ab| {
+                fields.alloc_bytes = ab;
+                mask |= record.DELTA_ALLOC_BYTES;
+            }
+            try t.stageDelta(key.TREE_INODES, &key.inodeKey(dest), .{ .mask = mask, .fields = fields });
         }
 
         const CowShareOutcome = struct {
@@ -1812,7 +1815,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
                         }
                     }
-                    try self.stageDestSizeAndTimes(t, dest, final_dest_size);
+                    try stageDestSizeAndTimes(t, dest, final_dest_size, @as(u64, merged.items.len) * bs);
                     if (after.n != 0) self.holdAfter(&after);
                     t_owned = false;
                     try self.commit(c, t);
@@ -1827,6 +1830,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     var dest_gen: u64 = if (dest_is_kvmap) (dest_rec.?.layout.kvmapHead().?.gen orelse kvmap.FIRST_MAP_GEN) else kvmap.FIRST_MAP_GEN;
                     var head_size_written: u64 = if (dest_is_kvmap) dest_rec.?.layout.size else 0;
                     var pending_nonstriped_displaced = false;
+                    var dest_alloc_bytes: u64 = (try self.readInode(dest)).alloc_bytes;
 
                     // If dest was striped inline-map and is now crossing to kvmap,
                     // migrate its surviving inline entries into TREE_BLOCK_MAP first.
@@ -1864,9 +1868,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             } else {
                                 try self.stageLayoutRaw(t, dest, Layout.stripedInline(dest_had_size, &.{}));
                             }
+                            const migrated_alloc = @as(u64, surviving_dest) * bs;
+                            if (migrated_alloc != dest_alloc_bytes) {
+                                try t.stageDelta(key.TREE_INODES, &key.inodeKey(dest), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = migrated_alloc } });
+                            }
                             if (after.n != 0) self.holdAfter(&after);
                             t_owned = false;
                             try self.commit(c, t);
+                            dest_alloc_bytes = migrated_alloc;
                         }
                     } else if (!dest_is_kvmap and dest_rec != null) {
                         noteDisplaced(dest, dest_rec, &after);
@@ -1946,6 +1955,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                                 .block_index = b.dst_block,
                             })});
                         }
+                        const chunk_base_alloc: u64 = if (!dest_has_kvmap and (pending_nonstriped_displaced or (!dest_is_kvmap and dest_rec != null))) 0 else dest_alloc_bytes;
+                        const next_alloc = chunk_base_alloc + @as(u64, ch.bindings.items.len) * bs;
                         if (pending_nonstriped_displaced) {
                             for (after.slice()) |e| {
                                 try block_refs.stageOps(t_dst, &.{block_refs.released(.{
@@ -1971,12 +1982,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             head_size_written = final_dest_size;
                         }
                         if (is_last) {
-                            try self.stageDestSizeAndTimes(t_dst, dest, final_dest_size);
+                            try stageDestSizeAndTimes(t_dst, dest, final_dest_size, next_alloc);
                             committed_size = final_dest_size;
+                        } else {
+                            try t_dst.stageDelta(key.TREE_INODES, &key.inodeKey(dest), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = next_alloc } });
                         }
                         t_owned = false;
                         try self.commit(c, t_dst);
                         chunk_pinned_owned = false;
+                        dest_alloc_bytes = next_alloc;
                         out.blocks_shared += ch.bindings.items.len;
                         cursor_src = ch.next_src;
                     }
@@ -1992,7 +2006,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             if (dest_has_kvmap and head_size_written != partial_size) {
                                 try self.stageLayoutRaw(t_fin, dest, Layout.stripedKvmap(partial_size, null, dest_gen));
                             }
-                            try self.stageDestSizeAndTimes(t_fin, dest, partial_size);
+                            try stageDestSizeAndTimes(t_fin, dest, partial_size, dest_alloc_bytes);
                             t_owned = false;
                             try self.commit(c, t_fin);
                             committed_size = partial_size;
@@ -2018,16 +2032,21 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             }
                             if (after.n != 0) self.holdAfter(&after);
                             pending_nonstriped_displaced = false;
-                            if (!dest_has_kvmap) try self.stageLayoutRaw(t_fin, dest, Layout.stripedInline(final_dest_size, &.{}));
+                            if (!dest_has_kvmap) {
+                                try self.stageLayoutRaw(t_fin, dest, Layout.stripedInline(final_dest_size, &.{}));
+                                dest_alloc_bytes = 0;
+                            }
                         } else if (empty_kvmap_head) {
                             try self.stageLayoutRaw(t_fin, dest, Layout.stripedInline(final_dest_size, &.{}));
                             dest_has_kvmap = false;
+                            dest_alloc_bytes = 0;
                         } else if (dest_has_kvmap and head_size_written != final_dest_size) {
                             try self.stageLayoutRaw(t_fin, dest, Layout.stripedKvmap(final_dest_size, null, dest_gen));
                         } else if (!dest_has_kvmap and final_dest_size > self.inline_max and dest_rec == null) {
                             try self.stageLayoutRaw(t_fin, dest, Layout.stripedInline(final_dest_size, &.{}));
+                            dest_alloc_bytes = 0;
                         }
-                        try self.stageDestSizeAndTimes(t_fin, dest, final_dest_size);
+                        try stageDestSizeAndTimes(t_fin, dest, final_dest_size, dest_alloc_bytes);
                         t_owned = false;
                         try self.commit(c, t_fin);
                         committed_size = final_dest_size;
@@ -2102,7 +2121,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         try self.stageLayoutRaw(t, dest, r.layout);
                         inline_bytes = r.layout.data.len;
                     }
-                    try self.stageDestSizeAndTimes(t, dest, src_size);
+                    try stageDestSizeAndTimes(t, dest, src_size, if (rec) |r| layout.quotaBytes(r.layout, self.block_size) else 0);
                     t_owned = false;
                     try self.commit(c, t);
                     self.data.invalidateMapCache(dest);
@@ -2133,7 +2152,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     } else {
                         try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
                     }
-                    try self.stageDestSizeAndTimes(t, dest, src_size);
+                    try stageDestSizeAndTimes(t, dest, src_size, layout.quotaBytes(r.layout, self.block_size));
                     t_owned = false;
                     try self.commit(c, t);
                     pin_owned = false;
@@ -2273,7 +2292,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             } else {
                                 try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
                             }
-                            try self.stageDestSizeAndTimes(t, dest, final_dest_size);
+                            try stageDestSizeAndTimes(t, dest, final_dest_size, layout.quotaBytes(src_rec.?.layout, self.block_size));
                             t_owned = false;
                             try self.commit(c, t);
                             pin_owned = false;
@@ -2584,31 +2603,57 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
 
         // ---- inode flags: the law's checks (`inode_flags.zig`) ----
 
-        /// The record of `global` read for a flag check alone: the holder's
-        /// folded record for a foreign object (its token: RAM while
-        /// cached), else this slot's record off the store with no copy
-        /// and no fold (the flags ride no parked refinement). Null = no
-        /// record (the caller's ENOENT, or an op whose own read says so).
-        fn attrFlagsOf(self: *Self, global: u64) Error!?u32 {
+        const AttrHead = struct { flags: u32 = 0, projid: u32 = 0 };
+
+        /// The record of `global` read for a flag or project check alone: the
+        /// holder's folded record for a foreign object (its token: RAM while
+        /// cached), else this slot's record off the store with no copy and no
+        /// fold (flags/projid ride no parked refinement). Null = no record.
+        fn attrHeadOf(self: *Self, global: u64) Error!?AttrHead {
             const local = try localOf(global);
             if (try self.tokenServe(local, .{})) |served| {
                 defer served.release(self.io);
                 const e = served.entry orelse return null;
-                return e.attrs.flags;
+                return .{ .flags = e.attrs.flags, .projid = e.attrs.projid };
             }
-            const Flags = struct {
-                fn of(_: void, bytes: []const u8) ?u32 {
-                    return (InodeValue.decode(bytes) catch return null).flags;
+            const Head = struct {
+                fn of(_: void, bytes: []const u8) ?AttrHead {
+                    const v = InodeValue.decode(bytes) catch return null;
+                    return .{ .flags = v.flags, .projid = v.projid };
                 }
             };
-            const f = (self.store.lookupView(self.gpa, key.TREE_INODES, &key.inodeKey(local), ?u32, {}, Flags.of) catch |e| return storeErr(e)) orelse return null;
+            const f = (self.store.lookupView(self.gpa, key.TREE_INODES, &key.inodeKey(local), ?AttrHead, {}, Head.of) catch |e| return storeErr(e)) orelse return null;
             return f orelse error.InputOutput;
         }
 
-        /// `attrFlagsOf` as a record carrying the flags alone (the law's
-        /// predicates read `InodeValue`); an absent record carries none.
+        /// `attrHeadOf` as a record carrying the flags and projid alone (the
+        /// law's predicates read `InodeValue`); an absent record carries zeros.
         fn flagsRecordOf(self: *Self, global: u64) Error!InodeValue {
-            return .{ .flags = (try self.attrFlagsOf(global)) orelse 0 };
+            const h = (try self.attrHeadOf(global)) orelse AttrHead{};
+            return .{ .flags = h.flags, .projid = h.projid };
+        }
+
+        /// Logical parent's flags+projid: `key_pv` when non-striped (zero extra
+        /// lookup), else the logical directory's own record.
+        fn logicalParentOf(self: *Self, key_parent: u64, logical_parent: u64, key_pv: InodeValue) Error!InodeValue {
+            if (key_parent == logical_parent) return key_pv;
+            return self.flagsRecordOf(logical_parent);
+        }
+
+        const ProjectInit = struct { projid: u32 = 0, projinherit: bool = false };
+
+        /// Linux ext4/XFS project inheritance on create: when the logical
+        /// parent carries `INODE_FLAG_PROJINHERIT`, every child inherits its
+        /// `projid` and directory children also inherit `INODE_FLAG_PROJINHERIT`.
+        fn inheritedProject(parent: InodeValue, is_dir: bool) ProjectInit {
+            if (!parent.isProjInherit()) return .{};
+            return .{ .projid = parent.projid, .projinherit = is_dir };
+        }
+
+        /// Cross-project `rename`/`link` into a `PROJINHERIT` directory refuses
+        /// `EXDEV` (even for root — project-tree invariant).
+        fn refuseProjectCross(dest_dir: InodeValue, child: InodeValue) Error!void {
+            if (dest_dir.isProjInherit() and child.projid != dest_dir.projid) return error.CrossDeviceLink;
         }
 
         fn flagRefusal() Error {
@@ -2652,18 +2697,23 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// (replaced); an exchange is two removals and two insertions.
         fn refuseRename(self: *Self, a: filesystem.RenameArgs, logical: LogicalParents, old_pv: InodeValue, new_pv: InodeValue, src: InodeValue, dest: ?InodeValue, exchange: bool) Error!void {
             try refuseRemoveFrom(old_pv);
-            try self.refuseLogicalParent(a.parent, logical.old, true);
+            const old_log = try self.logicalParentOf(a.parent, logical.old, old_pv);
+            if (a.parent != logical.old) try refuseRemoveFrom(old_log);
             try refuseRestricted(src);
+            const new_log = if (logical.old == logical.new) old_log else try self.logicalParentOf(a.newparent, logical.new, new_pv);
             if (dest) |d| {
                 try refuseRestricted(d);
                 try refuseRemoveFrom(new_pv);
-                try self.refuseLogicalParent(a.newparent, logical.new, true);
+                if (a.newparent != logical.new) try refuseRemoveFrom(new_log);
             } else {
                 try refuseCreateIn(new_pv);
-                try self.refuseLogicalParent(a.newparent, logical.new, false);
+                if (a.newparent != logical.new) try refuseCreateIn(new_log);
             }
             // The exchanged destination lands under the source's directory.
             if (exchange) try refuseCreateIn(old_pv);
+            // Cross-project EXDEV into a PROJINHERIT directory (both directions on exchange).
+            try refuseProjectCross(new_log, src);
+            if (exchange) if (dest) |d| try refuseProjectCross(old_log, d);
         }
 
         /// A SETATTR's law over the record (`inode_flags.setattrRefused`).
@@ -3155,6 +3205,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             };
         }
 
+        /// `publish` without staging `DELTA_ALLOC_BYTES`: the caller folds the
+        /// new `alloc_bytes` into its own `TREE_INODES` delta in the same `t`.
+        fn publishNoAlloc(self: *Self, t: *tx.KvTx, ino: u64, prev: ?LayoutRec, new: Layout, proofs: []const layout.DmaProof) Error!void {
+            layout.publishLayout(t, .{ .ino = ino, .name_key = self.store.nameKey(), .coll_seq = if (prev) |p| p.coll_seq else 0, .prev = if (prev) |p| p.layout else null, .layout = new, .proofs = proofs, .skip_alloc_delta = true }, self.data.refsSeam(), self.geo) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InputOutput,
+            };
+        }
+
         /// The resident payload of a non-striped layout as ONE image (the
         /// re-stage / promotion source): inline bytes, the ring entry, the
         /// packed tenant window. `out.len ≥ size` (and ≥ the tenant's
@@ -3294,7 +3353,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// Truncate `ino` to `size` inside `t`: the layout per kind (module
         /// doc); the inode `Put` the caller stages; `after` collects what
         /// the commit frees.
-        fn stageTruncate(self: *Self, c: *Ctx, t: *tx.KvTx, ino: u64, stored: InodeValue, size: u64, after: *AfterCommit) Error!void {
+        fn stageTruncate(self: *Self, c: *Ctx, t: *tx.KvTx, ino: u64, stored: InodeValue, size: u64, after: *AfterCommit, alloc_out: *?u64) Error!void {
             _ = c;
             const old_size = stored.size;
             if (!self.data.hasVolumes() and size > self.inline_max) {
@@ -3311,12 +3370,16 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 .inline_ => {
                     const r = rec orelse return;
                     if (size >= r.layout.data.len) return;
-                    try self.publish(t, ino, rec, Layout.inlineData(size, r.layout.data[0..@intCast(size)]), &.{});
+                    const new_l = Layout.inlineData(size, r.layout.data[0..@intCast(size)]);
+                    try self.publishNoAlloc(t, ino, rec, new_l, &.{});
+                    alloc_out.* = layout.quotaBytes(new_l, self.block_size);
                 },
                 .staged => {
                     const r = rec.?;
                     if (size == 0) {
-                        try self.publish(t, ino, rec, Layout.inlineData(0, &.{}), &.{});
+                        const new_l = Layout.inlineData(0, &.{});
+                        try self.publishNoAlloc(t, ino, rec, new_l, &.{});
+                        alloc_out.* = 0;
                         noteDisplaced(ino, rec, after);
                         return;
                     }
@@ -3332,7 +3395,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     _ = try self.data.stageImage(k, clipped, .none);
                     after.restore = .{ .key = k, .alloc = buf, .len = got };
                     buf_owned = false;
-                    try self.publish(t, ino, rec, Layout.staged(size, r.layout.file_id, null), &.{});
+                    const new_l = Layout.staged(size, r.layout.file_id, null);
+                    try self.publishNoAlloc(t, ino, rec, new_l, &.{});
+                    alloc_out.* = layout.quotaBytes(new_l, self.block_size);
                     if (r.layout.durableCopy()) |m| after.push(0, m);
                     fuse_truncate_restages.inc();
                 },
@@ -3340,14 +3405,18 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     const r = rec.?;
                     const m = r.layout.durableCopy() orelse return error.InputOutput;
                     if (size == 0) {
-                        try self.publish(t, ino, rec, Layout.inlineData(0, &.{}), &.{});
+                        const new_l = Layout.inlineData(0, &.{});
+                        try self.publishNoAlloc(t, ino, rec, new_l, &.{});
+                        alloc_out.* = 0;
                         after.push(0, m);
                         return;
                     }
                     if (size >= m.len) return;
                     if (self.data.isPassthrough()) {
                         // The passthrough shrink: a pure clip (same reference).
-                        try self.publish(t, ino, rec, Layout.packedTenant(size, r.layout.file_id, pack.clipTenant(m, @intCast(size))), &.{});
+                        const new_l = Layout.packedTenant(size, r.layout.file_id, pack.clipTenant(m, @intCast(size)));
+                        try self.publishNoAlloc(t, ino, rec, new_l, &.{});
+                        alloc_out.* = layout.quotaBytes(new_l, self.block_size);
                         fuse_truncate_packed_clips.inc();
                         return;
                     }
@@ -3359,7 +3428,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     _ = try self.data.stageImage(k, buf[0..@intCast(@min(size, got))], .none);
                     // A packed file held no record: a failed commit drops it.
                     after.restore = .{ .key = k, .alloc = null, .len = 0 };
-                    try self.publish(t, ino, rec, Layout.staged(size, r.layout.file_id, null), &.{});
+                    const new_l = Layout.staged(size, r.layout.file_id, null);
+                    try self.publishNoAlloc(t, ino, rec, new_l, &.{});
+                    alloc_out.* = layout.quotaBytes(new_l, self.block_size);
                     after.push(0, m);
                     fuse_truncate_restages.inc();
                 },
@@ -3408,7 +3479,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     }
                     // The same size with nothing past EOF: the map stands.
                     if (size == old_size and kept.items.len == r.layout.entries.len) return;
-                    try self.publish(t, ino, rec, Layout.stripedInline(size, kept.items), &.{});
+                    const new_l = Layout.stripedInline(size, kept.items);
+                    try self.publishNoAlloc(t, ino, rec, new_l, &.{});
+                    alloc_out.* = layout.quotaBytes(new_l, self.block_size);
                     fuse_truncate_striped_clips.inc();
                 },
             }
@@ -4355,6 +4428,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // The flag law on the record in hand (the size path judged
             // its probe above, before its side effects).
             if (judge_flags and a.attr.size == null) try refuseSetattr(stored, a.attr);
+            var trunc_alloc: ?u64 = null;
             if (a.attr.size) |sz| {
                 // The size epoch moves BEFORE the clip, under the guards:
                 // a write whose bytes landed before this moment claims no
@@ -4363,11 +4437,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 try self.noteSizeSet(local, sz);
                 stored.size = self.claimedSize(local, stored);
                 old_size = stored.size;
-                try self.stageTruncate(c, t, local, stored, sz, &after);
+                try self.stageTruncate(c, t, local, stored, sz, &after, &trunc_alloc);
             }
             // Under (3.7) still: a re-stage the commit never names is undone.
             errdefer self.restoreStaged(&after);
             var req = a.attr.toEconomy();
+            req.alloc_bytes = trunc_alloc;
             // chmod never changes the type: the S_IFMT bits are the record's.
             if (req.mode) |m| req.mode = (stored.mode & S.IFMT) | (m & ~@as(u32, S.IFMT));
             var out = try economy.stageSetattr(t, &self.pending, local, stored, req, now());
@@ -4384,7 +4459,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 try self.killpriv(t, local, &v);
                 if (v.mode != out.value.mode) {
                     out.value = v;
-                    try t.stagePut(key.TREE_INODES, &key.inodeKey(local), &v.encode());
+                    try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = record.DELTA_MODE, .fields = .{ .mode = v.mode } });
                 }
             }
             self.holdAfter(&after);
@@ -4885,14 +4960,16 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             }
             const stamp = now();
             const rec_depth: u8 = if (is_dir) try self.recordDepth(depth, parent_global, logical_parent, pv) else 0;
+            const log_pv = try self.logicalParentOf(parent_global, logical_parent, pv);
+            const proj = inheritedProject(log_pv, is_dir);
             const out = if (child.target) |target|
-                economy.stageSymlink(t, .{ .name_key = self.store.nameKey(), .now = stamp, .parent = parent, .parent_value = pv, .name = name, .uid = c.uid, .gid = c.gid, .local_ino = local, .global_ino = global, .target = target, .chain = chain.slice(), .park_parent_times = self.times_park }) catch |e| return switch (e) {
+                economy.stageSymlink(t, .{ .name_key = self.store.nameKey(), .now = stamp, .parent = parent, .parent_value = pv, .name = name, .uid = c.uid, .gid = c.gid, .local_ino = local, .global_ino = global, .target = target, .chain = chain.slice(), .park_parent_times = self.times_park, .projid = proj.projid }) catch |e| return switch (e) {
                     error.SymlinkTargetTooLong, error.NameTooLong => error.NameTooLong,
                     error.DentryChainOverflow => error.NoSpaceLeft,
                     error.OutOfMemory => error.OutOfMemory,
                 }
             else
-                economy.stageCreate(t, .{ .name_key = self.store.nameKey(), .now = stamp, .parent = parent, .parent_value = pv, .name = name, .mode = child.mode, .uid = c.uid, .gid = c.gid, .rdev = child.rdev, .local_ino = local, .global_ino = global, .chain = chain.slice(), .park_parent_times = self.times_park, .flags2 = InodeValue.flags2ForDepth(rec_depth) }) catch |e| return switch (e) {
+                economy.stageCreate(t, .{ .name_key = self.store.nameKey(), .now = stamp, .parent = parent, .parent_value = pv, .name = name, .mode = child.mode, .uid = c.uid, .gid = c.gid, .rdev = child.rdev, .local_ino = local, .global_ino = global, .chain = chain.slice(), .park_parent_times = self.times_park, .flags2 = InodeValue.flags2ForDepth(rec_depth), .projid = proj.projid, .projinherit = proj.projinherit }) catch |e| return switch (e) {
                     error.NameTooLong => error.NameTooLong,
                     error.DentryChainOverflow => error.NoSpaceLeft,
                     error.OutOfMemory => error.OutOfMemory,
@@ -4997,7 +5074,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 try self.commit(c, t);
             }
             const rec_depth: u8 = if (economy.isDirMode(mode)) try self.recordDepth(depth, parent_global, logical_parent, pv) else 0;
-            const plan = sym_xv.steps.planCreate(.{ .parent = parent_global, .name = name, .child = global, .mode = mode, .uid = c.uid, .gid = gid, .rdev = child.rdev, .size = size, .now = now(), .flags2 = InodeValue.flags2ForDepth(rec_depth) });
+            const log_pv = try self.logicalParentOf(parent_global, logical_parent, pv);
+            const proj = inheritedProject(log_pv, economy.isDirMode(mode));
+            const plan = sym_xv.steps.planCreate(.{ .parent = parent_global, .name = name, .child = global, .mode = mode, .uid = c.uid, .gid = gid, .rdev = child.rdev, .size = size, .now = now(), .flags2 = InodeValue.flags2ForDepth(rec_depth), .projid = proj.projid, .projinherit = proj.projinherit });
             const done = try self.runPlan(c, &plan);
             if (economy.isDirMode(mode)) {
                 self.rememberParent(global, logical_parent);
@@ -5196,11 +5275,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             try self.refuseRename(a, logical, old_pv, new_pv, try self.flagsRecordOf(old.global), dest_value, flags.exchange);
             const dest_has_entries = if (new) |n| (n.isDir() and try self.dirHasEntries(n.local)) else false;
             var wo: ?economy.Whiteout = null;
+            var wo_projid: u32 = 0;
             if (whiteout) {
                 // On the old parent's member: the op stays on two members
                 // at most (the dentries' and the moved inode's).
                 const l = self.store.allocateIno(old_parent, true, false, c.pid, .file) catch |e| return storeErr(e);
                 wo = .{ .local = l, .global = globalOf(l) };
+                const old_log = try self.logicalParentOf(a.parent, logical.old, old_pv);
+                wo_projid = inheritedProject(old_log, false).projid;
             }
             _ = economy.stageRename(t, .{
                 .name_key = self.store.nameKey(),
@@ -5221,6 +5303,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 .dest_value = dest_value,
                 .dest_has_entries = dest_has_entries,
                 .whiteout = wo,
+                .whiteout_projid = wo_projid,
             }) catch |e| return switch (e) {
                 error.InvalidFlags => error.InvalidArgument,
                 error.SourceNotFound => error.FileNotFound,
@@ -5300,11 +5383,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var dest: ?struct { ino: u64, value: InodeValue } = null;
             if (new0) |n| dest = .{ .ino = n.global, .value = (try self.readInodeOpt(n.local)) orelse return error.FileNotFound };
             var wo: ?u64 = null;
+            var wo_projid: u32 = 0;
             if (whiteout) {
                 const l = self.store.allocateIno(try localOf(a.parent), true, false, c.pid, .file) catch |e| return storeErr(e);
                 wo = globalOf(l);
+                wo_projid = inheritedProject(try self.flagsRecordOf(logical.old), false).projid;
             }
-            const plan = sym_xv.steps.planRename(.{ .old_parent = a.parent, .old_name = a.name, .new_parent = a.newparent, .new_name = a.newname, .child = old0.global, .child_mode = cv.mode, .dest = if (dest) |d| .{ .ino = d.ino, .value = d.value } else null, .whiteout = wo, .now = stamp });
+            const plan = sym_xv.steps.planRename(.{ .old_parent = a.parent, .old_name = a.name, .new_parent = a.newparent, .new_name = a.newname, .child = old0.global, .child_mode = cv.mode, .dest = if (dest) |d| .{ .ino = d.ino, .value = d.value } else null, .whiteout = wo, .whiteout_projid = wo_projid, .now = stamp });
             noteSubjects(c, old0.global, if (new0) |n| n.global else null);
             _ = try self.runPlan(c, &plan);
             if (old0.isDir()) self.rememberParent(old0.global, logical.new);
@@ -5455,7 +5540,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // `may_create`: an immutable directory takes none.
             try refuseRestricted(cv);
             try refuseCreateIn(pv);
-            try self.refuseLogicalParent(a.newparent, a0.newparent, false);
+            const new_log = try self.logicalParentOf(a.newparent, a0.newparent, pv);
+            if (a.newparent != a0.newparent) try refuseCreateIn(new_log);
+            try refuseProjectCross(new_log, cv);
             var chain: ChainBuf = .{ .gpa = self.gpa };
             defer chain.deinit();
             var kvs: std.ArrayList(tree.KeyValue) = .empty;
@@ -5486,7 +5573,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (economy.isDirMode(cv.mode)) return error.AccessDenied;
             try refuseRestricted(cv);
             try refuseCreateIn(pv);
-            try self.refuseLogicalParent(a.newparent, logical_parent, false);
+            const new_log = try self.logicalParentOf(a.newparent, logical_parent, pv);
+            if (a.newparent != logical_parent) try refuseCreateIn(new_log);
+            try refuseProjectCross(new_log, cv);
             if (try self.findDentry(parent, a.newname) != null) return error.PathAlreadyExists;
             const plan = sym_xv.steps.planLink(.{ .parent = a.newparent, .name = a.newname, .ino = a.ino, .child_value = cv, .now = now() }) catch return error.TooManyLinks;
             noteSubjects(c, a.ino, null);
@@ -5537,13 +5626,23 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 // The size epoch moves before the clip (as the truncate's).
                 try self.noteSizeSet(local, 0);
                 stored.size = self.claimedSize(local, stored);
-                try self.stageTruncate(c, t, local, stored, 0, &after);
+                var trunc_alloc: ?u64 = null;
+                try self.stageTruncate(c, t, local, stored, 0, &after, &trunc_alloc);
                 stored.size = 0;
                 const stamp = now();
                 stored.mtime = stamp;
                 stored.ctime = stamp;
-                if (a.open_flags & abi.FUSE_OPEN_KILL_SUIDGID != 0) try self.killpriv(t, local, &stored);
-                try t.stagePut(key.TREE_INODES, &key.inodeKey(local), &stored.encode());
+                var mask: u16 = record.DELTA_SIZE | record.DELTA_ATIME | record.DELTA_TIMES;
+                if (trunc_alloc) |ab| {
+                    stored.alloc_bytes = ab;
+                    mask |= record.DELTA_ALLOC_BYTES;
+                }
+                if (a.open_flags & abi.FUSE_OPEN_KILL_SUIDGID != 0) {
+                    const prev_mode = stored.mode;
+                    try self.killpriv(t, local, &stored);
+                    if (stored.mode != prev_mode) mask |= record.DELTA_MODE;
+                }
+                try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = mask, .fields = stored });
                 self.holdAfter(&after);
                 t_owned = false;
                 const clip = self.pending.clipClaim(local, 0);
@@ -5738,7 +5837,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const cached_head = if (self.data.hasVolumes() and !is_foreign) self.data.cachedReadHead(local) else null;
             if (self.data.hasVolumes() and self.data.stagingOn() and self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0 and !is_foreign) {
                 const staged_pt: ?Data.StagedPoint = if (cached_head) |h|
-                    (if (h.kind == .staged and h.flags & record.INODE_FLAGS_ATTR == 0) .{ .size = @max(h.size, self.pending.claimOf(local)), .file_id = h.file_id } else null)
+                    (if (h.kind == .staged and h.flags & record.INODE_FLAGS_RESTRICT == 0) .{ .size = @max(h.size, self.pending.claimOf(local)), .file_id = h.file_id } else null)
                 else
                     self.data.stagedPointCached(local);
                 if (staged_pt) |sp| if (end <= sp.size) {
@@ -5855,8 +5954,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             @memcpy(buf[0..old_data.len], old_data);
             @memcpy(buf[@intCast(a.offset)..@intCast(end)], data);
             const size = @max(v.size, end);
-            try self.publish(t, local, rec, Layout.inlineData(size, buf), &.{});
-            try self.stageInodePostlude(t, local, &v, size, a.write_flags);
+            const new_l = Layout.inlineData(size, buf);
+            try self.publishNoAlloc(t, local, rec, new_l, &.{});
+            try self.stageInodePostlude(t, local, &v, size, a.write_flags, layout.quotaBytes(new_l, self.block_size));
             t_owned = false;
             try self.commit(c, t);
             self.dropLayoutLock(layout_lock);
@@ -5964,8 +6064,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var t_owned = true;
             errdefer if (t_owned) self.store.abandon(t);
             var v = try self.readHeld(local);
-            try self.publish(t, local, rec, Layout.staged(size, file_id, null), &.{});
-            try self.stageInodePostlude(t, local, &v, size, a.write_flags);
+            const new_l = Layout.staged(size, file_id, null);
+            try self.publishNoAlloc(t, local, rec, new_l, &.{});
+            try self.stageInodePostlude(t, local, &v, size, a.write_flags, layout.quotaBytes(new_l, self.block_size));
             self.holdAfter(&after);
             t_owned = false;
             self.commit(c, t) catch |e| {
@@ -6199,7 +6300,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 // their barrier runs before the claim commits. A KILLPRIV
                 // write's record carries the durable size; its claim parks.
                 if (!self.times_park and claim != 0) try self.data.fsync(self.io, local, null);
-                try self.stageInodePostlude(t, local, &v, if (self.times_park) v.size else size, a.write_flags);
+                try self.stageInodePostlude(t, local, &v, if (self.times_park) v.size else size, a.write_flags, null);
                 t_owned = false;
                 try self.commit(c, t);
                 _ = self.pending.retire(local);
@@ -6838,17 +6939,23 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// is the max; the mode strip (KILLPRIV) rewrites the record whole.
         /// A size-neutral striped write under the coalesced cadence never
         /// reaches here: its stamp is parked (`parkWriteTimes`, §L.6).
-        fn stageInodePostlude(self: *Self, t: *tx.KvTx, local: u64, v: *InodeValue, size: u64, write_flags: u32) Error!void {
+        fn stageInodePostlude(self: *Self, t: *tx.KvTx, local: u64, v: *InodeValue, size: u64, write_flags: u32, new_alloc: ?u64) Error!void {
             const stamp = now();
             v.size = @max(v.size, size);
             v.mtime = stamp;
             if (economy.laterThan(stamp, v.ctime)) v.ctime = stamp;
+            var mask: u16 = record.DELTA_SIZE | record.DELTA_TIMES;
+            if (new_alloc) |ab| if (ab != v.alloc_bytes) {
+                v.alloc_bytes = ab;
+                mask |= record.DELTA_ALLOC_BYTES;
+            };
             if (write_flags & abi.FUSE_WRITE_KILL_SUIDGID != 0) {
+                const prev_mode = v.mode;
                 try self.killpriv(t, local, v);
-                try t.stagePut(key.TREE_INODES, &key.inodeKey(local), &v.encode());
-                return;
+                if (v.mode != prev_mode) mask |= record.DELTA_MODE;
+                mask |= record.DELTA_ATIME;
             }
-            try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = record.DELTA_SIZE | record.DELTA_TIMES, .fields = .{ .size = v.size, .mtime = v.mtime, .ctime = v.ctime } });
+            try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = mask, .fields = v.* });
         }
 
         /// A FLUSH carries no latched error: what the metadata plane defers
@@ -7270,7 +7377,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (a.flags & XATTR_REPLACE != 0 and k.existing == null) return error.NoAttribute;
             try self.stageXattrPut(t, &k.k, a.name, a.value);
             v.ctime = now();
-            try t.stagePut(key.TREE_INODES, &key.inodeKey(local), &v.encode());
+            try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = record.DELTA_ATIME | record.DELTA_TIMES, .fields = v });
             t_owned = false;
             try self.commit(c, t);
             _ = self.pending.retire(local);
@@ -7389,7 +7496,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             self.gpa.free(hit.value);
             try t.stageDelete(key.TREE_XATTRS, &hit.k);
             v.ctime = now();
-            try t.stagePut(key.TREE_INODES, &key.inodeKey(local), &v.encode());
+            try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = record.DELTA_ATIME | record.DELTA_TIMES, .fields = v });
             t_owned = false;
             try self.commit(c, t);
             _ = self.pending.retire(local);
@@ -7411,15 +7518,19 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const local = try localOf(a.ino);
             if (!cmd.isSet()) {
                 const v = try self.readHeld(local);
-                const n = inode_flags.encodeGet(cmd, v.flags, a.out_size, c.window[filesystem.IOCTL_DATA_OFFSET..]) catch return error.InvalidArgument;
+                const n = inode_flags.encodeGet(cmd, v.flags, v.projid, a.out_size, c.window[filesystem.IOCTL_DATA_OFFSET..]) catch return error.InvalidArgument;
                 return .{ .out = ok.out, .data_len = n };
             }
             if (a.out_size != 0) return error.InvalidArgument;
             if (self.foreignSlot(a.ino)) {
                 const cur = try self.readHeld(local);
-                const want = inode_flags.resolveSet(cmd, cur.flags, a.in) catch |e| return setFlagsError(e);
-                if (want == cur.flags) return ok;
-                _ = try self.shipRecord(a.ino, .{ .setattr = .{ .flags = want & record.INODE_FLAGS_ATTR } });
+                const want = inode_flags.resolveSet(cmd, cur.flags, cur.projid, a.in) catch |e| return setFlagsError(e);
+                if (inode_flags.projectChangeRefused(cur, want, c.uid)) return flagRefusal();
+                if (want.flags == cur.flags and want.projid == cur.projid) return ok;
+                _ = try self.shipRecord(a.ino, .{ .setattr = .{
+                    .flags = if (want.flags != cur.flags) (want.flags & record.INODE_FLAGS_ATTR) else null,
+                    .projid = if (want.projid != cur.projid) want.projid else null,
+                } });
                 fuse_inode_flag_sets.inc();
                 return ok;
             }
@@ -7427,15 +7538,24 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var t_owned = true;
             errdefer if (t_owned) self.store.abandon(t);
             var v = try self.readHeld(local);
-            const want = inode_flags.resolveSet(cmd, v.flags, a.in) catch |e| return setFlagsError(e);
-            if (want == v.flags) {
+            const want = inode_flags.resolveSet(cmd, v.flags, v.projid, a.in) catch |e| return setFlagsError(e);
+            if (inode_flags.projectChangeRefused(v, want, c.uid)) return flagRefusal();
+            if (want.flags == v.flags and want.projid == v.projid) {
                 t_owned = false;
                 self.store.abandon(t);
                 return ok;
             }
-            v.flags = want;
+            var mask: u16 = record.DELTA_ATIME | record.DELTA_TIMES;
+            if (want.flags != v.flags) {
+                v.flags = want.flags;
+                mask |= record.DELTA_FLAGS;
+            }
+            if (want.projid != v.projid) {
+                v.projid = want.projid;
+                mask |= record.DELTA_PROJID;
+            }
             v.ctime = now();
-            try t.stagePut(key.TREE_INODES, &key.inodeKey(local), &v.encode());
+            try t.stageDelta(key.TREE_INODES, &key.inodeKey(local), .{ .mask = mask, .fields = v });
             t_owned = false;
             try self.commit(c, t);
             _ = self.pending.retire(local);
@@ -7444,7 +7564,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // inode ends (one load when none stands; the lifecycle's
             // exclusive guard recalled before the hold, this catches a
             // grant that slipped in between — decision 0003 §AY).
-            if (want & record.INODE_FLAGS_ATTR != 0) lease_epoch.recallWrites(local);
+            if (want.flags & record.INODE_FLAGS_RESTRICT != 0) lease_epoch.recallWrites(local);
             return ok;
         }
 
@@ -12283,6 +12403,150 @@ test "inode flags: the served-open arm answers at the OPEN what may_open would �
     try testing.expectEqual(@as(?linux.E, null), h.call(.{ .open = .{ .flags = o_append_w, .open_flags = 0 } }, f).errno());
     h.release(f);
     try testing.expectEqual(@as(u64, 5), (try h.getattr(f)).size);
+}
+
+fn flagIoctlAs(h: *Harness, ino: u64, cmd: u32, in: []const u8, out_size: u32, dir: bool, uid: u32) Loopback.Captured {
+    const flags: u32 = if (dir) abi.FUSE_IOCTL_DIR else 0;
+    return h.callAs(.{ .ioctl = .{ .in = .{ .fh = 0, .flags = flags, .cmd = cmd, .arg = 0, .in_size = @intCast(in.len), .out_size = out_size }, .data = in } }, ino, uid, uid, 7);
+}
+
+fn getFsxattr(h: *Harness, ino: u64, dir: bool) !inode_flags.Fsxattr {
+    const c = flagIoctl(h, ino, inode_flags.FS_IOC_FSGETXATTR, &.{}, @sizeOf(inode_flags.Fsxattr), dir);
+    if (c.errno()) |e| {
+        std.debug.print("FS_IOC_FSGETXATTR: errno {t}\n", .{e});
+        return error.TestUnexpectedErrno;
+    }
+    try testing.expectEqual(@as(usize, @sizeOf(inode_flags.Fsxattr)), c.body.len);
+    return std.mem.bytesToValue(inode_flags.Fsxattr, c.body[0..@sizeOf(inode_flags.Fsxattr)]);
+}
+
+fn setFsxattrAs(h: *Harness, ino: u64, xflags: u32, projid: u32, dir: bool, uid: u32) ?linux.E {
+    var x = inode_flags.Fsxattr.zero;
+    x.fsx_xflags = xflags;
+    x.fsx_projid = projid;
+    return flagIoctlAs(h, ino, inode_flags.FS_IOC_FSSETXATTR, &std.mem.toBytes(x), 0, dir, uid).errno();
+}
+
+test "phase 1: alloc_bytes and st_blocks track pre-compression 4 KiB grain across empty, inline, sparse truncate, truncate-down, O_TRUNC, and survive concurrent metadata deltas (chmod/chown/link/unlink/setxattr/removexattr/ioctl)" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    h.fs.inline_max = 16 * 1024;
+    const f = try h.create(1, "f", 0o644);
+    h.release(f);
+    // Empty file: 0 alloc_bytes, 0 st_blocks.
+    try testing.expectEqual(@as(u64, 0), (try h.getattr(f)).blocks);
+    // Sparse truncate-up of empty file: size grows, st_blocks stays 0.
+    const sparse_len = h.fs.inline_max;
+    var sa: abi.fuse_setattr_in = std.mem.zeroes(abi.fuse_setattr_in);
+    sa.valid = abi.FATTR_SIZE;
+    sa.size = sparse_len;
+    try testing.expectEqual(@as(?linux.E, null), h.setattr(f, sa).errno());
+    try testing.expectEqual(sparse_len, (try h.getattr(f)).size);
+    try testing.expectEqual(@as(u64, 0), (try h.getattr(f)).blocks);
+    // Write 100 B at offset 0: 4 KiB grain = 8 blocks of 512 B.
+    const buf100: [100]u8 = @splat('a');
+    try testing.expectEqual(@as(?linux.E, null), h.write(f, 0, &buf100, 0).errno());
+    try testing.expectEqual(@as(u64, 8), (try h.getattr(f)).blocks);
+    // Write 5000 B: 8 KiB = 16 blocks.
+    const buf5000: [5000]u8 = @splat('b');
+    try testing.expectEqual(@as(?linux.E, null), h.write(f, 0, &buf5000, 0).errno());
+    try testing.expectEqual(@as(u64, 16), (try h.getattr(f)).blocks);
+    // Concurrent (4a) metadata ops use stageDelta and NEVER clobber alloc_bytes.
+    sa = std.mem.zeroes(abi.fuse_setattr_in);
+    sa.valid = abi.FATTR_MODE;
+    sa.mode = 0o600;
+    try testing.expectEqual(@as(?linux.E, null), h.setattr(f, sa).errno());
+    sa = std.mem.zeroes(abi.fuse_setattr_in);
+    sa.valid = abi.FATTR_UID | abi.FATTR_GID;
+    sa.uid = 2000;
+    sa.gid = 2000;
+    try testing.expectEqual(@as(?linux.E, null), h.setattr(f, sa).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .link = .{ .oldnodeid = f, .newname = "f_link" } }, 1).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .unlink = .{ .name = "f_link" } }, 1).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .setxattr = .{ .name = "user.k", .value = "v", .flags = 0 } }, f).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .removexattr = .{ .name = "user.k" } }, f).errno());
+    try testing.expectEqual(@as(?linux.E, null), setFsxattrAs(&h, f, 0, 77, false, 0));
+    try testing.expectEqual(@as(u64, 16), (try h.getattr(f)).blocks);
+    // Truncate down to 100 B: 4 KiB = 8 blocks.
+    sa = std.mem.zeroes(abi.fuse_setattr_in);
+    sa.valid = abi.FATTR_SIZE;
+    sa.size = 100;
+    try testing.expectEqual(@as(?linux.E, null), h.setattr(f, sa).errno());
+    try testing.expectEqual(@as(u64, 8), (try h.getattr(f)).blocks);
+    // Truncate up to inline_max: sparse tail charges 0, stays 8 blocks.
+    sa.size = sparse_len;
+    try testing.expectEqual(@as(?linux.E, null), h.setattr(f, sa).errno());
+    try testing.expectEqual(@as(u64, 8), (try h.getattr(f)).blocks);
+    // O_TRUNC drops size and alloc_bytes to 0.
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .open = .{ .flags = o_wronly | O_TRUNC, .open_flags = 0 } }, f).errno());
+    h.release(f);
+    try testing.expectEqual(@as(u64, 0), (try h.getattr(f)).size);
+    try testing.expectEqual(@as(u64, 0), (try h.getattr(f)).blocks);
+}
+
+test "phase 1: projid, PROJINHERIT ioctls (GETFLAGS/SETFLAGS + FSGETXATTR/FSSETXATTR), non-root/restricted EPERM, child inheritance (create/mkdir/mknod/symlink/whiteout), and cross-project EXDEV on rename/RENAME_EXCHANGE/link" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    const p1 = try h.mkdir(1, "p1");
+    const p2 = try h.mkdir(1, "p2");
+    const plain = try h.mkdir(1, "plain");
+    // Non-root (uid 1000) cannot set projid or PROJINHERIT; root (uid 0) can.
+    try testing.expectEqual(linux.E.PERM, setFsxattrAs(&h, p1, inode_flags.FS_XFLAG_PROJINHERIT, 100, true, 1000).?);
+    try testing.expectEqual(@as(?linux.E, null), setFsxattrAs(&h, p1, inode_flags.FS_XFLAG_PROJINHERIT, 100, true, 0));
+    try testing.expectEqual(@as(?linux.E, null), setFsxattrAs(&h, p2, inode_flags.FS_XFLAG_PROJINHERIT, 200, true, 0));
+    // No-op set by non-root passes.
+    try testing.expectEqual(@as(?linux.E, null), setFsxattrAs(&h, p1, inode_flags.FS_XFLAG_PROJINHERIT, 100, true, 1000));
+    // GETFLAGS and FSGETXATTR agree.
+    try testing.expectEqual(inode_flags.FS_PROJINHERIT_FL, try getFlags(&h, p1, true));
+    const x1 = try getFsxattr(&h, p1, true);
+    try testing.expectEqual(inode_flags.FS_XFLAG_PROJINHERIT, x1.fsx_xflags);
+    try testing.expectEqual(@as(u32, 100), x1.fsx_projid);
+    // Restricted (immutable) inode refuses projid/PROJINHERIT change even for root.
+    const imm = try h.create(1, "imm", 0o644);
+    h.release(imm);
+    try testing.expectEqual(@as(?linux.E, null), setFlags(&h, imm, inode_flags.FS_IMMUTABLE_FL, false));
+    try testing.expectEqual(linux.E.PERM, setFsxattrAs(&h, imm, inode_flags.FS_XFLAG_IMMUTABLE, 42, false, 0).?);
+    try testing.expectEqual(linux.E.PERM, setFsxattrAs(&h, imm, inode_flags.FS_XFLAG_IMMUTABLE | inode_flags.FS_XFLAG_PROJINHERIT, 0, false, 0).?);
+
+    // Inheritance: create, mkdir, mknod, symlink inside p1.
+    const f1 = try h.create(p1, "f1", 0o644);
+    h.release(f1);
+    const sub = try h.mkdir(p1, "sub");
+    const fifo = (try h.entry(h.call(.{ .mknod = .{ .name = "fifo", .mode = S.IFIFO | 0o644, .rdev = 0, .umask = 0 } }, p1))).nodeid;
+    const sym = (try h.entry(h.call(.{ .symlink = .{ .name = "sym", .link = "f1" } }, p1))).nodeid;
+    const xf1 = try getFsxattr(&h, f1, false);
+    try testing.expectEqual(@as(u32, 100), xf1.fsx_projid);
+    try testing.expectEqual(@as(u32, 0), xf1.fsx_xflags);
+    const xsub = try getFsxattr(&h, sub, true);
+    try testing.expectEqual(@as(u32, 100), xsub.fsx_projid);
+    try testing.expectEqual(inode_flags.FS_XFLAG_PROJINHERIT, xsub.fsx_xflags);
+    try testing.expectEqual(@as(u32, 100), (try getFsxattr(&h, fifo, false)).fsx_projid);
+    try testing.expectEqual(@as(u32, 100), (try getFsxattr(&h, sym, false)).fsx_projid);
+    // Grandchild inside sub inherits 100 too.
+    const gf = try h.create(sub, "gf", 0o644);
+    h.release(gf);
+    try testing.expectEqual(@as(u32, 100), (try getFsxattr(&h, gf, false)).fsx_projid);
+
+    // Cross-project EXDEV on rename, RENAME_EXCHANGE, and link (even as root uid 0).
+    const f2 = try h.create(p2, "f2", 0o644);
+    h.release(f2);
+    const fp = try h.create(plain, "fp", 0o644);
+    h.release(fp);
+    try testing.expectEqual(linux.E.XDEV, h.callAs(.{ .rename = .{ .newdir = p2, .flags = 0, .name = "f1", .newname = "moved" } }, p1, 0, 0, 7).errno().?);
+    try testing.expectEqual(linux.E.XDEV, h.callAs(.{ .rename = .{ .newdir = p1, .flags = 0, .name = "fp", .newname = "moved" } }, plain, 0, 0, 7).errno().?);
+    try testing.expectEqual(linux.E.XDEV, h.callAs(.{ .rename = .{ .newdir = p2, .flags = 2, .name = "f1", .newname = "f2" } }, p1, 0, 0, 7).errno().?); // RENAME_EXCHANGE
+    try testing.expectEqual(linux.E.XDEV, h.callAs(.{ .rename = .{ .newdir = plain, .flags = 2, .name = "f1", .newname = "fp" } }, p1, 0, 0, 7).errno().?); // RENAME_EXCHANGE reverse direction (fp -> p1)
+    try testing.expectEqual(linux.E.XDEV, h.callAs(.{ .link = .{ .oldnodeid = f1, .newname = "hard" } }, p2, 0, 0, 7).errno().?);
+    try testing.expectEqual(linux.E.XDEV, h.callAs(.{ .link = .{ .oldnodeid = fp, .newname = "hard" } }, p1, 0, 0, 7).errno().?);
+    // Same-project rename & link succeed; rename OUT of p1 into plain succeeds (and RENAME_WHITEOUT inherits p1's projid 100).
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .link = .{ .oldnodeid = f1, .newname = "f1_hard" } }, sub).errno());
+    try testing.expectEqual(@as(?linux.E, null), h.callAs(.{ .rename = .{ .newdir = plain, .flags = 4, .name = "f1", .newname = "out_f1" } }, p1, 0, 0, 7).errno()); // RENAME_WHITEOUT
+    const wo = (try h.entry(h.lookup(p1, "f1"))).nodeid;
+    try testing.expectEqual(@as(u32, 100), (try getFsxattr(&h, wo, false)).fsx_projid);
+    // out_f1 kept projid 100, so renaming it back into p1 succeeds!
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .rename = .{ .newdir = sub, .flags = 0, .name = "out_f1", .newname = "back" } }, plain).errno());
 }
 
 const Il0Stub = struct {

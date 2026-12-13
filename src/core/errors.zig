@@ -109,6 +109,8 @@ pub const Terminal = error{
     DirectoryNotEmpty,
     /// `link` at the hard-link ceiling (EMLINK).
     TooManyLinks,
+    /// Cross-project `rename`/`link` into a `PROJINHERIT` directory (EXDEV).
+    CrossDeviceLink,
     /// A directory chain deeper than any legal tree (ELOOP): the
     /// `dir_rename` ancestry walk met a cycle that already exists.
     TooManySymlinks,
@@ -291,6 +293,7 @@ const table = [_]Row{
     .{ .e = .@"2BIG", .err = error.ValueTooLarge },
     .{ .e = .NOTEMPTY, .err = error.DirectoryNotEmpty },
     .{ .e = .MLINK, .err = error.TooManyLinks },
+    .{ .e = .XDEV, .err = error.CrossDeviceLink },
     .{ .e = .LOOP, .err = error.TooManySymlinks },
     .{ .e = .RANGE, .err = error.BufferTooSmall },
     .{ .e = .NODATA, .err = error.NoAttribute },

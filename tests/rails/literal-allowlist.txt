@@ -186,7 +186,6 @@ src/fuse/abi.zig:37 | 7 | e0b3814c0f5fb631 | OWED: derive it or document it on t
 src/fuse/abi.zig:149 | 32 | 1b5463c5cb72b139 | a size — OWED: derive from derive.Facts or document the physical/format reason
 src/fuse/abi.zig:571 | 7 | c2b2f747afe7b5b3 | OWED: derive it or document it on the line (charter §1.5)
 src/fuse/abi.zig:571 | 7 | c2b2f747afe7b5b3 | OWED: derive it or document it on the line (charter §1.5)
-src/fuse/codec.zig:531 | 512 | 3eab3e4039a2757b | OWED: derive it or document it on the line (charter §1.5)
 src/fuse/handler/kv_fs.zig:359 | 12 | 96cbf2cca94e3947 | a size — OWED: derive from derive.Facts or document the physical/format reason
 src/fuse/handler/kv_fs.zig:1083 | 256 | 19692030cb72fe43 | OWED: derive it or document it on the line (charter §1.5)
 src/fuse/handler/kv_fs.zig:1774 | 1024 | 7942cd7efe3dcba3 | OWED: derive it or document it on the line (charter §1.5)
@@ -651,8 +650,6 @@ src/wire/verbs.zig:172 | 8 | d3485a390d04451c | a size — OWED: derive from der
 src/wire/verbs.zig:200 | 0xFFF0 | 5e496860080e0b5f | an encoding constant (magic, mask, flag bit, hash seed) — OWED: name it or document the table
 src/wire/verbs.zig:277 | 12 | f264bb254dedd5ea | OWED: derive it or document it on the line (charter §1.5)
 src/wire/verbs.zig:1041 | 3 | 77189ebff5258dde | a size — OWED: derive from derive.Facts or document the physical/format reason
-src/wire/verbs.zig:1368 | 3 | 31da6e92fde06edd | OWED: derive it or document it on the line (charter §1.5)
-src/wire/verbs.zig:1368 | 6 | 31da6e92fde06edd | OWED: derive it or document it on the line (charter §1.5)
 src/wire/verbs.zig:1546 | 3 | 079eae60a6b80069 | a size — OWED: derive from derive.Facts or document the physical/format reason
 src/wire/verbs.zig:1547 | 4 | 378c4e942aaf975e | a size — OWED: derive from derive.Facts or document the physical/format reason
 src/wire/verbs.zig:1548 | 5 | 0a82c51786514457 | a size — OWED: derive from derive.Facts or document the physical/format reason

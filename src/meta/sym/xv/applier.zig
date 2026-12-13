@@ -332,11 +332,13 @@ pub fn Applier(comptime Store: type) type {
                     if (v.nlink == s.post and s.pre != s.post) return .{ .status = .already_applied, .inode = v };
                     if (v.nlink != s.pre) return .{ .status = .foreign_skipped };
                     v.nlink = s.post;
+                    var mask: u16 = record.DELTA_NLINK;
                     // The ctime bumps MONOTONE over the stored view.
                     if (s.ctime) |c| if (economy.laterThan(c, v.ctime)) {
                         v.ctime = c;
+                        mask |= record.DELTA_CTIME;
                     };
-                    try t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode());
+                    try t.stageDelta(key.TREE_INODES, &key.inodeKey(k), .{ .mask = mask, .fields = v });
                     return .{ .status = .applied, .inode = v };
                 },
                 .touch_ctime => |s| {
@@ -352,7 +354,7 @@ pub fn Applier(comptime Store: type) type {
                 .mint_inode => |s| {
                     const k = route_table.effectiveIno(s.ino);
                     if (try self.readInodeKey(k)) |v| return .{ .status = .already_applied, .inode = v };
-                    const v: InodeValue = .{ .mode = s.mode, .uid = s.uid, .gid = s.gid, .nlink = 1, .rdev = s.rdev, .atime = now, .mtime = now, .ctime = now };
+                    const v: InodeValue = .{ .mode = s.mode, .uid = s.uid, .gid = s.gid, .nlink = 1, .rdev = s.rdev, .atime = now, .mtime = now, .ctime = now, .projid = s.projid };
                     try t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode());
                     return .{ .status = .applied, .inode = v };
                 },
@@ -361,7 +363,7 @@ pub fn Applier(comptime Store: type) type {
                     // "Never EEXIST": a replayed create answers the stored
                     // record — times = ts_ns, so every apply answers the same.
                     if (try self.readInodeKey(k)) |v| return .{ .status = .already_applied, .inode = v };
-                    const v: InodeValue = .{ .mode = s.mode, .uid = s.uid, .gid = s.gid, .nlink = if (economy.isDirMode(s.mode)) 2 else 1, .rdev = s.rdev, .size = s.size, .atime = s.ts_ns, .mtime = s.ts_ns, .ctime = s.ts_ns, .flags2 = s.flags2 };
+                    const v: InodeValue = .{ .mode = s.mode, .uid = s.uid, .gid = s.gid, .nlink = if (economy.isDirMode(s.mode)) 2 else 1, .flags = if (s.projinherit) record.INODE_FLAG_PROJINHERIT else 0, .rdev = s.rdev, .size = s.size, .atime = s.ts_ns, .mtime = s.ts_ns, .ctime = s.ts_ns, .flags2 = s.flags2, .projid = s.projid };
                     try t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode());
                     return .{ .status = .applied, .inode = v };
                 },

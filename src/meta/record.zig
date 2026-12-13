@@ -100,7 +100,7 @@ const Reader = struct {
 };
 
 // ---------------------------------------------------------------------------
-// §2.1 Inode value — 68 B, fixed width (format v4; decision 0002 row 4).
+// §2.1 Inode value — 76 B, fixed width (QUOTAS incompat bit 5).
 // ---------------------------------------------------------------------------
 
 /// The ONE field table of the inode value: the wire struct's fields in
@@ -108,8 +108,10 @@ const Reader = struct {
 /// order and the Δinode record's mask bit `i` names field `i` — one source
 /// for both (decision 0002 row 3's one-Delta-kind preparation). Times are
 /// the i64 ns the charter names (the RAM struct carries their u64 bit
-/// patterns: same bytes). `rdev` is the full u64 `dev_t`. `reserved` must
-/// read 0 (§12: exactly the encoder's form decodes).
+/// patterns: same bytes). `rdev` is the full u64 `dev_t`. `projid` is the
+/// project quota id (0 = unassigned). `alloc_bytes` is the file's
+/// pre-compression allocated store charge (4 KiB grain; 0 for empty /
+/// non-regular / stripe inodes; `st_blocks = alloc_bytes / 512`).
 pub const InodeValueWire = extern struct {
     mode_le: [4]u8,
     uid_le: [4]u8,
@@ -122,17 +124,19 @@ pub const InodeValueWire = extern struct {
     mtime_le: [8]u8,
     ctime_le: [8]u8,
     flags2_le: [4]u8,
-    reserved: [4]u8,
+    projid_le: [4]u8,
+    alloc_bytes_le: [8]u8,
 };
 
 pub const INODE_VALUE_LEN: usize = @sizeOf(InodeValueWire);
 
 comptime {
-    assert(INODE_VALUE_LEN == 68);
+    assert(INODE_VALUE_LEN == 76);
     assert(@offsetOf(InodeValueWire, "rdev_le") == 20);
     assert(@offsetOf(InodeValueWire, "ctime_le") == 52);
     assert(@offsetOf(InodeValueWire, "flags2_le") == 60);
-    assert(@offsetOf(InodeValueWire, "reserved") == 64);
+    assert(@offsetOf(InodeValueWire, "projid_le") == 64);
+    assert(@offsetOf(InodeValueWire, "alloc_bytes_le") == 68);
 }
 
 /// One row of the inode field table: the RAM field, its mask bit and its
@@ -177,9 +181,17 @@ pub const INODE_FLAG_STRIPE: u32 = 1 << 0;
 /// record's: durable, remount-stable, served through both ioctl pairs.
 pub const INODE_FLAG_IMMUTABLE: u32 = 1 << 1;
 pub const INODE_FLAG_APPEND: u32 = 1 << 2;
-/// The attribute flags a user sets (the `chattr` bits); `INODE_FLAG_STRIPE`
+/// `InodeValue.flags` bit 3: project inheritance (`FS_PROJINHERIT_FL` /
+/// `FS_XFLAG_PROJINHERIT`): children created in a directory with this bit
+/// inherit `projid` (and subdirectories inherit this bit too); cross-project
+/// `rename`/`link` into such a directory refuses `EXDEV`.
+pub const INODE_FLAG_PROJINHERIT: u32 = 1 << 3;
+/// Write-restricting attribute flags (IMMUTABLE / APPEND): disable fast
+/// overwrite, direct-write leases, and mutating ops per `inode_flags.zig`.
+pub const INODE_FLAGS_RESTRICT: u32 = INODE_FLAG_IMMUTABLE | INODE_FLAG_APPEND;
+/// All user-settable attribute flags (`chattr`/`xfs_io`); `INODE_FLAG_STRIPE`
 /// is the format's own and never theirs to touch.
-pub const INODE_FLAGS_ATTR: u32 = INODE_FLAG_IMMUTABLE | INODE_FLAG_APPEND;
+pub const INODE_FLAGS_ATTR: u32 = INODE_FLAGS_RESTRICT | INODE_FLAG_PROJINHERIT;
 
 /// `InodeValue.flags2` bits 0..7: a DIRECTORY's depth below the root (the
 /// root's children 1, each level one deeper, saturating at 255 = deeper
@@ -202,6 +214,8 @@ pub const InodeValue = struct {
     mtime: u64 = 0,
     ctime: u64 = 0,
     flags2: u32 = 0,
+    projid: u32 = 0,
+    alloc_bytes: u64 = 0,
 
     pub fn isImmutable(self: InodeValue) bool {
         return self.flags & INODE_FLAG_IMMUTABLE != 0;
@@ -211,10 +225,14 @@ pub const InodeValue = struct {
         return self.flags & INODE_FLAG_APPEND != 0;
     }
 
+    pub fn isProjInherit(self: InodeValue) bool {
+        return self.flags & INODE_FLAG_PROJINHERIT != 0;
+    }
+
     /// Immutable or append-only: the inode refuses the mutations both
     /// refuse (unlink, rename, link, xattr changes, mode/owner changes).
     pub fn isRestricted(self: InodeValue) bool {
-        return self.flags & INODE_FLAGS_ATTR != 0;
+        return self.flags & INODE_FLAGS_RESTRICT != 0;
     }
 
     /// The directory depth byte (`INODE_DEPTH_MASK`); 0 = none recorded.
@@ -232,16 +250,13 @@ pub const InodeValue = struct {
         inline for (inode_field_table) |f| {
             std.mem.writeInt(@FieldType(InodeValue, f.name), &@field(w, f.wire), @field(self, f.name), .little);
         }
-        w.reserved = @splat(0);
         return std.mem.toBytes(w);
     }
 
-    /// Exactly `INODE_VALUE_LEN` bytes with a zero reserved tail (truncation,
-    /// trailing bytes and a non-zero reserved byte all refuse).
+    /// Exactly `INODE_VALUE_LEN` bytes (truncation and trailing bytes refuse).
     pub fn decode(bytes: []const u8) DecodeError!InodeValue {
         if (bytes.len != INODE_VALUE_LEN) return error.Corrupt;
         const w = std.mem.bytesToValue(InodeValueWire, bytes[0..INODE_VALUE_LEN]);
-        if (!std.mem.allEqual(u8, &w.reserved, 0)) return error.Corrupt;
         var v: InodeValue = .{};
         inline for (inode_field_table) |f| {
             @field(v, f.name) = std.mem.readInt(@FieldType(InodeValue, f.name), &@field(w, f.wire), .little);
@@ -622,17 +637,19 @@ pub const DELTA_ATIME: u16 = inodeFieldBit("atime");
 pub const DELTA_MTIME: u16 = inodeFieldBit("mtime");
 pub const DELTA_CTIME: u16 = inodeFieldBit("ctime");
 pub const DELTA_FLAGS2: u16 = inodeFieldBit("flags2");
+pub const DELTA_PROJID: u16 = inodeFieldBit("projid");
+pub const DELTA_ALLOC_BYTES: u16 = inodeFieldBit("alloc_bytes");
 /// The defined bits (one per wire field); anything else is a decode error.
 /// The layout-delta magic 0x4C31 lies outside on purpose.
 pub const DELTA_MASK_ALL: u16 = (1 << inode_field_table.len) - 1;
 /// The Δtime mask: mtime + ctime, never value fields.
 pub const DELTA_TIMES: u16 = DELTA_MTIME | DELTA_CTIME;
-/// mask + every field: the inode value's fixed bytes minus its reserved tail.
-pub const INODE_DELTA_MAX_LEN: usize = 2 + INODE_VALUE_LEN - @sizeOf(@FieldType(InodeValueWire, "reserved"));
+/// mask + every field: the inode value's fixed bytes.
+pub const INODE_DELTA_MAX_LEN: usize = 2 + INODE_VALUE_LEN;
 
 comptime {
-    assert(DELTA_MASK_ALL == 0x7FF);
-    assert(INODE_DELTA_MAX_LEN == 66);
+    assert(DELTA_MASK_ALL == 0x1FFF);
+    assert(INODE_DELTA_MAX_LEN == 78);
     assert(LAYOUT_DELTA_MAGIC & ~DELTA_MASK_ALL != 0);
 }
 
@@ -1664,6 +1681,8 @@ fn iv(seed: u64) InodeValue {
         .atime = seed +% 1,
         .mtime = seed +% 2,
         .ctime = seed +% 3,
+        .projid = 3000 +% s32,
+        .alloc_bytes = (seed & 0xFF) *% 4096,
     };
 }
 
@@ -1694,11 +1713,11 @@ fn hexBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     return out;
 }
 
-test "inode value is 68 B fixed width: 5×u32 ‖ rdev u64 ‖ size u64 ‖ 3×i64 ns ‖ flags2 u32 ‖ reserved[4] = 0; exactly that form decodes" {
-    const v: InodeValue = .{ .mode = 1, .uid = 2, .gid = 3, .nlink = 4, .flags = 5, .rdev = 6, .size = 7, .atime = 8, .mtime = 9, .ctime = 10, .flags2 = 11 };
+test "inode value is 76 B fixed width: 5×u32 ‖ rdev u64 ‖ size u64 ‖ 3×i64 ns ‖ flags2 u32 ‖ projid u32 ‖ alloc_bytes u64; exactly that form decodes" {
+    const v: InodeValue = .{ .mode = 1, .uid = 2, .gid = 3, .nlink = 4, .flags = 5, .rdev = 6, .size = 7, .atime = 8, .mtime = 9, .ctime = 10, .flags2 = 11, .projid = 12, .alloc_bytes = 4096 };
     const bytes = v.encode();
-    try testing.expectEqual(@as(usize, 68), bytes.len);
-    try testing.expectEqual(@as(usize, 68), INODE_VALUE_LEN);
+    try testing.expectEqual(@as(usize, 76), bytes.len);
+    try testing.expectEqual(@as(usize, 76), INODE_VALUE_LEN);
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, bytes[0..4]);
     try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0 }, bytes[4..8]);
     try testing.expectEqualSlices(u8, &.{ 3, 0, 0, 0 }, bytes[8..12]);
@@ -1710,23 +1729,17 @@ test "inode value is 68 B fixed width: 5×u32 ‖ rdev u64 ‖ size u64 ‖ 3×i
     try testing.expectEqualSlices(u8, &.{ 9, 0, 0, 0, 0, 0, 0, 0 }, bytes[44..52]);
     try testing.expectEqualSlices(u8, &.{ 10, 0, 0, 0, 0, 0, 0, 0 }, bytes[52..60]);
     try testing.expectEqualSlices(u8, &.{ 11, 0, 0, 0 }, bytes[60..64]);
-    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, bytes[64..68]);
+    try testing.expectEqualSlices(u8, &.{ 12, 0, 0, 0 }, bytes[64..68]);
+    try testing.expectEqualSlices(u8, &.{ 0, 16, 0, 0, 0, 0, 0, 0 }, bytes[68..76]);
     try testing.expectEqual(v, try InodeValue.decode(&bytes));
     var with_rdev = iv(7);
     with_rdev.rdev = 0x0001_0000_0000_0501;
     try testing.expectEqual(with_rdev, try InodeValue.decode(&with_rdev.encode()));
-    // The one form: a non-zero reserved byte, truncation and trailing bytes
-    // all refuse.
-    var reserved = bytes;
-    reserved[66] = 1;
-    try testing.expectError(error.Corrupt, InodeValue.decode(&reserved));
+    // Truncation, trailing bytes and legacy 68 B / 57 B forms all refuse.
+    try testing.expectError(error.Corrupt, InodeValue.decode(bytes[0..68]));
     try testing.expectError(error.Corrupt, InodeValue.decode(bytes[0 .. bytes.len - 1]));
     try testing.expectError(error.Corrupt, InodeValue.decode(&(bytes ++ [_]u8{0})));
     try testing.expectError(error.Corrupt, InodeValue.decode(&.{}));
-    // The pre-v4 57 B varint form (`01 ‖ 56 fixed bytes`) and its
-    // non-canonical twin (`81 00 ‖ …`, which the LEB128 decoder accepted —
-    // format audit row 4) are both refused: no version tag exists to be
-    // non-canonical about.
     const legacy = [_]u8{0x01} ++ @as([56]u8, @splat(0));
     try testing.expectError(error.Corrupt, InodeValue.decode(&legacy));
     const legacy_noncanonical = [_]u8{ 0x81, 0x00 } ++ @as([56]u8, @splat(0));
@@ -1745,14 +1758,18 @@ test "the directory depth rides flags2's low byte: born at a depth, read back af
     try testing.expectEqual(@as(u8, 9), (InodeValue{ .flags2 = 0x100 | 9 }).dirDepth());
 }
 
-test "the inode field table is derived from the wire struct: 11 fields, bit i = field i, widths = wire widths; the delta mask covers exactly them" {
-    try testing.expectEqual(@as(usize, 11), inode_field_table.len);
+test "the inode field table is derived from the wire struct: 13 fields, bit i = field i, widths = wire widths; the delta mask covers exactly them" {
+    try testing.expectEqual(@as(usize, 13), inode_field_table.len);
     try testing.expectEqualStrings("mode", inode_field_table[0].name);
     try testing.expectEqualStrings("flags2", inode_field_table[10].name);
+    try testing.expectEqualStrings("projid", inode_field_table[11].name);
+    try testing.expectEqualStrings("alloc_bytes", inode_field_table[12].name);
     try testing.expectEqual(@as(u16, 1 << 5), DELTA_RDEV);
     try testing.expectEqual(@as(usize, 8), inode_field_table[5].width);
     try testing.expectEqual(@as(u16, 1 << 10), DELTA_FLAGS2);
-    try testing.expectEqual(@as(u16, 0x7FF), DELTA_MASK_ALL);
+    try testing.expectEqual(@as(u16, 1 << 11), DELTA_PROJID);
+    try testing.expectEqual(@as(u16, 1 << 12), DELTA_ALLOC_BYTES);
+    try testing.expectEqual(@as(u16, 0x1FFF), DELTA_MASK_ALL);
     try testing.expectEqual(@as(u16, 0x300), DELTA_TIMES);
     var acc: u16 = 0;
     var width: usize = 0;
@@ -1762,9 +1779,9 @@ test "the inode field table is derived from the wire struct: 11 fields, bit i = 
         width += f.width;
     }
     try testing.expectEqual(DELTA_MASK_ALL, acc);
-    // The Put value's bytes are the fields in table order, then reserved.
-    try testing.expectEqual(INODE_VALUE_LEN - 4, width);
-    try testing.expectEqual(@as(usize, 66), INODE_DELTA_MAX_LEN);
+    // The Put value's bytes are the fields in table order.
+    try testing.expectEqual(INODE_VALUE_LEN, width);
+    try testing.expectEqual(@as(usize, 78), INODE_DELTA_MAX_LEN);
 }
 
 test "dentry value roundtrips and caps the name at 255" {
@@ -1930,23 +1947,25 @@ test "inode delta: times is 18 B with mask 0x300 and touches only the time field
     try testing.expectEqual(orig, base);
 }
 
-test "inode delta: full mask is 66 B in the Put value's field order; unknown bits, truncation, trailing bytes refuse" {
+test "inode delta: full mask is 78 B in the Put value's field order; unknown bits, truncation, trailing bytes refuse" {
     const full: InodeDelta = .{ .mask = DELTA_MASK_ALL, .fields = iv(9) };
     const enc = full.encode();
-    try testing.expectEqual(@as(usize, 66), enc.slice().len);
+    try testing.expectEqual(@as(usize, 78), enc.slice().len);
     try testing.expectEqual(full, try InodeDelta.decode(enc.slice()));
     var base: InodeValue = .{};
     full.apply(&base);
     try testing.expectEqual(iv(9), base);
     // Canonical order = the Put value's: a full-mask delta's fields ARE the
-    // Put value's bytes minus the reserved tail (one table for both).
+    // Put value's bytes (one table for both).
     const f = iv(9);
-    try testing.expectEqualSlices(u8, f.encode()[0 .. INODE_VALUE_LEN - 4], enc.slice()[2..]);
+    try testing.expectEqualSlices(u8, &f.encode(), enc.slice()[2..]);
     try testing.expectEqual(f.mode, std.mem.readInt(u32, enc.slice()[2..6], .little));
     try testing.expectEqual(f.rdev, std.mem.readInt(u64, enc.slice()[22..30], .little));
     try testing.expectEqual(f.size, std.mem.readInt(u64, enc.slice()[30..38], .little));
     try testing.expectEqual(f.ctime, std.mem.readInt(u64, enc.slice()[54..62], .little));
     try testing.expectEqual(f.flags2, std.mem.readInt(u32, enc.slice()[62..66], .little));
+    try testing.expectEqual(f.projid, std.mem.readInt(u32, enc.slice()[66..70], .little));
+    try testing.expectEqual(f.alloc_bytes, std.mem.readInt(u64, enc.slice()[70..78], .little));
     // A sparse mask skips unmasked fields: {uid, size} = 2 + 4 + 8.
     const sparse: InodeDelta = .{ .mask = DELTA_UID | DELTA_SIZE, .fields = .{ .uid = 7, .size = 8 } };
     const sb = sparse.encode();
@@ -2219,9 +2238,9 @@ test "record framing: 16 B header {key_len u16, kind u8, flags u8 = 0, val_len u
         try rec.ref().appendTo(gpa, &buf);
         try testing.expectEqual(rec.ref().encodedLen(), buf.items.len - before);
     }
-    // Header bytes of the first record: key_len 9, kind 1, flags 0, val_len 68, seq 9.
+    // Header bytes of the first record: key_len 9, kind 1, flags 0, val_len 76, seq 9.
     try testing.expectEqual(@as(usize, 16), RECORD_HEADER_LEN);
-    try testing.expectEqualSlices(u8, &.{ 9, 0, 1, 0, 68, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0 }, buf.items[0..16]);
+    try testing.expectEqualSlices(u8, &.{ 9, 0, 1, 0, 76, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0 }, buf.items[0..16]);
     var cursor: usize = 0;
     for (&records) |*rec| {
         const d = try RecordRef.decode(buf.items[cursor..]);

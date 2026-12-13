@@ -1417,8 +1417,11 @@ pub const CustodyReply = struct {
 pub const StepKind = enum(u8) { remove_dentry = 1, insert_dentry = 2, set_nlink = 3, touch_ctime = 4, mint_inode = 5, create_inode = 6 };
 pub const ParentUpdate = enum(u8) { none = 0, shared_times = 1, exclusive_times = 2, exclusive_times_bump = 3 };
 pub const STEP_FLAG_HAS_CTIME: u8 = 1 << 0;
+/// `create_inode` only: child inherits `INODE_FLAG_PROJINHERIT`.
+pub const STEP_FLAG_PROJINHERIT: u8 = 1 << 1;
+pub const STEP_FLAGS_KNOWN: u8 = STEP_FLAG_HAS_CTIME | STEP_FLAG_PROJINHERIT;
 
-/// The intent step (48 B; `sym_tokens_intents_striping.md` §2.1): the
+/// The intent step (56 B; `sym_tokens_intents_striping.md` §2.1): the
 /// same image the initiator's intent record carries, so a shipped step
 /// and a replayed one decode through ONE codec.
 pub const XvStepWire = extern struct {
@@ -1434,9 +1437,15 @@ pub const XvStepWire = extern struct {
     w1: u32,
     w2: u32,
     w3: u32,
+    /// `create_inode` and `mint_inode` only: inherited `projid` (0 else).
+    w4: u32 = 0,
+    /// Reserved (must be 0).
+    w5: u32 = 0,
 
     pub fn check(self: XvStepWire) bool {
-        if (self.kind < 1 or self.kind > 6 or self.parent_update > 3 or self.flags & ~STEP_FLAG_HAS_CTIME != 0) return false;
+        const kind_max: u8 = 6; // wire step kinds 1..=6 (put_dentry..=mint_inode)
+        const parent_update_max: u8 = 3; // wire parent_update enum 0..=3
+        if (self.kind < 1 or self.kind > kind_max or self.parent_update > parent_update_max or self.flags & ~STEP_FLAGS_KNOWN != 0 or self.w5 != 0) return false;
         // Dentry kinds carry a name; the others must not.
         const dentry = self.kind == 1 or self.kind == 2;
         if (!dentry and self.name_len != 0) return false;
@@ -1619,8 +1628,8 @@ pub const SETATTR_ATIME: u32 = 1 << 4;
 pub const SETATTR_MTIME: u32 = 1 << 5;
 pub const SETATTR_CTIME: u32 = 1 << 6;
 /// The inode's attribute flags (`record.INODE_FLAGS_ATTR`: IMMUTABLE,
-/// APPEND) replaced — a shipped FS_IOC_SETFLAGS/FSSETXATTR; the format's
-/// own bits are never a verb's to touch.
+/// APPEND, PROJINHERIT) replaced — a shipped FS_IOC_SETFLAGS/FSSETXATTR;
+/// the format's own bits are never a verb's to touch.
 pub const SETATTR_FLAGS: u32 = 1 << 7;
 /// KILLPRIV_V2's bit on the ship: the holder strips S_ISUID (always) and
 /// S_ISGID (with group-exec) and drops `security.capability` as the local
@@ -1639,7 +1648,9 @@ pub const SETATTR_ATIME_TOUCH: u32 = 1 << 9;
 /// zeros would land over them (a joiner's `>>` read back zeros on both
 /// mounts). Without `SETATTR_SIZE` the word is screened out.
 pub const SETATTR_SIZE_CLAIM: u32 = 1 << 10;
-pub const SETATTR_KNOWN: u32 = 0x7FF;
+/// The inode's project id (`FS_IOC_FSSETXATTR` `fsx_projid`).
+pub const SETATTR_PROJID: u32 = 1 << 11;
+pub const SETATTR_KNOWN: u32 = 0xFFF;
 
 pub const SetattrWire = extern struct {
     valid: u32,
@@ -1651,19 +1662,20 @@ pub const SetattrWire = extern struct {
     mtime: i64,
     ctime: i64,
     flags: u32,
-    reserved: u32,
+    projid: u32 = 0,
     /// With `SETATTR_SIZE_CLAIM`: the size epoch the claimer's token page
     /// carried (`GrantPageHead.size_epoch`, biased by one; 0 = none, never
     /// judged) when its write read the size; the holder refuses a claim
     /// under an older epoch.
     claim_epoch: u64 = 0,
 
-    pub const none: SetattrWire = .{ .valid = 0, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0, .reserved = 0, .claim_epoch = 0 };
+    pub const none: SetattrWire = .{ .valid = 0, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0, .projid = 0, .claim_epoch = 0 };
 
     pub fn check(self: SetattrWire) bool {
         if (self.valid & SETATTR_SIZE_CLAIM != 0 and self.valid & SETATTR_SIZE == 0) return false;
         if (self.claim_epoch != 0 and self.valid & SETATTR_SIZE_CLAIM == 0) return false;
-        return self.valid & ~SETATTR_KNOWN == 0 and self.reserved == 0;
+        if (self.projid != 0 and self.valid & SETATTR_PROJID == 0) return false;
+        return self.valid & ~SETATTR_KNOWN == 0;
     }
 };
 
@@ -2488,15 +2500,16 @@ test "cross-owner payloads: a step with a name, the exact lookup, travelling gua
     try testing.expectEqualStrings("dir", dit.next().?.name);
     try testing.expectEqual(@as(?GuardDentry, null), dit.next());
     _ = try roundTrip(XvReleaseReq, .{ .volume = 0, .reserved = 0, .reserved2 = 0, .scope = 1 << 40 | 3, .ino = 9 });
-    const sa: SetattrWire = .{ .valid = SETATTR_MODE | SETATTR_MTIME | SETATTR_FLAGS | SETATTR_KILL_SUIDGID, .mode = 0o644, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 123, .ctime = 0, .flags = 2, .reserved = 0 };
+    const sa: SetattrWire = .{ .valid = SETATTR_MODE | SETATTR_MTIME | SETATTR_FLAGS | SETATTR_KILL_SUIDGID | SETATTR_PROJID, .mode = 0o644, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 123, .ctime = 0, .flags = 2, .projid = 42 };
     try testing.expect(sa.check());
-    try testing.expect((SetattrWire{ .valid = SETATTR_ATIME_TOUCH, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 77, .mtime = 0, .ctime = 0, .flags = 0, .reserved = 0 }).check());
-    // A write's size claim rides its size; the claim word alone, or an
-    // unknown bit, is screened out — at the head too.
-    try testing.expect((SetattrWire{ .valid = SETATTR_SIZE | SETATTR_SIZE_CLAIM | SETATTR_MTIME, .mode = 0, .uid = 0, .gid = 0, .size = 4096, .atime = 0, .mtime = 9, .ctime = 0, .flags = 0, .reserved = 0 }).check());
-    const claim_alone: SetattrWire = .{ .valid = SETATTR_SIZE_CLAIM, .mode = 0, .uid = 0, .gid = 0, .size = 4096, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0, .reserved = 0 };
+    try testing.expect((SetattrWire{ .valid = SETATTR_ATIME_TOUCH, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 77, .mtime = 0, .ctime = 0, .flags = 0 }).check());
+    // A write's size claim rides its size; the claim word alone, a projid
+    // without SETATTR_PROJID, or an unknown bit, is screened out.
+    try testing.expect((SetattrWire{ .valid = SETATTR_SIZE | SETATTR_SIZE_CLAIM | SETATTR_MTIME, .mode = 0, .uid = 0, .gid = 0, .size = 4096, .atime = 0, .mtime = 9, .ctime = 0, .flags = 0 }).check());
+    const claim_alone: SetattrWire = .{ .valid = SETATTR_SIZE_CLAIM, .mode = 0, .uid = 0, .gid = 0, .size = 4096, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0 };
     try testing.expect(!claim_alone.check());
-    try testing.expect(!(SetattrWire{ .valid = 1 << 11, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0, .reserved = 0 }).check());
+    try testing.expect(!(SetattrWire{ .valid = 0, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0, .projid = 9 }).check());
+    try testing.expect(!(SetattrWire{ .valid = 1 << 12, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0 }).check());
     try testing.expect(!(RecordShipHead{ .volume = 0, .kind = 1, .reserved = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = claim_alone }).check());
     _ = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 1, .reserved = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = sa }, .name = "", .value = "" });
     const rs = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 2, .reserved = 0, .name_len = 6, .n_proofs = 0, .value_len = 3, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = .none }, .name = "user.a", .value = "xyz" });

@@ -16386,6 +16386,162 @@ test "smoke: INODE FLAGS UNDER NO-OPEN (SQUEEZEFS_FUSE_NO_OPEN=1 with SQUEEZEFS_
     try inodeFlagsRow(true);
 }
 
+fn fsGetProjOf(path: [:0]const u8) !struct { xflags: u32, projid: u32 } {
+    const fd = try openRaw(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    defer _ = linux.close(fd);
+    var x = handler.inode_flags.Fsxattr.zero;
+    try expectErrno("FS_IOC_FSGETXATTR", null, linux.ioctl(fd, handler.inode_flags.FS_IOC_FSGETXATTR, @intFromPtr(&x)));
+    return .{ .xflags = x.fsx_xflags, .projid = x.fsx_projid };
+}
+
+fn fsSetProjOf(path: [:0]const u8, xflags: u32, projid: u32) !void {
+    const fd = try openRaw(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    defer _ = linux.close(fd);
+    var x = handler.inode_flags.Fsxattr.zero;
+    x.fsx_xflags = xflags;
+    x.fsx_projid = projid;
+    try expectErrno("FS_IOC_FSSETXATTR", null, linux.ioctl(fd, handler.inode_flags.FS_IOC_FSSETXATTR, @intFromPtr(&x)));
+}
+
+fn statBlocksOf(path: [:0]const u8) !u64 {
+    var st: linux.Statx = undefined;
+    try expectErrno("statx(blocks)", null, linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .BLOCKS = true, .SIZE = true }, &st));
+    return st.blocks;
+}
+
+test "smoke: QUOTA PHASE 1 — PROJECT ID, PROJINHERIT, CROSS-PROJECT EXDEV, FOREIGN-SLOT IOCTL, AND PRE-COMPRESSION st_blocks: format (compressed lz4) → mount A + B JOINED → set PROJINHERIT + projid via FS_IOC_FSSETXATTR on A and across foreign slot from B → child create/mkdir/mknod/symlink inherit projid (subdirs inherit PROJINHERIT) → cross-project rename, renameat2(RENAME_EXCHANGE), and link answer EXDEV (even as root), same-project and rename-out succeed → pre-compression st_blocks exact across empty (0), inline (8), sparse truncate-up, staged → packed promotion across remount (invariant despite lz4 compression!), striped fallocate + PUNCH_HOLE + truncate, and copy_file_range CoW (both src and dst charged) → fsck --offline --scrub 0 findings" {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    var t_owner_text: [8]u8 = undefined;
+    try rig.env.put("SQUEEZEFS_TEST_MEMBERSHIP_T_OWNER_MS", try std.fmt.bufPrint(&t_owner_text, "{d}", .{smoke_t_owner_ms}));
+    try rig.formatSetWith(true, &.{ "--compress", "lz4" });
+    try rig.createImage();
+    try rig.mountAsSet(&.{});
+    _ = try rig.awaitReady(0);
+
+    const b = try Peer.init(rig, "b");
+    defer b.deinit();
+    try b.spawnAsSet(&.{});
+    _ = try b.awaitReady();
+
+    var pa: FlagPaths = .{ .mp = rig.mp };
+    var pb: FlagPaths = .{ .mp = b.mp };
+    {
+        const out = try rig.onMount("mkdir -p t/p1 t/p2 t/plain && echo ok");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+    // Set p1 = proj 101 + PROJINHERIT from A, and p2 = proj 202 + PROJINHERIT from B (foreign-slot shipped setattr!).
+    try fsSetProjOf(pa.of("p1"), handler.inode_flags.FS_XFLAG_PROJINHERIT, 101);
+    try fsSetProjOf(pb.of("p2"), handler.inode_flags.FS_XFLAG_PROJINHERIT, 202);
+    const got_p1 = try fsGetProjOf(pb.of("p1"));
+    const got_p2 = try fsGetProjOf(pa.of("p2"));
+    try testing.expectEqual(@as(u32, 101), got_p1.projid);
+    try testing.expectEqual(handler.inode_flags.FS_XFLAG_PROJINHERIT, got_p1.xflags);
+    try testing.expectEqual(handler.inode_flags.FS_PROJINHERIT_FL, try getFlagsOf(pa.of("p1")));
+    try testing.expectEqual(@as(u32, 202), got_p2.projid);
+    try testing.expectEqual(handler.inode_flags.FS_XFLAG_PROJINHERIT, got_p2.xflags);
+
+    // Inheritance across local create/mkdir/nested-create on A AND cross-owner (xvCreate) on B!
+    {
+        const out = try rig.onMount("cd t && touch p1/f1 && mkdir p1/sub && touch p1/sub/gf && touch p2/f2 && touch plain/fp && echo ok");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+    {
+        const out = try b.onMount("cd t && touch p1/from_b && mkdir p1/sub_b && touch p1/sub_b/leaf && echo ok");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("p1/f1"))).projid);
+    try testing.expectEqual(@as(u32, 0), (try fsGetProjOf(pa.of("p1/f1"))).xflags);
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("p1/sub"))).projid);
+    try testing.expectEqual(handler.inode_flags.FS_XFLAG_PROJINHERIT, (try fsGetProjOf(pa.of("p1/sub"))).xflags);
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("p1/sub/gf"))).projid);
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("p1/from_b"))).projid);
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("p1/sub_b"))).projid);
+    try testing.expectEqual(handler.inode_flags.FS_XFLAG_PROJINHERIT, (try fsGetProjOf(pa.of("p1/sub_b"))).xflags);
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("p1/sub_b/leaf"))).projid);
+    try testing.expectEqual(@as(u32, 202), (try fsGetProjOf(pa.of("p2/f2"))).projid);
+
+    // Cross-project EXDEV on rename, RENAME_EXCHANGE, and link (even as root); rename-out & same-project succeed.
+    try expectErrno("rename(p1/f1 → p2/moved)", .XDEV, linux.rename(pa.of("p1/f1").ptr, pa.of("p2/moved").ptr));
+    try expectErrno("rename(plain/fp → p1/moved)", .XDEV, linux.rename(pa.of("plain/fp").ptr, pa.of("p1/moved").ptr));
+    try expectErrno("renameat2(EXCHANGE p1/f1 ↔ p2/f2)", .XDEV, linux.renameat2(linux.AT.FDCWD, pa.of("p1/f1").ptr, linux.AT.FDCWD, pa.of("p2/f2").ptr, .{ .EXCHANGE = true }));
+    try expectErrno("renameat2(EXCHANGE p1/f1 ↔ plain/fp)", .XDEV, linux.renameat2(linux.AT.FDCWD, pa.of("p1/f1").ptr, linux.AT.FDCWD, pa.of("plain/fp").ptr, .{ .EXCHANGE = true }));
+    try expectErrno("link(p1/f1, p2/hard)", .XDEV, linux.link(pa.of("p1/f1").ptr, pa.of("p2/hard").ptr));
+    try expectErrno("link(p1/f1, p1/sub/hard)", null, linux.link(pa.of("p1/f1").ptr, pa.of("p1/sub/hard").ptr));
+    try expectErrno("rename(p1/f1 → plain/out_f1)", null, linux.rename(pa.of("p1/f1").ptr, pa.of("plain/out_f1").ptr));
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("plain/out_f1"))).projid);
+    try expectErrno("rename(plain/out_f1 → p1/sub/back)", null, linux.rename(pa.of("plain/out_f1").ptr, pa.of("p1/sub/back").ptr));
+
+    // Pre-compression st_blocks across empty, inline, sparse truncate, staged, striped, fallocate, punch, copy_file_range.
+    {
+        const out = try rig.onMount("cd t && : > b_empty && truncate -s 16384 b_sparse && printf '%100s' '' > b_inline && truncate -s 16384 b_inline && dd if=/dev/zero of=b_staged bs=4096 count=32 status=none && dd if=/dev/zero of=b_striped bs=1048576 count=8 conv=fsync status=none && echo ok");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+    try testing.expectEqual(@as(u64, 0), try statBlocksOf(pa.of("b_empty")));
+    try testing.expectEqual(@as(u64, 0), try statBlocksOf(pa.of("b_sparse")));
+    try testing.expectEqual(@as(u64, 8), try statBlocksOf(pa.of("b_inline"))); // 4096 / 512
+    try testing.expectEqual(@as(u64, 256), try statBlocksOf(pa.of("b_staged"))); // 131072 / 512
+    try testing.expectEqual(@as(u64, 16384), try statBlocksOf(pa.of("b_striped"))); // 8 MiB / 512
+    // CoW copy_file_range charges both source and destination identically.
+    {
+        const sfd = try openRaw(pa.of("b_striped"), .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        defer _ = linux.close(sfd);
+        const dfd = try openRaw(pa.of("b_clone"), .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true });
+        defer _ = linux.close(dfd);
+        const rc = linux.syscall6(.copy_file_range, @bitCast(@as(isize, sfd)), 0, @bitCast(@as(isize, dfd)), 0, 8 * 1024 * 1024, 0);
+        try testing.expectEqual(@as(usize, 8 * 1024 * 1024), rc);
+    }
+    try testing.expectEqual(@as(u64, 16384), try statBlocksOf(pa.of("b_clone")));
+    // PUNCH_HOLE 4 MiB out of b_clone drops st_blocks from 16384 to 8192.
+    {
+        const fd = try openRaw(pa.of("b_clone"), .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+        defer _ = linux.close(fd);
+        try expectErrno("fallocate(PUNCH_HOLE 4 MiB)", null, linux.fallocate(fd, 0x02 | 0x01, 0, 4 * 1024 * 1024));
+    }
+    try testing.expectEqual(@as(u64, 8192), try statBlocksOf(pa.of("b_clone")));
+    // fallocate KEEP_SIZE 4 MiB on empty file reserves 1 block (8192 sectors) while size stays 0.
+    {
+        const fd = try openRaw(pa.of("b_empty"), .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+        defer _ = linux.close(fd);
+        try expectErrno("fallocate(KEEP_SIZE 4 MiB)", null, linux.fallocate(fd, 0x01, 0, 4 * 1024 * 1024));
+    }
+    try testing.expectEqual(@as(u64, 8192), try statBlocksOf(pa.of("b_empty")));
+
+    // Umount B and A (promotes b_staged → packed), fsck --offline --scrub clean, remount A and verify persistence + invariance!
+    try b.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try b.waitExit());
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    {
+        const r = try rig.squeezefs(&.{ "fsck", "--offline", "--scrub", rig.meta_uri });
+        defer rig.freeRun(r);
+        if (!r.term.success() or std.mem.indexOf(u8, r.stdout, "findings: 0 (clean)") == null) {
+            std.debug.print("\n--- fsck --offline --scrub ({f}) ---\n{s}\n--- stderr ---\n{s}\n", .{ r.term, r.stdout, r.stderr });
+            return error.FsckNotClean;
+        }
+    }
+    const mark = try rig.logLen();
+    try rig.mountAsSet(&.{});
+    _ = try rig.awaitReady(mark);
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("p1"))).projid);
+    try testing.expectEqual(handler.inode_flags.FS_XFLAG_PROJINHERIT, (try fsGetProjOf(pa.of("p1"))).xflags);
+    try testing.expectEqual(@as(u32, 202), (try fsGetProjOf(pa.of("p2"))).projid);
+    try testing.expectEqual(@as(u32, 101), (try fsGetProjOf(pa.of("p1/sub/back"))).projid);
+    try testing.expectEqual(@as(u64, 256), try statBlocksOf(pa.of("b_staged"))); // invariant across staged → packed!
+    try testing.expectEqual(@as(u64, 8192), try statBlocksOf(pa.of("b_clone")));
+    try testing.expectEqual(@as(u64, 8192), try statBlocksOf(pa.of("b_empty")));
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+}
+
 /// The frozen-daemon row's request timeout (the seam): the kernel's floor
 /// — it raises any shorter timeout to its check period.
 const frozen_timeout_s: u64 = fuse_geometry.REQUEST_TIMEOUT_CHECK_S;

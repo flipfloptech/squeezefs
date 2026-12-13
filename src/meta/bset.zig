@@ -1260,7 +1260,7 @@ test "the committed FIND-VS-A fixture is the generator's bytes; it parses, every
     const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, findvsa_fixture_path, gpa, .limited(1 << 20));
     defer gpa.free(bytes);
     try testing.expectEqualSlices(u8, generated, bytes);
-    try testing.expectEqual(@as(usize, 254_932), bytes.len);
+    try testing.expectEqual(@as(usize, 268_052), bytes.len);
     var view = try BsetView.parse(gpa, bytes);
     defer view.deinit(gpa);
     try testing.expectEqual(@as(usize, 3515), view.len());

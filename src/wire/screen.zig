@@ -18,6 +18,7 @@ const std = @import("std");
 const fuzzkit = @import("../core/fuzzkit.zig");
 const verbs = @import("verbs.zig");
 const key = @import("../meta/key.zig");
+const record = @import("../meta/record.zig");
 const node_seq = @import("../meta/node_seq.zig");
 const inos = @import("../meta/inos.zig");
 
@@ -437,19 +438,21 @@ pub fn xvStep(step: verbs.XvStepWire) Verdict {
     const k: verbs.StepKind = @fromBackingInt(step.kind);
     const words_zero = step.w0 == 0 and step.w1 == 0 and step.w2 == 0 and step.w3 == 0;
     if (step.a == 0) return reject(.step_ino_zero);
+    if (step.w5 != 0) return reject(.step_unused_word);
     switch (k) {
-        .remove_dentry => if (step.c != 0 or step.ft_bits != 0 or !words_zero or step.flags != 0) return reject(.step_unused_word),
+        .remove_dentry => if (step.c != 0 or step.ft_bits != 0 or !words_zero or step.w4 != 0 or step.flags != 0) return reject(.step_unused_word),
         .insert_dentry => {
             if (step.b == 0) return reject(.step_ino_zero);
-            if (step.c != 0 or !words_zero or step.flags != 0) return reject(.step_unused_word);
+            if (step.c != 0 or !words_zero or step.w4 != 0 or step.flags != 0) return reject(.step_unused_word);
         },
         .set_nlink => {
-            if (step.b != 0 or step.ft_bits != 0 or step.w2 != 0 or step.w3 != 0) return reject(.step_unused_word);
+            if (step.b != 0 or step.ft_bits != 0 or step.w2 != 0 or step.w3 != 0 or step.w4 != 0) return reject(.step_unused_word);
+            if (step.flags & ~verbs.STEP_FLAG_HAS_CTIME != 0) return reject(.step_unused_word);
             if (step.flags & verbs.STEP_FLAG_HAS_CTIME == 0 and step.c != 0) return reject(.step_unused_word);
         },
-        .touch_ctime => if (step.b != 0 or step.ft_bits != 0 or !words_zero or step.flags != 0) return reject(.step_unused_word),
+        .touch_ctime => if (step.b != 0 or step.ft_bits != 0 or !words_zero or step.w4 != 0 or step.flags != 0) return reject(.step_unused_word),
         .mint_inode => if (step.b != 0 or step.c != 0 or step.ft_bits != 0 or step.flags != 0) return reject(.step_unused_word),
-        .create_inode => if (step.ft_bits != 0 or step.flags != 0) return reject(.step_unused_word),
+        .create_inode => if (step.ft_bits & ~record.INODE_DEPTH_MASK != 0 or step.flags & ~verbs.STEP_FLAG_PROJINHERIT != 0) return reject(.step_unused_word),
     }
     return .ok;
 }
@@ -716,8 +719,11 @@ test "tokens, steps, guards, the record ship" {
     var n2 = nlink;
     n2.flags = verbs.STEP_FLAG_HAS_CTIME;
     try testing.expect(xvStep(n2).isOk());
-    const create: verbs.XvStepWire = .{ .kind = 6, .parent_update = 0, .name_len = 0, .flags = 0, .ft_bits = 0, .a = 5, .b = 10, .c = 1000, .w0 = 0o644, .w1 = 1, .w2 = 1, .w3 = 0 };
+    const create: verbs.XvStepWire = .{ .kind = 6, .parent_update = 0, .name_len = 0, .flags = verbs.STEP_FLAG_PROJINHERIT, .ft_bits = 2, .a = 5, .b = 10, .c = 1000, .w0 = 0o40755, .w1 = 1, .w2 = 1, .w3 = 0, .w4 = 42 };
     try testing.expect(xvStep(create).isOk());
+    var bad_create = create;
+    bad_create.flags = verbs.STEP_FLAG_HAS_CTIME;
+    try expectRejected(.step_unused_word, xvStep(bad_create));
     const g0 = [_]verbs.GuardInodeWire{.{ .ino = 0, .exclusive = 0, .reserved = @splat(0) }};
     try expectRejected(.guard_ino_zero, xvGuards(.{ .head = .{ .volume = 0, .n_inodes = 1, .n_dentries = 0, .reserved = 0, .scope = 5 }, .inodes = &g0, .dentries_bytes = "" }));
     try expectRejected(.object_zero, lookupExact(.{ .head = .{ .volume = 0, .name_len = 1, .reserved = 0, .reserved2 = 0, .parent = 0 }, .bytes = "a" }));

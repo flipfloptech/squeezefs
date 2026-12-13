@@ -526,6 +526,8 @@ pub fn stageWindow(store: Store, gpa: Allocator, t: *KvTx, ino: u64, inserts: []
                 out.displaced[out.n_displaced] = old_b;
                 out.n_displaced += 1;
             } else stats.merge_displaced_overflow.fire("a window put displaced more bindings than MergeOutcome holds; the excess is never freed");
+        } else {
+            out.added_blocks += 1;
         }
         try ref_ops.append(gpa, block_refs.taken(refOf(ino, ins.block, ins.binding, chunk)));
         cell.* = ins.binding;

@@ -52,6 +52,35 @@ const lock_order = @import("../sync/lock_order.zig");
 // Geometry: the two grains every mapping law is written in.
 // ---------------------------------------------------------------------------
 
+/// Pre-compression allocated store charge (4 KiB grain) for a sub-block file
+/// (`inline_`, `staged`, `packed_`): 0 for empty, `ceilGrain(size)` up to
+/// `block_size / 2` (the pack break-even slot), and `block_size` above
+/// `block_size / 2` (pre-compression payload cannot pack and would claim a
+/// full logical block). Uses logical `block_size` (never the transformed
+/// `chunk = block_size + 4 KiB` framing stride) so quotas and `st_blocks` are
+/// 100% independent of compression/encryption and runtime packing knobs.
+pub fn subBlockQuotaBytes(size: u64, block_size: u64) u64 {
+    if (size == 0) return 0;
+    const slot = ceilGrain(size);
+    return if (slot <= block_size / 2) slot else block_size;
+}
+
+/// Pre-compression allocated store charge of any non-`kvmap` layout:
+/// - `inline_`: `subBlockQuotaBytes(l.data.len, block_size)` (sparse truncate-up
+///   leaves `l.data.len` unchanged so holes cost 0).
+/// - `staged`, `packed_`: `subBlockQuotaBytes(l.size, block_size)` (`l.size` is
+///   the stored image length, never inflated by sparse truncate-up).
+/// - `striped` (inline map): `l.entries.len * block_size` (written + unwritten).
+/// Tree-mapped (`kvmap`) layouts account `TREE_BLOCK_MAP` block count separately.
+pub fn quotaBytes(l: Layout, block_size: u64) u64 {
+    assert(!l.isKvmap());
+    return switch (l.kind) {
+        .inline_ => subBlockQuotaBytes(l.data.len, block_size),
+        .staged, .packed_ => subBlockQuotaBytes(l.size, block_size),
+        .striped => @as(u64, l.entries.len) * block_size,
+    };
+}
+
 /// The LBA grain: the O_DIRECT device fd refuses windows that are not
 /// multiples of the logical block, and 4096 is the one size every NVMe
 /// namespace this product targets formats at (`nvme_derive`'s probe refuses
@@ -70,11 +99,19 @@ pub const LAYOUT_RECORD_VERSION: u8 = 1;
 /// The format facts a decode checks against.
 pub const Geometry = struct {
     chunk: u64 = DEFAULT_CHUNK,
+    /// Pre-compression logical block size (`cfg.block_size`, e.g., 4 MiB;
+    /// equal to `chunk` on passthrough sets, whereas `chunk = block_size + 4 KiB`
+    /// on transformed sets for framing overhead). 0 defaults to `chunk`.
+    block_size: u64 = 0,
     /// The inline ceiling THIS set can hold (`inlineMaxCeiling(node_size)`):
     /// a larger `data_len` is a value the format cannot hold.
     inline_ceiling: u64 = inlineMaxCeiling(256 * derive.KiB),
 
     pub const default: Geometry = .{};
+
+    pub fn blockSize(self: Geometry) u64 {
+        return if (self.block_size != 0) self.block_size else self.chunk;
+    }
 };
 
 pub const stats = struct {
@@ -1626,6 +1663,10 @@ pub const Publish = struct {
     /// named at another index needs no proof (its bytes landed before
     /// that earlier publish); the `±ref` diff re-keys them as usual.
     shift: bool = false,
+    /// Suppress staging `DELTA_ALLOC_BYTES` on `TREE_INODES` when the caller
+    /// folds `alloc_bytes` into its own inode delta in the same transaction
+    /// (`kv_fs` `writeInline`, `writeStaged`, `stageTruncate`).
+    skip_alloc_delta: bool = false,
 };
 
 /// Stage the layout record (`Put` of `XattrValue{"layout", encoded}`) and
@@ -1707,6 +1748,14 @@ pub fn publishLayout(t: *tx.KvTx, p: Publish, refs: RefsSeam, geo: Geometry) Pub
     const buf = try t.arena.allocator().alloc(u8, enc_len);
     const value = (XattrLayout{ .layout = p.layout }).encodeInto(buf);
     try t.stagePutArena(key.TREE_XATTRS, &xk, value);
+    if (!p.skip_alloc_delta and !p.layout.isKvmap()) {
+        const bs = geo.blockSize();
+        const new_alloc = quotaBytes(p.layout, bs);
+        const old_alloc: ?u64 = if (p.prev) |pl| (if (!pl.isKvmap()) quotaBytes(pl, bs) else null) else 0;
+        if (old_alloc == null or old_alloc.? != new_alloc) {
+            try t.stageDelta(key.TREE_INODES, &key.inodeKey(p.ino), .{ .mask = record.DELTA_ALLOC_BYTES, .fields = .{ .alloc_bytes = new_alloc } });
+        }
+    }
     if (!diff_overflow) {
         for (small_diff[0..n_diff]) |d| switch (d) {
             .added => |e| try refs.stage_add(refs.ctx, t, refOf(p.ino, e, geo.chunk)),
@@ -2475,18 +2524,22 @@ test "publishLayout stages ONE xattr Put of the record and the ±ref diff in the
     const seed: key.NameKey = .init(0x5EED);
     const ino: u64 = 42;
     const chunk = tgeo.chunk;
-    // A fresh staged file: no refs.
+    // A fresh staged file: no refs, plus DELTA_ALLOC_BYTES (0 → 4096).
     {
         var t = tx.KvTx.init(gpa, @src());
         defer t.deinit();
         try publishLayout(&t, .{ .ino = ino, .name_key = &seed, .prev = null, .layout = Layout.staged(100, fid(1), null), .proofs = &.{} }, refs.seam(), tgeo);
-        try testing.expectEqual(@as(usize, 1), t.staged.items.len);
+        try testing.expectEqual(@as(usize, 2), t.staged.items.len);
         try testing.expectEqual(key.TREE_XATTRS, t.staged.items[0].tree_id);
         const xk = try key.XattrKey.decode(t.staged.items[0].key);
         try testing.expectEqual(ino, xk.ino());
         try testing.expectEqual(key.xattrNameHash56(LAYOUT_XATTR_NAME, &seed), xk.hash56());
         const l = try XattrLayout.decode(t.staged.items[0].value, tgeo);
         try testing.expectEqual(Kind.staged, l.kind);
+        try testing.expectEqual(key.TREE_INODES, t.staged.items[1].tree_id);
+        const d = try record.InodeDelta.decode(t.staged.items[1].value);
+        try testing.expectEqual(record.DELTA_ALLOC_BYTES, d.mask);
+        try testing.expectEqual(@as(u64, GRAIN), d.fields.alloc_bytes);
         try testing.expectEqual(@as(usize, 0), refs.adds.items.len);
     }
     // Promotion to packed: the tenant is a NEW block ⇒ a proof is required; +ref staged.
@@ -2625,8 +2678,10 @@ test "property: the publish's merge-walk diff ≡ the per-entry search (+ref for
         }
         try testing.expectEqualSlices(RefOp, want_adds.items, refs.adds.items);
         try testing.expectEqualSlices(RefOp, want_rels.items, refs.releases.items);
-        // One record staged, in place (the arena-built value is the staged value).
-        try testing.expectEqual(@as(usize, 1), t.staged.items.len);
+        // Layout record staged in place, plus DELTA_ALLOC_BYTES when alloc_bytes changes.
+        const prev_alloc: u64 = if (prev) |pl| quotaBytes(pl, chunk) else 0;
+        const want_staged: usize = if (quotaBytes(new, chunk) != prev_alloc) 2 else 1;
+        try testing.expectEqual(want_staged, t.staged.items.len);
     }
     // A same-block, same-reference pair is skipped off the wire: neither
     // side decodes; a rebound block yields its release, then its add.
@@ -2919,4 +2974,78 @@ test "sweep: every length 0..(32 + 4 + 4096 + margin) of a well-formed inline re
         if (Layout.decode(st[0..n], tgeo)) |_| ok += 1 else |_| {}
     }
     try testing.expectEqual(@as(usize, 1), ok);
+}
+
+test "quotaBytes & subBlockQuotaBytes: deterministic pre-compression 4 KiB grain charge across all layout kinds; promotion-invariant staged → packed; publishLayout stages DELTA_ALLOC_BYTES iff changed" {
+    const gpa = testing.allocator;
+    const chunk = tgeo.chunk; // 4 MiB
+    // Boundary ties for subBlockQuotaBytes.
+    try testing.expectEqual(@as(u64, 0), subBlockQuotaBytes(0, chunk));
+    try testing.expectEqual(@as(u64, GRAIN), subBlockQuotaBytes(1, chunk));
+    try testing.expectEqual(@as(u64, GRAIN), subBlockQuotaBytes(GRAIN - 1, chunk));
+    try testing.expectEqual(@as(u64, GRAIN), subBlockQuotaBytes(GRAIN, chunk));
+    try testing.expectEqual(@as(u64, 2 * GRAIN), subBlockQuotaBytes(GRAIN + 1, chunk));
+    try testing.expectEqual(chunk / 2, subBlockQuotaBytes(chunk / 2 - 1, chunk));
+    try testing.expectEqual(chunk / 2, subBlockQuotaBytes(chunk / 2, chunk));
+    try testing.expectEqual(chunk, subBlockQuotaBytes(chunk / 2 + 1, chunk));
+    try testing.expectEqual(chunk, subBlockQuotaBytes(chunk, chunk));
+
+    // Inline: empty sparse charges 0; non-empty sparse charges data.len on 4 KiB grain.
+    try testing.expectEqual(@as(u64, 0), quotaBytes(Layout.inlineData(16 * 1024, &.{}), chunk));
+    const buf100: [100]u8 = @splat(0xaa);
+    try testing.expectEqual(@as(u64, GRAIN), quotaBytes(Layout.inlineData(16 * 1024, &buf100), chunk));
+    const buf5000: [5000]u8 = @splat(0xbb);
+    try testing.expectEqual(@as(u64, 2 * GRAIN), quotaBytes(Layout.inlineData(5000, &buf5000), chunk));
+
+    // Staged & packed: invariant across promotion even when compressed tenant slot is tiny.
+    const logical_len: u64 = 128 * 1024;
+    const stg = Layout.staged(logical_len, fid(7), null);
+    const compressed_tenant = Mapping.tenant(0x11, 2 * chunk, 0, 4096, 4096); // 4 KiB compressed slot for 128 KiB file
+    const pk = Layout.packedTenant(logical_len, fid(7), compressed_tenant);
+    try testing.expectEqual(logical_len, quotaBytes(stg, chunk));
+    try testing.expectEqual(logical_len, quotaBytes(pk, chunk));
+
+    // Striped inline: 0 for sparse empty map, N * chunk for N mapped blocks (UNWRITTEN included).
+    try testing.expectEqual(@as(u64, 0), quotaBytes(Layout.stripedInline(10 * chunk, &.{}), chunk));
+    const entries = try sortedEntries(gpa, &.{
+        .{ .block = 0, .mapping = Mapping.wholeBlock(1, 0, 0) },
+        .{ .block = 5, .mapping = Mapping.unwrittenBlock(1, chunk, 0) },
+    });
+    defer gpa.free(entries);
+    try testing.expectEqual(2 * chunk, quotaBytes(Layout.stripedInline(10 * chunk, entries), chunk));
+
+    // publishLayout stages DELTA_ALLOC_BYTES iff alloc_bytes changed and !skip_alloc_delta.
+    var refs: TestRefs = .{};
+    defer refs.deinit();
+    const seed: key.NameKey = .init(0x5EED);
+    const proof: DmaProof = .{ .vol_tag = 0x11, .offset = 2 * chunk + 4096, .len = 4096, .completed_ns = 1 };
+    // staged → packed (same logical size): 0 alloc delta staged!
+    {
+        var t = tx.KvTx.init(gpa, @src());
+        defer t.deinit();
+        try publishLayout(&t, .{ .ino = 9, .name_key = &seed, .prev = stg, .layout = pk, .proofs = &.{proof} }, refs.seam(), tgeo);
+        try testing.expectEqual(@as(usize, 1), t.staged.items.len);
+        try testing.expectEqual(key.TREE_XATTRS, t.staged.items[0].tree_id);
+    }
+    // skip_alloc_delta suppresses DELTA_ALLOC_BYTES even when alloc_bytes changes.
+    {
+        var t = tx.KvTx.init(gpa, @src());
+        defer t.deinit();
+        try publishLayout(&t, .{ .ino = 9, .name_key = &seed, .prev = null, .layout = stg, .proofs = &.{}, .skip_alloc_delta = true }, refs.seam(), tgeo);
+        try testing.expectEqual(@as(usize, 1), t.staged.items.len);
+    }
+    // Transformed geometry (chunk = block_size + 4 KiB framing) charges logical block_size, never chunk.
+    {
+        const xform_geo: Geometry = .{ .chunk = chunk + GRAIN, .block_size = chunk, .inline_ceiling = tgeo.inline_ceiling };
+        const xentries = try sortedEntries(gpa, &.{.{ .block = 0, .mapping = Mapping.wholeBlock(1, 0, 0) }});
+        defer gpa.free(xentries);
+        const xproof: DmaProof = .{ .vol_tag = 1, .offset = 0, .len = chunk + GRAIN, .completed_ns = 1 };
+        var t = tx.KvTx.init(gpa, @src());
+        defer t.deinit();
+        try publishLayout(&t, .{ .ino = 10, .name_key = &seed, .prev = null, .layout = Layout.stripedInline(chunk, xentries), .proofs = &.{xproof} }, refs.seam(), xform_geo);
+        try testing.expectEqual(@as(usize, 2), t.staged.items.len);
+        const d = try record.InodeDelta.decode(t.staged.items[1].value);
+        try testing.expectEqual(record.DELTA_ALLOC_BYTES, d.mask);
+        try testing.expectEqual(chunk, d.fields.alloc_bytes);
+    }
 }

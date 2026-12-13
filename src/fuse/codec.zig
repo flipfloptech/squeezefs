@@ -516,10 +516,14 @@ pub fn splitTimeNs(ns: i64) SplitTime {
     return .{ .sec = @bitCast(sec), .nsec = @intCast(nsec) };
 }
 
+/// POSIX `st_blocks` unit in bytes (512-byte sectors).
+pub const STAT_BLOCK_BYTES: u64 = 512;
+
 /// The inode value → `fuse_attr`. Times are the value's i64-ns stamps split
 /// exact; `rdev` is the kernel's 32-bit new-encoded `dev_t` the value stores
-/// verbatim from `fuse_mknod_in.rdev`; `blocks` is the 512-byte-unit size
-/// (the rung-4 layouts refine it for packed/sparse files); `flags` 0 (no
+/// verbatim from `fuse_mknod_in.rdev`; `blocks` is the 512-byte-unit count
+/// derived from `v.alloc_bytes` (pre-compression allocated store bytes on the
+/// 4 KiB grain; 0 for empty/sparse/non-regular inodes); `flags` 0 (no
 /// submount, no DAX).
 pub fn attrFromInode(ino: u64, v: record.InodeValue, blksize: u32) abi.fuse_attr {
     const a = splitTimeNs(@bitCast(v.atime));
@@ -528,7 +532,7 @@ pub fn attrFromInode(ino: u64, v: record.InodeValue, blksize: u32) abi.fuse_attr
     return .{
         .ino = ino,
         .size = v.size,
-        .blocks = derive.ceilDiv(v.size, 512),
+        .blocks = v.alloc_bytes / STAT_BLOCK_BYTES,
         .atime = a.sec,
         .mtime = m.sec,
         .ctime = c.sec,
@@ -1567,12 +1571,12 @@ test "readZeroTail: a short paged READ zero-completes the request past the serve
     try testing.expect(std.mem.allEqual(u8, win[12000..], 0));
 }
 
-test "attrFromInode: i64-ns stamps split exact, rdev is the kernel's 32-bit encoding verbatim, blocks are 512-byte units, flags 0" {
-    const v: record.InodeValue = .{ .mode = 0o100755, .uid = 1, .gid = 2, .nlink = 3, .flags = 0, .rdev = 0x0105, .size = 1025, .atime = @bitCast(@as(i64, 1_700_000_000_000_000_001)), .mtime = @bitCast(@as(i64, -1_500_000_000)), .ctime = 0, .flags2 = 0 };
+test "attrFromInode: i64-ns stamps split exact, rdev is the kernel's 32-bit encoding verbatim, blocks are alloc_bytes / 512, flags 0" {
+    const v: record.InodeValue = .{ .mode = 0o100755, .uid = 1, .gid = 2, .nlink = 3, .flags = 0, .rdev = 0x0105, .size = 1025, .atime = @bitCast(@as(i64, 1_700_000_000_000_000_001)), .mtime = @bitCast(@as(i64, -1_500_000_000)), .ctime = 0, .flags2 = 0, .projid = 7, .alloc_bytes = 4096 };
     const a = attrFromInode(99, v, 4096);
     try testing.expectEqual(@as(u64, 99), a.ino);
     try testing.expectEqual(@as(u64, 1025), a.size);
-    try testing.expectEqual(@as(u64, 3), a.blocks);
+    try testing.expectEqual(@as(u64, 8), a.blocks);
     try testing.expectEqual(@as(u64, 1_700_000_000), a.atime);
     try testing.expectEqual(@as(u32, 1), a.atimensec);
     try testing.expectEqual(@as(i64, -2), @as(i64, @bitCast(a.mtime)));

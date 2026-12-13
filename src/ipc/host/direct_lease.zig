@@ -332,7 +332,7 @@ pub fn buildLease(plane: *plane_mod.DataPlane, nodeid: u64, want_write: bool, wl
         // kernel path answers its every write EPERM; a lease would let
         // the client's bytes land with no handler to refuse them). The
         // flag set recalls a standing lease (`kv_fs.ioctl`).
-        if (plane.inodeRecordFlags(ino)) |fl| if (fl & record.INODE_FLAGS_ATTR != 0) return .{ .refused = .write };
+        if (plane.inodeRecordFlags(ino)) |fl| if (fl & record.INODE_FLAGS_RESTRICT != 0) return .{ .refused = .write };
         for (0..n_blocks) |b| {
             if (entries[b].vol == wire.LeaseEntry.UNMAPPED) continue;
             switch (plane.wp.probeDirectWriteLease(w.io, ino, @intCast(b))) {

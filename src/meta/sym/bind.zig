@@ -1263,6 +1263,28 @@ test "a flat volume lacking SYMMETRIC_PLANE is refused UnsupportedFormat at open
     try log.testing.expectAllFired();
 }
 
+test "a symmetric volume lacking QUOTAS (incompat bit 5) is refused UnsupportedFormat at open" {
+    const gpa = testing.allocator;
+    const v = try TestVol.create(gpa, "no-quotas-refused");
+    defer v.destroy();
+    var zbuf: [linux.PATH_MAX]u8 = undefined;
+    const z = try align_probe.pathZ(&zbuf, v.path());
+    const rc = linux.open(z, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    try testing.expect(linux.errno(rc) == .SUCCESS);
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var sec: [superblock.sector_len]u8 = undefined;
+    try testing.expectEqual(@as(usize, sec.len), linux.pread(fd, &sec, sec.len, 0));
+    var sb = try superblock.Superblock.decodeSector(&sec, null);
+    try testing.expect(sb.quotasStamped());
+    sb.features_incompat &= ~superblock.quotas;
+    var plan = try superblock.planWrite(sb, 2, null);
+    for (plan.slice()) |s| try testing.expectEqual(@as(usize, sec.len), linux.pwrite(fd, plan.bytes().ptr, sec.len, @intCast(s.offset)));
+    log.testing.expectErrorLogs(1);
+    try testing.expectError(error.UnsupportedFormat, v.open());
+    try log.testing.expectAllFired();
+}
+
 test "SQUEEZEFS_SYMMETRIC_META is retired: setting it refuses startup validation" {
     const gpa = testing.allocator;
     var env = std.process.Environ.Map.init(gpa);

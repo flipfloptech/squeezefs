@@ -410,6 +410,10 @@ pub const Create = struct {
     /// The child's `flags2` word: a directory's depth byte
     /// (`record.INODE_DEPTH_MASK`, `InodeValue.flags2ForDepth`); 0 for a file.
     flags2: u32 = 0,
+    /// Inherited project id (0 = unassigned).
+    projid: u32 = 0,
+    /// Directory child inherits `INODE_FLAG_PROJINHERIT`.
+    projinherit: bool = false,
 };
 
 pub const CreateOutcome = struct {
@@ -439,13 +443,14 @@ pub fn stageCreate(t: *tx.KvTx, p: Create) DentryError!CreateOutcome {
         .uid = p.uid,
         .gid = gid,
         .nlink = if (is_dir) 2 else 1,
-        .flags = 0,
+        .flags = if (is_dir and p.projinherit) record.INODE_FLAG_PROJINHERIT else 0,
         .rdev = p.rdev,
         .size = p.initial_size,
         .atime = p.now,
         .mtime = p.now,
         .ctime = p.now,
         .flags2 = p.flags2,
+        .projid = p.projid,
     };
     try t.stagePut(key.TREE_INODES, &key.inodeKey(p.local_ino), &child.encode());
     _ = try stageDentryPut(t, p.name_key, p.parent, p.name, p.chain, p.global_ino, ftByte(mode));
@@ -478,6 +483,8 @@ pub const Symlink = struct {
     chain: []const []const u8 = &.{},
     /// As `Create.park_parent_times`.
     park_parent_times: bool = false,
+    /// Inherited project id (0 = unassigned).
+    projid: u32 = 0,
 };
 
 pub const SymlinkError = DentryError || error{SymlinkTargetTooLong};
@@ -503,6 +510,7 @@ pub fn stageSymlink(t: *tx.KvTx, p: Symlink) SymlinkError!CreateOutcome {
         .global_ino = p.global_ino,
         .chain = p.chain,
         .park_parent_times = p.park_parent_times,
+        .projid = p.projid,
     });
     var buf: [1 + SYMLINK_XATTR.len + SYMLINK_TARGET_MAX]u8 = undefined;
     const xv = (record.XattrValue{ .name = SYMLINK_XATTR, .value = p.target }).encodeInto(&buf) catch unreachable;
@@ -534,17 +542,16 @@ pub const LinkOutcome = struct {
     child: InodeValue,
 };
 
-/// Routed same-volume link — ONE whole-tx entry: child `Put` (`nlink + 1`,
-/// ctime bumped MONOTONE over the folded view), dentry `Put`, parent
-/// times `Put` (exclusive parent — the reference's shape). After the
-/// commit lands the caller retires the child's pending refinement: the
-/// `Put` carries it.
+/// Routed same-volume link — ONE whole-tx entry: child `Delta` (`nlink + 1`
+/// + folded times, leaving `(3.7)`-owned `alloc_bytes` untouched), dentry
+/// `Put`, parent times `Put` (exclusive parent). After the commit lands the
+/// caller retires the child's pending refinement: the delta carries its times.
 pub fn stageLink(t: *tx.KvTx, p: Link) LinkError!LinkOutcome {
     var child = p.child_value;
     if (child.nlink >= NLINK_MAX) return error.TooManyLinks;
     child.nlink += 1;
     if (laterThan(p.now, child.ctime)) child.ctime = p.now;
-    try t.stagePut(key.TREE_INODES, &key.inodeKey(p.child), &child.encode());
+    try t.stageDelta(key.TREE_INODES, &key.inodeKey(p.child), .{ .mask = record.DELTA_NLINK | record.DELTA_ATIME | record.DELTA_TIMES, .fields = child });
     _ = try stageDentryPut(t, p.name_key, p.parent, p.name, p.chain, p.global_child, ftByte(child.mode));
     const rec = try stageParentUpdate(t, p.parent, false, 0, p.now, p.parent_value, false);
     var plan: GuardPlan = .{};
@@ -614,7 +621,7 @@ pub fn stageUnlink(t: *tx.KvTx, p: Unlink) Allocator.Error!UnlinkOutcome {
         child.nlink -= 1;
     }
     child.ctime = p.now;
-    try t.stagePut(key.TREE_INODES, &key.inodeKey(p.child), &child.encode());
+    try t.stageDelta(key.TREE_INODES, &key.inodeKey(p.child), .{ .mask = record.DELTA_NLINK | record.DELTA_CTIME, .fields = .{ .nlink = child.nlink, .ctime = child.ctime } });
     var plan: GuardPlan = .{};
     plan.inode(p.parent, parentGuardFor(rec));
     plan.inode(p.child, .exclusive);
@@ -674,6 +681,8 @@ pub const Rename = struct {
     /// The ENOTEMPTY probe of a directory destination.
     dest_has_entries: bool = false,
     whiteout: ?Whiteout = null,
+    /// Inherited project id for the whiteout inode (0 if old parent has no PROJINHERIT).
+    whiteout_projid: u32 = 0,
 };
 
 pub const RenameError = DentryError || error{
@@ -793,7 +802,7 @@ pub fn stageRename(t: *tx.KvTx, p: Rename) RenameError!RenameOutcome {
                     dv.nlink -= 1;
                 }
                 dv.ctime = p.now;
-                try t.stagePut(key.TREE_INODES, &key.inodeKey(dest), &dv.encode());
+                try t.stageDelta(key.TREE_INODES, &key.inodeKey(dest), .{ .mask = record.DELTA_NLINK | record.DELTA_CTIME, .fields = .{ .nlink = dv.nlink, .ctime = dv.ctime } });
                 dest_replaced = dest;
                 dest_nlink = dv.nlink;
             }
@@ -822,6 +831,7 @@ pub fn stageRename(t: *tx.KvTx, p: Rename) RenameError!RenameOutcome {
             .atime = p.now,
             .mtime = p.now,
             .ctime = p.now,
+            .projid = p.whiteout_projid,
         };
         try t.stagePut(key.TREE_INODES, &key.inodeKey(w.local), &wv.encode());
         _ = try stageDentryPut(t, p.name_key, p.old_parent, p.old_name, p.old_chain, w.global, ftByte(S.IFCHR));
@@ -914,10 +924,14 @@ pub const SetattrReq = struct {
     atime: ?u64 = null,
     mtime: ?u64 = null,
     ctime: ?u64 = null,
+    /// New `alloc_bytes` when the caller holds `(3.7)` layout lock (truncate).
+    /// Left null by every `(4a)`-only setattr so `DELTA_ALLOC_BYTES` is never
+    /// clobbered.
+    alloc_bytes: ?u64 = null,
 
     /// The echo's first shape test: no value field, no atime.
     pub fn timesOnly(self: SetattrReq) bool {
-        return self.mode == null and self.uid == null and self.gid == null and self.size == null and self.atime == null;
+        return self.mode == null and self.uid == null and self.gid == null and self.size == null and self.atime == null and self.alloc_bytes == null;
     }
 };
 
@@ -1315,17 +1329,21 @@ pub fn stageSetattr(t: *tx.KvTx, pending: *PendingTimes, ino: u64, stored: Inode
     var plan: GuardPlan = .{};
     plan.inode(ino, .exclusive);
     if ((try pending.absorb(ino, &v, req)) == .absorbed) return .{ .verdict = .absorbed, .value = v, .guards = plan };
+    var mask: u16 = record.DELTA_ATIME | record.DELTA_TIMES;
     var ctime_updated = false;
     if (req.mode) |m| {
         v.mode = m;
+        mask |= record.DELTA_MODE;
         ctime_updated = true;
     }
     if (req.uid) |u| {
         v.uid = u;
+        mask |= record.DELTA_UID;
         ctime_updated = true;
     }
     if (req.gid) |g| {
         v.gid = g;
+        mask |= record.DELTA_GID;
         ctime_updated = true;
     }
     var mtime_updated = false;
@@ -1336,8 +1354,13 @@ pub fn stageSetattr(t: *tx.KvTx, pending: *PendingTimes, ino: u64, stored: Inode
         // sends no FATTR_MTIME with it without the writeback cache, so the
         // stamp is ours (fstests generic/313).
         v.size = s;
+        mask |= record.DELTA_SIZE;
         ctime_updated = true;
         mtime_updated = true;
+    }
+    if (req.alloc_bytes) |ab| {
+        v.alloc_bytes = ab;
+        mask |= record.DELTA_ALLOC_BYTES;
     }
     // utimensat(2): an explicit atime/mtime set IS a status change (POSIX
     // "shall mark the last file status change timestamp for update");
@@ -1360,7 +1383,7 @@ pub fn stageSetattr(t: *tx.KvTx, pending: *PendingTimes, ino: u64, stored: Inode
     } else if (ctime_updated and laterThan(now, v.ctime)) {
         v.ctime = now;
     }
-    try t.stagePut(key.TREE_INODES, &key.inodeKey(ino), &v.encode());
+    try t.stageDelta(key.TREE_INODES, &key.inodeKey(ino), .{ .mask = mask, .fields = v });
     return .{ .verdict = .staged, .value = v, .guards = plan };
 }
 
@@ -1623,11 +1646,11 @@ test "link: child Put (nlink + 1, ctime monotone over the folded refinement) + d
     var child = fileValue(1);
     pending.fold(80, &child);
     const out = try stageLink(&t, .{ .name_key = &seed, .now = t_now, .parent = 1, .parent_value = dirValue(2), .name = "hard", .child = 80, .global_child = 80_000, .child_value = child });
-    try expectShape(&t, &.{ .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .put } });
-    const c = try stagedInode(&t, 0);
-    try testing.expectEqual(@as(u32, 2), c.nlink);
-    try testing.expectEqual(t_now + 500, c.ctime);
-    try testing.expectEqual(c, out.child);
+    try expectShape(&t, &.{ .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .put } });
+    const cd = try stagedDelta(&t, 0, 80, record.DELTA_NLINK | record.DELTA_ATIME | record.DELTA_TIMES);
+    try testing.expectEqual(@as(u32, 2), cd.fields.nlink);
+    try testing.expectEqual(t_now + 500, cd.fields.ctime);
+    try testing.expectEqual((try foldInode(&t, 80, fileValue(1))).?, out.child);
     const dv = try stagedDentry(&t, 1, 1, "hard");
     try testing.expectEqual(@as(u64, 80_000), dv.child_ino);
     try testing.expectEqual(ftByte(S.IFREG), dv.file_type);
@@ -1658,16 +1681,18 @@ test "link: child Put (nlink + 1, ctime monotone over the folded refinement) + d
 
 // ---- unlink / rmdir ----
 
-test "unlink (regular file): dentry Delete + parent Δtimes + child Put (nlink − 1, ctime); SHARED parent; nlink 0 is the corpse mark" {
+test "unlink (regular file): dentry Delete + parent Δtimes + child Δ(nlink, ctime); SHARED parent; nlink 0 is the corpse mark" {
     var t = newTx();
     defer t.deinit();
     const p = pos(1, "f", 3, 42_000, S.IFREG);
     const out = try stageUnlink(&t, .{ .now = t_now, .parent = 1, .name = "f", .pos = p, .child = 42, .child_value = fileValue(2), .is_dir = false });
-    try expectShape(&t, &.{ .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .put } });
+    try expectShape(&t, &.{ .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .delta } });
     try expectDentryDelete(&t, 0, &p.key);
     _ = try stagedDelta(&t, 1, 1, record.DELTA_TIMES);
-    const c = try stagedInode(&t, 2);
-    try testing.expectEqual(@as(u64, 42), try key.decodeInodeKey(t.staged.items[2].key));
+    const cd = try stagedDelta(&t, 2, 42, record.DELTA_NLINK | record.DELTA_CTIME);
+    try testing.expectEqual(@as(u32, 1), cd.fields.nlink);
+    try testing.expectEqual(t_now, cd.fields.ctime);
+    const c = (try foldInode(&t, 42, fileValue(2))).?;
     try testing.expectEqual(@as(u32, 1), c.nlink);
     try testing.expectEqual(t_now, c.ctime);
     try testing.expectEqual(@as(u64, 5), c.mtime);
@@ -1676,7 +1701,7 @@ test "unlink (regular file): dentry Delete + parent Δtimes + child Put (nlink �
     try testing.expectEqual(dlm.Mode.shared, out.guards.inodeMode(1).?);
     try testing.expectEqual(dlm.Mode.exclusive, out.guards.inodeMode(42).?);
     try testing.expect(out.guards.hasDentry(1, "f"));
-    try testing.expectEqual(c, (try foldInode(&t, 42, fileValue(2))).?);
+    try testing.expectEqual(out.child, c);
     try testing.expectEqual(@as(u64, 1), try entriesOf(&t));
 
     var t2 = newTx();
@@ -1690,12 +1715,12 @@ test "unlink (regular file): dentry Delete + parent Δtimes + child Put (nlink �
     try testing.expect(unlinkParentShared(false, 1, 42));
 }
 
-test "rmdir: dentry Delete + parent Put (nlink − 1, times) + child Put (nlink 0); EXCLUSIVE parent; the underflow floor counts instead of regressing below 2" {
+test "rmdir: dentry Delete + parent Put (nlink − 1, times) + child Δ(nlink 0, ctime); EXCLUSIVE parent; the underflow floor counts instead of regressing below 2" {
     var t = newTx();
     defer t.deinit();
     const p = pos(1, "d", 0, 60, S.IFDIR);
     const out = try stageRmdir(&t, .{ .now = t_now, .parent = 1, .name = "d", .pos = p, .child = 60, .child_value = dirValue(2), .is_dir = false, .parent_value = dirValue(4) });
-    try expectShape(&t, &.{ .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .put } });
+    try expectShape(&t, &.{ .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
     const parent = try stagedInode(&t, 1);
     try testing.expectEqual(@as(u32, 3), parent.nlink);
     try testing.expectEqual(t_now, parent.ctime);
@@ -1851,11 +1876,10 @@ test "rename replacing a target: dest Put (nlink − 1 / dir ⇒ 0, ctime) befor
     var t = newTx();
     defer t.deinit();
     const out = try stageRename(&t, .{ .name_key = &seed, .now = t_now, .old_parent = 1, .old_name = "a", .new_parent = 1, .new_name = "b", .old_pos = old, .new_pos = new, .new_chain = &new_chain, .src_local = 42, .dest_local = 43, .dest_value = fileValue(1) });
-    try expectShape(&t, &.{ .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
-    const dest = try stagedInode(&t, 1);
-    try testing.expectEqual(@as(u64, 43), try key.decodeInodeKey(t.staged.items[1].key));
-    try testing.expectEqual(@as(u32, 0), dest.nlink);
-    try testing.expectEqual(t_now, dest.ctime);
+    try expectShape(&t, &.{ .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
+    const dest = try stagedDelta(&t, 1, 43, record.DELTA_NLINK | record.DELTA_CTIME);
+    try testing.expectEqual(@as(u32, 0), dest.fields.nlink);
+    try testing.expectEqual(t_now, dest.fields.ctime);
     try testing.expectEqual(@as(u32, 0), out.dest_nlink.?);
     try expectDentryDelete(&t, 2, &new.key);
     try expectDentryDelete(&t, 3, &old.key);
@@ -1898,7 +1922,7 @@ test "rename replacing a target: dest Put (nlink − 1 / dir ⇒ 0, ctime) befor
     var t6 = newTx();
     defer t6.deinit();
     const o6 = try stageRename(&t6, .{ .name_key = &seed, .now = t_now, .old_parent = 1, .old_name = "a", .new_parent = 1, .new_name = "b", .old_pos = old, .new_pos = pos(1, "b", 2, 42_000, S.IFREG), .src_local = 42, .dest_local = 42, .dest_value = fileValue(2) });
-    try expectShape(&t6, &.{ .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put } });
+    try expectShape(&t6, &.{ .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put } });
     try testing.expectEqual(@as(u32, 1), o6.dest_nlink.?);
     try testing.expectEqual(@as(usize, 2), o6.guards.inodes().len);
     // A destination dentry whose inode is remote (no dest_local): the
@@ -1917,7 +1941,7 @@ test "rename replacing a directory: the parent that held it loses its `..` (fste
     var t = newTx();
     defer t.deinit();
     const out = try stageRename(&t, .{ .name_key = &seed, .now = t_now, .old_parent = 1, .old_name = "A", .new_parent = 1, .new_name = "B", .old_pos = a, .new_pos = b, .src_local = 60, .dest_local = 61, .old_parent_value = dirValue(4), .new_parent_value = dirValue(4), .dest_value = dirValue(2) });
-    try expectShape(&t, &.{ .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
+    try expectShape(&t, &.{ .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
     try testing.expectEqual(@as(u64, 1), try key.decodeInodeKey(t.staged.items[0].key));
     try testing.expectEqual(@as(u32, 3), (try stagedInode(&t, 0)).nlink);
     try testing.expectEqual(t_now, (try stagedInode(&t, 0)).mtime);
@@ -1932,7 +1956,7 @@ test "rename replacing a directory: the parent that held it loses its `..` (fste
     var t2 = newTx();
     defer t2.deinit();
     const o2 = try stageRename(&t2, .{ .name_key = &seed, .now = t_now, .old_parent = 1, .old_name = "A", .new_parent = 2, .new_name = "B", .old_pos = a, .new_pos = b2, .src_local = 60, .dest_local = 61, .old_parent_value = dirValue(3), .new_parent_value = dirValue(3), .dest_value = dirValue(2) });
-    try expectShape(&t2, &.{ .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
+    try expectShape(&t2, &.{ .{ .tree = key.TREE_INODES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_INODES, .kind = .delta }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .delete }, .{ .tree = key.TREE_DENTRIES, .kind = .put }, .{ .tree = key.TREE_INODES, .kind = .delta } });
     try testing.expectEqual(@as(u64, 1), try key.decodeInodeKey(t2.staged.items[0].key));
     try testing.expectEqual(@as(u32, 2), (try stagedInode(&t2, 0)).nlink);
     _ = try stagedDelta(&t2, 1, 2, record.DELTA_TIMES);
@@ -2186,8 +2210,8 @@ test "absorber: never blanket suppression — a changed mtime, an explicit utime
     defer t.deinit();
     const w = try stageSetattr(&t, &pending, 42, stored, .{ .mtime = t_now, .ctime = t_now }, t_now + 9);
     try testing.expectEqual(SetattrVerdict.staged, w.verdict);
-    try expectShape(&t, &.{.{ .tree = key.TREE_INODES, .kind = .put }});
-    const wv = try stagedInode(&t, 0);
+    try expectShape(&t, &.{.{ .tree = key.TREE_INODES, .kind = .delta }});
+    const wv = (try foldInode(&t, 42, stored)).?;
     try testing.expectEqual(t_now, wv.mtime);
     try testing.expectEqual(t_now, wv.ctime);
     try testing.expectEqual(wv, w.value);
@@ -2201,7 +2225,7 @@ test "absorber: never blanket suppression — a changed mtime, an explicit utime
     const past = t_now - 86_400_000_000_000;
     const u = try stageSetattr(&t2, &pending, 42, stored, .{ .atime = past, .mtime = past, .ctime = past + 1 }, t_now);
     try testing.expectEqual(SetattrVerdict.staged, u.verdict);
-    const uv = try stagedInode(&t2, 0);
+    const uv = (try foldInode(&t2, 42, stored)).?;
     try testing.expectEqual(past, uv.atime);
     try testing.expectEqual(past, uv.mtime);
     try testing.expectEqual(past + 1, uv.ctime);
@@ -2216,10 +2240,14 @@ test "absorber: never blanket suppression — a changed mtime, an explicit utime
     defer t3.deinit();
     const c = try stageSetattr(&t3, &pending, 42, stored, .{ .mode = S.IFREG | 0o600 }, t_now);
     try testing.expectEqual(SetattrVerdict.staged, c.verdict);
-    const cv = try stagedInode(&t3, 0);
+    const cv = (try foldInode(&t3, 42, stored)).?;
     try testing.expectEqual(S.IFREG | 0o600, cv.mode);
     try testing.expectEqual(t_now + 500, cv.ctime);
     try testing.expect(pending.retire(42));
+    // chmod never sets DELTA_ALLOC_BYTES, so a concurrent (3.7) allocation delta survives.
+    var alloc_base = stored;
+    alloc_base.alloc_bytes = 4 << 20;
+    try testing.expectEqual(@as(u64, 4 << 20), (try foldInode(&t3, 42, alloc_base)).?.alloc_bytes);
     // ... and bumps to `now` when nothing is ahead; truncate likewise.
     var t4 = newTx();
     defer t4.deinit();

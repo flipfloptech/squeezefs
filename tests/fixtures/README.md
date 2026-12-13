@@ -18,7 +18,7 @@ each (names `f<i>-<random u32>`, `hash54` seeded with
 `findvsa_fixture_seed` = `0xF1D5_A000_0000_0004`), a Δtime on every seventh
 inode, seqs ascending from `horizon − 4 × files` through one
 `std.Random.DefaultPrng(seed)`, memcmp-sorted `(key, seq)`; built with
-`buildBset(…, horizon = 72_220_661)`. 254,932 bytes, 3,515 records.
+`buildBset(…, horizon = 72_220_661)`. 268,052 bytes, 3,515 records.
 
 The pin test in `bset.zig` ("the committed FIND-VS-A fixture is the
 generator's bytes …") regenerates the image in memory on every run and

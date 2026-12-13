@@ -99,7 +99,7 @@ pub const IntentHeaderWire = extern struct {
 comptime {
     assert(@sizeOf(IntentHeaderWire) == IntentHeaderWire.LEN);
     assert(@offsetOf(IntentHeaderWire, "csum_le") == IntentHeaderWire.CSUM_OFF);
-    assert(@sizeOf(StepWire) == 48);
+    assert(@sizeOf(StepWire) == 56);
 }
 
 /// One step as the record carries it: the wire word plus its name bytes
@@ -108,7 +108,7 @@ pub const StepRec = struct {
     w: StepWire,
     name: []const u8,
 
-    /// The step's bytes in the image: 48 + the name padded to 8.
+    /// The step's bytes in the image: 56 + the name padded to 8.
     pub fn encodedLen(self: StepRec) usize {
         return @sizeOf(StepWire) + codec.padTo(self.name.len, 8);
     }
@@ -209,15 +209,17 @@ pub fn decode(bytes: []const u8, steps_out: []StepRec) DecodeError!Intent {
 /// Every unused word of a step is zero (spec §2.1's per-kind field
 /// table): a dentry step carries no counts, a count step no name, …
 pub fn stepWordsAdmissible(w: StepWire) bool {
+    if (w.w5 != 0) return false;
     const kind: StepKind = @fromBackingInt(w.kind);
     return switch (kind) {
-        .remove_dentry => w.c == 0 and w.w0 == 0 and w.w1 == 0 and w.w2 == 0 and w.w3 == 0 and w.flags == 0,
-        .insert_dentry => w.c == 0 and w.w0 == 0 and w.w1 == 0 and w.w2 == 0 and w.w3 == 0 and w.flags == 0,
-        .set_nlink => w.b == 0 and w.w2 == 0 and w.w3 == 0 and w.ft_bits == 0 and w.parent_update == 0 and (w.flags & verbs.STEP_FLAG_HAS_CTIME != 0 or w.c == 0),
-        .touch_ctime => w.b == 0 and w.w0 == 0 and w.w1 == 0 and w.w2 == 0 and w.w3 == 0 and w.ft_bits == 0 and w.parent_update == 0 and w.flags == 0,
+        .remove_dentry => w.c == 0 and w.w0 == 0 and w.w1 == 0 and w.w2 == 0 and w.w3 == 0 and w.w4 == 0 and w.flags == 0,
+        .insert_dentry => w.c == 0 and w.w0 == 0 and w.w1 == 0 and w.w2 == 0 and w.w3 == 0 and w.w4 == 0 and w.flags == 0,
+        .set_nlink => w.b == 0 and w.w2 == 0 and w.w3 == 0 and w.w4 == 0 and w.ft_bits == 0 and w.parent_update == 0 and w.flags & ~verbs.STEP_FLAG_HAS_CTIME == 0 and (w.flags & verbs.STEP_FLAG_HAS_CTIME != 0 or w.c == 0),
+        .touch_ctime => w.b == 0 and w.w0 == 0 and w.w1 == 0 and w.w2 == 0 and w.w3 == 0 and w.w4 == 0 and w.ft_bits == 0 and w.parent_update == 0 and w.flags == 0,
         .mint_inode => w.b == 0 and w.c == 0 and w.ft_bits == 0 and w.parent_update == 0 and w.flags == 0,
-        // `ft_bits` carries the child's `flags2`: the depth byte alone.
-        .create_inode => w.ft_bits & ~record.INODE_DEPTH_MASK == 0 and w.parent_update == 0 and w.flags == 0,
+        // `ft_bits` carries the child's `flags2` (depth byte); `flags` carries
+        // optional `STEP_FLAG_PROJINHERIT`; `w4` carries `projid`.
+        .create_inode => w.ft_bits & ~record.INODE_DEPTH_MASK == 0 and w.parent_update == 0 and w.flags & ~verbs.STEP_FLAG_PROJINHERIT == 0,
     };
 }
 
@@ -580,11 +582,11 @@ fn sampleSteps() [3]StepRec {
     };
 }
 
-test "the intent image round-trips: 32 B header + 48 B steps + padded names, hash64 over the field-zeroed image; the attested applied prefix survives; every refusal class — magic, version, flags, an applied prefix past the steps, checksum, 0 or 137 steps, a bad step word, a trailing byte, a non-zero pad, a record past the cap" {
+test "the intent image round-trips: 32 B header + 56 B steps + padded names, hash64 over the field-zeroed image; the attested applied prefix survives; every refusal class — magic, version, flags, an applied prefix past the steps, checksum, 0 or 137 steps, a bad step word, a trailing byte, a non-zero pad, a record past the cap" {
     var buf: [4096]u8 = undefined;
     const steps = sampleSteps();
     const img = try encode(.create, 0, (3 << 40) | 42, 0, &steps, 16 << 10, &buf);
-    try testing.expectEqual(@as(usize, 32 + 48 + 56 + 48), img.len);
+    try testing.expectEqual(@as(usize, 32 + 56 + 64 + 56), img.len);
     var out: [XV_MAX_STEPS]StepRec = undefined;
     const it = try decode(img, &out);
     try testing.expectEqual(Op.create, it.op);
@@ -624,12 +626,12 @@ test "the intent image round-trips: 32 B header + 48 B steps + padded names, has
     try testing.expectError(error.Corrupt, decode(bad[0 .. img.len + 1], &out));
     // A non-zero pad byte (re-stamped so only the pad law refuses).
     @memcpy(bad[0..img.len], img);
-    bad[32 + 48 + 48 + 5] = 1;
+    bad[32 + 56 + 56 + 5] = 1;
     checksum.stamp(bad[0..img.len], IntentHeaderWire.CSUM_OFF);
     try testing.expectError(error.Corrupt, decode(bad[0..img.len], &out));
     // A step with a count word on a dentry kind (step 1's `w0`).
     @memcpy(bad[0..img.len], img);
-    bad[32 + 48 + 32] = 1;
+    bad[32 + 56 + 32] = 1;
     checksum.stamp(bad[0..img.len], IntentHeaderWire.CSUM_OFF);
     try testing.expectError(error.Corrupt, decode(bad[0..img.len], &out));
     // The step bounds and the cap.
@@ -639,7 +641,7 @@ test "the intent image round-trips: 32 B header + 48 B steps + padded names, has
     try testing.expectError(error.TooManySteps, encode(.create, 0, 1, 0, &many, 1 << 20, &buf));
     var big: [XV_MAX_STEPS * 64 + 64]u8 = undefined;
     const wide = try encode(.rmdir, 0, 1, 0, many[0..XV_MAX_STEPS], 1 << 20, &big);
-    try testing.expectEqual(@as(usize, 32 + 48 * XV_MAX_STEPS), wide.len);
+    try testing.expectEqual(@as(usize, 32 + 56 * XV_MAX_STEPS), wide.len);
     try testing.expectError(error.ValueTooLarge, encode(.rmdir, 0, 1, 0, many[0..XV_MAX_STEPS], 4096, &big));
     try testing.expectEqual(XV_MAX_STEPS, (try decode(wide, &out)).steps.len);
 }

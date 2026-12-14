@@ -623,7 +623,9 @@ pub const QuotaPlane = struct {
                 .recall_epoch = req.recall_epoch,
             } } };
         }
+        self.qsd.invalidateCachedRule(qkey, req.config_gen);
         const rep = self.qsd.handleRecall(qkey, req.recall_epoch);
+        self.qsd.invalidateCachedRule(qkey, req.config_gen);
         return .{ .ok = .{ .quota_recall = .{
             .returned_bytes = rep.returned_bytes,
             .returned_inodes = rep.returned_inodes,
@@ -759,9 +761,18 @@ pub const QuotaPlane = struct {
                     } } };
                 };
                 const updated = m.getConfig();
-                // Push rule refresh/delete immediately to local QSD and all live peers.
-                self.qsd.deleteCachedRule(qkey, updated.config_gen);
-                self.broadcastConfigUpdate(updated, qkey, true);
+                if (lim.isZero()) {
+                    // All-zero limits physically deleted the rule: clear cached rule immediately.
+                    self.qsd.applyConfigFields(updated.enforced_mask, updated.statfs_project, updated.config_gen);
+                    self.qsd.deleteCachedRule(qkey, updated.config_gen);
+                    self.broadcastConfigUpdate(updated, qkey, true);
+                } else {
+                    // Non-zero limit: `m.setLimit` already recalled unused grants and bumped
+                    // `config_gen` on every live peer (including local QSD); ensure local QSD
+                    // is invalidated even if not yet in `live_peers`.
+                    self.qsd.applyConfigFields(updated.enforced_mask, updated.statfs_project, updated.config_gen);
+                    self.qsd.invalidateCachedRule(qkey, updated.config_gen);
+                }
                 return .{ .ok = .{ .admin_quota = .{
                     .head = adminHead(.ok, updated, 0, 0, 0, 0),
                     .rows = &.{},
@@ -782,6 +793,7 @@ pub const QuotaPlane = struct {
                     } } };
                 };
                 const updated = m.getConfig();
+                self.qsd.applyConfigFields(updated.enforced_mask, updated.statfs_project, updated.config_gen);
                 self.qsd.deleteCachedRule(qkey, updated.config_gen);
                 self.broadcastConfigUpdate(updated, qkey, true);
                 return .{ .ok = .{ .admin_quota = .{
@@ -956,11 +968,15 @@ pub const QuotaPlane = struct {
 
     fn peerRecallFn(ctx: *anyopaque, appender_id: u32, qkey: types.QuotaKey, recall_epoch: u64) ?qsd_mod.RecallReply {
         const self: *QuotaPlane = @ptrCast(@alignCast(ctx));
+        const cfg = if (self.qmt) |*m| m.getConfig() else types.QuotaConfig.defaultFor(self.block_size);
         if (appender_id == self.appender_id) {
-            return self.qsd.handleRecall(qkey, recall_epoch);
+            self.qsd.applyConfigFields(cfg.enforced_mask, cfg.statfs_project, cfg.config_gen);
+            self.qsd.invalidateCachedRule(qkey, cfg.config_gen);
+            const rep = self.qsd.handleRecall(qkey, recall_epoch);
+            self.qsd.invalidateCachedRule(qkey, cfg.config_gen);
+            return rep;
         }
         const callPeer = self.host.callPeer orelse return null;
-        const cfg = if (self.qmt) |*m| m.getConfig() else types.QuotaConfig.defaultFor(self.block_size);
         const rep = callPeer(self.host.ctx, appender_id, .{ .quota_recall = .{
             .qtype = @backingInt(qkey.qtype),
             .flags = 0,
@@ -1203,6 +1219,206 @@ test "QuotaPlane over loopback wire: manager + joiner acquire, cross-node delete
     try r3.commit(1 << 20, 1, null);
 
     // Clean unmount return.
+    joiner.flushAndReturnAll();
+    mgr.flushAndReturnAll();
+}
+
+test "QuotaPlane set_limit enforces immediately on existing cached cells, recalls unused grants on limit lowering, and re-enforces after delete_limit" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var hub = loopback.LoopbackHub.init(gpa, io);
+    defer hub.deinit();
+
+    const secret: wire_auth.Secret = @splat(0x53);
+    var svc_mgr: service.Service = .init;
+    var svc_join: service.Service = .init;
+    var svc_cli: service.Service = .init;
+
+    const id_mgr: verbs.WireIdentity = .{ .node_token = 1, .writer_id = 10, .mount_slot = 0, .reserved = 0 };
+    const id_join: verbs.WireIdentity = .{ .node_token = 2, .writer_id = 20, .mount_slot = 1, .reserved = 0 };
+    const id_cli: verbs.WireIdentity = .{ .node_token = 99, .writer_id = 99, .mount_slot = 0xFFFF_0002, .reserved = 0 };
+
+    const d_mgr = try hub.addDaemon(&svc_mgr, secret, id_mgr);
+    const d_join = try hub.addDaemon(&svc_join, secret, id_join);
+    const d_cli = try hub.addDaemon(&svc_cli, secret, id_cli);
+
+    var conn_join_to_mgr = try hub.connect(d_join, d_mgr);
+    defer conn_join_to_mgr.deinit();
+    var conn_mgr_to_join = try hub.connect(d_mgr, d_join);
+    defer conn_mgr_to_join.deinit();
+    var conn_cli_to_mgr = try hub.connect(d_cli, d_mgr);
+    defer conn_cli_to_mgr.deinit();
+
+    const CallCtx = struct {
+        mgr_to_join: *loopback.Conn,
+        join_to_mgr: *loopback.Conn,
+
+        fn callPeer(ctx: *anyopaque, appender_id: u32, req: verbs.Request) errors.Error!verbs.Reply {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            if (appender_id == 1) return c.mgr_to_join.call(req);
+            return error.HolderUnreachable;
+        }
+        fn callMgr(ctx: *anyopaque, req: verbs.Request) errors.Error!verbs.Reply {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            return c.join_to_mgr.call(req);
+        }
+    };
+    var cctx: CallCtx = .{ .mgr_to_join = &conn_mgr_to_join, .join_to_mgr = &conn_join_to_mgr };
+
+    const block_size: u64 = 4 << 20;
+    const mgr = try QuotaPlane.create(gpa, io, 0, block_size, 1, true, .{ .ctx = &cctx, .callPeer = &CallCtx.callPeer });
+    defer mgr.destroy();
+    const joiner = try QuotaPlane.create(gpa, io, 1, block_size, 1, false, .{ .ctx = &cctx, .callManager = &CallCtx.callMgr });
+    defer joiner.destroy();
+
+    mgr.register(&svc_mgr);
+    joiner.register(&svc_join);
+    joiner.pullConfigAndAdopt();
+
+    // 1. Enable ALL quota axes BEFORE setting any limits (exact playground workflow).
+    const en_rep = try conn_cli_to_mgr.call(.{ .admin_quota = .{
+        .op = @backingInt(frames.AdminQuotaOp.set_config),
+        .qtype = 0,
+        .enforced_mask = types.ENFORCE_ALL,
+        .statfs_project = 1,
+        .id = 0,
+        .bytes_soft = 0,
+        .bytes_hard = 0,
+        .inodes_soft = 0,
+        .inodes_hard = 0,
+        .grant_unit_bytes = 0,
+        .grant_unit_inodes = 0,
+        .sync_interval_ms = 0,
+        .cursor = 0,
+    } });
+    try testing.expectEqual(frames.AdminQuotaVerdict.ok, en_rep.admin_quota.head.getVerdict());
+
+    // 2. Both manager and joiner write as uid 1000 BEFORE any limit is set, populating
+    //    their QSD GrantCells with `rule_loaded = true, hard_bytes = 0`.
+    const trip: types.QuotaTriplet = .{ .uid = 1000, .gid = 1000, .projid = 0 };
+    var pre_m = try mgr.qsd.reserve(trip, 1000, 4096, 1);
+    try pre_m.commit(4096, 1, null);
+    var pre_j = try joiner.qsd.reserve(trip, 1000, 4096, 1);
+    try pre_j.commit(4096, 1, null);
+    mgr.syncNow();
+    joiner.syncNow();
+    try testing.expectEqual(@as(u64, 8192), mgr.qmt.?.getUsage(types.QuotaKey.user(1000)).bytes);
+
+    // 3. Admin sets user 1000 soft=12 KiB, hard=16 KiB on the live mount!
+    //    Previously, `set_limit` called `deleteCachedRule` -> `clearRule` which stamped
+    //    `rule_loaded = true, hard = 0, config_gen = latest`, disabling enforcement forever!
+    const set1 = try conn_cli_to_mgr.call(.{ .admin_quota = .{
+        .op = @backingInt(frames.AdminQuotaOp.set_limit),
+        .qtype = @backingInt(types.QuotaType.user),
+        .enforced_mask = frames.MASK_UNCHANGED,
+        .statfs_project = frames.STATFS_UNCHANGED,
+        .id = 1000,
+        .bytes_soft = 12288,
+        .bytes_hard = 16384,
+        .inodes_soft = 0,
+        .inodes_hard = 0,
+        .grant_unit_bytes = 0,
+        .grant_unit_inodes = 0,
+        .sync_interval_ms = 0,
+        .cursor = 0,
+    } });
+    try testing.expectEqual(frames.AdminQuotaVerdict.ok, set1.admin_quota.head.getVerdict());
+
+    // Both manager and joiner must immediately enforce the 16 KiB hard limit!
+    var m1 = try mgr.qsd.reserve(trip, 1000, 4096, 0);
+    try m1.commit(4096, 0, null);
+    var j1 = try joiner.qsd.reserve(trip, 1000, 4096, 0);
+    try j1.commit(4096, 0, null);
+    // Now at exact 16 KiB: next 4 KiB MUST fail with QuotaExceededUser on BOTH manager and joiner!
+    try testing.expectError(error.QuotaExceededUser, mgr.qsd.reserve(trip, 1000, 4096, 0));
+    try testing.expectError(error.QuotaExceededUser, joiner.qsd.reserve(trip, 1000, 4096, 0));
+
+    // 4. Raise limit to 64 MiB so joiner acquires a large unused grant (16 MiB), then LOWER
+    //    limit to 20 KiB -> QMT must recall the unused grant (0 leak) and enforce 20 KiB!
+    const raise_rep = try conn_cli_to_mgr.call(.{ .admin_quota = .{
+        .op = @backingInt(frames.AdminQuotaOp.set_limit),
+        .qtype = @backingInt(types.QuotaType.user),
+        .enforced_mask = frames.MASK_UNCHANGED,
+        .statfs_project = frames.STATFS_UNCHANGED,
+        .id = 1000,
+        .bytes_soft = 0,
+        .bytes_hard = 64 << 20,
+        .inodes_soft = 0,
+        .inodes_hard = 0,
+        .grant_unit_bytes = 0,
+        .grant_unit_inodes = 0,
+        .sync_interval_ms = 0,
+        .cursor = 0,
+    } });
+    try testing.expectEqual(frames.AdminQuotaVerdict.ok, raise_rep.admin_quota.head.getVerdict());
+
+    var j2 = try joiner.qsd.reserve(trip, 1000, 4096, 0);
+    try j2.commit(4096, 0, null);
+    // Joiner now holds ~16 MiB - 4 KiB unused grant; usage is 20 KiB.
+    try testing.expect(mgr.qmt.?.totalGranted(types.QuotaKey.user(1000)).bytes > 0);
+
+    // Lower hard limit to 16 KiB (below current 20 KiB usage -> OVER_HARD!).
+    const lower_rep = try conn_cli_to_mgr.call(.{ .admin_quota = .{
+        .op = @backingInt(frames.AdminQuotaOp.set_limit),
+        .qtype = @backingInt(types.QuotaType.user),
+        .enforced_mask = frames.MASK_UNCHANGED,
+        .statfs_project = frames.STATFS_UNCHANGED,
+        .id = 1000,
+        .bytes_soft = 0,
+        .bytes_hard = 16384,
+        .inodes_soft = 0,
+        .inodes_hard = 0,
+        .grant_unit_bytes = 0,
+        .grant_unit_inodes = 0,
+        .sync_interval_ms = 0,
+        .cursor = 0,
+    } });
+    try testing.expectEqual(frames.AdminQuotaVerdict.ok, lower_rep.admin_quota.head.getVerdict());
+    // Unused grant MUST have been recalled (0 phantom grants remaining in QMT)!
+    try testing.expectEqual(@as(u64, 0), mgr.qmt.?.totalGranted(types.QuotaKey.user(1000)).bytes);
+    // Both manager and joiner MUST refuse even 4 KiB immediately (cannot spend stale grant)!
+    try testing.expectError(error.QuotaExceededUser, joiner.qsd.reserve(trip, 1000, 4096, 0));
+    try testing.expectError(error.QuotaExceededUser, mgr.qsd.reserve(trip, 1000, 4096, 0));
+
+    // 5. Delete limit -> unlimited works -> re-set hard limit -> immediately enforced again!
+    const del_rep = try conn_cli_to_mgr.call(.{ .admin_quota = .{
+        .op = @backingInt(frames.AdminQuotaOp.delete_limit),
+        .qtype = @backingInt(types.QuotaType.user),
+        .enforced_mask = frames.MASK_UNCHANGED,
+        .statfs_project = frames.STATFS_UNCHANGED,
+        .id = 1000,
+        .bytes_soft = 0,
+        .bytes_hard = 0,
+        .inodes_soft = 0,
+        .inodes_hard = 0,
+        .grant_unit_bytes = 0,
+        .grant_unit_inodes = 0,
+        .sync_interval_ms = 0,
+        .cursor = 0,
+    } });
+    try testing.expectEqual(frames.AdminQuotaVerdict.ok, del_rep.admin_quota.head.getVerdict());
+    var j3 = try joiner.qsd.reserve(trip, 1000, 4096, 0);
+    try j3.commit(4096, 0, null); // now 24 KiB
+
+    const reset_rep = try conn_cli_to_mgr.call(.{ .admin_quota = .{
+        .op = @backingInt(frames.AdminQuotaOp.set_limit),
+        .qtype = @backingInt(types.QuotaType.user),
+        .enforced_mask = frames.MASK_UNCHANGED,
+        .statfs_project = frames.STATFS_UNCHANGED,
+        .id = 1000,
+        .bytes_soft = 0,
+        .bytes_hard = 24576,
+        .inodes_soft = 0,
+        .inodes_hard = 0,
+        .grant_unit_bytes = 0,
+        .grant_unit_inodes = 0,
+        .sync_interval_ms = 0,
+        .cursor = 0,
+    } });
+    try testing.expectEqual(frames.AdminQuotaVerdict.ok, reset_rep.admin_quota.head.getVerdict());
+    try testing.expectError(error.QuotaExceededUser, mgr.qsd.reserve(trip, 1000, 4096, 0));
+    try testing.expectError(error.QuotaExceededUser, joiner.qsd.reserve(trip, 1000, 4096, 0));
+
     joiner.flushAndReturnAll();
     mgr.flushAndReturnAll();
 }

@@ -23,6 +23,7 @@ const qsd_mod = @import("qsd.zig");
 const delta_codec = @import("delta_codec.zig");
 const control = @import("../sym/control_records.zig");
 const layout = @import("../../data/layout.zig");
+const log = @import("../../core/log.zig");
 
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -113,6 +114,9 @@ pub const Qmt = struct {
     /// Known live peers (appender_ids) so recall can also reach a peer holding
     /// un-synced deletes even if its tracked grant is 0.
     live_peers: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Soft-limit warning episodes for soft-only rules (`hard == 0`), where QSD
+    /// takes the unlimited fast path and never re-acquires.
+    soft_warned: std.AutoHashMapUnmanaged(types.QuotaKey, void) = .empty,
 
     sink: ?ControlSink = null,
     recall_seam: ?PeerRecallSeam = null,
@@ -133,6 +137,7 @@ pub const Qmt = struct {
         self.grants.deinit(self.gpa);
         self.pending_deltas.deinit(self.gpa);
         self.live_peers.deinit(self.gpa);
+        self.soft_warned.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -255,24 +260,42 @@ pub const Qmt = struct {
 
     /// Set explicit per-ID limits. If all four limits are 0, delegates to
     /// `deleteLimit` (never leaves `0/0/0/0` ghost records!).
+    /// Recalls existing unused grants and invalidates cached rules on all live
+    /// peers so new/lowered limits take effect immediately with zero grant leak.
     pub fn setLimit(self: *Qmt, qkey: types.QuotaKey, lim: types.QuotaLimits) QmtError!u64 {
         if (!lim.valid()) return error.InvalidLimits;
         if (lim.isZero()) {
             _ = try self.deleteLimit(qkey);
             return self.getConfig().config_gen;
         }
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        var next_cfg = self.config;
-        next_cfg.config_gen += 1;
-        const writes = [_]ControlWrite{
-            .{ .put_limit = .{ .key = qkey, .limits = lim } },
-            .{ .put_config = next_cfg },
-        };
-        try self.commitControl(&writes);
-        try self.limits.put(self.gpa, qkey, lim);
-        self.config = next_cfg;
-        return next_cfg.config_gen;
+        var peers_to_recall: std.ArrayList(u32) = .empty;
+        defer peers_to_recall.deinit(self.gpa);
+        var recall_epoch: u64 = 0;
+        var next_gen: u64 = 0;
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            var next_cfg = self.config;
+            next_cfg.config_gen += 1;
+            const writes = [_]ControlWrite{
+                .{ .put_limit = .{ .key = qkey, .limits = lim } },
+                .{ .put_config = next_cfg },
+            };
+            try self.commitControl(&writes);
+            try self.limits.put(self.gpa, qkey, lim);
+            _ = self.soft_warned.remove(qkey);
+            self.config = next_cfg;
+            next_gen = next_cfg.config_gen;
+            if (self.recall_seam != null) {
+                recall_epoch = self.recall_epoch;
+                self.recall_epoch += 1;
+                try self.collectRecallPeersLocked(qkey, &peers_to_recall);
+            }
+        }
+        if (peers_to_recall.items.len > 0) {
+            try self.runRecallSweep(qkey, recall_epoch, peers_to_recall.items);
+        }
+        return next_gen;
     }
 
     /// True quota deletion: physically removes `quota_limit:{type, id}` from
@@ -289,6 +312,7 @@ pub const Qmt = struct {
         };
         try self.commitControl(&writes);
         _ = self.limits.remove(qkey);
+        _ = self.soft_warned.remove(qkey);
         self.clearKeyGrantsLocked(qkey);
         self.config = next_cfg;
         return existed;
@@ -345,38 +369,11 @@ pub const Qmt = struct {
             // OR any other live peer (may hold un-synced deletes!).
             recall_epoch = self.recall_epoch;
             self.recall_epoch += 1;
-            var git = self.grants.iterator();
-            while (git.next()) |e| {
-                if (e.key_ptr.qkey.qtype == qkey.qtype and e.key_ptr.qkey.id == qkey.id and
-                    (e.value_ptr.bytes != 0 or e.value_ptr.inodes != 0))
-                {
-                    try appendUnique(&peers_to_recall, self.gpa, e.key_ptr.appender_id);
-                }
-            }
-            var pit = self.live_peers.keyIterator();
-            while (pit.next()) |pid| {
-                try appendUnique(&peers_to_recall, self.gpa, pid.*);
-            }
+            try self.collectRecallPeersLocked(qkey, &peers_to_recall);
         }
 
         // Execute recall RPCs OUTSIDE `self.mu` so peers never deadlock against QMT!
-        if (self.recall_seam) |seam| {
-            var replies: std.ArrayList(struct { peer: u32, rep: qsd_mod.RecallReply }) = .empty;
-            defer replies.deinit(self.gpa);
-            for (peers_to_recall.items) |peer| {
-                types.stats.quota_recalls_sent.inc();
-                if (seam.recall(seam.ctx, peer, qkey, recall_epoch)) |rep| {
-                    try replies.append(self.gpa, .{ .peer = peer, .rep = rep });
-                }
-            }
-            if (replies.items.len > 0) {
-                self.mu.lockUncancelable(self.io);
-                defer self.mu.unlock(self.io);
-                for (replies.items) |r| {
-                    try self.foldRecallLocked(r.peer, r.rep);
-                }
-            }
-        }
+        try self.runRecallSweep(qkey, recall_epoch, peers_to_recall.items);
 
         // Final carve attempt after recall sweep.
         self.mu.lockUncancelable(self.io);
@@ -741,6 +738,9 @@ pub const Qmt = struct {
             }
         }
         self.pending_deltas.clearRetainingCapacity();
+        self.soft_warned.clearRetainingCapacity();
+        var lit = self.limits.keyIterator();
+        while (lit.next()) |qk| self.noteSoftOnlyEpisodeLocked(qk.*);
         return res;
     }
 
@@ -761,6 +761,69 @@ pub const Qmt = struct {
         } else {
             try self.usage.put(self.gpa, qkey, u);
             try writes.append(self.gpa, .{ .put_usage = .{ .key = qkey, .usage = u } });
+        }
+        self.noteSoftOnlyEpisodeLocked(qkey);
+    }
+
+    fn noteSoftOnlyEpisodeLocked(self: *Qmt, qkey: types.QuotaKey) void {
+        const lim = self.limits.get(qkey) orelse {
+            _ = self.soft_warned.remove(qkey);
+            return;
+        };
+        // Hard-limited axes log soft crossings immediately on QSD via acquire;
+        // soft-only axes (hard == 0) never re-acquire after loading the rule,
+        // so QMT tracks their warning episode on sync/recovery.
+        const soft_only_bytes = lim.bytes_soft != 0 and !lim.hasHardBytes();
+        const soft_only_inodes = lim.inodes_soft != 0 and !lim.hasHardInodes();
+        if (!soft_only_bytes and !soft_only_inodes) {
+            _ = self.soft_warned.remove(qkey);
+            return;
+        }
+        const u = self.effectiveUsageLocked(qkey);
+        const over_soft = (soft_only_bytes and lim.overSoftBytes(u.bytes)) or
+            (soft_only_inodes and lim.overSoftInodes(u.inodes));
+        if (over_soft) {
+            if (!self.soft_warned.contains(qkey)) {
+                self.soft_warned.put(self.gpa, qkey, {}) catch return;
+                types.stats.quota_soft_crossings.inc();
+                log.warn("quota: {s} id {d} reached soft limit", .{ qkey.qtype.name(), qkey.id });
+            }
+        } else {
+            _ = self.soft_warned.remove(qkey);
+        }
+    }
+
+    fn collectRecallPeersLocked(self: *const Qmt, qkey: types.QuotaKey, out: *std.ArrayList(u32)) Allocator.Error!void {
+        var git = self.grants.iterator();
+        while (git.next()) |e| {
+            if (e.key_ptr.qkey.qtype == qkey.qtype and e.key_ptr.qkey.id == qkey.id and
+                (e.value_ptr.bytes != 0 or e.value_ptr.inodes != 0))
+            {
+                try appendUnique(out, self.gpa, e.key_ptr.appender_id);
+            }
+        }
+        var pit = self.live_peers.keyIterator();
+        while (pit.next()) |pid| {
+            try appendUnique(out, self.gpa, pid.*);
+        }
+    }
+
+    fn runRecallSweep(self: *Qmt, qkey: types.QuotaKey, recall_epoch: u64, peers: []const u32) Allocator.Error!void {
+        const seam = self.recall_seam orelse return;
+        var replies: std.ArrayList(struct { peer: u32, rep: qsd_mod.RecallReply }) = .empty;
+        defer replies.deinit(self.gpa);
+        for (peers) |peer| {
+            types.stats.quota_recalls_sent.inc();
+            if (seam.recall(seam.ctx, peer, qkey, recall_epoch)) |rep| {
+                try replies.append(self.gpa, .{ .peer = peer, .rep = rep });
+            }
+        }
+        if (replies.items.len > 0) {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (replies.items) |r| {
+                try self.foldRecallLocked(r.peer, r.rep);
+            }
         }
     }
 
@@ -1130,4 +1193,38 @@ test "QMT replaceAllUsage reconciles usage, prunes vanished keys, clears pending
     try testing.expect(qmt.getLimit(p1) != null);
     try testing.expectEqual(@as(usize, 2), spy.puts);
     try testing.expectEqual(@as(usize, 1), spy.deletes);
+}
+
+test "QMT soft-only limit (hard == 0) fires soft crossing once per episode on applySync and resets when cleared" {
+    const gpa = testing.allocator;
+    var qmt = Qmt.init(gpa, testing.io, 4 * 1024 * 1024);
+    defer qmt.deinit();
+
+    const uk = types.QuotaKey.user(2000);
+    _ = try qmt.setLimit(uk, .{ .bytes_soft = 8192, .bytes_hard = 0 });
+
+    const before = types.stats.quota_soft_crossings.load();
+    // Below soft (4 KiB): no crossing.
+    const s1 = [_]qsd_mod.SyncItem{.{ .qkey = uk, .bypass_dbytes = 4096 }};
+    try testing.expectEqual(SyncVerdict.applied, try qmt.applySync(1, 0, 1, &s1));
+    try testing.expectEqual(before, types.stats.quota_soft_crossings.load());
+
+    // Crosses soft (4 KiB -> 12 KiB): fires once!
+    const s2 = [_]qsd_mod.SyncItem{.{ .qkey = uk, .bypass_dbytes = 8192 }};
+    try testing.expectEqual(SyncVerdict.applied, try qmt.applySync(1, 0, 2, &s2));
+    try testing.expectEqual(before + 1, types.stats.quota_soft_crossings.load());
+
+    // Staying over soft (12 KiB -> 16 KiB): does NOT re-fire!
+    const s3 = [_]qsd_mod.SyncItem{.{ .qkey = uk, .bypass_dbytes = 4096 }};
+    try testing.expectEqual(SyncVerdict.applied, try qmt.applySync(1, 0, 3, &s3));
+    try testing.expectEqual(before + 1, types.stats.quota_soft_crossings.load());
+
+    // Drops below soft (16 KiB -> 4 KiB), then crosses again (4 KiB -> 12 KiB): fires a second episode!
+    const s4 = [_]qsd_mod.SyncItem{.{ .qkey = uk, .bypass_dbytes = -12288 }};
+    try testing.expectEqual(SyncVerdict.applied, try qmt.applySync(1, 0, 4, &s4));
+    try testing.expectEqual(before + 1, types.stats.quota_soft_crossings.load());
+
+    const s5 = [_]qsd_mod.SyncItem{.{ .qkey = uk, .bypass_dbytes = 8192 }};
+    try testing.expectEqual(SyncVerdict.applied, try qmt.applySync(1, 0, 5, &s5));
+    try testing.expectEqual(before + 2, types.stats.quota_soft_crossings.load());
 }

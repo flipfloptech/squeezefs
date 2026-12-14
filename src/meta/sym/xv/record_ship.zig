@@ -762,7 +762,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 error.PermissionDenied => service.Answer.refused(error.PermissionDenied, "ship_write refused by inode flags"),
                 error.FileTooBig => service.Answer.refused(error.FileTooBig, "ship_write past file size limit"),
                 error.NoSpaceLeft => service.Answer.refused(error.NoSpaceLeft, "ship_write out of space"),
-                error.QuotaExceeded => service.Answer.refused(error.QuotaExceeded, "ship_write quota exceeded"),
+                error.QuotaExceeded => service.Answer.userRefused(error.QuotaExceeded, "ship_write quota exceeded"),
                 error.InvalidArgument => service.Answer.refused(error.InvalidArgument, "ship_write invalid argument"),
                 error.Io => service.Answer.refused(error.InputOutput, "ship_write I/O error at holder"),
             };
@@ -798,7 +798,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 error.Deferred => service.Answer.deferred("merge_blocks deferred at holder"),
                 error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving merge_blocks"),
                 error.Rejected => service.Answer.rejected("merge_blocks rejected (proof missing or corrupt)"),
-                error.QuotaExceeded => service.Answer.refused(error.QuotaExceeded, "merge_blocks quota exceeded"),
+                error.QuotaExceeded => service.Answer.userRefused(error.QuotaExceeded, "merge_blocks quota exceeded"),
                 error.Io => service.Answer.refused(error.InputOutput, "merge_blocks I/O error at holder"),
             };
             switch (res) {
@@ -868,7 +868,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 // `STATUS_REJECTED`, never the merits tripwire (the
                 // requester counts its terminal publish failures).
                 error.Rejected => service.Answer.rejected("the holder rejected the record verb (no publish face, a block without its DMA proof, or an unarmed command)"),
-                error.QuotaExceeded => service.Answer.refused(error.QuotaExceeded, "quota exceeded"),
+                error.QuotaExceeded => service.Answer.userRefused(error.QuotaExceeded, "quota exceeded"),
                 error.Io, error.HolderUnreachable => blk: {
                     stats.record_refusals.fire("a served record verb failed on its merits");
                     break :blk service.Answer.refused(error.InputOutput, "the holder could not apply the record verb");

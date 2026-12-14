@@ -694,30 +694,45 @@ pub const Qsd = struct {
     }
 
     pub fn applyConfigFields(self: *Qsd, enforced_mask: u8, statfs_project: bool, config_gen: u64) void {
-        const prev_gen = self.config_gen.load(.acquire);
         self.enforced_mask.store(enforced_mask, .release);
         self.statfs_project.store(statfs_project, .release);
         types.stats.quota_enforced_mask.set(enforced_mask);
-        if (config_gen > prev_gen) {
-            self.config_gen.store(config_gen, .release);
-            self.mu.lockUncancelable(self.io);
-            defer self.mu.unlock(self.io);
-            var it = self.cells.valueIterator();
-            while (it.next()) |cp| {
-                // Force rule re-check against QMT if a limit may have changed.
-                if (cp.*.config_gen.load(.acquire) < config_gen) {
-                    cp.*.rule_loaded.store(false, .release);
-                }
+        if (config_gen <= self.config_gen.load(.acquire)) return;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (config_gen <= self.config_gen.load(.acquire)) return;
+        self.config_gen.store(config_gen, .release);
+        var it = self.cells.valueIterator();
+        while (it.next()) |cp| {
+            // Force rule re-check against QMT if a limit may have changed.
+            if (cp.*.config_gen.load(.acquire) < config_gen) {
+                cp.*.rule_loaded.store(false, .release);
             }
         }
     }
 
-    /// Immediately delete a cached rule (called when QMT broadcasts a rule
-    /// deletion so no `0/0/0/0` ghost lingers on any peer).
+    /// Invalidate a cached rule so the next `reserve` reloads updated limits
+    /// from QMT without poisoning `rule_loaded = true` or leaking unused grants.
+    pub fn invalidateCachedRule(self: *Qsd, qkey: types.QuotaKey, gen: u64) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.cells.get(qkey)) |cell| {
+            if (cell.config_gen.load(.acquire) < gen) {
+                cell.rule_loaded.store(false, .release);
+            }
+        }
+    }
+
+    /// Immediately delete a cached rule (called ONLY when QMT broadcasts a true
+    /// rule deletion so no `0/0/0/0` ghost lingers on any peer).
     pub fn deleteCachedRule(self: *Qsd, qkey: types.QuotaKey, gen: u64) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        if (self.cells.get(qkey)) |cell| cell.clearRule(gen);
+        if (self.cells.get(qkey)) |cell| {
+            if (cell.config_gen.load(.acquire) <= gen) {
+                cell.clearRule(gen);
+            }
+        }
     }
 
     pub fn getOrCreateCell(self: *Qsd, qkey: types.QuotaKey) Allocator.Error!*GrantCell {
@@ -964,13 +979,20 @@ pub const Qsd = struct {
                 types.stats.noteEdquot(cell.qkey.qtype);
                 return types.exceededFor(cell.qkey.qtype);
             };
+            if (reply.granted_bytes != 0) _ = cell.bytes_avail.fetchAdd(reply.granted_bytes, .acq_rel);
+            if (reply.granted_inodes != 0) _ = cell.inodes_avail.fetchAdd(reply.granted_inodes, .acq_rel);
+            // Stale in-flight acquire reply from an older `config_gen`: preserve
+            // grant conservation, keep `rule_loaded = false`, and retry at the
+            // current generation so a newer limit cannot be overwritten.
+            if (reply.config_gen < self.config_gen.load(.acquire)) {
+                cell.rule_loaded.store(false, .release);
+                continue;
+            }
             cell.applyRule(reply.limits, reply.over_hard, reply.over_soft, reply.config_gen);
             if (reply.enforced_mask) |em| {
                 const sp = reply.statfs_project orelse self.statfsProjectEnabled();
                 self.applyConfigFields(em, sp, reply.config_gen);
             }
-            if (reply.granted_bytes != 0) _ = cell.bytes_avail.fetchAdd(reply.granted_bytes, .acq_rel);
-            if (reply.granted_inodes != 0) _ = cell.inodes_avail.fetchAdd(reply.granted_inodes, .acq_rel);
 
             const need_b = want_bytes != 0 and cell.hard_bytes.load(.acquire) != 0;
             const need_i = want_inodes != 0 and cell.hard_inodes.load(.acquire) != 0;

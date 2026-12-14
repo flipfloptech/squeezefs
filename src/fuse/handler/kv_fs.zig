@@ -6138,11 +6138,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // BEFORE acquiring `(3.7)` `layout_lock` (lock-order law).
             var pre_qres: quota_qsd.QuotaReservation = .noop;
             defer pre_qres.release();
+            var skipped_staged_pre_qres = false;
             if (!is_foreign and self.quotaEnforced() and len > 0) {
                 const cached0 = if (self.data.hasVolumes()) self.data.cachedReadHead(local) else null;
                 const fast_staged_ow = cached0 != null and cached0.?.kind == .staged and end <= @max(cached0.?.size, self.pending.claimOf(local));
                 const known_striped = cached0 != null and cached0.?.kind == .striped;
-                if (!fast_staged_ow and !known_striped) {
+                if (fast_staged_ow) {
+                    skipped_staged_pre_qres = true;
+                } else if (!known_striped) {
                     const pre_kind: layout.Kind = if (cached0) |h| h.kind else if (self.data.hasVolumes()) ((self.layoutKindView(local) catch null) orelse .inline_) else .inline_;
                     if (pre_kind != .striped) {
                         const pre_v = try self.readHeld(local);
@@ -6182,7 +6185,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // One compact header lookup in `read_view.Table.heads` serves the
             // staged fast path, the layout kind check, and `writeStriped`'s
             // prelude (replacing 3–4 separate lookups per non-shared write).
-            const cached_head = if (self.data.hasVolumes() and !is_foreign) self.data.cachedReadHead(local) else null;
+            var cached_head = if (self.data.hasVolumes() and !is_foreign) self.data.cachedReadHead(local) else null;
             if (self.data.hasVolumes() and self.data.stagingOn() and self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0 and !is_foreign) {
                 const staged_pt: ?Data.StagedPoint = if (cached_head) |h|
                     (if (h.kind == .staged and h.flags & record.INODE_FLAGS_RESTRICT == 0) .{ .size = @max(h.size, self.pending.claimOf(local)), .file_id = h.file_id } else null)
@@ -6204,6 +6207,26 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         return .{ .size = @intCast(data.len) };
                     }
                 };
+            }
+            // Fast staged overwrite declined (e.g. file truncated up past its
+            // resident staged image): drop `(3.7)` and reserve any `alloc_bytes`
+            // growth before re-staging or promoting.
+            if (skipped_staged_pre_qres and self.quotaEnforced()) {
+                self.dropLayoutLock(&layout_lock);
+                const pre_v = try self.readHeld(local);
+                const max_reach = @max(pre_v.size, end);
+                const want_alloc: u64 = if (max_reach <= self.block_size)
+                    layout.subBlockQuotaBytes(max_reach, self.block_size)
+                else if (pre_v.size > 0)
+                    self.block_size
+                else
+                    0;
+                const delta_want = want_alloc -| pre_v.alloc_bytes;
+                if (delta_want != 0) {
+                    pre_qres = try self.reserveQuota(.{ .uid = pre_v.uid, .gid = pre_v.gid, .projid = pre_v.projid }, c.uid, delta_want, 0);
+                }
+                layout_lock = self.data.lockLayout(self.io, local);
+                cached_head = if (self.data.hasVolumes()) self.data.cachedReadHead(local) else null;
             }
             // A striped file's write needs its layout's kind alone (the
             // plane resolves the blocks): reuse the compact header lookup

@@ -23235,6 +23235,69 @@ test "smoke: DISTRIBUTED QUOTAS across two mounted daemons (QMT on manager A + Q
         );
         defer gpa.free(after_del);
         try testing.expectEqualStrings("ok\n", after_del);
+
+        // 6b. Re-setting a hard limit on an ALREADY-CACHED user (uid 2001 has live
+        //     unlimited cells on both A and B!) must immediately enforce EDQUOT on
+        //     BOTH manager A and joiner B, including staged truncate-up writes!
+        var reset_u = blankReq(.set_limit);
+        reset_u.qtype = @backingInt(quota_types.QuotaType.user);
+        reset_u.id = 2001;
+        reset_u.bytes_soft = 4 * MiB;
+        reset_u.bytes_hard = 8 * MiB; // below uid 2001's current 8 MiB + 8 KiB!
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, (try callQuota(&cli_a, rbuf, reset_u)).head.getVerdict());
+
+        const over_user_script =
+            \\set -e
+            \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+            \\import errno, os
+            \\fd = os.open("p42/unlim.bin", os.O_WRONLY)
+            \\try:
+            \\    try:
+            \\        os.pwrite(fd, b"X" * 4096, 8192)
+            \\        raise AssertionError("expected EDQUOT after setting hard limit on cached user")
+            \\    except OSError as e:
+            \\        assert e.errno == errno.EDQUOT, f"expected EDQUOT, got {e}"
+            \\finally:
+            \\    os.close(fd)
+            \\'
+            \\echo ok
+        ;
+        const oa_u = try rig.onMount(over_user_script);
+        defer gpa.free(oa_u);
+        try testing.expectEqualStrings("ok\n", oa_u);
+        const ob_u = try b.onMount(over_user_script);
+        defer gpa.free(ob_u);
+        try testing.expectEqualStrings("ok\n", ob_u);
+
+        // Staged truncate-up enforcement: raise uid 2001 limit to 8 MiB + 24 KiB,
+        // truncate 8 KiB staged file up to 64 KiB (sparse), then write at offset 32 KiB
+        // (would re-stage a 64 KiB image > 24 KiB headroom) -> EDQUOT!
+        reset_u.bytes_hard = 8 * MiB + 24 * 1024;
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, (try callQuota(&cli_a, rbuf, reset_u)).head.getVerdict());
+        const trunc_up_script =
+            \\set -e
+            \\setpriv --reuid=2001 --regid=2001 --clear-groups python3 -c '
+            \\import errno, os
+            \\fd = os.open("p42/unlim.bin", os.O_RDWR)
+            \\try:
+            \\    os.ftruncate(fd, 65536)
+            \\    try:
+            \\        os.pwrite(fd, b"T" * 4096, 32768)
+            \\        raise AssertionError("expected EDQUOT on staged write after truncate-up")
+            \\    except OSError as e:
+            \\        assert e.errno == errno.EDQUOT, f"expected EDQUOT, got {e}"
+            \\    os.ftruncate(fd, 8192)
+            \\finally:
+            \\    os.close(fd)
+            \\'
+            \\echo ok
+        ;
+        const ot_u = try rig.onMount(trunc_up_script);
+        defer gpa.free(ot_u);
+        try testing.expectEqualStrings("ok\n", ot_u);
+
+        // Clean up temporary user 2001 rule before crash-recovery step.
+        try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, (try callQuota(&cli_a, rbuf, del_u)).head.getVerdict());
     }
 
     // Check 0 tripwires on both A and B before teardown + crash recovery.

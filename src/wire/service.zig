@@ -50,6 +50,10 @@ pub const Answer = union(enum) {
         retry_after_ms: u32 = 0,
         slot: u16 = 0,
         holder: u32 = 0,
+        /// True when a `.refused` reply carries an expected user-facing POSIX
+        /// refusal (e.g. `EDQUOT` on a shipped op) rather than a broken
+        /// cluster invariant — skips firing `cluster_wire_service_refusals`.
+        user_error: bool = false,
     };
 
     pub fn rejected(reason: []const u8) Answer {
@@ -57,6 +61,9 @@ pub const Answer = union(enum) {
     }
     pub fn refused(err: errors.Error, reason: []const u8) Answer {
         return .{ .status = .{ .status = .refused, .err = err, .reason = reason } };
+    }
+    pub fn userRefused(err: errors.Error, reason: []const u8) Answer {
+        return .{ .status = .{ .status = .refused, .err = err, .reason = reason, .user_error = true } };
     }
     pub fn deferred(reason: []const u8) Answer {
         return .{ .status = .{ .status = .deferred, .err = error.Deferred, .reason = reason } };
@@ -155,7 +162,7 @@ pub const Service = struct {
                 std.debug.assert(s.status != .ok);
                 switch (s.status) {
                     .rejected => stats.cluster_wire_screens_rejected.inc(),
-                    .refused => stats.cluster_wire_service_refusals.fire(s.reason),
+                    .refused => if (!s.user_error) stats.cluster_wire_service_refusals.fire(s.reason),
                     else => {},
                 }
                 if (s.err) |e| {

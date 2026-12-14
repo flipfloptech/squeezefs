@@ -44,7 +44,7 @@
 
 const std = @import("std");
 
-/// The epoch of a cache nobody armed — the shipped single-writer posture:
+/// The epoch of a cache nobody armed (a writer-owned local cache):
 /// every node is stamped with it, so the hit-path compare always agrees and
 /// no revalidation can drop a mapping the local mount owns.
 pub const unarmed_epoch: u64 = 0;

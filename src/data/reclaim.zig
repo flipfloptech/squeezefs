@@ -587,7 +587,7 @@ const VolRow = struct {
     alloc: *BlockAllocator,
     target: Target,
     /// Rung 6: the allocation holder the frees ship to (null = this mount
-    /// decides locally — the single-writer class and the holder itself).
+    /// decides locally — the allocation holder itself or offline/unit opens).
     free_target: ?FreeTarget = null,
     queued: Atomic(u64) = .init(0),
     /// This volume ever elided a free: the debt drainer's target set.

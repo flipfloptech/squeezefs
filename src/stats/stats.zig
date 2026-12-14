@@ -156,7 +156,7 @@ pub const Mount = struct {
     /// `-o interception`: the client bypass's session host is armed.
     interception: bool = false,
     /// The cluster wire's advertised endpoint (`host:port`); empty on a
-    /// mount with no listener (a `--single-writer` class).
+    /// mount with no listener (e.g. a `-o ro` reader mount).
     wire_endpoint: []const u8 = "",
 };
 

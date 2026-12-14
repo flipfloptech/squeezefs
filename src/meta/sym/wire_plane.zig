@@ -741,8 +741,8 @@ pub const WirePlane = struct {
     /// The online attach's data admission (a joiner's; `bindDataFence`).
     data_admit: ?DataAdmit = null,
 
-    /// Arm the plane (module doc); null on a set whose volume 0 carries no
-    /// symmetric plane (the `--single-writer` class: no wire). The posture
+    /// Arm the plane (module doc); null when volume 0 carries no armed
+    /// symmetric writer plane (e.g. a `-o ro` reader mount). The posture
     /// is volume 0's: its appender set makes this daemon the manager, its
     /// joined set a member.
     pub fn start(gpa: Allocator, io: Io, set: *MetaSet, env: *const std.process.Environ.Map, raw_cpus: u32, mem_budget_bytes: u64, xv_plane: *xv.set_bind.SetPlane, read_only: bool) StartError!?*WirePlane {

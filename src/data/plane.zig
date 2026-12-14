@@ -167,9 +167,9 @@ pub const BlockKey = read_size_class.BlockKey;
 pub const WRITE_CACHE_FLOOR: u64 = 64 * derive.MiB;
 
 /// THIS mount's staging owner (0003 §T.1, §BG): volume 0's appender
-/// identity — the manager's `(node, home-volume index)` at appender 0, a
-/// joiner's `(node, mount-point slot)` at its appender id, a
-/// `--single-writer` D0 winner's `(node, 0)` — on the set's identity, with
+/// identity — the manager's `(node, home-volume index)` at appender 0, or
+/// a joiner's `(node, mount-point slot)` at its appender id — on the set's
+/// identity, with
 /// this incarnation's pid and the MEMBER identity the mount presents on
 /// the fabric (`member`: `staging.memberIdentity` of its host pair, 0 on a
 /// local device). The member scope is `(mount slot, member)`.

@@ -49,10 +49,10 @@ SUITE_META_MEMBERS=${SUITE_META_MEMBERS:-1}
 SUITE_SETS_DIR=${SUITE_SETS_DIR:-}
 # The product's floors (`squeezefs format`'s refusals; measured on 7e0792a,
 # docs/evidence/rung-10-small-volume.md): a metadata volume formats from
-# 11,800,576 B at the default 256 KiB node under --single-writer — the
-# 8 MiB journal floor (`geometry.journal_ring_min`), the superblock, the
-# 128 KiB ledger and the bitmap bring the heap to 8,650,752 B, then the 12
-# heap extents the plan requires (`compactionReserveExtents` 8 + 4) and
+# 12,062,720 B at the default 256 KiB node — the 8 MiB journal floor
+# (`geometry.journal_ring_min`), the superblock, the 128 KiB ledger and the
+# bitmap bring the heap to 8,650,752 B, then the 13 heap extents the plan
+# requires (`compactionReserveExtents` 8 + 5, including appender_dir) and
 # the 4 KiB DUR-5 tail copy — 12 MiB rounded; a data volume from three
 # chunks of the 4 MiB block (two reserved, one usable:
 # `transform.capacityBlocks`), 12 MiB. The smallest set is 36 MiB.

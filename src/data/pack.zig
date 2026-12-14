@@ -104,7 +104,7 @@ pub const stats = struct {
     pub var pack_open_scopes: counters.Gauge = .{};
     pub var pack_max_slot_bytes: counters.Gauge = .{};
     /// `pack_release_untracked_noops`: a pin release on a block the
-    /// allocator no longer tracks — must stay 0 single-writer.
+    /// allocator no longer tracks — must stay 0 on a solo mount.
     pub var pack_release_untracked_noops: counters.Tripwire = .init("pack_release_untracked_noops");
     /// `pack_pin_refcount_drift`: at seal `refcount + released ≠ committed
     /// + inflight + 1` — the words disagree (Q-15). Must stay 0.

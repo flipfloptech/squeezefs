@@ -305,8 +305,8 @@ pub const OpenOptions = struct {
     /// caller (`meta_set`) opens volume 0 of a symmetric set with a join
     /// posture at hand and will `openJoined` on `Busy`, so the flock's
     /// `EWOULDBLOCK` logs at info naming the manager. False keeps the loud
-    /// refusal (a `--single-writer` volume, a member past 0, a reader, the
-    /// in-process harnesses).
+    /// refusal (a member past 0, a reader, offline verbs, or in-process
+    /// harnesses).
     join_door: bool = false,
 };
 
@@ -533,7 +533,7 @@ pub const KvBackend = struct {
     gate_ns: u64 = 0,
     /// The symmetric plane's appender set (region 0 = this mount's ring
     /// with `is_manager`, the in-process regions, the manager); null on a
-    /// single-writer volume and on a joiner.
+    /// reader or a joiner.
     sym: ?*sym.bind.AppenderSet = null,
     /// The JOINED posture's plane (`openJoined`): the region over the
     /// wire, the grant pool, the manager's session; null otherwise.
@@ -1090,9 +1090,9 @@ pub const KvBackend = struct {
     ///
     /// 1. NO flock (the claim IS the join), no superblock repair, no
     ///    writer claim: the device registered O_DIRECT read-write.
-    /// 2. The superblock (it must carry the symmetric plane: a
-    ///    `--single-writer` volume has no join door) and the newest ledger
-    ///    record — the checkpointed PROJECTION. Ring 0 is NOT replayed: a
+    /// 2. The superblock (must carry `SYMMETRIC_PLANE`, incompat bit 0) and
+    ///    the newest ledger record — the checkpointed PROJECTION. Ring 0 is
+    ///    NOT replayed: a
     ///    replay would dirty tree 0's nodes in THIS cache and the joiner's
     ///    flush pass would append them over the manager's leaves.
     /// 3. The cache; the control tree opened READ-ONLY at the record's
@@ -2094,8 +2094,8 @@ pub const KvBackend = struct {
         return be.publishGuestRoots();
     }
 
-    /// The per-volume `sym` words of a volume with no appender set (the
-    /// `--single-writer` class): zeros and `solo` (`sym/bind.zig`).
+    /// The per-volume `sym` words of a volume with no appender set (e.g. a
+    /// `-o ro` reader mount): zeros and `solo` (`sym/bind.zig`).
     pub fn writeSoloSymStatsJson(be: *KvBackend, w: *Io.Writer) Io.Writer.Error!void {
         return sym.bind.AppenderSet.writeSoloStatsJson(be, w);
     }

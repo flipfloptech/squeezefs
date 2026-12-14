@@ -296,8 +296,7 @@ suite_mount() {
 
 # ---- two daemons of one set on one host (tarx.sh's A-B-B-A row) ------------
 #
-# The set is formatted in the SYMMETRIC posture whatever SUITE_SINGLE_WRITER
-# says; the first daemon wins D0 and is the MANAGER, the second
+# The first daemon wins D0 and is the MANAGER, the second
 # finds the manager's listener through the page and JOINS as appender 1
 # (charter §5.7; the smoke's TWO MOUNTS OF ONE SET ON ONE HOST row). Both
 # members live on this host, so the ONE listener binds loopback
@@ -309,7 +308,6 @@ suite_mount() {
 suite_mount_pair() {
   local tag=$1 peer=$2; shift 2
   export SQUEEZEFS_MW_BIND=${SUITE_MW_BIND:-127.0.0.1:0}
-  local SUITE_SINGLE_WRITER=0
   suite_mount "$tag" "$@"
   suite_mount_peer "$tag" "$peer" "$@"
 }

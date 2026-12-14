@@ -250,8 +250,8 @@ pub const FleetDispatch = struct {
         return self.vtable.shardLeaseTtlMs(self.ctx);
     }
 
-    /// The zero-capacity dispatcher: `run()` verbatim (a single-writer
-    /// mount's fsck is literally the shipped path).
+    /// The zero-capacity dispatcher: `run()` verbatim (a solo mount's fsck
+    /// runs locally with no remote shards).
     pub const none: FleetDispatch = .{ .ctx = @ptrCast(@constCast(&none_ctx)), .vtable = &none_vt };
     const none_ctx: u8 = 0;
     const none_vt: VTable = .{ .readCapacity = &noneCapacity, .queueReadShard = &noneQueue, .collectReadShard = &noneCollect, .release = &noneRelease, .retireFleetShards = &noneRetire, .shardLeaseTtlMs = &noneTtl };

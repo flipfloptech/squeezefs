@@ -138,8 +138,8 @@ pub const ForeignTouch = struct {
 pub const Door = struct {
     table: *LeaseTable,
     io: Io,
-    /// False on a single-writer volume: no lease verdicts, only the
-    /// cutover state parks.
+    /// False before the symmetric plane arms (offline/unit opens): no lease
+    /// verdicts, only the cutover state parks.
     armed: bool,
     hosted: ?Hosted = null,
     first_touch: ?FirstTouch = null,

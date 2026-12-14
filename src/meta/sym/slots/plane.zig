@@ -3,8 +3,8 @@
 //! 0, §4.5–§4.8 the accept / the transfer / the cadence, §5 the page
 //! homes): ONE per `KvBackend`, created BEFORE its conveyor so the door is
 //! the conveyor's step 0 from the first commit, ARMED by the appender set
-//! once the manager lease is held (a single-writer volume's plane stays
-//! unarmed: no lease verdicts, the cutover state alone parks).
+//! once the manager lease is held (stays unarmed for offline/unit opens:
+//! no lease verdicts, the cutover state alone parks).
 //!
 //! In one process every region over a volume shares this plane: region
 //! 0's commits enter the door through the conveyor seam (`me = 0`), an

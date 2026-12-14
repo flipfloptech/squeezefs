@@ -902,7 +902,7 @@ fn readMountStats(gpa: std.mem.Allocator, io: Io, mountpoint: []const u8) ?[]u8 
 /// identity, its config, and on a mountpoint the live daemon — the
 /// `.stats` headline, read by key name, and the holder's `df` rule
 /// (charter §5.5: used = the bitmap population minus this writer's own
-/// unconsumed grant window; absent on a `--single-writer` mount, where both
+/// unconsumed grant window; absent on a `-o ro` reader mount, where both
 /// gauges read 0).
 pub fn writeSetSection(w: *Io.Writer, meta: MetaTotals, cfg: ConfigView, mount: ?MountView) Io.Writer.Error!void {
     try w.writeAll("volume set: ");

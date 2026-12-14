@@ -207,10 +207,9 @@ while :; do
   if grep -q 'another writer holds the single-writer guard' <<< "$out" && grep -qE 'holds the writer lock \(claim:|claimed by a live writer \(claim:' "$log" 2>/dev/null; then
     lpid=$(grep -oE '(holds the writer lock|claimed by a live writer) \(claim: id=[0-9a-f]*, pid=[0-9]*' "$log" | head -1 | grep -o 'pid=[0-9]*' | cut -d= -f2)
     # On its way out = its own log says so ("stop requested"); a holder
-    # serving a live mount (the `mount` group's second mount of SCRATCH_DEV
-    # under `SUITE_SINGLE_WRITER=1`: generic/409–411, 589, 732 — under the
-    # symmetric default it JOINS and never comes here) is refused at once,
-    # never waited for: twelve 60 s waits made one test 40 minutes.
+    # actively serving a live mount (a racing second mount joins on a live
+    # listener and only lands here if the join door refused) is refused at
+    # once, never waited for: twelve 60 s waits made one test 40 minutes.
     # ("exiting": a daemon leaving on its own — a FAILED volume after dm-error
     # — whose claim stands by design until its pid is provably dead.)
     # A holder whose own mountpoint is no longer served is leaving too (a

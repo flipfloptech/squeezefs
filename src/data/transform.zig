@@ -1290,7 +1290,7 @@ pub const linux_keys = if (builtin.os.tag == .linux) struct {
 
 /// `max(16, writers_known × 2)`: one blob per writer-process incarnation
 /// that still has live blocks; the floor is the shipped posture for a
-/// single-writer set whose history spans a dozen remounts.
+/// solo set whose history spans a dozen remounts.
 pub fn unwrapCacheCapacity(writers_known: u32) u32 {
     return @max(16, writers_known * 2);
 }

@@ -548,9 +548,9 @@ fn mountMain(ctx: *Ctx) u8 {
     defer if (plane_open) plane.close();
     const flush_interval_ms = checkpoint.flushIntervalMsFromEnv(env);
     // The TTL law (decision 0003 §AB.2): a joiner and a reader start
-    // (and stay) PEERED; a manager or a `--single-writer` set starts
-    // ISOLATED until a member joins — an interception mount too (§CE): the
-    // host's limiter invalidates every change its ring makes.
+    // (and stay) PEERED; a manager starts ISOLATED until a member joins —
+    // an interception mount too (§CE): the host's limiter invalidates
+    // every change its ring makes.
     var coherence: KernelCoherence = .{
         .io = io,
         .gpa = gpa,
@@ -657,7 +657,7 @@ fn mountMain(ctx: *Ctx) u8 {
     // ladder of every volume it opened, so it is their MANAGER — ONE
     // listener serving the manager, membership, ledger, token and
     // cross-owner families, the endpoint published for the joiners. A
-    // `--single-writer` set arms no wire; a reader's plane is above.
+    // `-o ro` reader's plane is above and arms no wire listener.
     const wire: ?*sym_wire.WirePlane = if (xv_bound) |xb| sym_wire.WirePlane.start(gpa, io, be, env, facts.cpus, ctx.budget_bytes, &xb.plane, ctx.opts.read_only) catch |e| return ctx.failed("the cluster wire could not arm: {s}", .{sym_wire.startReason(e)}) else null;
     var wire_live = true;
     defer if (wire_live) if (wire) |wp| wp.stop();
@@ -799,8 +799,8 @@ fn mountMain(ctx: *Ctx) u8 {
     // FUSE session and the interception host call: every op an in-flight
     // slot move refuses is re-issued by the daemon — parked on the mount's
     // move epoch (every member's lease table bumps it), bounded by the
-    // lattice's T_park_max — never answered EAGAIN. A `--single-writer`
-    // mount has no wire and no move: the gate is not armed.
+    // lattice's T_park_max — never answered EAGAIN. A `-o ro` reader mount
+    // has no wire and no move: the gate is not armed.
     // The set's tables keep the pointer to the end: this frame outlives
     // the set's close on every exit.
     var moves = sym_slots.moves.Moves.init(io);
@@ -850,8 +850,8 @@ fn mountMain(ctx: *Ctx) u8 {
     }
     // The request timeout (decision 0003 §Z): the lattice's whole deadline
     // for one request — T_owner for the set to give a peer up, then the
-    // park that follows (the move gate's T_park_max; a `--single-writer`
-    // mount has no park and takes the same bound at the constant T_owner).
+    // park that follows (the move gate's T_park_max; a quiescent `-o ro`
+    // mount with no wire or reader plane takes the constant T_owner).
     const lattice_t_owner_ms: u64 = if (wire) |wp| wp.t_owner_ms else if (rplane) |rp| rp.tOwnerMs() else lease_clock.T_OWNER_MS;
     const lattice_park_max_ms: u64 = move_deadline_ms orelse sym_park.tParkMaxMs(extent_grant.failoverBoundMs(0, 0), sym_park.graceMs(lease_clock.T_OWNER_MS));
     var session_refusal: transport.session.Refusal = .none;

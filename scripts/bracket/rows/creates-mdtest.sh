@@ -6,9 +6,8 @@
 # sizes the measured count to ≥ 1.1 × the span (floor MD_MIN_ITEMS per task);
 # the record carries the real elapsed time. Created trees are removed AFTER
 # the measured span (outside the record) so the scratch stays bounded; the
-# store still ages (journal, slot trees, inos). Also the posture row's
-# workload (`--lever posture`): a solo symmetric mount must sit within noise
-# of `--single-writer` with the wire census 0.
+# store still ages (journal, slot trees, inos). A solo mount must complete
+# with the wire census 0.
 ROW_KIND=metadata
 ROW_NEEDS_SHIM=0
 MDTEST=${MDTEST:-$BRK_TOOLS/mdtest}

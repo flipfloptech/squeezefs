@@ -2206,9 +2206,9 @@ pub fn stagingIdentity(set_uuid: [16]u8) u64 {
 /// fences between, stable across the member's incarnations (an explicit
 /// pair, `/etc/nvme`'s, or the machine-id derivation salted by the mount
 /// point) and different for two identities on one host. WHY a separate
-/// member beside the mount slot: a `--single-writer` D0 winner and the
-/// manager both present slot 0, and a second identity on the same host
-/// that preempts a stopped holder's key past T_owner is ANOTHER member —
+/// member beside the mount slot: a volume's manager always presents slot
+/// 0, and a second identity on the same host that preempts a stopped
+/// holder's key past T_owner is ANOTHER member —
 /// its ring is its own; the fenced holder's residents stay the holder's
 /// (the flush-window exposure, loud). A local device (no fabric record)
 /// has one member per host: 0.

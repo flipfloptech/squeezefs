@@ -111,7 +111,7 @@ pub const Resolver = struct {
     /// null when no endpoint is published.
     dial: *const fn (ctx: *anyopaque, identity: ClientId, holder: u32) ?Link,
 
-    /// A flat / single-writer mount: every slot is local.
+    /// Unarmed resolver (offline/unit opens): every slot is local.
     pub const unarmed: Resolver = .{ .ctx = @ptrFromInt(1), .homeOf = &allLocal, .refresh = &allLocalRefresh, .dial = &noDial };
 
     fn allLocal(_: *anyopaque, _: u16) Home {

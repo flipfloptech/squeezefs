@@ -120,7 +120,7 @@ pub fn envExplicitTtls(env: *const std.process.Environ.Map) u4 {
 /// the recall (`INVAL_ENTRY` per name, `INVAL_INODE` per object), this
 /// daemon's own non-kernel changes (a served step or ship, a job, a tool)
 /// at the conveyor's terminal outcome. On an ISOLATED mount — no peer
-/// writer (a `--single-writer` set; a manager no member has joined) — the
+/// writer (a manager no member has joined) — the
 /// TTL so bounds no live path, only an invalidation that could not be
 /// delivered, which the law makes impossible (a full sideband owes an
 /// `INC_EPOCH`; the attrs notifies wait for their reserved cells). An

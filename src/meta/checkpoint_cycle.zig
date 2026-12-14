@@ -155,7 +155,8 @@ pub const RecordSource = struct {
     /// appender's ledger record — one write per checkpoint), after the
     /// ledger record landed and its bookkeeping moved; `cache_clean` is
     /// the cycle's fixpoint (no dirty node, no dying floor) — the region
-    /// tail law's input. Null on a single-writer volume.
+    /// tail law's input. Null before the appender set arms (e.g. offline opens
+    /// and unit tests).
     appenderPages: ?*const fn (ctx: *anyopaque, record: *const ledger.LedgerRecord, cache_clean: bool) IoError!void = null,
     /// The data allocation bitmaps' `KVDA` pages of every allocation lease
     /// HOMED on this backend (charter §5.5 "pages written before barrier

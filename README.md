@@ -36,6 +36,14 @@ shared-disk model.
   tree-mapped `kvmap` files); volume add/remove/migrate with background jobs; NVMe-oF sharing and
   fencing with persistent reservations; optional lz4/zstd compression, AES-256-GCM or
   ChaCha20-Poly1305 encryption at rest, and mutual TLS (kTLS) on the cluster wire.
+- **Strict distributed quotas.** User, group, and Lustre/XFS-style project quotas (`squeezefs quota`,
+  `squeezefs project`, `chattr +P -p`, `xfs_io chproj`) enforced across every mounted node with zero
+  hard overage and immediate delete-credit reuse (local corpse-drain valve + on-demand TCP grant
+  recall, no Lustre-style delete delay). Quotas charge **allocated store bytes pre-compression** on a
+  4 KiB grain (`st_blocks = alloc_bytes / 512`), support explicit per-ID hard (`EDQUOT`) and advisory
+  soft limits with true rule deletion (no `0/0/0/0` ghosts), account root while bypassing enforcement,
+  enable project-scoped `df`/`statfs` by default, and include online `quota recount` jobs plus `fsck`
+  Class C18 consistency checks and repair.
 - **A bypass for the fast lane.** An `LD_PRELOAD` interposer (`libsqueezefs_il.so`) and a C SDK
   (`libsqueezefs_sdk`, `include/squeezefs_sdk.h`) move data operations over a shared-memory ring to the
   daemon, skipping the kernel FUSE round trip. FIEMAP (`filefrag`, `xfs_io fiemap`) is answered for
@@ -65,7 +73,11 @@ simplification and profile-guided lifts (`docs/evidence/rw-kiss-waves-1-2.md`,
 `relatime` and peer-join invalidation) plus packed small-file `ReadCache`/`WarmLadder` serving
 (`docs/evidence/dir-and-packed-read-cache.md`), and PR-8 retirement of the pre-WEAR migration-only
 paths (`error.FencerNode`, `claim convert-pr`, and appender-page layout-1;
-`docs/evidence/pr8-retire-migration-code.md`).
+`docs/evidence/pr8-retire-migration-code.md`). On `dev` since `v0.3.2`, distributed user, group, and
+project quotas (`QUOTAS` incompat bit 5, pre-compression `alloc_bytes`, `Qmt`/`Qsd` grant-based
+enforcement, `squeezefs quota` and `squeezefs project` CLIs, online `quota recount`, and `fsck` Class
+C18; `docs/evidence/phase1-quota-format.md`–`phase4-quota-cli-fsck.md`) and retirement of the legacy
+`--single-writer` flat format (`docs/evidence/phase0-retire-single-writer.md`) have landed.
 
 Indicative rates for `v0.3.2` (`e798897e`, code head `ebf98140`, 2026-12-11 — single clean
 `-Dprofile=dist` build covering Waves 1–3, `FOPEN_CACHE_DIR`, and packed small-file `ReadCache`,
@@ -170,7 +182,7 @@ else reads under tokens the lessee grants and recalls.
 | Directory | What it holds |
 |---|---|
 | `src/fuse/` | the FUSE-over-io_uring transport and the request handlers |
-| `src/meta/` | the metadata engine: KV trees, the commit conveyor, journals, leases, placement |
+| `src/meta/` | the metadata engine: KV trees, the commit conveyor, journals, leases, placement, distributed quotas (`Qmt`/`Qsd`) |
 | `src/data/` | the data plane: layouts, allocation, the write and read caches, routing |
 | `src/io/` | block device I/O (io_uring, `O_DIRECT`, NVMe PR / `nvme_dev`) |
 | `src/mem/` | memory budget authority and shared sharded LRU cache core |

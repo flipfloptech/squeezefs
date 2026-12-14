@@ -238,35 +238,85 @@ Run `squeezefs --help` for the complete alphabetically sorted verb list. The day
 
 The daemon's log (`--log-file`) is the first place to look when something refuses. Refusals name their
 cause: an unknown format bit, a knob out of range, a device another filesystem owns, a kernel feature
-the probe did not find.
+the probe did not find. Interactive query/admin commands (`quota`, `project`, `df`, `status`,
+`clients`, `job list`, etc.) keep internal reader-open `info` logs quiet on stderr by default; set
+`SQUEEZEFS_LOG_LEVEL=info` (or `debug`) when you want them printed.
 
 ## 8. User, group, and project quotas
 
-Quotas enforce strict zero-overage limits across every mounted node with immediate delete-credit reuse (no Lustre-style delete delay), charging **allocated store bytes pre-compression** on a uniform 4 KiB grain (`st_blocks = alloc_bytes / 512`). Hard limits return `EDQUOT`; soft limits are advisory warning/reporting/filter thresholds with no grace period. Limits are explicit per-ID only (no default templates); `quota delete` physically removes the rule. Root (`uid == 0`) is accounted but bypasses enforcement. Project-scoped `df`/`statfs` is on by default.
+SqueezeFS enforces user, group, and Lustre/XFS-style project quotas cluster-wide across every mounted
+node with **strict zero hard overage** and **immediate delete-credit reuse** (a local corpse-drain
+valve plus on-demand TCP grant recall across nodes — no Lustre-style lazy delete delay).
+
+Key rules:
+
+- **What is charged:** **allocated store bytes pre-compression** (`st_blocks = alloc_bytes / 512`), so
+  a user's quota never fluctuates with compression ratios. Inline, staged, and packed small files
+  charge on a uniform 4 KiB grain (`ceil(size, 4 KiB)`, 0 for empty files); striped files charge full
+  4 MiB blocks. Copy-on-write clones charge both files (no surprise `EDQUOT` on future CoW writes),
+  hard links do not double-count, and internal directory stripes are excluded from inode counts.
+- **Hard vs soft limits:** Hard limits enforce strictly (`EDQUOT`). Soft limits are advisory warning,
+  reporting, and filter thresholds with **no grace period** — crossing a soft limit logs once per
+  episode to the daemon log and increments `quota_soft_crossings` in `.stats`, resetting when usage
+  drops below the soft threshold.
+- **Explicit per-ID rules & true deletion:** There are no default quota templates. Every rule is set
+  explicitly per user, group, or project ID; `quota delete` (or setting all four limits to `0`)
+  physically removes the rule from metadata (never leaving `0/0/0/0` ghosts), and usage rows that drop
+  to `(0, 0)` with no limit are pruned automatically.
+- **Root (`uid == 0`):** Accounted in usage totals so reports stay exact, but never blocked by
+  enforcement.
+- **Projects & `df`:** Assigning a directory with `project set -r -p <id>` sets both `projid` and
+  `FS_PROJINHERIT_FL` so new files and subdirectories inherit the project automatically (compatible
+  with `chattr +P -p <id>`, `lsattr -p`, and `xfs_io -c chproj`). Cross-project `rename` and `link`
+  return `EXDEV` (matching ext4/XFS/Lustre). Project-scoped `df`/`statfs` is **on by default**, so
+  `df` inside a hard-limited project directory shows that project's quota capacity and remaining space.
 
 ```sh
-# Enable enforcement (online on any mountpoint, or offline on sqmeta://…; auto-recounts existing files).
+# Enable enforcement (online on any mountpoint, or offline on sqmeta://…).
+# Pick specific axes (--user, --group, --project) or --all.
+# Transitioning from disabled automatically recounts existing files; --wait blocks until done,
+# --no-recount skips the automatic scan.
 squeezefs quota enable --all --wait /mnt/sqz
+squeezefs quota status /mnt/sqz
 
 # Assign a directory tree to project 42 (sets projid + PROJINHERIT recursively) and verify it.
 mkdir -p /mnt/sqz/teams/ml
 squeezefs project set -r -p 42 /mnt/sqz/teams/ml
+squeezefs project get /mnt/sqz/teams/ml
 squeezefs project check -r -p 42 /mnt/sqz/teams/ml
 
-# Set explicit hard + soft limits (online via any node or offline on sqmeta://…).
+# Set explicit hard + soft limits (online via any mounted node, or offline on sqmeta://…).
+# Omitted axes on an existing rule are preserved; changes take effect live across all nodes.
 squeezefs quota set -p 42 --bytes-soft=80G --bytes-hard=100G --inodes-hard=100000 /mnt/sqz
 squeezefs quota set -u alice --bytes-soft=10G --bytes-hard=12G /mnt/sqz
+squeezefs quota set -g research --inodes-soft=50000 --inodes-hard=60000 /mnt/sqz
 
-# `df /mnt/sqz/teams/ml` now reflects project 42's 100 GiB hard limit (toggle with `quota config --statfs-project=false`).
+# `df /mnt/sqz/teams/ml` reflects project 42's 100 GiB hard limit (toggle with `quota config`).
 df -h /mnt/sqz/teams/ml
 
-# Inspect usage, filter over-soft / over-hard subjects, recount online, or physically delete a rule.
+# Inspect usage, filter reports, tune cluster quota settings, or physically delete a rule.
 squeezefs quota get -p 42 /mnt/sqz
-squeezefs quota report --over-soft --json /mnt/sqz
-squeezefs quota list --type project /mnt/sqz
-squeezefs quota recount --wait /mnt/sqz
+squeezefs quota report --type all /mnt/sqz
+squeezefs quota report --over-soft --json /mnt/sqz     # also: --over-hard, --over-only, --limits-only
+squeezefs quota list --type project /mnt/sqz           # subjects with explicit limit rules only
+squeezefs quota config --statfs-project=false /mnt/sqz # also: --grant-unit-bytes, --grant-unit-inodes, --sync-interval-ms
 squeezefs quota delete -p 42 /mnt/sqz
+squeezefs quota disable --user /mnt/sqz                # or --group, --project, --all
+
+# Clear project assignment recursively when retiring a project directory.
+squeezefs project clear -r /mnt/sqz/teams/ml
+
+# Reconcile usage from ground-truth inodes (online background job or offline) & verify with fsck.
+squeezefs quota recount --wait /mnt/sqz                # tracked in `squeezefs job list /mnt/sqz`
+squeezefs quota recount sqmeta://…                     # offline on an unmounted set
+squeezefs fsck --offline sqmeta://…                    # Class C18 checks alloc_bytes, usage totals, and limits
+squeezefs fsck --offline --repair --apply sqmeta://…   # repairs any C18 drift in one pass
 ```
+
+Live quota metrics (`quota_enforced_mask`, `quota_acquire_rpcs`, `quota_sync_rpcs`,
+`quota_recalls_sent`/`acked`, `quota_valve_corpse_kicks`, `quota_edquot_refusals_{user,group,project}`,
+`quota_soft_crossings`, `quota_root_bypass_ops`, plus four must-stay-0 tripwires) are exposed under
+the `"quota"` family of `cat /mnt/sqz/.stats`.
 
 ## 9. Running the tests
 

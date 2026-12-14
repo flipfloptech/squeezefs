@@ -107,16 +107,13 @@ $H --substrate nvmet-loop --numjobs 32 rand-4k-read-zstd $A $B           # the t
 $H --substrate nvmet-loop --numjobs 32 rand-4k-read-lz4  $A $B           #   device ÷ user ≤ 18.9 per leg, IOPS vs rand-4k-read
 $H --substrate nvmet-loop --numjobs 32 rand-4k-read-aes  $A $B
 
-# 3. metadata
-$H --substrate nvmet-loop --numjobs 32 creates-mdtest $A $B              # bar: ≥ 32 k creates/s many-dirs
+# 3. metadata (solo creates-mdtest also verifies wire census 0; `--lever posture` was retired with `--single-writer`)
+$H --substrate nvmet-loop --numjobs 32 creates-mdtest $A $B              # bar: ≥ 32 k creates/s many-dirs; wire census 0
 $H --substrate nvmet-loop rename-unlink $A $B                            # bar: ≤ 1.05 journal entries/op
 $H --substrate nvmet-loop tar-x $A $B                                    # bar: 0 wire verbs/entry, wire census 0
 $H --substrate nvmet-loop fsync-4k $A $B                                 # fsync phases, exact sum
 
-# 4. the posture row: a solo symmetric mount vs --single-writer, same binary
-$H --substrate nvmet-loop --numjobs 32 --lever posture creates-mdtest $A $A   # bar: A within the row's noise band of B, wire census 0
-
-# 5. io500 (the distribution's config-minimal.ini, unmodified)
+# 4. io500 (the distribution's config-minimal.ini, unmodified)
 scripts/bracket/io500.sh --substrate nvmet-tcp --np 32 $A
 ```
 
@@ -139,7 +136,7 @@ leg is VALID and the A arm's mean meets the bar:
 | creates ≥ 32 k/s many-dirs | `creates-mdtest` | `creates/s` ≥ 32,000 | nvmet-loop |
 | rename/unlink ≤ 1.05 journal entries/op | `rename-unlink` | `journal entries/op` ≤ 1.05 on every leg | nvmet-loop |
 | `tar -x` 0 wire verbs/entry in its own tree | `tar-x` | `wire verbs/entry` = 0 on every leg | nvmet-loop |
-| solo mount within noise of single-writer, `dlm_rpcs == 0` | `creates-mdtest --lever posture` | `a_over_b` within `1 ± noise_band` of the row's A = A run; `wire_rpcs` Δ 0 on every leg (the port's wire census: `cluster_wire_frames_sent + joined_wire_verbs + xv_cross_owner_steps_shipped + slot_resolve_rpcs + xv_cross_owner_guard_rpcs + dlm_token_grants + slot_ships + free_shipped_blocks`) | nvmet-loop |
+| solo mount wire-silent, `dlm_rpcs == 0` | `creates-mdtest` | `wire_rpcs` Δ 0 on every leg (the port's wire census: `cluster_wire_frames_sent + joined_wire_verbs + xv_cross_owner_steps_shipped + slot_resolve_rpcs + xv_cross_owner_guard_rpcs + dlm_token_grants + slot_ships + free_shipped_blocks`; `--lever posture` was retired with `--single-writer`) | nvmet-loop |
 
 Plus, on every accepted row: `device ÷ user` (diskstats, data namespaces)
 within 1.0–1.1 for a write row of whole-block shape and reported for every

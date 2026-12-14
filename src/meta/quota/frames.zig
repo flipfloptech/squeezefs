@@ -352,6 +352,7 @@ pub const AdminQuotaOp = enum(u8) {
     get = 4,
     report = 5,
     recount = 6,
+    recount_status = 7,
 };
 
 pub const AdminQuotaVerdict = enum(u8) {
@@ -384,7 +385,7 @@ pub const AdminQuotaReq = extern struct {
         if (self.enforced_mask != MASK_UNCHANGED and (self.enforced_mask & ~types.ENFORCE_ALL != 0)) return false;
         if (self.statfs_project != STATFS_UNCHANGED and self.statfs_project > 1) return false;
         return switch (op) {
-            .status, .set_config, .recount => true,
+            .status, .set_config, .recount, .recount_status => true,
             .set_limit, .delete_limit, .get => types.QuotaType.fromU8(self.qtype) != null,
             .report => self.qtype == QTYPE_ALL or types.QuotaType.fromU8(self.qtype) != null,
         };

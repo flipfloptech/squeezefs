@@ -162,7 +162,7 @@ pub const stats = struct {
     /// One per class, `fsck_repair_class_c<N>` (0002 row: a comptime table
     /// over the finding union's classes, never a hand-indexed array); C8's
     /// lives beside its oracle (`block_refs.stats.fsck_repair_class_c8`).
-    pub var fsck_repair_class: [17]counters.ShardedCounter = @splat(.{});
+    pub var fsck_repair_class: [18]counters.ShardedCounter = @splat(.{});
 };
 
 /// `.stats`-ready JSON of every instrument above (the `fsck` family).
@@ -172,7 +172,7 @@ pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
 
 /// The repair-class counter of class `n` (1-based).
 pub fn repairClassCounter(n: u8) *counters.ShardedCounter {
-    std.debug.assert(n >= 1 and n <= 17);
+    std.debug.assert(n >= 1 and n <= 18);
     return &stats.fsck_repair_class[n - 1];
 }
 

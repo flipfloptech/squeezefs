@@ -1658,3 +1658,119 @@ test "the ladder's C2-leaked / C3 / C6 re-checks derive the fresh census's refer
     try testing.expectEqual(LOOKUP_DAMAGE, leaked);
     try expectLinear("re-check derivations", r.counters.recheck_derived_steps, LOOKUP_FILL + LOOKUP_DAMAGE);
 }
+
+test "C18 (alloc_bytes, quota_usage, corrupt quota_limit): detects drift, repairs in one pass with quarantine, and re-verifies clean" {
+    const gpa = testing.allocator;
+    const quota_types = @import("../../meta/quota/types.zig");
+    const set = try RamSet.init(gpa);
+    defer set.deinit();
+    const p = try populate(set);
+
+    // 1. Corrupt `alloc_bytes` on a striped file (`f1`, 3 blocks = 3 * CHUNK) and a packed file (`pa`).
+    {
+        const t = try set.mem.begin(@src());
+        {
+            errdefer set.mem.abandon(t);
+            var v1 = (try set.readInode(RamSet.local(p.f1))).?;
+            v1.alloc_bytes = 4096; // wrong (expected 3 * CHUNK)
+            try t.stagePut(key.TREE_INODES, &key.inodeKey(RamSet.local(p.f1)), &v1.encode());
+            var vp = (try set.readInode(RamSet.local(p.packed_a))).?;
+            vp.alloc_bytes = 0; // wrong (expected 4096)
+            try t.stagePut(key.TREE_INODES, &key.inodeKey(RamSet.local(p.packed_a)), &vp.encode());
+        }
+        try set.mem.commit(t);
+    }
+
+    // 2. Enable quotas (`enforced_mask = ENFORCE_ALL`), plant stale/wrong/zero
+    // `quota_usage` rows, AND plant a ghost 0/0/0/0 `quota_limit` row.
+    {
+        const t = try set.mem.begin(@src());
+        {
+            errdefer set.mem.abandon(t);
+            const cfg = (cr.QuotaConfigRecord{
+                .enforced_mask = quota_types.ENFORCE_ALL,
+                .statfs_project = true,
+                .config_gen = 1,
+                .grant_unit_bytes = 4 * CHUNK,
+                .grant_unit_inodes = 256,
+                .sync_interval_ms = 1000,
+            }).encode();
+            try t.stagePut(key.TREE_CONTROL, cr.quotaConfigKey().slice(), &cfg);
+            // Wrong usage for uid 0 (actual files are uid=0, gid=0, projid=0).
+            const wrong_u = (cr.QuotaUsageRecord{ .bytes_used = 12345, .inodes_used = 99 }).encode();
+            try t.stagePut(key.TREE_CONTROL, cr.quotaUsageKey(@backingInt(quota_types.QuotaType.user), 0).slice(), &wrong_u);
+            // Stale usage row for a non-existent user 9999.
+            const stale_u = (cr.QuotaUsageRecord{ .bytes_used = 4096, .inodes_used = 1 }).encode();
+            try t.stagePut(key.TREE_CONTROL, cr.quotaUsageKey(@backingInt(quota_types.QuotaType.user), 9999).slice(), &stale_u);
+            // Unpruned zero-usage row for project 77.
+            const zero_u = (cr.QuotaUsageRecord{ .bytes_used = 0, .inodes_used = 0 }).encode();
+            try t.stagePut(key.TREE_CONTROL, cr.quotaUsageKey(@backingInt(quota_types.QuotaType.project), 77).slice(), &zero_u);
+            // Ghost all-zero quota_limit record (forbidden by true-deletion law).
+            const ghost_lim = (cr.QuotaLimitRecord{ .bytes_soft = 0, .bytes_hard = 0, .inodes_soft = 0, .inodes_hard = 0 }).encode();
+            try t.stagePut(key.TREE_CONTROL, cr.quotaLimitKey(@backingInt(quota_types.QuotaType.project), 42).slice(), &ghost_lim);
+        }
+        try set.mem.commit(t);
+    }
+
+    // Online detects C18a (2 alloc_bytes) + C18c (1 ghost limit), skips C18b.
+    {
+        var r_on = try ram.run(set, .online, .{});
+        defer r_on.deinit(gpa);
+        var c18a: usize = 0;
+        var c18b: usize = 0;
+        var c18c: usize = 0;
+        for (r_on.findings) |f| switch (f) {
+            .c18_alloc_bytes => c18a += 1,
+            .c18_quota_usage => c18b += 1,
+            .c18_quota_limit_corrupt => c18c += 1,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(@as(usize, 2), c18a);
+        try testing.expectEqual(@as(usize, 0), c18b);
+        try testing.expectEqual(@as(usize, 1), c18c);
+    }
+
+    // Offline detects C18a (2) + C18b (uid 0 wrong, gid 0 missing, proj 0 missing, uid 9999 stale, proj 77 zero = 5) + C18c (1).
+    var sink: RamSink = .{ .gpa = gpa };
+    defer sink.deinit();
+    {
+        var r_off = try ram.run(set, .offline, .{ .repair = repairOpts(&sink, true) });
+        defer r_off.deinit(gpa);
+        var c18a: usize = 0;
+        var c18b: usize = 0;
+        var c18c: usize = 0;
+        for (r_off.findings) |f| switch (f) {
+            .c18_alloc_bytes => c18a += 1,
+            .c18_quota_usage => c18b += 1,
+            .c18_quota_limit_corrupt => c18c += 1,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(@as(usize, 2), c18a);
+        try testing.expectEqual(@as(usize, 5), c18b);
+        try testing.expectEqual(@as(usize, 1), c18c);
+        const rep = r_off.repair.?;
+        try testing.expectEqual(@as(u64, 8), rep.count(.applied));
+        try testing.expectEqual(@as(u64, 0), rep.count(.refused));
+        try testing.expect(sink.puts.items.len >= 5);
+    }
+
+    // Re-running offline AND online immediately reports 0 findings!
+    {
+        var r_clean_off = try ram.run(set, .offline, .{});
+        defer r_clean_off.deinit(gpa);
+        try ram.expectClasses(r_clean_off, &.{});
+        var r_clean_on = try ram.run(set, .online, .{});
+        defer r_clean_on.deinit(gpa);
+        try ram.expectClasses(r_clean_on, &.{});
+    }
+
+    // Verify exact repaired values in TREE_INODES & TREE_CONTROL.
+    const v1_fixed = (try set.readInode(RamSet.local(p.f1))).?;
+    try testing.expectEqual(@as(u64, 3 * CHUNK), v1_fixed.alloc_bytes);
+    const vp_fixed = (try set.readInode(RamSet.local(p.packed_a))).?;
+    try testing.expectEqual(@as(u64, 4096), vp_fixed.alloc_bytes);
+    // Ghost limit and stale/zero usage rows physically deleted!
+    try testing.expectEqual(@as(?[]u8, null), try set.mem.lookup(gpa, key.TREE_CONTROL, cr.quotaLimitKey(@backingInt(quota_types.QuotaType.project), 42).slice()));
+    try testing.expectEqual(@as(?[]u8, null), try set.mem.lookup(gpa, key.TREE_CONTROL, cr.quotaUsageKey(@backingInt(quota_types.QuotaType.user), 9999).slice()));
+    try testing.expectEqual(@as(?[]u8, null), try set.mem.lookup(gpa, key.TREE_CONTROL, cr.quotaUsageKey(@backingInt(quota_types.QuotaType.project), 77).slice()));
+}

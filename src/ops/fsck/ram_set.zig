@@ -237,7 +237,7 @@ pub const RamSet = struct {
         const t = try self.mem.begin(@src());
         {
             errdefer self.mem.abandon(t);
-            try self.putInode(t, l, .{ .mode = economy.S.IFREG | 0o644, .nlink = 1, .size = CHUNK * blocks.len, .ctime = 7 });
+            try self.putInode(t, l, .{ .mode = economy.S.IFREG | 0o644, .nlink = 1, .size = CHUNK * blocks.len, .alloc_bytes = CHUNK * blocks.len, .ctime = 7 });
             try self.putDentry(t, local(parent), name, global(l), economy.S.IFREG);
             var entries: std.ArrayList(layout.MapEntryWire) = .empty;
             defer entries.deinit(self.gpa);
@@ -285,7 +285,7 @@ pub const RamSet = struct {
         const t = try self.mem.begin(@src());
         {
             errdefer self.mem.abandon(t);
-            try self.putInode(t, l, .{ .mode = economy.S.IFREG | 0o644, .nlink = 1, .size = CHUNK * blocks.len, .ctime = 7 });
+            try self.putInode(t, l, .{ .mode = economy.S.IFREG | 0o644, .nlink = 1, .size = CHUNK * blocks.len, .alloc_bytes = CHUNK * blocks.len, .ctime = 7 });
             try self.putDentry(t, local(parent), name, g, economy.S.IFREG);
             var entries: std.ArrayList(layout.MapEntryWire) = .empty;
             defer entries.deinit(self.gpa);
@@ -312,7 +312,7 @@ pub const RamSet = struct {
         const t = try self.mem.begin(@src());
         {
             errdefer self.mem.abandon(t);
-            try self.putInode(t, l, .{ .mode = economy.S.IFREG | 0o644, .nlink = 1, .size = len, .ctime = 7 });
+            try self.putInode(t, l, .{ .mode = economy.S.IFREG | 0o644, .nlink = 1, .size = len, .alloc_bytes = layout.subBlockQuotaBytes(len, CHUNK), .ctime = 7 });
             try self.putDentry(t, local(parent), name, global(l), economy.S.IFREG);
             const m = layout.Mapping.tenant(vol_tag, blk * CHUNK, 0, rel_off, len);
             const file_id: layout.FileId = @splat(@as(u8, @truncate(l)));
@@ -431,6 +431,11 @@ pub const RamSet = struct {
             errdefer self.mem.abandon(t);
             try t.stageDelete(key.TREE_XATTRS, &key.xattrKey(local(child), key.xattrNameHash56(layout.LAYOUT_XATTR_NAME, self.mem.nameKey()), 0));
             try t.stageDelete(key.TREE_BLOCK_REFS, &key.blockRefKey(vol_tag, blk, local(child), index));
+            if (try self.readInode(local(child))) |iv| {
+                var v = iv;
+                v.alloc_bytes = 0;
+                try self.putInode(t, local(child), v);
+            }
         }
         try self.commitTx(t);
     }

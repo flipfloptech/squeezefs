@@ -30,6 +30,7 @@ const layout = @import("../../data/layout.zig");
 const kvmap = @import("../../data/kvmap.zig");
 const block_refs = @import("../../data/block_refs.zig");
 const stripe = @import("../../meta/sym/xv/stripe.zig");
+const quota_types = @import("../../meta/quota/types.zig");
 const fsck = @import("../fsck.zig");
 const finding = @import("finding.zig");
 
@@ -704,11 +705,23 @@ pub const Census = struct {
     kvmap_nominees: std.ArrayList(u64) = .empty,
     /// Bindings naming a volume the set does not know (C2-lost by construction).
     unresolvable: std.ArrayList(MappingRef) = .empty,
+    /// C18a: inodes whose stored `alloc_bytes` disagrees with their layout.
+    alloc_mismatches: std.ArrayList(AllocMismatch) = .empty,
+    /// C18b: ground-truth quota usage summed over all non-stripe inodes
+    /// (using layout-derived expected `alloc_bytes` when available).
+    quota_totals: std.AutoHashMapUnmanaged(quota_types.QuotaKey, quota_types.QuotaUsage) = .empty,
     inodes_scanned: u64 = 0,
     corpses_seen: u64 = 0,
     /// An unreadable page / an undecodable layout: the census is incomplete
     /// (the classes that need completeness record no verdict).
     complete: bool = true,
+
+    pub const AllocMismatch = struct {
+        key_ino: u64,
+        global: u64,
+        actual: u64,
+        expected: u64,
+    };
 
     pub fn deinit(self: *Census) void {
         const gpa = self.gpa;
@@ -723,6 +736,8 @@ pub const Census = struct {
         self.mappings.deinit(gpa);
         self.kvmap_nominees.deinit(gpa);
         self.unresolvable.deinit(gpa);
+        self.alloc_mismatches.deinit(gpa);
+        self.quota_totals.deinit(gpa);
         self.* = undefined;
     }
 
@@ -798,7 +813,19 @@ pub fn run(gpa: Allocator, store: Store, opts: Options) Error!Census {
             // The block census reads EVERY slot (a foreign lessee's blocks
             // are real references; the ladder shields its churn); the
             // inode-plane classes scope the slot out themselves.
-            try inode_rows.append(gpa, .{ .sl = sl, .global = global, .nlink = v.nlink, .dir = economy.isDirMode(v.mode) });
+            try inode_rows.append(gpa, .{
+                .key_ino = key_ino,
+                .sl = sl,
+                .global = global,
+                .nlink = v.nlink,
+                .dir = economy.isDirMode(v.mode),
+                .reg = (v.mode & economy.S.IFMT) == economy.S.IFREG,
+                .is_stripe = (v.flags & record.INODE_FLAG_STRIPE) != 0,
+                .uid = v.uid,
+                .gid = v.gid,
+                .projid = v.projid,
+                .alloc_bytes = v.alloc_bytes,
+            });
         }
     }
     var c: Census = .{
@@ -832,11 +859,57 @@ pub fn run(gpa: Allocator, store: Store, opts: Options) Error!Census {
     }
     if (c.live.truncated or c.corpses.truncated) c.complete = false;
     // Pass B: the layout kind (every live inode's layout, corpses included).
-    try layoutPass(gpa, store, opts, &c);
+    var expected_alloc = std.AutoHashMapUnmanaged(u64, ?u64).empty;
+    defer expected_alloc.deinit(gpa);
+    try layoutPass(gpa, store, opts, &c, &expected_alloc);
+    // C18a + C18b: compare each scanned inode's `alloc_bytes` against its
+    // layout-derived charge and accumulate ground-truth quota usage.
+    for (inode_rows.items) |r| {
+        const expected: ?u64 = if (r.is_stripe or !r.reg)
+            0
+        else if (expected_alloc.get(r.key_ino)) |opt_exp|
+            opt_exp
+        else if (c.complete)
+            0
+        else
+            null;
+        if (expected) |exp| {
+            if (r.alloc_bytes != exp) {
+                try c.alloc_mismatches.append(gpa, .{
+                    .key_ino = r.key_ino,
+                    .global = r.global,
+                    .actual = r.alloc_bytes,
+                    .expected = exp,
+                });
+            }
+        }
+        if (!r.is_stripe) {
+            const charge = expected orelse r.alloc_bytes;
+            const trip: quota_types.QuotaTriplet = .{ .uid = r.uid, .gid = r.gid, .projid = r.projid };
+            for (trip.keys()) |qk| {
+                const gop = try c.quota_totals.getOrPut(gpa, qk);
+                if (!gop.found_existing) gop.value_ptr.* = .zero;
+                gop.value_ptr.bytes +|= charge;
+                gop.value_ptr.inodes +|= 1;
+            }
+        }
+    }
     return c;
 }
 
-const InodeRow = struct { sl: SlotLocal, global: u64, nlink: u32, dir: bool };
+const InodeRow = struct {
+    key_ino: u64,
+    sl: SlotLocal,
+    global: u64,
+    nlink: u32,
+    dir: bool,
+    reg: bool,
+    is_stripe: bool,
+    uid: u32,
+    gid: u32,
+    projid: u32,
+    alloc_bytes: u64,
+};
 
 /// The first key ino of the slot after `slot` (null past the last).
 fn nextSlotKeyIno(slot: u16) ?u64 {
@@ -844,10 +917,11 @@ fn nextSlotKeyIno(slot: u16) ?u64 {
     return key.guestLocalIno(slot + 1, 0);
 }
 
-fn layoutPass(gpa: Allocator, store: Store, opts: Options, c: *Census) Error!void {
+fn layoutPass(gpa: Allocator, store: Store, opts: Options, c: *Census, expected_alloc: *std.AutoHashMapUnmanaged(u64, ?u64)) Error!void {
     var pager = KindPager.init(store, gpa, key.TREE_XATTRS, 0);
     defer pager.deinit();
     const map_store = store.mapStore();
+    const block_size = opts.geo.blockSize();
     while (true) {
         const kv = (pager.next() catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -866,6 +940,8 @@ fn layoutPass(gpa: Allocator, store: Store, opts: Options, c: *Census) Error!voi
         var binds: std.ArrayList(block_refs.Binding) = .empty;
         errdefer binds.deinit(gpa);
         const l = layout.Layout.decode(xv.value, opts.geo) catch |e| {
+            // Corrupt/refused layout (C1/C12): exempt from C18a expected-0 assumption.
+            try expected_alloc.put(gpa, key_ino, null);
             if (e != error.MappingRefused) {
                 c.complete = false;
                 continue;
@@ -882,16 +958,19 @@ fn layoutPass(gpa: Allocator, store: Store, opts: Options, c: *Census) Error!voi
             kvmap.deriveBindings(map_store, gpa, key_ino, opts.geo.chunk, &binds) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
+                    try expected_alloc.put(gpa, key_ino, null);
                     c.complete = false;
                     continue;
                 },
             };
+            try expected_alloc.put(gpa, key_ino, @as(u64, binds.items.len) * block_size);
             for (binds.items) |b| try c.mappings.append(gpa, .{ .ino = key_ino, .block_index = b.block_index, .mapping = layout.Mapping.wholeBlock(b.vol_tag, b.block_idx * opts.geo.chunk, 0) });
             // C11 (b): a sweep-less head claiming data with no records;
             // corpses never nominate (a truncate/unlink sweep legitimately
             // leaves the shape).
             if (l.kvmapHead().?.sweep == null and l.size > 0 and binds.items.len == 0 and c.live.isSet(sl)) try c.kvmap_nominees.append(gpa, key_ino);
         } else {
+            try expected_alloc.put(gpa, key_ino, layout.quotaBytes(l, block_size));
             var it = l.named(opts.geo.chunk);
             while (it.next()) |e| {
                 try binds.append(gpa, .{ .block_index = e.block, .vol_tag = e.mapping.vol_tag, .block_idx = e.mapping.blockIdx(opts.geo.chunk) });

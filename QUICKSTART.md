@@ -228,7 +228,9 @@ Run `squeezefs --help` for the complete alphabetically sorted verb list. The day
 | `squeezefs scrub …` | data checksums only |
 | `squeezefs defrag --data\|--pack\|--meta <mnt>` | background compaction (`--report-only` first); `defrag --rekey --encrypt-key … <mnt>` rekeys live |
 | `squeezefs key show\|check\|install\|tls-init\|tls-issue …` | encryption key inspection/install and mTLS CA/node certificate provisioning |
-| `squeezefs job list <mnt>` | long-running jobs (rebalance, drains); `status`, `pause`, `resume`, `cancel`, `throttle` |
+| `squeezefs quota {status,enable,disable,set,delete,get,list,report,config,recount} <mnt\|sqmeta://…>` | user, group, and project quotas (strict zero-overage, pre-compression allocated bytes, explicit per-ID hard/soft limits, true deletion) |
+| `squeezefs project {set,clear,check,get} [-r] [-p ID] <path>` | assign, verify, or clear Lustre/XFS-style project IDs and `PROJINHERIT` directory trees |
+| `squeezefs job list <mnt>` | long-running jobs (rebalance, drains, quota recount); `status`, `pause`, `resume`, `cancel`, `throttle` |
 | `squeezefs volume add-data <mnt> <device>` | more capacity; `remove-data` drains a volume first, `undrain` cancels |
 | `squeezefs volume add-meta --take-slots K sqmeta://… <device>` | add/remove metadata volumes (`remove-meta`, `migrate-meta-slot`, `repair-set`) |
 | `squeezefs tune [--apply]` | check or apply host sysctl / device tuning; `squeezefs bench <mnt>` runs built-in microbenchmarks |
@@ -238,7 +240,35 @@ The daemon's log (`--log-file`) is the first place to look when something refuse
 cause: an unknown format bit, a knob out of range, a device another filesystem owns, a kernel feature
 the probe did not find.
 
-## 8. Running the tests
+## 8. User, group, and project quotas
+
+Quotas enforce strict zero-overage limits across every mounted node with immediate delete-credit reuse (no Lustre-style delete delay), charging **allocated store bytes pre-compression** on a uniform 4 KiB grain (`st_blocks = alloc_bytes / 512`). Hard limits return `EDQUOT`; soft limits are advisory warning/reporting/filter thresholds with no grace period. Limits are explicit per-ID only (no default templates); `quota delete` physically removes the rule. Root (`uid == 0`) is accounted but bypasses enforcement. Project-scoped `df`/`statfs` is on by default.
+
+```sh
+# Enable enforcement (online on any mountpoint, or offline on sqmeta://…; auto-recounts existing files).
+squeezefs quota enable --all --wait /mnt/sqz
+
+# Assign a directory tree to project 42 (sets projid + PROJINHERIT recursively) and verify it.
+mkdir -p /mnt/sqz/teams/ml
+squeezefs project set -r -p 42 /mnt/sqz/teams/ml
+squeezefs project check -r -p 42 /mnt/sqz/teams/ml
+
+# Set explicit hard + soft limits (online via any node or offline on sqmeta://…).
+squeezefs quota set -p 42 --bytes-soft=80G --bytes-hard=100G --inodes-hard=100000 /mnt/sqz
+squeezefs quota set -u alice --bytes-soft=10G --bytes-hard=12G /mnt/sqz
+
+# `df /mnt/sqz/teams/ml` now reflects project 42's 100 GiB hard limit (toggle with `quota config --statfs-project=false`).
+df -h /mnt/sqz/teams/ml
+
+# Inspect usage, filter over-soft / over-hard subjects, recount online, or physically delete a rule.
+squeezefs quota get -p 42 /mnt/sqz
+squeezefs quota report --over-soft --json /mnt/sqz
+squeezefs quota list --type project /mnt/sqz
+squeezefs quota recount --wait /mnt/sqz
+squeezefs quota delete -p 42 /mnt/sqz
+```
+
+## 9. Running the tests
 
 ```sh
 zig build test                 # unit tests; the Linux-only ones need Linux

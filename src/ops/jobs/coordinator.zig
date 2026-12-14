@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const log = @import("../../core/log.zig");
+const errors = @import("../../core/errors.zig");
 const clock = @import("../../core/clock.zig");
 const knobs = @import("../../core/knobs.zig");
 const derive = @import("../../core/derive.zig");
@@ -23,8 +24,11 @@ const counters = @import("../../core/counters.zig");
 const sync = @import("../../sync/sync.zig");
 const budget = @import("../../mem/budget.zig");
 const key = @import("../../meta/key.zig");
+const record = @import("../../meta/record.zig");
 const tree = @import("../../meta/tree.zig");
 const backend_mod = @import("../../meta/backend.zig");
+const quota_types = @import("../../meta/quota/types.zig");
+const quota_service = @import("../../meta/sym/quota_service.zig");
 const pr = @import("../../meta/guard/pr.zig");
 const pr_linux = @import("../../meta/guard/pr_linux.zig");
 const nvme_cmd = @import("../../meta/guard/nvme_cmd.zig");
@@ -1365,6 +1369,8 @@ pub const Node = struct {
     noop_body: fabric_mod.NoopBody = .{},
     /// The fsck engine over the LIVE binding (null until `bindFsck`).
     fsck_body: ?*fsck_runner.linux.JobBody = null,
+    /// Online `quota_recount` job body (null until `bindQuotaRecount`).
+    quota_recount_body: ?*QuotaRecountBody = null,
     /// The MEMBER's fleet worker (a joined mount with `SQUEEZEFS_FLEET_JOBS`
     /// on): enrolled read-capable at the coordinator over the member's own
     /// manager link, pulling READ shards for the fsck engine over this
@@ -1535,6 +1541,41 @@ pub const Node = struct {
         self.fabric.registerBody(.fsck, body.body());
     }
 
+    /// Online `JobType.quota_recount` body: scans every non-stripe inode across
+    /// the live `MetaSet` and reconciles QMT's durable `quota_usage` rows.
+    pub fn bindQuotaRecount(self: *Node, be: *meta_set.MetaSet, qp: *quota_service.QuotaPlane) !void {
+        const body = try self.gpa.create(QuotaRecountBody);
+        body.* = .{ .gpa = self.gpa, .be = be, .quota = qp };
+        self.quota_recount_body = body;
+        self.fabric.registerBody(.quota_recount, body.body());
+    }
+
+    /// The `RecountSeam` `QuotaPlane` calls when `admin_quota(.recount)` or
+    /// `admin_quota(.recount_status)` arrives.
+    pub fn quotaRecountSeam(self: *Node) quota_service.RecountSeam {
+        return .{ .ctx = self, .submit = &submitQuotaRecountFn, .status = &recountStatusFn };
+    }
+
+    fn recountStatusFn(ctx: *anyopaque, job_id: u64) ?quota_service.RecountJobStatus {
+        const self: *Node = @ptrCast(@alignCast(ctx));
+        const rec = self.fabric.snapshot(self.io, job_id) orelse return null;
+        return .{
+            .state = @backingInt(rec.state),
+            .tasks_done = rec.tasks_done,
+            .error_class = @backingInt(rec.error_class),
+        };
+    }
+
+    fn submitQuotaRecountFn(ctx: *anyopaque) errors.Error!u64 {
+        const self: *Node = @ptrCast(@alignCast(ctx));
+        return self.fabric.submit(self.io, .{ .job_type = .quota_recount }) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.NotCoordinator => error.NotManager,
+            error.TableFull => error.QueueFull,
+            else => error.InputOutput,
+        };
+    }
+
     /// The member's fleet worker: enroll (retried at the heartbeat cadence
     /// while the coordinator's block is not yet served — a manager mid-
     /// bring-up or mid-failover), then pull until the stop; a dead link
@@ -1665,10 +1706,74 @@ pub const Node = struct {
             b.deinit();
             self.gpa.destroy(b);
         }
+        if (self.quota_recount_body) |qb| {
+            self.gpa.destroy(qb);
+        }
         self.coord.deinit();
         self.data_body.deinit();
         self.fabric.deinit();
         self.gpa.destroy(self);
+    }
+};
+
+/// Online `JobType.quota_recount` job body: walks `TREE_INODES` across the
+/// merged `MetaSet` in bounded pages, sums `(alloc_bytes, 1)` for every
+/// non-stripe inode across `(user, group, project)`, and reconciles Volume 0's
+/// QMT + `TREE_CONTROL` (`quota_usage`).
+pub const QuotaRecountBody = struct {
+    gpa: Allocator,
+    be: *meta_set.MetaSet,
+    quota: *quota_service.QuotaPlane,
+
+    /// Page size matching `ops/fsck.SCAN_PAGE` (512 records per range call).
+    const SCAN_PAGE: usize = 512; // matches ops/fsck.SCAN_PAGE (one 32 KiB scan page)
+
+    pub fn body(self: *QuotaRecountBody) fabric_mod.Body {
+        return .{ .ctx = self, .pass = &pass };
+    }
+
+    fn pass(ctx: *anyopaque, io: Io, f: *Fabric, job: *fabric_mod.JobCtl) fabric_mod.PassError!fabric_mod.PassOutcome {
+        const self: *QuotaRecountBody = @ptrCast(@alignCast(ctx));
+        const gpa = self.gpa;
+        var totals = std.AutoHashMapUnmanaged(quota_types.QuotaKey, quota_types.QuotaUsage).empty;
+        defer totals.deinit(gpa);
+
+        var scanned: u64 = 0;
+        var cursor: key.KeyBuf = key.KeyBuf.fromSlice(&key.inodeKey(0));
+        const end_key = key.inodeKey(std.math.maxInt(u64));
+        while (true) {
+            const t0 = clock.monotonicNs();
+            var page: std.ArrayList(tree.KeyValue) = .empty;
+            defer tree.deinitKeyValues(gpa, &page);
+            self.be.range(gpa, key.TREE_INODES, cursor.slice(), &end_key, SCAN_PAGE, &page) catch return error.Io;
+            if (page.items.len == 0) break;
+            for (page.items) |kv| {
+                if (kv.key.len != key.INODE_KEY_LEN or kv.key[key.INO_MAJOR_KIND_OFF] != key.TREE_INODES) continue;
+                const v = record.InodeValue.decode(kv.value) catch continue;
+                if ((v.flags & record.INODE_FLAG_STRIPE) != 0) continue;
+                scanned += 1;
+                const trip: quota_types.QuotaTriplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid };
+                for (trip.keys()) |qk| {
+                    const gop = totals.getOrPut(gpa, qk) catch return error.OutOfMemory;
+                    if (!gop.found_existing) gop.value_ptr.* = .zero;
+                    gop.value_ptr.bytes +|= v.alloc_bytes;
+                    gop.value_ptr.inodes +|= 1;
+                }
+            }
+            const elapsed = clock.monotonicNs() -| t0;
+            if (f.taskDone(io, job, elapsed) == .stop) return .deferred;
+            if (page.items.len < SCAN_PAGE) break;
+            cursor = key.sameKindSuccessor(page.items[page.items.len - 1].key) orelse break;
+        }
+
+        const res = self.quota.applyRecountTotals(&totals) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Io,
+        };
+        job.rec.tasks_done = scanned;
+        job.rec.tasks_total = scanned;
+        log.info("quota recount: job-{x:0>16} scanned {d} inode(s), wrote {d} row(s), pruned {d} row(s)", .{ job.id(), scanned, res.rows_written, res.rows_pruned });
+        return .completed;
     }
 };
 

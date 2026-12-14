@@ -15,9 +15,10 @@ const assert = std.debug.assert;
 
 const key = @import("../../meta/key.zig");
 const stripe = @import("../../meta/sym/xv/stripe.zig");
+const quota_types = @import("../../meta/quota/types.zig");
 const fsck = @import("../fsck.zig");
 
-pub const Class = enum(u8) { c1 = 1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17 };
+pub const Class = enum(u8) { c1 = 1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18 };
 
 /// `loss` is the operator's stop-and-read signal (charter §8 "the LOSS
 /// direction"); `warn` a repairable or report-only inconsistency; `info`
@@ -43,6 +44,9 @@ pub const Verb = enum {
     remove_dangling_dentry,
     return_orphan_image_extent,
     recover_dead_appender,
+    recompute_inode_alloc_bytes,
+    reconcile_quota_usage,
+    delete_corrupt_quota_limit,
 };
 
 /// C5 (the staging dir's marker) went with disk-based caching
@@ -93,6 +97,12 @@ pub const Finding = union(enum) {
     c15_unrecovered_appender: struct { vol: u16, appender: u32, node_token: u64, mount_slot: u32, window_entries: u64 },
     c16_shared_index_drift: struct { vol_tag: u64, flag_without_entry: u64, entry_without_flag: u64 },
     c17_stripe: struct { shape: stripe.C17Shape, dir: u64, ino: u64 },
+    /// C18a: an inode's durable `alloc_bytes` disagrees with its layout.
+    c18_alloc_bytes: struct { ino: u64, actual: u64, expected: u64 },
+    /// C18b: a `quota_usage` row disagrees with the sum of all non-stripe inodes.
+    c18_quota_usage: struct { qtype: u8, id: u32, actual_bytes: u64, expected_bytes: u64, actual_inodes: u64, expected_inodes: u64 },
+    /// C18c: a corrupt `quota_limit` row (e.g., 0/0/0/0 ghost or soft > hard).
+    c18_quota_limit_corrupt: struct { qtype: u8, id: u32 },
 
     pub const Tag = std.meta.Tag(Finding);
 
@@ -114,6 +124,7 @@ pub const Finding = union(enum) {
             .c15_unrecovered_appender => .c15,
             .c16_shared_index_drift => .c16,
             .c17_stripe => .c17,
+            .c18_alloc_bytes, .c18_quota_usage, .c18_quota_limit_corrupt => .c18,
         };
     }
 
@@ -149,6 +160,9 @@ pub const Finding = union(enum) {
             .c11_orphan_map_records, .c11_empty_kvmap_head, .c11_run_foreign_shadow, .c12_overlap, .c12_overrun, .c14_slot_custody_conflict, .c14_grant_record_corrupt, .c16_shared_index_drift, .c17_stripe => .report_only,
             .c13_orphan_image => .return_orphan_image_extent,
             .c15_unrecovered_appender => .recover_dead_appender,
+            .c18_alloc_bytes => .recompute_inode_alloc_bytes,
+            .c18_quota_usage => .reconcile_quota_usage,
+            .c18_quota_limit_corrupt => .delete_corrupt_quota_limit,
         };
     }
 
@@ -214,6 +228,9 @@ pub const Finding = union(enum) {
             .c15_unrecovered_appender => |f| try w.print("meta vol {d} appender {d} ({x}/{d}) — dead, {d} window entr(ies) un-recovered; the mount path recovers it before serving", .{ f.vol, f.appender, f.node_token, f.mount_slot, f.window_entries }),
             .c16_shared_index_drift => |f| try w.print("vol-{x:0>16} — shared index: {d} flag(s) without entry, {d} entr(ies) without flag (report-only)", .{ f.vol_tag, f.flag_without_entry, f.entry_without_flag }),
             .c17_stripe => |f| try w.print("dir {d} ino {d} — stripe map {t} (report-only)", .{ f.dir, f.ino, f.shape }),
+            .c18_alloc_bytes => |f| try w.print("ino {d} — alloc_bytes {d} vs layout-derived {d}", .{ f.ino, f.actual, f.expected }),
+            .c18_quota_usage => |f| try w.print("quota {s} {d} — usage ({d} B, {d} inodes) vs derived ({d} B, {d} inodes)", .{ if (quota_types.QuotaType.fromU8(f.qtype)) |qt| qt.name() else "unknown", f.id, f.actual_bytes, f.actual_inodes, f.expected_bytes, f.expected_inodes }),
+            .c18_quota_limit_corrupt => |f| try w.print("quota limit {s} {d} — corrupt or ghost all-zero rule in TREE_CONTROL", .{ if (quota_types.QuotaType.fromU8(f.qtype)) |qt| qt.name() else "unknown", f.id }),
         }
     }
 

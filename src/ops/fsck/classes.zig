@@ -38,6 +38,7 @@ const stripe = @import("../../meta/sym/xv/stripe.zig");
 const lease_table = @import("../../meta/sym/slots/lease_table.zig");
 const appender_page = @import("../../meta/sym/appender_page.zig");
 const cr = @import("../../meta/sym/control_records.zig");
+const quota_types = @import("../../meta/quota/types.zig");
 const fsck = @import("../fsck.zig");
 const finding = @import("finding.zig");
 const census = @import("census.zig");
@@ -310,6 +311,27 @@ pub const Host = struct {
         }
         return true;
     }
+
+    /// Recompute the expected pre-compression `alloc_bytes` for `key_ino` from
+    /// its current inode record and layout (`kvmap` or inline). Returns `null`
+    /// if the layout is corrupt/refused (owned by C1/C12, exempt from C18a).
+    pub fn expectedAllocBytes(self: *const Host, gpa: Allocator, key_ino: u64, v: record.InodeValue) Error!?u64 {
+        if ((v.flags & record.INODE_FLAG_STRIPE) != 0 or (v.mode & economy.S.IFMT) != economy.S.IFREG) return 0;
+        const rec = (self.readLayout(gpa, key_ino) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Corrupt => return null,
+            error.Io => return error.Io,
+        }) orelse return 0;
+        defer gpa.free(rec.value);
+        const bs = self.geo.blockSize();
+        if (rec.layout.isKvmap()) {
+            var binds: std.ArrayList(block_refs.Binding) = .empty;
+            defer binds.deinit(gpa);
+            try kvmap.deriveBindings(self.store.mapStore(), gpa, key_ino, self.geo.chunk, &binds);
+            return @as(u64, binds.items.len) * bs;
+        }
+        return layout.quotaBytes(rec.layout, bs);
+    }
 };
 
 pub const LayoutRec = struct { value: []u8, coll_seq: u8, layout: layout.Layout };
@@ -554,6 +576,7 @@ pub const Pass = struct {
         try self.c14c15();
         try self.c9();
         try self.c10();
+        try self.c18();
     }
 
     // ---- C1: tree integrity (the raw walk) ----
@@ -1244,6 +1267,159 @@ pub const Pass = struct {
         return false;
     }
 
+    // ---- C18: quota & `alloc_bytes` integrity ----
+
+    /// Maximum control-tree rows per C18 scan page.
+    const C18_CTRL_PAGE: usize = fsck.SCAN_PAGE;
+
+    fn c18(self: *Pass) Error!void {
+        const gpa = self.gpa;
+        const host = self.host;
+
+        // C18a: per-inode `alloc_bytes` vs layout-derived charge.
+        for (self.cen.alloc_mismatches.items) |m| {
+            if (host.cancelled()) return;
+            if (self.unjudgedGlobal(m.global)) continue;
+            if (host.mode == .online) {
+                const sl = census.ofGlobalIno(m.global) orelse continue;
+                switch (host.scope.era(sl)) {
+                    .current => {
+                        self.counters.current_era_exempted += 1;
+                        continue;
+                    },
+                    .unknown => continue,
+                    .prior => {},
+                }
+            }
+            try self.suspect(.{ .c18_alloc_bytes = .{ .ino = m.global, .actual = m.actual, .expected = m.expected } });
+        }
+
+        // Control-tree quota checks require whole-set visibility.
+        if (host.shard != null or host.custody_only) return;
+
+        // C18c: corrupt or ghost all-zero `quota_limit` rows in TREE_CONTROL.
+        {
+            const r = cr.rangeOf(.quota_limit);
+            var cursor = key.KeyBuf.fromSlice(r.start.slice());
+            while (true) {
+                if (host.cancelled()) return;
+                var page: std.ArrayList(tree.KeyValue) = .empty;
+                defer tree.deinitKeyValues(gpa, &page);
+                host.store.range(gpa, key.TREE_CONTROL, cursor.slice(), r.end.slice(), C18_CTRL_PAGE, &page) catch break;
+                if (page.items.len == 0) break;
+                for (page.items) |kv| {
+                    const sub = cr.quotaKeyOf(kv.key) orelse continue;
+                    _ = cr.QuotaLimitRecord.decode(kv.value) catch {
+                        try self.suspect(.{ .c18_quota_limit_corrupt = .{ .qtype = sub.qtype, .id = sub.id } });
+                    };
+                }
+                if (page.items.len < C18_CTRL_PAGE) break;
+                cursor = key.sameKindSuccessor(page.items[page.items.len - 1].key) orelse break;
+            }
+        }
+
+        // C18b: global `quota_usage` vs derived inode totals (offline whole-set
+        // only — live mounts legitimately hold unsynced RAM deltas between
+        // periodic `QuotaSync` ticks; online reconciliation uses `quota recount`).
+        if (host.mode != .offline or !self.cen.complete) return;
+
+        var enforced_mask: u8 = 0;
+        {
+            const ck = cr.quotaConfigKey();
+            if (try host.store.lookup(gpa, key.TREE_CONTROL, ck.slice())) |raw| {
+                defer gpa.free(raw);
+                if (cr.QuotaConfigRecord.decode(raw)) |cfg| {
+                    enforced_mask = cfg.enforced_mask;
+                } else |_| {}
+            }
+        }
+
+        var actual_map = std.AutoHashMapUnmanaged(quota_types.QuotaKey, quota_types.QuotaUsage).empty;
+        defer actual_map.deinit(gpa);
+        {
+            const r = cr.rangeOf(.quota_usage);
+            var cursor = key.KeyBuf.fromSlice(r.start.slice());
+            while (true) {
+                if (host.cancelled()) return;
+                var page: std.ArrayList(tree.KeyValue) = .empty;
+                defer tree.deinitKeyValues(gpa, &page);
+                host.store.range(gpa, key.TREE_CONTROL, cursor.slice(), r.end.slice(), C18_CTRL_PAGE, &page) catch break;
+                if (page.items.len == 0) break;
+                for (page.items) |kv| {
+                    const sub = cr.quotaKeyOf(kv.key) orelse continue;
+                    const qt = quota_types.QuotaType.fromU8(sub.qtype) orelse continue;
+                    const qk: quota_types.QuotaKey = .{ .qtype = qt, .id = sub.id };
+                    const dec = cr.QuotaUsageRecord.decode(kv.value) catch {
+                        const exp = if (enforced_mask != 0) (self.cen.quota_totals.get(qk) orelse quota_types.QuotaUsage.zero) else quota_types.QuotaUsage.zero;
+                        try self.suspect(.{ .c18_quota_usage = .{
+                            .qtype = sub.qtype,
+                            .id = sub.id,
+                            .actual_bytes = std.math.maxInt(u64),
+                            .expected_bytes = exp.bytes,
+                            .actual_inodes = std.math.maxInt(u64),
+                            .expected_inodes = exp.inodes,
+                        } });
+                        continue;
+                    };
+                    if (dec.bytes_used == 0 and dec.inodes_used == 0) {
+                        // Zero-usage rows must be pruned (owner ruling: no zero ghosts).
+                        const exp = if (enforced_mask != 0) (self.cen.quota_totals.get(qk) orelse quota_types.QuotaUsage.zero) else quota_types.QuotaUsage.zero;
+                        try self.suspect(.{ .c18_quota_usage = .{
+                            .qtype = sub.qtype,
+                            .id = sub.id,
+                            .actual_bytes = 0,
+                            .expected_bytes = exp.bytes,
+                            .actual_inodes = 0,
+                            .expected_inodes = exp.inodes,
+                        } });
+                        continue;
+                    }
+                    try actual_map.put(gpa, qk, .{ .bytes = dec.bytes_used, .inodes = dec.inodes_used });
+                }
+                if (page.items.len < C18_CTRL_PAGE) break;
+                cursor = key.sameKindSuccessor(page.items[page.items.len - 1].key) orelse break;
+            }
+        }
+
+        // When enforcement is off (disabled fast path), usage accounting is
+        // intentionally paused; do not flag expected totals against paused rows.
+        if (enforced_mask == 0) return;
+
+        var tit = self.cen.quota_totals.iterator();
+        while (tit.next()) |e| {
+            const qk = e.key_ptr.*;
+            const exp = e.value_ptr.*;
+            if (exp.isZero()) continue;
+            const act = actual_map.get(qk) orelse quota_types.QuotaUsage.zero;
+            if (act.bytes != exp.bytes or act.inodes != exp.inodes) {
+                try self.suspect(.{ .c18_quota_usage = .{
+                    .qtype = @backingInt(qk.qtype),
+                    .id = qk.id,
+                    .actual_bytes = act.bytes,
+                    .expected_bytes = exp.bytes,
+                    .actual_inodes = act.inodes,
+                    .expected_inodes = exp.inodes,
+                } });
+            }
+        }
+        var ait = actual_map.iterator();
+        while (ait.next()) |e| {
+            const qk = e.key_ptr.*;
+            const act = e.value_ptr.*;
+            const exp = self.cen.quota_totals.get(qk) orelse quota_types.QuotaUsage.zero;
+            if (exp.isZero()) {
+                try self.suspect(.{ .c18_quota_usage = .{
+                    .qtype = @backingInt(qk.qtype),
+                    .id = qk.id,
+                    .actual_bytes = act.bytes,
+                    .expected_bytes = 0,
+                    .actual_inodes = act.inodes,
+                    .expected_inodes = 0,
+                } });
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // The ladder.
     // -----------------------------------------------------------------------
@@ -1573,6 +1749,23 @@ pub const Pass = struct {
             .c17_stripe => |f| {
                 const l = (try self.freshC17()) orelse return false;
                 for (l) |x| if (x.shape == f.shape and x.dir == f.dir and x.ino == f.ino) return true;
+                return false;
+            },
+            .c18_alloc_bytes => |f| {
+                const sl = census.ofGlobalIno(f.ino) orelse return false;
+                const kino = census.keyInoOf(sl);
+                const g = host.lockIno(kino);
+                defer host.unlock(g);
+                const v = (try host.readInode(gpa, kino)) orelse return false;
+                const exp = (try host.expectedAllocBytes(gpa, kino, v)) orelse return false;
+                return v.alloc_bytes != exp;
+            },
+            .c18_quota_usage => return false, // offline-only nomination
+            .c18_quota_limit_corrupt => |f| {
+                const ck = cr.quotaLimitKey(f.qtype, f.id);
+                const raw = (try host.store.lookup(gpa, key.TREE_CONTROL, ck.slice())) orelse return false;
+                defer gpa.free(raw);
+                _ = cr.QuotaLimitRecord.decode(raw) catch return true;
                 return false;
             },
         }

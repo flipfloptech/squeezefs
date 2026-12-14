@@ -156,7 +156,7 @@ pub const AdminService = struct {
         // The rotation sweep is minted by `admin_rekey` alone (the window
         // must be open and the plane's wrap swapped before any pass); an
         // online fsck by `admin_fsck` (its shard word is the verb's codec).
-        if (p.jobType() == .rekey or p.jobType() == .fsck) return .{ .ok = .{ .admin_job_submit = .{ .job_id = 0, .verdict = @backingInt(refusedCount(.refused)), .reserved = @splat(0) } } };
+        if (p.jobType() == .rekey or p.jobType() == .fsck or p.jobType() == .quota_recount) return .{ .ok = .{ .admin_job_submit = .{ .job_id = 0, .verdict = @backingInt(refusedCount(.refused)), .reserved = @splat(0) } } };
         const sub = self.submitTyped(.{ .job_type = p.jobType(), .throttle_pct = p.throttle_pct, .arg0 = p.arg0, .arg1 = p.arg1, .paused = p.paused == 1 }) catch return service.Answer.refused(error.OutOfMemory, "out of memory");
         return .{ .ok = .{ .admin_job_submit = sub } };
     }

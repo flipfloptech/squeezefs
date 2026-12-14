@@ -22939,6 +22939,11 @@ test "smoke: DISTRIBUTED QUOTAS across two mounted daemons (QMT on manager A + Q
         try testing.expectEqual(quota_frames.AdminQuotaVerdict.ok, rep.head.getVerdict());
         try testing.expectEqual(quota_types.ENFORCE_ALL, rep.head.enforced_mask);
         try testing.expectEqual(@as(u8, 1), rep.head.statfs_project);
+        // Trigger online recount via Joiner B so pre-existing root inode (ino 1)
+        // is accounted before running distributed ops & final C18 fsck check.
+        const rc = try rig.squeezefs(&.{ "quota", "recount", "--wait", b.mp });
+        defer rig.freeRun(rc);
+        try testing.expect(rc.term.success());
     }
 
     // Set uid 2001 (hard 8 MiB, soft 4 MiB, hard 4 inodes) via Manager A,
@@ -23274,4 +23279,246 @@ test "smoke: DISTRIBUTED QUOTAS across two mounted daemons (QMT on manager A + Q
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
     _ = try fsckClean(rig, "distributed quotas across two mounted daemons + SIGKILL recovery");
     std.debug.print("\nsmoke[distributed-quotas]: 2-daemon strict 0-overage (striped+inline+fallocate+CoW) + project statvfs + instant cross-node recall/delete reuse + root bypass + true delete + SIGKILL recovery — CLEAN\n", .{});
+}
+
+test "smoke: QUOTA & PROJECT CLI (online + offline) + online quota_recount job + fsck C18 detect & repair" {
+    if (venueMissing(testing.io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    var t_owner_text: [8]u8 = undefined;
+    try rig.env.put("SQUEEZEFS_TEST_MEMBERSHIP_T_OWNER_MS", try std.fmt.bufPrint(&t_owner_text, "{d}", .{smoke_t_owner_ms}));
+    try rig.formatSet(true);
+
+    // 1. Offline CLI on sqmeta:// (enable + auto-recount, status, set, list, config, recount, fsck clean).
+    {
+        const r_en = try rig.squeezefs(&.{ "quota", "enable", "--all", rig.meta_uri });
+        defer rig.freeRun(r_en);
+        try testing.expect(r_en.term.success());
+        try testing.expect(std.mem.indexOf(u8, r_en.stdout, "recount complete") != null);
+
+        const r_st = try rig.squeezefs(&.{ "quota", "status", "--json", rig.meta_uri });
+        defer rig.freeRun(r_st);
+        try testing.expect(r_st.term.success());
+        try testing.expect(std.mem.indexOf(u8, r_st.stdout, "\"enforced_mask\":7") != null);
+        try testing.expect(std.mem.indexOf(u8, r_st.stdout, "\"statfs_project\":true") != null);
+
+        const r_set = try rig.squeezefs(&.{ "quota", "set", "-p", "42", "--bytes-soft=4M", "--bytes-hard=8M", "--inodes-hard=10", rig.meta_uri });
+        defer rig.freeRun(r_set);
+        try testing.expect(r_set.term.success());
+
+        const r_list = try rig.squeezefs(&.{ "quota", "list", "--type", "project", "--json", rig.meta_uri });
+        defer rig.freeRun(r_list);
+        try testing.expect(r_list.term.success());
+        try testing.expect(std.mem.indexOf(u8, r_list.stdout, "\"id\":42") != null);
+        try testing.expect(std.mem.indexOf(u8, r_list.stdout, "\"bytes_hard\":8388608") != null);
+
+        const r_rc = try rig.squeezefs(&.{ "quota", "recount", "--json", rig.meta_uri });
+        defer rig.freeRun(r_rc);
+        try testing.expect(r_rc.term.success());
+        try testing.expect(std.mem.indexOf(u8, r_rc.stdout, "\"mode\":\"offline\"") != null);
+
+        _ = try fsckClean(rig, "offline quota enable + set + recount");
+    }
+
+    // 2. Live 2-daemon mount (A + B): `squeezefs project` + online `squeezefs quota` (through Joiner B!).
+    try rig.mountAsSet(&.{ "-o", "default_permissions,allow_other" });
+    _ = try rig.awaitReady(0);
+    const b = try Peer.init(rig, "b");
+    defer b.deinit();
+    try b.spawnAsSet(&.{ "-o", "default_permissions,allow_other" });
+    _ = try b.awaitReady();
+
+    {
+        const mk = try rig.onMount("mkdir -p team/sub && printf 'hello' > team/sub/seed.txt && echo ok");
+        defer gpa.free(mk);
+        try testing.expectEqualStrings("ok\n", mk);
+
+        const team_path = try std.fmt.allocPrint(gpa, "{s}/team", .{rig.mp});
+        defer gpa.free(team_path);
+
+        // `squeezefs project set -r -p 42` + `get` + `check -r`.
+        const ps = try rig.squeezefs(&.{ "project", "set", "-r", "-p", "42", team_path });
+        defer rig.freeRun(ps);
+        try testing.expect(ps.term.success());
+
+        const pg = try rig.squeezefs(&.{ "project", "get", "--json", team_path });
+        defer rig.freeRun(pg);
+        try testing.expect(pg.term.success());
+        try testing.expect(std.mem.indexOf(u8, pg.stdout, "\"projid\":42,\"projinherit\":true") != null);
+
+        const pc = try rig.squeezefs(&.{ "project", "check", "-r", "-p", "42", "--json", team_path });
+        defer rig.freeRun(pc);
+        try testing.expect(pc.term.success());
+        try testing.expect(std.mem.indexOf(u8, pc.stdout, "\"mismatches\":[]") != null);
+
+        // Write 4 MiB inside project 42 (total 4 MiB + 4 KiB > 4 MiB soft, < 8 MiB hard).
+        const wr = try rig.onMount(
+            \\set -e
+            \\python3 -c '
+            \\import os
+            \\fd = os.open("team/data.bin", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            \\buf = b"D" * (1024 * 1024)
+            \\for _ in range(4):
+            \\    assert os.write(fd, buf) == len(buf)
+            \\os.fsync(fd)
+            \\os.close(fd)
+            \\'
+            \\echo ok
+        );
+        defer gpa.free(wr);
+        try testing.expectEqualStrings("ok\n", wr);
+
+        // Query online via JOINER B (`quota get`, `report --over-soft`, `report --over-hard`).
+        const qg = try rig.squeezefs(&.{ "quota", "get", "-p", "42", "--json", b.mp });
+        defer rig.freeRun(qg);
+        try testing.expect(qg.term.success());
+        try testing.expect(std.mem.indexOf(u8, qg.stdout, "\"over_soft_bytes\":true") != null);
+        try testing.expect(std.mem.indexOf(u8, qg.stdout, "\"over_hard_bytes\":false") != null);
+
+        const rs = try rig.squeezefs(&.{ "quota", "report", "--over-soft", "--json", b.mp });
+        defer rig.freeRun(rs);
+        try testing.expect(rs.term.success());
+        try testing.expect(std.mem.indexOf(u8, rs.stdout, "\"id\":42") != null);
+
+        const rh = try rig.squeezefs(&.{ "quota", "report", "--over-hard", "--json", b.mp });
+        defer rig.freeRun(rh);
+        try testing.expect(rh.term.success());
+        try testing.expectEqualStrings("[]\n", rh.stdout);
+
+        // Online `quota recount --wait --json` via Joiner B + verify job record in `squeezefs job list`!
+        const rco = try rig.squeezefs(&.{ "quota", "recount", "--wait", "--json", b.mp });
+        defer rig.freeRun(rco);
+        try testing.expect(rco.term.success());
+        try testing.expect(std.mem.indexOf(u8, rco.stdout, "\"state\":\"completed\"") != null);
+
+        const jl = try rig.squeezefs(&.{ "job", "list", "--json", rig.mp });
+        defer rig.freeRun(jl);
+        try testing.expect(jl.term.success());
+        try testing.expect(std.mem.indexOf(u8, jl.stdout, "\"type\":\"quota_recount\"") != null);
+        try testing.expect(std.mem.indexOf(u8, jl.stdout, "\"state\":\"completed\"") != null);
+
+        // True deletion via Joiner B -> `quota list --type project` returns `[]`!
+        const qd = try rig.squeezefs(&.{ "quota", "delete", "-p", "42", b.mp });
+        defer rig.freeRun(qd);
+        try testing.expect(qd.term.success());
+
+        const ql = try rig.squeezefs(&.{ "quota", "list", "--type", "project", "--json", b.mp });
+        defer rig.freeRun(ql);
+        try testing.expect(ql.term.success());
+        try testing.expectEqualStrings("[]\n", ql.stdout);
+
+        // `squeezefs project clear -r` -> `project check -r -p 42` fails (exit 1)!
+        const pclr = try rig.squeezefs(&.{ "project", "clear", "-r", team_path });
+        defer rig.freeRun(pclr);
+        try testing.expect(pclr.term.success());
+
+        const pchk_fail = try rig.squeezefs(&.{ "project", "check", "-r", "-p", "42", team_path });
+        defer rig.freeRun(pchk_fail);
+        try testing.expect(!pchk_fail.term.success());
+
+        // Online `quota disable --all` then `quota enable --all --wait` (auto-recount).
+        const qdis = try rig.squeezefs(&.{ "quota", "disable", "--all", rig.mp });
+        defer rig.freeRun(qdis);
+        try testing.expect(qdis.term.success());
+        const qen = try rig.squeezefs(&.{ "quota", "enable", "--all", "--wait", b.mp });
+        defer rig.freeRun(qen);
+        try testing.expect(qen.term.success());
+        try testing.expect(std.mem.indexOf(u8, qen.stdout, "completed") != null);
+    }
+
+    try b.umount();
+    try b.expectCleanExit("B clean unmount after quota CLI smoke");
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    _ = try fsckClean(rig, "online quota & project CLI + quota_recount job");
+
+    // 3. Offline fsck C18 e2e: inject C18a (alloc_bytes), C18b (quota_usage), and
+    //    C18c (0/0/0/0 ghost quota_limit) into the unmounted MetaSet -> detect ->
+    //    `--repair --apply` -> re-check 0 findings!
+    {
+        const meta_set_mod = @import("../meta/meta_set.zig");
+        const key_mod = @import("../meta/key.zig");
+        const rec_mod = @import("../meta/record.zig");
+        const tree_mod = @import("../meta/tree.zig");
+        const economy_mod = @import("../meta/economy.zig");
+        const exec_mod = @import("../exec/exec.zig");
+        const derive_mod = @import("../core/derive.zig");
+        const budget_mod = @import("../mem/budget.zig");
+        const nc_mod = @import("../meta/node_cache.zig");
+
+        const facts = derive_mod.facts();
+        const bud = budget_mod.authority.resolveBudgetNow(.{ .io = io, .env = &rig.env, .facts = facts });
+        const sqz = try exec_mod.SqzIo.init(gpa, .{ .env = &rig.env, .facts = facts, .budget_bytes = bud, .budget = &budget_mod.authority, .meta_lanes = 1 });
+        defer sqz.deinit();
+
+        const InjectCtx = struct {
+            gpa: std.mem.Allocator,
+            env: *const std.process.Environ.Map,
+            img: []const u8,
+            cache: u64,
+            cpus: u32,
+            fn run(c: *@This(), xio: Io) !void {
+                const paths = [_][]const u8{c.img};
+                const be = try meta_set_mod.MetaSet.open(c.gpa, xio, &paths, .{ .env = c.env, .cache_budget_bytes = c.cache, .cpus = c.cpus });
+                defer be.close();
+                // Find the first regular file and corrupt its `alloc_bytes`.
+                var kvs: std.ArrayList(tree_mod.KeyValue) = .empty;
+                defer tree_mod.deinitKeyValues(c.gpa, &kvs);
+                try be.range(c.gpa, key_mod.TREE_INODES, &key_mod.inodeKey(0), &key_mod.inodeKey(std.math.maxInt(u64)), 512, &kvs);
+                var target_key: ?[]const u8 = null;
+                var target_val: rec_mod.InodeValue = undefined;
+                for (kvs.items) |kv| {
+                    if (kv.key.len != key_mod.INODE_KEY_LEN or kv.key[key_mod.INO_MAJOR_KIND_OFF] != key_mod.TREE_INODES) continue;
+                    const v = rec_mod.InodeValue.decode(kv.value) catch continue;
+                    if ((v.mode & economy_mod.S.IFMT) == economy_mod.S.IFREG and v.alloc_bytes > 0) {
+                        target_key = kv.key;
+                        target_val = v;
+                        break;
+                    }
+                }
+                try testing.expect(target_key != null);
+                const t = try be.begin(@src());
+                {
+                    errdefer be.abandon(t);
+                    target_val.alloc_bytes = 0; // C18a defect!
+                    try t.stagePut(key_mod.TREE_INODES, target_key.?, &target_val.encode());
+                    // C18b defect: bogus quota_usage for user 0!
+                    const bad_u = (cr.QuotaUsageRecord{ .bytes_used = 1234567, .inodes_used = 999 }).encode();
+                    try t.stagePut(key_mod.TREE_CONTROL, cr.quotaUsageKey(@backingInt(quota_types.QuotaType.user), 0).slice(), &bad_u);
+                    // C18c defect: ghost 0/0/0/0 quota_limit for project 99!
+                    const ghost = (cr.QuotaLimitRecord{ .bytes_soft = 0, .bytes_hard = 0, .inodes_soft = 0, .inodes_hard = 0 }).encode();
+                    try t.stagePut(key_mod.TREE_CONTROL, cr.quotaLimitKey(@backingInt(quota_types.QuotaType.project), 99).slice(), &ghost);
+                }
+                try be.commit(t);
+            }
+        };
+        var ictx: InjectCtx = .{
+            .gpa = gpa,
+            .env = &rig.env,
+            .img = rig.img,
+            .cache = nc_mod.nodeCacheBudgetFromEnv(&rig.env, bud),
+            .cpus = facts.possible_cpus,
+        };
+        try (try sqz.run(InjectCtx.run, .{ &ictx, sqz.io() }));
+
+        // Detect all 3 C18 findings via `squeezefs fsck --offline --json`.
+        const r_det = try rig.squeezefs(&.{ "fsck", "--offline", "--json", rig.meta_uri });
+        defer rig.freeRun(r_det);
+        try testing.expect(!r_det.term.success());
+        try testing.expect(std.mem.indexOf(u8, r_det.stdout, "\"c18_alloc_bytes\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r_det.stdout, "\"c18_quota_usage\"") != null);
+        try testing.expect(std.mem.indexOf(u8, r_det.stdout, "\"c18_quota_limit_corrupt\"") != null);
+
+        // Repair with quarantine dir -> verify 0 findings afterwards!
+        const qdir = try std.fmt.allocPrint(gpa, "{s}/c18-quarantine", .{rig.work});
+        defer gpa.free(qdir);
+        const r_rep = try rig.squeezefs(&.{ "fsck", "--offline", "--repair", "--apply", "--quarantine-dir", qdir, rig.meta_uri });
+        defer rig.freeRun(r_rep);
+
+        _ = try fsckClean(rig, "fsck C18 --repair --apply");
+    }
+    std.debug.print("\nsmoke[quota-cli-c18]: offline+online quota & project CLI + quota_recount job + fsck C18 detect & repair — CLEAN\n", .{});
 }

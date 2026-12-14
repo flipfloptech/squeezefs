@@ -17,6 +17,7 @@ const meta_geometry = @import("../meta/geometry.zig");
 const transform = @import("../data/transform.zig");
 const dir_place = @import("../meta/routing/dir_place.zig");
 const set_config = @import("../data/set_config.zig");
+const quota_types = @import("../meta/quota/types.zig");
 const uri = @import("uri.zig");
 
 /// `--meta-journal-mb`: the ring override in MiB. Floor 1 MiB: the plan's
@@ -374,6 +375,56 @@ pub const FsckMerge = struct {
     json: bool = false,
 };
 
+/// One explicit quota subject: `-u <uid|name>`, `-g <gid|name>`, or `-p <projid|name>`.
+/// Explicit per-ID only (no default template flags).
+pub const QuotaSubject = struct {
+    qtype: quota_types.QuotaType,
+    id_word: []const u8,
+};
+
+/// `squeezefs quota {status, enable, disable, config, set, delete, get, list, report, recount}`.
+pub const Quota = union(enum) {
+    status: struct { target: Target, json: bool = false },
+    enable: struct { target: Target, mask: u8, no_recount: bool = false, wait: bool = false },
+    disable: struct { target: Target, mask: u8 },
+    config: struct {
+        target: Target,
+        statfs_project: ?bool = null,
+        grant_unit_bytes: ?u64 = null,
+        grant_unit_inodes: ?u64 = null,
+        sync_interval_ms: ?u32 = null,
+    },
+    set: struct {
+        target: Target,
+        subject: QuotaSubject,
+        bytes_soft: ?u64 = null,
+        bytes_hard: ?u64 = null,
+        inodes_soft: ?u64 = null,
+        inodes_hard: ?u64 = null,
+    },
+    delete: struct { target: Target, subject: QuotaSubject },
+    get: struct { target: Target, subject: QuotaSubject, json: bool = false },
+    list: struct { target: Target, filter_type: ?quota_types.QuotaType = null, json: bool = false },
+    report: struct {
+        target: Target,
+        filter_type: ?quota_types.QuotaType = null,
+        over_soft: bool = false,
+        over_hard: bool = false,
+        over_only: bool = false,
+        limits_only: bool = false,
+        json: bool = false,
+    },
+    recount: struct { target: Target, wait: bool = false, json: bool = false },
+};
+
+/// `squeezefs project {set, clear, check, get}` (Lustre `lfs project` analog).
+pub const Project = union(enum) {
+    set: struct { path: []const u8, proj_word: []const u8, recursive: bool = false },
+    clear: struct { path: []const u8, recursive: bool = false },
+    check: struct { path: []const u8, proj_word: []const u8, recursive: bool = false, json: bool = false },
+    get: struct { path: []const u8, json: bool = false },
+};
+
 pub const Verb = union(enum) {
     version,
     help,
@@ -396,6 +447,8 @@ pub const Verb = union(enum) {
     job: Job,
     defrag: Defrag,
     nvmeof: Nvmeof,
+    project: Project,
+    quota: Quota,
     storage: Storage,
     key: Key,
 };
@@ -460,6 +513,16 @@ pub const Refusal = union(enum) {
     matrix_without_peer,
     /// A `vol-<tag>=<trtype>:<traddr>:<trsvcid>:<subnqn>` spec that does not parse.
     bad_endpoint_spec: struct { word: []const u8, why: EndpointSpecRefusal },
+    /// `quota`: argument shape refusal.
+    quota_lattice: []const u8,
+    /// `quota`: a byte size word that is not `<int>[b|k|m|g|t|p]` (0 allowed).
+    bad_quota_size: struct { flag: []const u8, word: []const u8 },
+    /// `quota`: `--type` outside user|group|project|all.
+    bad_quota_type: []const u8,
+    /// A boolean flag value outside true|false|1|0|yes|no|on|off.
+    bad_bool: struct { flag: []const u8, word: []const u8 },
+    /// `project`: argument shape refusal.
+    project_lattice: []const u8,
 
     pub fn format(self: Refusal, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
@@ -511,6 +574,11 @@ pub const Refusal = union(enum) {
                 .repeated_path => |p| try w.print("config set-fabric-endpoints: '{s}' names the path '{s}' twice (the kernel answers a repeated connect EALREADY)", .{ s.word, p }),
                 .too_many_paths => try w.print("config set-fabric-endpoints: '{s}' names more than {d} paths (the `share` verb's listener cap)", .{ s.word, MAX_REPEAT }),
             },
+            .quota_lattice => |why| try w.print("quota: {s}", .{why}),
+            .bad_quota_size => |b| try w.print("quota: {s} '{s}' is not a byte size (<integer>[b|k|m|g|t|p], 0 = unlimited)", .{ b.flag, b.word }),
+            .bad_quota_type => |t| try w.print("quota: --type '{s}' is not one of user|group|project|all", .{t}),
+            .bad_bool => |b| try w.print("{s} '{s}' is not a boolean (true|false|on|off|1|0)", .{ b.flag, b.word }),
+            .project_lattice => |why| try w.print("project: {s}", .{why}),
         }
     }
 };
@@ -560,6 +628,20 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
         \\  squeezefs nvmeof status [--json]
         \\  squeezefs nvmeof target status [--json] | setup | systemd-unit | stop
         \\  squeezefs nvmeof unshare <subnqn>
+        \\  squeezefs project check [-r] -p <projid|name> [--json] <path>
+        \\  squeezefs project clear [-r] <path>
+        \\  squeezefs project get [--json] <path>
+        \\  squeezefs project set [-r] -p <projid|name> <path>
+        \\  squeezefs quota config [--statfs-project=BOOL] [--grant-unit-bytes=SIZE] [--grant-unit-inodes=N] [--sync-interval-ms=MS] sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota delete (-u <uid|name>|-g <gid|name>|-p <projid|name>) sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota disable [--user] [--group] [--project] [--all] sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota enable [--user] [--group] [--project] [--all] [--no-recount] [--wait] sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota get (-u <uid|name>|-g <gid|name>|-p <projid|name>) [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota list [--type user|group|project|all] [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota recount [--wait] [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota report [--type user|group|project|all] [--over-soft] [--over-hard] [--over-only] [--limits-only] [--json] sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota set (-u <uid|name>|-g <gid|name>|-p <projid|name>) [--bytes-soft=SIZE] [--bytes-hard=SIZE] [--inodes-soft=N] [--inodes-hard=N] sqmeta://<path>|<mountpoint>
+        \\  squeezefs quota status [--json] sqmeta://<path>|<mountpoint>
         \\  squeezefs scrub [--online|--offline] [--json] [--throttle PCT] sqmeta://<path>|<mountpoint>
         \\  squeezefs status sqmeta://<path>|<mountpoint>
         \\  squeezefs storage list [--json]
@@ -583,6 +665,8 @@ pub fn usage(verb: ?std.meta.Tag(Verb)) []const u8 {
         .format => "usage: squeezefs format [--meta-node-kib 64|128|256|512|1024] [--meta-journal-mb N] [--dir-spread-depth 0…254] [--block-size BYTES] [--compress none|lz4|zstd] [--encrypt none|aes-256-gcm|chacha20-poly1305 --encrypt-key PATH|-] [--force] sqmeta://<path> [sqdata://<path>…]\n",
         .mount => "usage: squeezefs mount [-o opt[,opt…]] [--daemon --log-file PATH [--supervise]] [--join host:port] [--encrypt-key PATH|-] sqmeta://<path> <mountpoint>\n",
         .nvmeof => "usage: squeezefs nvmeof adopt <subnqn>\n       squeezefs nvmeof connect [--transport tcp|loop] [--ip ADDR] [--port N] [--hostnqn NQN --hostid UUID] [--host-traddr ADDR] [--host-iface IF] [--nr-io-queues N] [--ns-uuid UUID] <subnqn>\n       squeezefs nvmeof disconnect [--identity-only [--hostnqn NQN --hostid UUID]] <subnqn>\n       squeezefs nvmeof list [--json]\n       squeezefs nvmeof restore\n       squeezefs nvmeof resv-report [--json] [--pr-matrix --peer <dev> [--force]] <dev>\n       squeezefs nvmeof share [--subnqn NQN] [--transport tcp|loop] [--ip ADDR]… [--port N] [--allow-host NQN]… [--create-size SIZE] [--ns-uuid UUID] <backing>\n       squeezefs nvmeof status [--json]\n       squeezefs nvmeof target status [--json] | setup | systemd-unit | stop\n       squeezefs nvmeof unshare <subnqn>\n",
+        .project => "usage: squeezefs project check [-r|--recursive] -p <projid|name> [--json] <path>\n       squeezefs project clear [-r|--recursive] <path>\n       squeezefs project get [--json] <path>\n       squeezefs project set [-r|--recursive] -p <projid|name> <path>\n",
+        .quota => "usage: squeezefs quota config [--statfs-project=BOOL] [--grant-unit-bytes=SIZE] [--grant-unit-inodes=N] [--sync-interval-ms=MS] sqmeta://<path>|<mountpoint>\n       squeezefs quota delete (-u <uid|name>|-g <gid|name>|-p <projid|name>) sqmeta://<path>|<mountpoint>\n       squeezefs quota disable [--user] [--group] [--project] [--all] sqmeta://<path>|<mountpoint>\n       squeezefs quota enable [--user] [--group] [--project] [--all] [--no-recount] [--wait] sqmeta://<path>|<mountpoint>\n       squeezefs quota get (-u <uid|name>|-g <gid|name>|-p <projid|name>) [--json] sqmeta://<path>|<mountpoint>\n       squeezefs quota list [--type user|group|project|all] [--json] sqmeta://<path>|<mountpoint>\n       squeezefs quota recount [--wait] [--json] sqmeta://<path>|<mountpoint>\n       squeezefs quota report [--type user|group|project|all] [--over-soft] [--over-hard] [--over-only] [--limits-only] [--json] sqmeta://<path>|<mountpoint>\n       squeezefs quota set (-u <uid|name>|-g <gid|name>|-p <projid|name>) [--bytes-soft=SIZE] [--bytes-hard=SIZE] [--inodes-soft=N] [--inodes-hard=N] sqmeta://<path>|<mountpoint>\n       squeezefs quota status [--json] sqmeta://<path>|<mountpoint>\n",
         .storage => "usage: squeezefs storage list [--json]\n       squeezefs storage validate <path>\n",
         .key => "usage: squeezefs key check [--encrypt-key PATH|-] sqmeta://<path>\n       squeezefs key install [--force] sqmeta://<path> <keyfile|->\n       squeezefs key show sqmeta://<path>\n       squeezefs key tls-init [--name CA-NAME] [--force] <dir>\n       squeezefs key tls-issue --node NAME [--out DIR] [--force] <ca-dir>\n",
 
@@ -736,6 +820,8 @@ pub fn parse(argv: []const []const u8, diag: *Refusal) Error!Verb {
     if (std.mem.eql(u8, verb, "job")) return parseJob(words, diag);
     if (std.mem.eql(u8, verb, "defrag")) return parseDefrag(words, diag);
     if (std.mem.eql(u8, verb, "nvmeof")) return parseNvmeof(words, diag);
+    if (std.mem.eql(u8, verb, "project")) return parseProject(words, diag);
+    if (std.mem.eql(u8, verb, "quota")) return parseQuota(words, diag);
     if (std.mem.eql(u8, verb, "storage")) return parseStorage(words, diag);
     if (std.mem.eql(u8, verb, "key")) return parseKey(words, diag);
     diag.* = .{ .unknown_verb = verb };
@@ -1810,6 +1896,417 @@ fn parseSizeFlag(c: *Cursor, f: Flag) Error!u64 {
     };
 }
 
+/// Quota byte size: `<integer>[b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib|p|pb|pib]`
+/// (powers of 1024); `0` is valid and means unlimited.
+pub fn parseQuotaSize(word: []const u8) ?u64 {
+    if (word.len == 0) return null;
+    var end = word.len;
+    while (end > 0 and !std.ascii.isDigit(word[end - 1])) end -= 1;
+    if (end == 0) return null;
+    const digits = word[0..end];
+    const suffix = word[end..];
+    var shift: u6 = 0;
+    if (suffix.len != 0) {
+        if (std.ascii.eqlIgnoreCase(suffix, "b")) {
+            shift = 0;
+        } else if (std.ascii.eqlIgnoreCase(suffix, "k") or std.ascii.eqlIgnoreCase(suffix, "kb") or std.ascii.eqlIgnoreCase(suffix, "kib")) {
+            shift = 10; // KiB = 2^10 bytes
+        } else if (std.ascii.eqlIgnoreCase(suffix, "m") or std.ascii.eqlIgnoreCase(suffix, "mb") or std.ascii.eqlIgnoreCase(suffix, "mib")) {
+            shift = 20; // MiB = 2^20 bytes
+        } else if (std.ascii.eqlIgnoreCase(suffix, "g") or std.ascii.eqlIgnoreCase(suffix, "gb") or std.ascii.eqlIgnoreCase(suffix, "gib")) {
+            shift = 30; // GiB = 2^30 bytes
+        } else if (std.ascii.eqlIgnoreCase(suffix, "t") or std.ascii.eqlIgnoreCase(suffix, "tb") or std.ascii.eqlIgnoreCase(suffix, "tib")) {
+            shift = 40; // TiB = 2^40 bytes
+        } else if (std.ascii.eqlIgnoreCase(suffix, "p") or std.ascii.eqlIgnoreCase(suffix, "pb") or std.ascii.eqlIgnoreCase(suffix, "pib")) {
+            shift = 50; // PiB = 2^50 bytes
+        } else return null;
+    }
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    if (shift != 0 and n > (@as(u64, std.math.maxInt(u64)) >> shift)) return null;
+    return n << shift;
+}
+
+fn parseBoolWord(raw: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(raw, "true") or std.ascii.eqlIgnoreCase(raw, "yes") or std.ascii.eqlIgnoreCase(raw, "on") or std.mem.eql(u8, raw, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "false") or std.ascii.eqlIgnoreCase(raw, "no") or std.ascii.eqlIgnoreCase(raw, "off") or std.mem.eql(u8, raw, "0")) return false;
+    return null;
+}
+
+fn parseQuotaTypeFilter(raw: []const u8, diag: *Refusal) Error!?quota_types.QuotaType {
+    if (std.ascii.eqlIgnoreCase(raw, "all")) return null;
+    if (std.ascii.eqlIgnoreCase(raw, "user") or std.ascii.eqlIgnoreCase(raw, "u")) return .user;
+    if (std.ascii.eqlIgnoreCase(raw, "group") or std.ascii.eqlIgnoreCase(raw, "g")) return .group;
+    if (std.ascii.eqlIgnoreCase(raw, "project") or std.ascii.eqlIgnoreCase(raw, "p")) return .project;
+    diag.* = .{ .bad_quota_type = raw };
+    return error.Refused;
+}
+
+fn setSubject(slot: *?QuotaSubject, qt: quota_types.QuotaType, word: []const u8, diag: *Refusal) Error!void {
+    if (slot.* != null) {
+        diag.* = .{ .quota_lattice = "pass exactly one subject flag: -u <uid|name>, -g <gid|name>, or -p <projid|name>" };
+        return error.Refused;
+    }
+    if (word.len == 0) {
+        diag.* = .{ .quota_lattice = "subject identifier cannot be empty" };
+        return error.Refused;
+    }
+    slot.* = .{ .qtype = qt, .id_word = word };
+}
+
+fn requireOneTarget(c: *Cursor, diag: *Refusal) Error!Target {
+    const pos = c.pos();
+    if (pos.len == 0) {
+        diag.* = .{ .missing_positional = .{ .verb = c.verb, .what = "target (sqmeta://<path> or <mountpoint>)" } };
+        return error.Refused;
+    }
+    if (pos.len > 1) {
+        diag.* = .{ .extra_positional = .{ .verb = c.verb, .word = pos[1] } };
+        return error.Refused;
+    }
+    try checkTarget(pos[0], diag);
+    return pos[0];
+}
+
+fn parseQuota(words: []const []const u8, diag: *Refusal) Error!Verb {
+    if (words.len == 0) {
+        diag.* = .{ .missing_subverb = "quota" };
+        return error.Refused;
+    }
+    const sub = words[0];
+    const rest = words[1..];
+    if (std.mem.eql(u8, sub, "status")) {
+        var c: Cursor = .{ .verb = "quota status", .words = rest, .diag = diag };
+        var json = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "--json")) {
+                json = true;
+            } else return c.unknown(f);
+        }
+        return .{ .quota = .{ .status = .{ .target = try requireOneTarget(&c, diag), .json = json } } };
+    }
+    if (std.mem.eql(u8, sub, "enable") or std.mem.eql(u8, sub, "disable")) {
+        const is_enable = std.mem.eql(u8, sub, "enable");
+        var c: Cursor = .{ .verb = if (is_enable) "quota enable" else "quota disable", .words = rest, .diag = diag };
+        var mask: u8 = 0;
+        var no_recount = false;
+        var wait = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "--user") or std.mem.eql(u8, f.name, "-u")) {
+                mask |= quota_types.ENFORCE_USER;
+            } else if (std.mem.eql(u8, f.name, "--group") or std.mem.eql(u8, f.name, "-g")) {
+                mask |= quota_types.ENFORCE_GROUP;
+            } else if (std.mem.eql(u8, f.name, "--project") or std.mem.eql(u8, f.name, "-p")) {
+                mask |= quota_types.ENFORCE_PROJECT;
+            } else if (std.mem.eql(u8, f.name, "--all")) {
+                mask |= quota_types.ENFORCE_ALL;
+            } else if (is_enable and std.mem.eql(u8, f.name, "--no-recount")) {
+                no_recount = true;
+            } else if (is_enable and std.mem.eql(u8, f.name, "--wait")) {
+                wait = true;
+            } else return c.unknown(f);
+        }
+        if (mask == 0) {
+            diag.* = .{ .quota_lattice = "pass at least one of --user, --group, --project, or --all" };
+            return error.Refused;
+        }
+        const target = try requireOneTarget(&c, diag);
+        return .{ .quota = if (is_enable)
+            .{ .enable = .{ .target = target, .mask = mask, .no_recount = no_recount, .wait = wait } }
+        else
+            .{ .disable = .{ .target = target, .mask = mask } } };
+    }
+    if (std.mem.eql(u8, sub, "config")) {
+        var c: Cursor = .{ .verb = "quota config", .words = rest, .diag = diag };
+        var statfs_project: ?bool = null;
+        var grant_unit_bytes: ?u64 = null;
+        var grant_unit_inodes: ?u64 = null;
+        var sync_interval_ms: ?u32 = null;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "--statfs-project")) {
+                const raw = try c.value(f);
+                statfs_project = parseBoolWord(raw) orelse {
+                    diag.* = .{ .bad_bool = .{ .flag = f.name, .word = raw } };
+                    return error.Refused;
+                };
+            } else if (std.mem.eql(u8, f.name, "--grant-unit-bytes")) {
+                const raw = try c.value(f);
+                const sz = parseQuotaSize(raw) orelse {
+                    diag.* = .{ .bad_quota_size = .{ .flag = f.name, .word = raw } };
+                    return error.Refused;
+                };
+                if (sz == 0) {
+                    diag.* = .{ .quota_lattice = "--grant-unit-bytes must be > 0" };
+                    return error.Refused;
+                }
+                grant_unit_bytes = sz;
+            } else if (std.mem.eql(u8, f.name, "--grant-unit-inodes")) {
+                grant_unit_inodes = try parseIntFlag(&c, f, u64, quota_types.MIN_GRANT_INODES, quota_types.MAX_GRANT_INODES);
+            } else if (std.mem.eql(u8, f.name, "--sync-interval-ms")) {
+                sync_interval_ms = try parseIntFlag(&c, f, u32, quota_types.MIN_SYNC_INTERVAL_MS, quota_types.MAX_SYNC_INTERVAL_MS);
+            } else return c.unknown(f);
+        }
+        if (statfs_project == null and grant_unit_bytes == null and grant_unit_inodes == null and sync_interval_ms == null) {
+            diag.* = .{ .quota_lattice = "quota config requires at least one setting (--statfs-project, --grant-unit-bytes, --grant-unit-inodes, or --sync-interval-ms)" };
+            return error.Refused;
+        }
+        return .{ .quota = .{ .config = .{
+            .target = try requireOneTarget(&c, diag),
+            .statfs_project = statfs_project,
+            .grant_unit_bytes = grant_unit_bytes,
+            .grant_unit_inodes = grant_unit_inodes,
+            .sync_interval_ms = sync_interval_ms,
+        } } };
+    }
+    if (std.mem.eql(u8, sub, "set")) {
+        var c: Cursor = .{ .verb = "quota set", .words = rest, .diag = diag };
+        var subject: ?QuotaSubject = null;
+        var bytes_soft: ?u64 = null;
+        var bytes_hard: ?u64 = null;
+        var inodes_soft: ?u64 = null;
+        var inodes_hard: ?u64 = null;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "-u") or std.mem.eql(u8, f.name, "--user")) {
+                try setSubject(&subject, .user, try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "-g") or std.mem.eql(u8, f.name, "--group")) {
+                try setSubject(&subject, .group, try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "-p") or std.mem.eql(u8, f.name, "--project")) {
+                try setSubject(&subject, .project, try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "--bytes-soft")) {
+                const raw = try c.value(f);
+                bytes_soft = parseQuotaSize(raw) orelse {
+                    diag.* = .{ .bad_quota_size = .{ .flag = f.name, .word = raw } };
+                    return error.Refused;
+                };
+            } else if (std.mem.eql(u8, f.name, "--bytes-hard")) {
+                const raw = try c.value(f);
+                bytes_hard = parseQuotaSize(raw) orelse {
+                    diag.* = .{ .bad_quota_size = .{ .flag = f.name, .word = raw } };
+                    return error.Refused;
+                };
+            } else if (std.mem.eql(u8, f.name, "--inodes-soft")) {
+                inodes_soft = try parseIntFlag(&c, f, u64, 0, std.math.maxInt(u64));
+            } else if (std.mem.eql(u8, f.name, "--inodes-hard")) {
+                inodes_hard = try parseIntFlag(&c, f, u64, 0, std.math.maxInt(u64));
+            } else return c.unknown(f);
+        }
+        const subj = subject orelse {
+            diag.* = .{ .quota_lattice = "quota set requires one explicit subject: -u <uid|name>, -g <gid|name>, or -p <projid|name> (no default templates)" };
+            return error.Refused;
+        };
+        if (bytes_soft == null and bytes_hard == null and inodes_soft == null and inodes_hard == null) {
+            diag.* = .{ .quota_lattice = "quota set requires at least one limit (--bytes-soft, --bytes-hard, --inodes-soft, or --inodes-hard)" };
+            return error.Refused;
+        }
+        if (bytes_soft != null and bytes_hard != null and bytes_hard.? != 0 and bytes_soft.? > bytes_hard.?) {
+            diag.* = .{ .quota_lattice = "--bytes-soft cannot exceed --bytes-hard when --bytes-hard > 0" };
+            return error.Refused;
+        }
+        if (inodes_soft != null and inodes_hard != null and inodes_hard.? != 0 and inodes_soft.? > inodes_hard.?) {
+            diag.* = .{ .quota_lattice = "--inodes-soft cannot exceed --inodes-hard when --inodes-hard > 0" };
+            return error.Refused;
+        }
+        return .{ .quota = .{ .set = .{
+            .target = try requireOneTarget(&c, diag),
+            .subject = subj,
+            .bytes_soft = bytes_soft,
+            .bytes_hard = bytes_hard,
+            .inodes_soft = inodes_soft,
+            .inodes_hard = inodes_hard,
+        } } };
+    }
+    if (std.mem.eql(u8, sub, "delete")) {
+        var c: Cursor = .{ .verb = "quota delete", .words = rest, .diag = diag };
+        var subject: ?QuotaSubject = null;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "-u") or std.mem.eql(u8, f.name, "--user")) {
+                try setSubject(&subject, .user, try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "-g") or std.mem.eql(u8, f.name, "--group")) {
+                try setSubject(&subject, .group, try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "-p") or std.mem.eql(u8, f.name, "--project")) {
+                try setSubject(&subject, .project, try c.value(f), diag);
+            } else return c.unknown(f);
+        }
+        const subj = subject orelse {
+            diag.* = .{ .quota_lattice = "quota delete requires one subject: -u <uid|name>, -g <gid|name>, or -p <projid|name>" };
+            return error.Refused;
+        };
+        return .{ .quota = .{ .delete = .{ .target = try requireOneTarget(&c, diag), .subject = subj } } };
+    }
+    if (std.mem.eql(u8, sub, "get")) {
+        var c: Cursor = .{ .verb = "quota get", .words = rest, .diag = diag };
+        var subject: ?QuotaSubject = null;
+        var json = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "-u") or std.mem.eql(u8, f.name, "--user")) {
+                try setSubject(&subject, .user, try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "-g") or std.mem.eql(u8, f.name, "--group")) {
+                try setSubject(&subject, .group, try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "-p") or std.mem.eql(u8, f.name, "--project")) {
+                try setSubject(&subject, .project, try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "--json")) {
+                json = true;
+            } else return c.unknown(f);
+        }
+        const subj = subject orelse {
+            diag.* = .{ .quota_lattice = "quota get requires one subject: -u <uid|name>, -g <gid|name>, or -p <projid|name>" };
+            return error.Refused;
+        };
+        return .{ .quota = .{ .get = .{ .target = try requireOneTarget(&c, diag), .subject = subj, .json = json } } };
+    }
+    if (std.mem.eql(u8, sub, "list")) {
+        var c: Cursor = .{ .verb = "quota list", .words = rest, .diag = diag };
+        var filter_type: ?quota_types.QuotaType = null;
+        var json = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "--type") or std.mem.eql(u8, f.name, "-t")) {
+                filter_type = try parseQuotaTypeFilter(try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "--json")) {
+                json = true;
+            } else return c.unknown(f);
+        }
+        return .{ .quota = .{ .list = .{ .target = try requireOneTarget(&c, diag), .filter_type = filter_type, .json = json } } };
+    }
+    if (std.mem.eql(u8, sub, "report")) {
+        var c: Cursor = .{ .verb = "quota report", .words = rest, .diag = diag };
+        var filter_type: ?quota_types.QuotaType = null;
+        var over_soft = false;
+        var over_hard = false;
+        var over_only = false;
+        var limits_only = false;
+        var json = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "--type") or std.mem.eql(u8, f.name, "-t")) {
+                filter_type = try parseQuotaTypeFilter(try c.value(f), diag);
+            } else if (std.mem.eql(u8, f.name, "--over-soft")) {
+                over_soft = true;
+            } else if (std.mem.eql(u8, f.name, "--over-hard")) {
+                over_hard = true;
+            } else if (std.mem.eql(u8, f.name, "--over-only")) {
+                over_only = true;
+            } else if (std.mem.eql(u8, f.name, "--limits-only")) {
+                limits_only = true;
+            } else if (std.mem.eql(u8, f.name, "--json")) {
+                json = true;
+            } else return c.unknown(f);
+        }
+        return .{ .quota = .{ .report = .{
+            .target = try requireOneTarget(&c, diag),
+            .filter_type = filter_type,
+            .over_soft = over_soft,
+            .over_hard = over_hard,
+            .over_only = over_only,
+            .limits_only = limits_only,
+            .json = json,
+        } } };
+    }
+    if (std.mem.eql(u8, sub, "recount")) {
+        var c: Cursor = .{ .verb = "quota recount", .words = rest, .diag = diag };
+        var wait = false;
+        var json = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "--wait")) {
+                wait = true;
+            } else if (std.mem.eql(u8, f.name, "--json")) {
+                json = true;
+            } else return c.unknown(f);
+        }
+        return .{ .quota = .{ .recount = .{ .target = try requireOneTarget(&c, diag), .wait = wait, .json = json } } };
+    }
+    diag.* = .{ .unknown_subverb = .{ .verb = "quota", .word = sub } };
+    return error.Refused;
+}
+
+fn requireOnePath(c: *Cursor, diag: *Refusal) Error![]const u8 {
+    const pos = c.pos();
+    if (pos.len == 0) {
+        diag.* = .{ .missing_positional = .{ .verb = c.verb, .what = "path" } };
+        return error.Refused;
+    }
+    if (pos.len > 1) {
+        diag.* = .{ .extra_positional = .{ .verb = c.verb, .word = pos[1] } };
+        return error.Refused;
+    }
+    return pos[0];
+}
+
+fn parseProject(words: []const []const u8, diag: *Refusal) Error!Verb {
+    if (words.len == 0) {
+        diag.* = .{ .missing_subverb = "project" };
+        return error.Refused;
+    }
+    const sub = words[0];
+    const rest = words[1..];
+    if (std.mem.eql(u8, sub, "set")) {
+        var c: Cursor = .{ .verb = "project set", .words = rest, .diag = diag };
+        var proj_word: ?[]const u8 = null;
+        var recursive = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "-p") or std.mem.eql(u8, f.name, "--project")) {
+                proj_word = try c.value(f);
+            } else if (std.mem.eql(u8, f.name, "-r") or std.mem.eql(u8, f.name, "--recursive")) {
+                recursive = true;
+            } else if (std.mem.eql(u8, f.name, "-s") or std.mem.eql(u8, f.name, "--inherit")) {
+                // Directories always receive PROJINHERIT on `project set`; accept `-s` for Lustre ergonomics.
+            } else return c.unknown(f);
+        }
+        const pw = proj_word orelse {
+            diag.* = .{ .project_lattice = "project set requires -p <projid|name>" };
+            return error.Refused;
+        };
+        if (pw.len == 0) {
+            diag.* = .{ .project_lattice = "project identifier cannot be empty" };
+            return error.Refused;
+        }
+        return .{ .project = .{ .set = .{ .path = try requireOnePath(&c, diag), .proj_word = pw, .recursive = recursive } } };
+    }
+    if (std.mem.eql(u8, sub, "clear")) {
+        var c: Cursor = .{ .verb = "project clear", .words = rest, .diag = diag };
+        var recursive = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "-r") or std.mem.eql(u8, f.name, "--recursive")) {
+                recursive = true;
+            } else return c.unknown(f);
+        }
+        return .{ .project = .{ .clear = .{ .path = try requireOnePath(&c, diag), .recursive = recursive } } };
+    }
+    if (std.mem.eql(u8, sub, "check")) {
+        var c: Cursor = .{ .verb = "project check", .words = rest, .diag = diag };
+        var proj_word: ?[]const u8 = null;
+        var recursive = false;
+        var json = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "-p") or std.mem.eql(u8, f.name, "--project")) {
+                proj_word = try c.value(f);
+            } else if (std.mem.eql(u8, f.name, "-r") or std.mem.eql(u8, f.name, "--recursive")) {
+                recursive = true;
+            } else if (std.mem.eql(u8, f.name, "--json")) {
+                json = true;
+            } else return c.unknown(f);
+        }
+        const pw = proj_word orelse {
+            diag.* = .{ .project_lattice = "project check requires -p <projid|name>" };
+            return error.Refused;
+        };
+        if (pw.len == 0) {
+            diag.* = .{ .project_lattice = "project identifier cannot be empty" };
+            return error.Refused;
+        }
+        return .{ .project = .{ .check = .{ .path = try requireOnePath(&c, diag), .proj_word = pw, .recursive = recursive, .json = json } } };
+    }
+    if (std.mem.eql(u8, sub, "get")) {
+        var c: Cursor = .{ .verb = "project get", .words = rest, .diag = diag };
+        var json = false;
+        while (try c.step()) |f| {
+            if (std.mem.eql(u8, f.name, "--json")) {
+                json = true;
+            } else return c.unknown(f);
+        }
+        return .{ .project = .{ .get = .{ .path = try requireOnePath(&c, diag), .json = json } } };
+    }
+    diag.* = .{ .unknown_subverb = .{ .verb = "project", .word = sub } };
+    return error.Refused;
+}
+
 fn parseBench(words: []const []const u8, diag: *Refusal) Error!Verb {
     var c: Cursor = .{ .verb = "bench", .words = words, .diag = diag };
     var out: Bench = .{ .mountpoint = undefined };
@@ -2519,6 +3016,73 @@ fn wordParsersFuzz(_: void, smith: *std.testing.Smith) !void {
     _ = parseJobIdWord(word);
     _ = parseTakeSlots(word);
     _ = parseSize(word);
+    _ = parseQuotaSize(word);
+}
+
+test "quota and project grammar: all subverbs, explicit per-id rules, size parsing, and refusals" {
+    var d: Refusal = undefined;
+    // Size parser: 0 allowed, binary units accepted, overflow rejected.
+    try testing.expectEqual(@as(?u64, 0), parseQuotaSize("0"));
+    try testing.expectEqual(@as(?u64, 4096), parseQuotaSize("4K"));
+    try testing.expectEqual(@as(?u64, 4096), parseQuotaSize("4KiB"));
+    try testing.expectEqual(@as(?u64, 16 << 20), parseQuotaSize("16m"));
+    try testing.expectEqual(@as(?u64, 10 << 30), parseQuotaSize("10G"));
+    try testing.expectEqual(@as(?u64, 2 << 40), parseQuotaSize("2TiB"));
+    try testing.expectEqual(@as(?u64, null), parseQuotaSize(""));
+    try testing.expectEqual(@as(?u64, null), parseQuotaSize("10X"));
+    try testing.expectEqual(@as(?u64, null), parseQuotaSize("99999999999999999999T"));
+
+    // quota enable / disable / status / config / recount
+    const en = try parse(av(&.{ "quota", "enable", "--user", "--project", "/mnt" }), &d);
+    try testing.expectEqual(quota_types.ENFORCE_USER | quota_types.ENFORCE_PROJECT, en.quota.enable.mask);
+    const dis = try parse(av(&.{ "quota", "disable", "--all", "sqmeta:///dev/m" }), &d);
+    try testing.expectEqual(quota_types.ENFORCE_ALL, dis.quota.disable.mask);
+    const st = try parse(av(&.{ "quota", "status", "--json", "/mnt" }), &d);
+    try testing.expect(st.quota.status.json);
+    const cfg = try parse(av(&.{ "quota", "config", "--statfs-project=false", "--grant-unit-bytes=16M", "--grant-unit-inodes=256", "--sync-interval-ms=500", "/mnt" }), &d);
+    try testing.expectEqual(@as(?bool, false), cfg.quota.config.statfs_project);
+    try testing.expectEqual(@as(?u64, 16 << 20), cfg.quota.config.grant_unit_bytes);
+    try testing.expectEqual(@as(?u64, 256), cfg.quota.config.grant_unit_inodes);
+    try testing.expectEqual(@as(?u32, 500), cfg.quota.config.sync_interval_ms);
+    const rc = try parse(av(&.{ "quota", "recount", "--wait", "--json", "/mnt" }), &d);
+    try testing.expect(rc.quota.recount.wait and rc.quota.recount.json);
+
+    // quota set / delete / get / list / report
+    const qs = try parse(av(&.{ "quota", "set", "-p", "42", "--bytes-soft=8M", "--bytes-hard=16M", "--inodes-soft=10", "--inodes-hard=20", "/mnt" }), &d);
+    try testing.expectEqual(quota_types.QuotaType.project, qs.quota.set.subject.qtype);
+    try testing.expectEqualStrings("42", qs.quota.set.subject.id_word);
+    try testing.expectEqual(@as(?u64, 8 << 20), qs.quota.set.bytes_soft);
+    try testing.expectEqual(@as(?u64, 16 << 20), qs.quota.set.bytes_hard);
+    // Soft-only is legal (hard == 0).
+    const qsoft = try parse(av(&.{ "quota", "set", "-u", "1000", "--bytes-soft=4M", "--bytes-hard=0", "/mnt" }), &d);
+    try testing.expectEqual(@as(?u64, 4 << 20), qsoft.quota.set.bytes_soft);
+    try testing.expectEqual(@as(?u64, 0), qsoft.quota.set.bytes_hard);
+    // soft > hard when hard > 0 is refused.
+    const bad_sh = try refusal(av(&.{ "quota", "set", "-u", "1000", "--bytes-soft=16M", "--bytes-hard=8M", "/mnt" }));
+    try testing.expect(bad_sh == .quota_lattice);
+    // Missing explicit subject or duplicate subject refused (no default templates).
+    try testing.expect((try refusal(av(&.{ "quota", "set", "--bytes-hard=8M", "/mnt" }))) == .quota_lattice);
+    try testing.expect((try refusal(av(&.{ "quota", "set", "-u", "1", "-g", "2", "--bytes-hard=8M", "/mnt" }))) == .quota_lattice);
+    try testing.expect((try refusal(av(&.{ "quota", "set", "-U", "--bytes-hard=8M", "/mnt" }))) == .unknown_flag);
+    const qdel = try parse(av(&.{ "quota", "delete", "-g", "100", "sqmeta:///dev/m" }), &d);
+    try testing.expectEqual(quota_types.QuotaType.group, qdel.quota.delete.subject.qtype);
+    const qget = try parse(av(&.{ "quota", "get", "-u", "root", "--json", "/mnt" }), &d);
+    try testing.expect(qget.quota.get.json and qget.quota.get.subject.qtype == .user);
+    const qlist = try parse(av(&.{ "quota", "list", "--type", "project", "--json", "/mnt" }), &d);
+    try testing.expectEqual(@as(?quota_types.QuotaType, .project), qlist.quota.list.filter_type);
+    const qrep = try parse(av(&.{ "quota", "report", "--type", "all", "--over-soft", "--over-hard", "--over-only", "--limits-only", "--json", "/mnt" }), &d);
+    try testing.expect(qrep.quota.report.filter_type == null and qrep.quota.report.over_soft and qrep.quota.report.over_hard and qrep.quota.report.over_only and qrep.quota.report.limits_only and qrep.quota.report.json);
+
+    // project set / clear / check / get
+    const ps = try parse(av(&.{ "project", "set", "-r", "-p", "42", "/mnt/team" }), &d);
+    try testing.expect(ps.project.set.recursive and std.mem.eql(u8, ps.project.set.proj_word, "42"));
+    const pc = try parse(av(&.{ "project", "clear", "-r", "/mnt/team" }), &d);
+    try testing.expect(pc.project.clear.recursive);
+    const pchk = try parse(av(&.{ "project", "check", "-r", "-p", "42", "--json", "/mnt/team" }), &d);
+    try testing.expect(pchk.project.check.recursive and pchk.project.check.json);
+    const pg = try parse(av(&.{ "project", "get", "--json", "/mnt/team" }), &d);
+    try testing.expect(pg.project.get.json);
+    try testing.expect((try refusal(av(&.{ "project", "set", "/mnt/team" }))) == .project_lattice);
 }
 
 test "fuzz: every argv word parser is total on arbitrary text" {

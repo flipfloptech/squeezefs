@@ -60,13 +60,16 @@ pub const JobType = enum(u8) {
     /// (`ops/defrag/rekey.zig`). `arg0` = the next key id (the witness an
     /// adopted record is checked against the open window).
     rekey = 10,
+    /// `quota recount`: online full-set inode scan reconciling QMT durable
+    /// `quota_usage` rows in Volume 0's `TREE_CONTROL` and pruning zero rows.
+    quota_recount = 11,
 
     /// A mover-class job holds a volume (or whole-set) SCOPE: one per
     /// volume at a time (the mover-scope law, §1.3).
     pub fn isMover(self: JobType) bool {
         return switch (self) {
             .evacuate_volume, .rebalance, .defrag_data, .defrag_pack, .rekey => true,
-            .noop, .migrate_meta_slot, .fsck, .defrag_meta, .defrag_fold => false,
+            .noop, .migrate_meta_slot, .fsck, .defrag_meta, .defrag_fold, .quota_recount => false,
         };
     }
 

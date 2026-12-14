@@ -23,6 +23,8 @@ const economy = @import("../../meta/economy.zig");
 const layout = @import("../../data/layout.zig");
 const block_refs = @import("../../data/block_refs.zig");
 const staging = @import("../../data/staging.zig");
+const cr = @import("../../meta/sym/control_records.zig");
+const quota_types = @import("../../meta/quota/types.zig");
 const fsck = @import("../fsck.zig");
 const finding = @import("finding.zig");
 const census = @import("census.zig");
@@ -48,12 +50,14 @@ pub const Options = struct {
 
 const Row = finding.RepairRow;
 
-/// The apply order: the inode plane first, C9 before C10, then everything
-/// else in identity order (stable).
+/// The apply order: the inode plane first, C9 before C10/C18a, then everything
+/// else, and C18b quota usage reconciliation LAST so repaired `alloc_bytes`
+/// flow into the reconciled usage in ONE pass.
 fn applyRank(f: Finding) u8 {
     return switch (f) {
         .c9_unreferenced => 0,
-        .c10_nlink_too_high, .c10_nlink_too_low, .c10_zero_nlink_named, .c10_dangling, .c10_dir_nlink => 1,
+        .c10_nlink_too_high, .c10_nlink_too_low, .c10_zero_nlink_named, .c10_dangling, .c10_dir_nlink, .c18_alloc_bytes => 1,
+        .c18_quota_usage => 3, // rank 3: runs after C18a alloc_bytes (rank 1) and block repairs (rank 2)
         else => 2,
     };
 }
@@ -147,6 +151,9 @@ pub const Engine = struct {
             .c10_dir_nlink => |x| self.c10DirAdjust(f, x.ino),
             .c13_orphan_image => |x| self.c13Return(x.vol, x.appender, x.extent),
             .c15_unrecovered_appender => |x| self.c15Recover(x.vol, x.appender),
+            .c18_alloc_bytes => |x| self.c18AllocBytes(f, x.ino),
+            .c18_quota_usage => |x| self.c18QuotaUsage(f, x.qtype, x.id),
+            .c18_quota_limit_corrupt => |x| self.c18DeleteCorruptLimit(f, x.qtype, x.id),
             else => unreachable, // report-only arms never reach apply
         };
     }
@@ -638,6 +645,112 @@ pub const Engine = struct {
         const d = &self.pass.fresh.dentries.?;
         return if (d.complete) d else null;
     }
+
+    // ---- C18 repair arms ----
+
+    /// `recompute-inode-alloc-bytes`: quarantine the inode record and update
+    /// `v.alloc_bytes` to its layout-derived charge.
+    fn c18AllocBytes(self: *Engine, f: Finding, global: u64) Error!Outcome {
+        const host = self.pass.host;
+        const gpa = self.gpa;
+        const sl = census.ofGlobalIno(global) orelse return .{ .refused = "unroutable inode" };
+        const kino = census.keyInoOf(sl);
+        const g = host.lockIno(kino);
+        defer host.unlock(g);
+        var v = (try host.readInode(gpa, kino)) orelse return .{ .refused = "vanished: the inode is gone" };
+        const exp = (try host.expectedAllocBytes(gpa, kino, v)) orelse return .{ .refused = "layout is corrupt (owned by C1/C12)" };
+        if (v.alloc_bytes == exp) return .{ .refused = "healed: alloc_bytes already matches layout" };
+        const old_enc = v.encode();
+        try self.q.putRecord(.c18, "inode-alloc-bytes", &old_enc);
+        if (self.hook(f)) return .{ .refused = "aborted after the quarantine (re-detected next run)" };
+        v.alloc_bytes = exp;
+        const new_enc = v.encode();
+        const t = try host.store.begin(@src());
+        {
+            errdefer host.store.abandon(t);
+            try t.stagePut(key.TREE_INODES, &key.inodeKey(kino), &new_enc);
+        }
+        try host.store.commit(t);
+        self.census_stale = true;
+        return .{ .applied = "recomputed inode alloc_bytes from layout after quarantine" };
+    }
+
+    /// `reconcile-quota-usage`: recompute ground-truth usage from a fresh
+    /// census and write or prune the `quota_usage` row in `TREE_CONTROL`.
+    fn c18QuotaUsage(self: *Engine, f: Finding, qtype_u8: u8, id: u32) Error!Outcome {
+        const host = self.pass.host;
+        const gpa = self.gpa;
+        if (host.mode != .offline) return .{ .refused = "offline only (use `squeezefs quota recount` online)" };
+        const qt = quota_types.QuotaType.fromU8(qtype_u8) orelse return .{ .refused = "unknown quota type" };
+        const qk: quota_types.QuotaKey = .{ .qtype = qt, .id = id };
+        const c = try self.freshCensus();
+        if (!c.complete) return .{ .refused = "census incomplete" };
+
+        var enforced_mask: u8 = 0;
+        {
+            const ck_cfg = cr.quotaConfigKey();
+            if (try host.store.lookup(gpa, key.TREE_CONTROL, ck_cfg.slice())) |raw| {
+                defer gpa.free(raw);
+                if (cr.QuotaConfigRecord.decode(raw)) |cfg| enforced_mask = cfg.enforced_mask else |_| {}
+            }
+        }
+        const exp = if (enforced_mask != 0) (c.quota_totals.get(qk) orelse quota_types.QuotaUsage.zero) else quota_types.QuotaUsage.zero;
+        const ck = cr.quotaUsageKey(qtype_u8, id);
+        const existing = try host.store.lookup(gpa, key.TREE_CONTROL, ck.slice());
+        defer if (existing) |raw| gpa.free(raw);
+
+        if (exp.isZero()) {
+            if (existing == null) return .{ .refused = "healed: zero-usage row already absent" };
+            try self.q.putRecord(.c18, "quota-usage-prune", existing.?);
+            if (self.hook(f)) return .{ .refused = "aborted after the quarantine (re-detected next run)" };
+            const t = try host.store.begin(@src());
+            {
+                errdefer host.store.abandon(t);
+                try t.stageDelete(key.TREE_CONTROL, ck.slice());
+            }
+            try host.store.commit(t);
+            return .{ .applied = "pruned stale/zero quota_usage row after quarantine" };
+        }
+        if (existing) |raw| {
+            if (cr.QuotaUsageRecord.decode(raw)) |dec| {
+                if (dec.bytes_used == exp.bytes and dec.inodes_used == exp.inodes) {
+                    return .{ .refused = "healed: quota_usage already matches derived total" };
+                }
+            } else |_| {}
+            try self.q.putRecord(.c18, "quota-usage-old", raw);
+        }
+        if (self.hook(f)) return .{ .refused = "aborted after the quarantine (re-detected next run)" };
+        const enc = (cr.QuotaUsageRecord{ .bytes_used = exp.bytes, .inodes_used = exp.inodes }).encode();
+        const t = try host.store.begin(@src());
+        {
+            errdefer host.store.abandon(t);
+            try t.stagePut(key.TREE_CONTROL, ck.slice(), &enc);
+        }
+        try host.store.commit(t);
+        return .{ .applied = "rewrote quota_usage from derived inode census" };
+    }
+
+    /// `delete-corrupt-quota-limit`: quarantine and delete an undecodable or
+    /// ghost all-zero `quota_limit` row from `TREE_CONTROL`.
+    fn c18DeleteCorruptLimit(self: *Engine, f: Finding, qtype_u8: u8, id: u32) Error!Outcome {
+        const host = self.pass.host;
+        const gpa = self.gpa;
+        const ck = cr.quotaLimitKey(qtype_u8, id);
+        const raw = (try host.store.lookup(gpa, key.TREE_CONTROL, ck.slice())) orelse return .{ .refused = "vanished: the quota_limit record is gone" };
+        defer gpa.free(raw);
+        if (cr.QuotaLimitRecord.decode(raw)) |_| {
+            return .{ .refused = "healed: the quota_limit record is now valid" };
+        } else |_| {}
+        try self.q.putRecord(.c18, "quota-limit-corrupt", raw);
+        if (self.hook(f)) return .{ .refused = "aborted after the quarantine (re-detected next run)" };
+        const t = try host.store.begin(@src());
+        {
+            errdefer host.store.abandon(t);
+            try t.stageDelete(key.TREE_CONTROL, ck.slice());
+        }
+        try host.store.commit(t);
+        return .{ .applied = "deleted corrupt/ghost quota_limit record after quarantine" };
+    }
 };
 
 fn reportOnlyReason(f: Finding) []const u8 {
@@ -672,6 +785,9 @@ fn planDetail(f: Finding) []const u8 {
         .remove_dangling_dentry => "under the parent's lease: quarantine the dentry, delete it",
         .return_orphan_image_extent => "one free(extent) record in the appender's ring; nothing quarantined (no route reaches the image)",
         .recover_dead_appender => "the §5.9 recovery on the volume's manager (online only)",
+        .recompute_inode_alloc_bytes => "quarantine the inode record, recompute alloc_bytes from its layout",
+        .reconcile_quota_usage => "quarantine the stale quota_usage row, rewrite or prune from the live inode census (offline only)",
+        .delete_corrupt_quota_limit => "quarantine the corrupt/ghost quota_limit bytes, then delete the record from TREE_CONTROL",
         .report_only => "report-only",
     };
 }

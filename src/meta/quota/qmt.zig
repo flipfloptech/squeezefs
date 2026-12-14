@@ -682,6 +682,68 @@ pub const Qmt = struct {
         return self.totalGrantedLocked(qkey);
     }
 
+    pub const RecountResult = struct {
+        rows_written: u64 = 0,
+        rows_pruned: u64 = 0,
+    };
+
+    /// Replace QMT's committed `quota_usage` map and `TREE_CONTROL` rows from
+    /// a ground-truth cluster inode scan (online `quota recount` job). Persists
+    /// changed/pruned `TREE_CONTROL` rows before flipping RAM state, clears
+    /// `pending_deltas` (whose committed effects are now in the ground-truth
+    /// scan), and preserves active `limits`, `grants`, and `ckpt` watermarks.
+    pub fn replaceAllUsage(
+        self: *Qmt,
+        reconciled: *const std.AutoHashMapUnmanaged(types.QuotaKey, types.QuotaUsage),
+    ) anyerror!RecountResult {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var writes: std.ArrayList(ControlWrite) = .empty;
+        defer writes.deinit(self.gpa);
+        var res: RecountResult = .{};
+
+        var rit = reconciled.iterator();
+        while (rit.next()) |e| {
+            const qk = e.key_ptr.*;
+            const u = e.value_ptr.*;
+            if (u.isZero()) continue;
+            if (self.usage.get(qk)) |cur| {
+                if (cur.bytes == u.bytes and cur.inodes == u.inodes) continue;
+            }
+            try writes.append(self.gpa, .{ .put_usage = .{ .key = qk, .usage = u } });
+            res.rows_written += 1;
+        }
+
+        var uit = self.usage.iterator();
+        while (uit.next()) |e| {
+            const qk = e.key_ptr.*;
+            const want = reconciled.get(qk) orelse types.QuotaUsage.zero;
+            if (!want.isZero()) continue;
+            try writes.append(self.gpa, .{ .delete_usage = qk });
+            res.rows_pruned += 1;
+        }
+
+        // Persist reconciled rows to TREE_CONTROL in bounded batches before updating RAM.
+        const BATCH: usize = 128; // bounded TREE_CONTROL commit batch per journal entry
+        var off: usize = 0;
+        while (off < writes.items.len) {
+            const take = @min(writes.items.len - off, BATCH);
+            if (self.sink) |s| try s.commit(s.ctx, writes.items[off .. off + take]);
+            off += take;
+        }
+
+        self.usage.clearRetainingCapacity();
+        var rit2 = reconciled.iterator();
+        while (rit2.next()) |e| {
+            if (!e.value_ptr.isZero()) {
+                try self.usage.put(self.gpa, e.key_ptr.*, e.value_ptr.*);
+            }
+        }
+        self.pending_deltas.clearRetainingCapacity();
+        return res;
+    }
+
     // ---- Internal helpers ----
 
     fn applyUsageDeltaLocked(
@@ -1026,4 +1088,46 @@ test "QMT dead-appender recovery folds kind-10 replay strictly above ckpt and re
     try testing.expectEqual(@as(u64, 1), qmt.getUsage(pk).inodes);
     try testing.expectEqual(@as(u64, 51), qmt.getCkpt(3, 0));
     try testing.expectEqual(@as(u64, 0), qmt.totalGranted(pk).bytes); // dead grants revoked!
+}
+
+test "QMT replaceAllUsage reconciles usage, prunes vanished keys, clears pending_deltas, and preserves limits" {
+    const gpa = testing.allocator;
+    const Spy = struct {
+        puts: usize = 0,
+        deletes: usize = 0,
+        fn commit(ctx: *anyopaque, writes: []const ControlWrite) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            for (writes) |w| switch (w) {
+                .put_usage => self.puts += 1,
+                .delete_usage => self.deletes += 1,
+                else => {},
+            };
+        }
+    };
+    var spy: Spy = .{};
+    var qmt = Qmt.init(gpa, testing.io, 4 * 1024 * 1024);
+    defer qmt.deinit();
+    qmt.sink = .{ .ctx = &spy, .commit = &Spy.commit };
+
+    const p1 = types.QuotaKey.project(1);
+    const p2 = types.QuotaKey.project(2);
+    const p3 = types.QuotaKey.project(3);
+    _ = try qmt.setLimit(p1, .{ .bytes_hard = 16 * 1024 * 1024 });
+    try qmt.loadUsage(p1, .{ .bytes = 9999, .inodes = 77 });
+    try qmt.loadUsage(p2, .{ .bytes = 4096, .inodes = 1 });
+
+    var truth = std.AutoHashMapUnmanaged(types.QuotaKey, types.QuotaUsage).empty;
+    defer truth.deinit(gpa);
+    try truth.put(gpa, p1, .{ .bytes = 8192, .inodes = 2 });
+    try truth.put(gpa, p3, .{ .bytes = 4096, .inodes = 1 });
+
+    const res = try qmt.replaceAllUsage(&truth);
+    try testing.expectEqual(@as(u64, 2), res.rows_written);
+    try testing.expectEqual(@as(u64, 1), res.rows_pruned);
+    try testing.expectEqual(types.QuotaUsage{ .bytes = 8192, .inodes = 2 }, qmt.getUsage(p1));
+    try testing.expectEqual(types.QuotaUsage.zero, qmt.getUsage(p2));
+    try testing.expectEqual(types.QuotaUsage{ .bytes = 4096, .inodes = 1 }, qmt.getUsage(p3));
+    try testing.expect(qmt.getLimit(p1) != null);
+    try testing.expectEqual(@as(usize, 2), spy.puts);
+    try testing.expectEqual(@as(usize, 1), spy.deletes);
 }

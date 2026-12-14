@@ -41,6 +41,9 @@ pub const fsck_verb = @import("fsck.zig");
 // @anchor:ops_jobs_cli — the job fabric and defrag verbs (rung 8).
 pub const job = if (is_linux) @import("job.zig") else struct {};
 pub const defrag_verb = if (is_linux) @import("defrag.zig") else struct {};
+/// Portable quota CLI presentation/parsing + Linux online/offline arms.
+pub const quota = @import("quota.zig");
+pub const project = if (is_linux) @import("project.zig") else struct {};
 /// Portable planning + a Linux engine (its own gate inside).
 pub const tune = @import("tune.zig");
 pub const bench = @import("bench.zig");
@@ -121,6 +124,8 @@ pub fn run(p: Process) u8 {
         .job => |j| return if (is_linux) job.run(p, j) else linuxOnly(p, "job"),
         .defrag => |d| return if (is_linux) defrag_verb.run(p, d) else linuxOnly(p, "defrag"),
         .nvmeof => |n| return if (is_linux) nvmet.run.run(p, n) else linuxOnly(p, "nvmeof"),
+        .project => |pr| return if (is_linux) project.run(p, pr) else linuxOnly(p, "project"),
+        .quota => |q| return quota.run(p, q),
         .storage => |s| return if (is_linux) nvmet.run.runStorage(p, s) else linuxOnly(p, "storage"),
         .key => |k| return if (is_linux) keys.linux_verbs.run(p, k) else linuxOnly(p, "key"),
     }
@@ -148,6 +153,7 @@ test {
     _ = bench;
     _ = bench_baseline;
     _ = fsck_verb;
+    _ = quota;
     if (is_linux) {
         _ = format;
         _ = status;
@@ -169,6 +175,7 @@ test {
         _ = volume;
         _ = job;
         _ = defrag_verb;
+        _ = project;
         _ = bench_smoke;
         _ = bench_baseline_rig;
     }

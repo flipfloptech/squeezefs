@@ -50,10 +50,18 @@ pub const ControlOp = union(enum) {
     delete: []const u8,
 };
 
-/// Optional seam for submitting an online `quota recount` job (Phase 4).
+/// Status snapshot of an online `quota_recount` job on Volume 0's manager.
+pub const RecountJobStatus = struct {
+    state: u8,
+    tasks_done: u64,
+    error_class: u8,
+};
+
+/// Optional seam for submitting and querying an online `quota recount` job (Phase 4).
 pub const RecountSeam = struct {
     ctx: *anyopaque,
     submit: *const fn (ctx: *anyopaque) errors.Error!u64,
+    status: ?*const fn (ctx: *anyopaque, job_id: u64) ?RecountJobStatus = null,
 };
 
 /// Host seams bridging `QuotaPlane` to the mount's `WirePlane` / `MetaSet` (or loopback tests).
@@ -145,8 +153,19 @@ pub const QuotaPlane = struct {
         self.qsd.bindCorpseKick(seam);
     }
 
-    pub fn bindRecount(self: *QuotaPlane, seam: RecountSeam) void {
+    pub fn bindRecount(self: *QuotaPlane, seam: ?RecountSeam) void {
         self.recount_seam = seam;
+    }
+
+    /// Apply ground-truth reconciled usage totals from an online `quota_recount`
+    /// job to the Volume 0 manager's QMT + `TREE_CONTROL`.
+    pub fn applyRecountTotals(
+        self: *QuotaPlane,
+        reconciled: *const std.AutoHashMapUnmanaged(types.QuotaKey, types.QuotaUsage),
+    ) anyerror!qmt_mod.Qmt.RecountResult {
+        const m = &(self.qmt orelse return error.NotManager);
+        self.syncNow();
+        return m.replaceAllUsage(reconciled);
     }
 
     /// Apply initial `QuotaConfig` loaded on Volume 0 manager to both `qmt` and local `qsd`.
@@ -827,6 +846,34 @@ pub const QuotaPlane = struct {
                 };
                 return .{ .ok = .{ .admin_quota = .{
                     .head = adminHead(.ok, m.getConfig(), 0, 0, 0, job_id),
+                    .rows = &.{},
+                } } };
+            },
+            .recount_status => {
+                const seam = self.recount_seam orelse {
+                    return .{ .ok = .{ .admin_quota = .{
+                        .head = adminHead(.io, m.getConfig(), 0, 0, 0, 0),
+                        .rows = &.{},
+                    } } };
+                };
+                const statusFn = seam.status orelse {
+                    return .{ .ok = .{ .admin_quota = .{
+                        .head = adminHead(.io, m.getConfig(), 0, 0, 0, 0),
+                        .rows = &.{},
+                    } } };
+                };
+                const job_id = req.bytes_soft;
+                const st = statusFn(seam.ctx, job_id) orelse {
+                    return .{ .ok = .{ .admin_quota = .{
+                        .head = adminHead(.not_found, m.getConfig(), 0, 0, 0, job_id),
+                        .rows = &.{},
+                    } } };
+                };
+                var head = adminHead(.ok, m.getConfig(), 0, 0, st.state, job_id);
+                head.grant_unit_inodes = st.tasks_done;
+                head.sync_interval_ms = st.error_class;
+                return .{ .ok = .{ .admin_quota = .{
+                    .head = head,
                     .rows = &.{},
                 } } };
             },

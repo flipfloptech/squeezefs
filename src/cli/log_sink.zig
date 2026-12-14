@@ -27,6 +27,43 @@ pub const LOG_FILE_MODE: u32 = 0o600;
 /// the daemon before any thread exists; read relaxed by every logger.
 var sink_fd: std.atomic.Value(i32) = .init(-1);
 
+/// Maximum log verbosity emitted (`err`, `warn`, `info`, `debug`).
+/// Defaults to `.info` for daemons and diagnostic verbs; interactive CLI query
+/// verbs set `.warn` unless `SQUEEZEFS_LOG_LEVEL` overrides it.
+const LevelOrd = enum(u8) { err, warn, info, debug };
+
+var max_level: std.atomic.Value(LevelOrd) = .init(.info);
+
+pub fn levelRank(level: std.log.Level) u8 {
+    return @backingInt(toOrd(level));
+}
+
+fn toOrd(level: std.log.Level) LevelOrd {
+    return switch (level) {
+        .err => .err,
+        .warn => .warn,
+        .info => .info,
+        .debug => .debug,
+    };
+}
+
+pub fn setMinLevel(level: std.log.Level) void {
+    max_level.store(toOrd(level), .monotonic);
+}
+
+pub fn minLevel() std.log.Level {
+    return switch (max_level.load(.monotonic)) {
+        .err => .err,
+        .warn => .warn,
+        .info => .info,
+        .debug => .debug,
+    };
+}
+
+pub fn shouldLog(level: std.log.Level) bool {
+    return @backingInt(toOrd(level)) <= @backingInt(max_level.load(.monotonic));
+}
+
 /// Route every later log line to `fd` (the daemon's log file).
 pub fn install(fd: i32) void {
     sink_fd.store(fd, .monotonic);
@@ -38,6 +75,7 @@ pub fn installed() bool {
 
 /// `std.Options.logFn`.
 pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+    if (!shouldLog(level)) return;
     const fd = sink_fd.load(.monotonic);
     if (fd < 0 or builtin.os.tag != .linux) return std.log.defaultLog(level, scope, format, args);
     var buf: [LINE_MAX]u8 = undefined;
@@ -100,7 +138,19 @@ test "a line is `<s>.<ms> level(scope): msg\\n`; an overlong message truncates t
     try testing.expect(std.mem.startsWith(u8, t, "0.000 error(squeezefs): xxx"));
 }
 
-test "the sink starts on stderr; install flips it" {
+test "the sink starts on stderr; install flips it; min level filters info/debug" {
     try testing.expect(!installed());
     try testing.expectEqual(@as(u32, 0o600), LOG_FILE_MODE);
+    const prev = minLevel();
+    defer setMinLevel(prev);
+
+    setMinLevel(.warn);
+    try testing.expect(shouldLog(.err));
+    try testing.expect(shouldLog(.warn));
+    try testing.expect(!shouldLog(.info));
+    try testing.expect(!shouldLog(.debug));
+
+    setMinLevel(.info);
+    try testing.expect(shouldLog(.info));
+    try testing.expect(!shouldLog(.debug));
 }

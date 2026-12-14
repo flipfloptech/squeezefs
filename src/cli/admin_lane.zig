@@ -17,8 +17,10 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
 const cli = @import("cli.zig");
+const log_sink = @import("log_sink.zig");
 const uri = @import("uri.zig");
 const json_scan = @import("../core/json_scan.zig");
+const knobs = @import("../core/knobs.zig");
 const derive = @import("../core/derive.zig");
 const errors = @import("../core/errors.zig");
 const key = @import("../meta/key.zig");
@@ -181,7 +183,13 @@ pub fn withLane(p: cli.Process, verb: []const u8, mountpoint: []const u8, body: 
             };
             defer posture.deinit(gpa_);
             // The storage-trust proof: the secret off tree 0 of volume 0.
+            // Keep internal reader-open `info` lines quiet unless logging was
+            // explicitly enabled (`SQUEEZEFS_LOG_LEVEL` or `--log-file`).
             const secret: wire_auth.Secret = blk: {
+                const prev_lvl = log_sink.minLevel();
+                const quiet_open = !log_sink.installed() and std.mem.eql(u8, knobs.enumKnob("SQUEEZEFS_LOG_LEVEL", c.p.env), "default") and log_sink.levelRank(prev_lvl) > log_sink.levelRank(.warn);
+                if (quiet_open) log_sink.setMinLevel(.warn);
+                defer if (quiet_open) log_sink.setMinLevel(prev_lvl);
                 const set = meta_set.MetaSet.open(gpa_, io, c.paths, .{ .env = c.p.env, .pool = c.pool, .cache_budget_bytes = c.cache, .cpus = c.cpus, .read_only = true }) catch |e| {
                     c.p.stderr.print("squeezefs {s}: {s}: cannot open the set read-only ({s})\n", .{ c.verb, c.mountpoint, @errorName(e) }) catch {};
                     return refused(c.p, c.verb, c.mountpoint, .set_unopenable, null);

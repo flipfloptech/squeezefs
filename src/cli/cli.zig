@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const is_linux = builtin.os.tag == .linux;
+const knobs = @import("../core/knobs.zig");
 
 pub const args = @import("args.zig");
 pub const uri = @import("uri.zig");
@@ -96,6 +97,10 @@ pub fn run(p: Process) u8 {
         p.stderr.print("squeezefs: {f}\n{s}", .{ diag, args.usage(verbOf(p.argv)) }) catch {};
         return exit_usage;
     };
+    const prev_log_level = log_sink.minLevel();
+    const log_override = knobs.enumKnob("SQUEEZEFS_LOG_LEVEL", p.env);
+    log_sink.setMinLevel(resolveLogLevel(log_override, defaultLogLevel(verb)));
+    defer log_sink.setMinLevel(prev_log_level);
     switch (verb) {
         .version => {
             p.version(p.stdout) catch return exit_failed;
@@ -129,6 +134,27 @@ pub fn run(p: Process) u8 {
         .storage => |s| return if (is_linux) nvmet.run.runStorage(p, s) else linuxOnly(p, "storage"),
         .key => |k| return if (is_linux) keys.linux_verbs.run(p, k) else linuxOnly(p, "key"),
     }
+}
+
+/// Default stderr log level per verb when `SQUEEZEFS_LOG_LEVEL=default`.
+/// Long-running daemons and diagnostic verbs emit `info` and above; interactive
+/// query/admin verbs stay at `warn` so internal reader-open `info` lines never
+/// clutter command output unless logging is explicitly enabled.
+pub fn defaultLogLevel(verb: args.Verb) std.log.Level {
+    return switch (verb) {
+        .mount, .format, .fsck, .fsck_merge, .bench => .info,
+        .job => |j| if (j == .worker) .info else .warn,
+        else => .warn,
+    };
+}
+
+/// Resolve `SQUEEZEFS_LOG_LEVEL` override over the verb's default level.
+pub fn resolveLogLevel(override: []const u8, default_level: std.log.Level) std.log.Level {
+    if (std.mem.eql(u8, override, "err")) return .err;
+    if (std.mem.eql(u8, override, "warn")) return .warn;
+    if (std.mem.eql(u8, override, "info")) return .info;
+    if (std.mem.eql(u8, override, "debug")) return .debug;
+    return default_level;
 }
 
 /// The verb word of argv, for the usage line of a refusal.
@@ -204,4 +230,13 @@ test "run: a usage refusal prints the diagnostic and the verb's usage, exit 2; -
     try testing.expectEqualStrings("squeezefs test-train\n", out.written());
     p.argv = &.{"squeezefs"};
     try testing.expectEqual(exit_usage, run(p));
+}
+
+test "resolveLogLevel: interactive verbs default to warn; mount/fsck/format default to info; SQUEEZEFS_LOG_LEVEL overrides" {
+    try testing.expectEqual(std.log.Level.warn, resolveLogLevel("default", .warn));
+    try testing.expectEqual(std.log.Level.info, resolveLogLevel("default", .info));
+    try testing.expectEqual(std.log.Level.info, resolveLogLevel("info", .warn));
+    try testing.expectEqual(std.log.Level.debug, resolveLogLevel("debug", .warn));
+    try testing.expectEqual(std.log.Level.err, resolveLogLevel("err", .info));
+    try testing.expectEqual(std.log.Level.warn, resolveLogLevel("warn", .info));
 }

@@ -23367,6 +23367,9 @@ test "smoke: QUOTA & PROJECT CLI (online + offline) + online quota_recount job +
         try testing.expect(r_st.term.success());
         try testing.expect(std.mem.indexOf(u8, r_st.stdout, "\"enforced_mask\":7") != null);
         try testing.expect(std.mem.indexOf(u8, r_st.stdout, "\"statfs_project\":true") != null);
+        // Offline read-only quota queries must stay free of internal reader-mount `info` logs by default.
+        try testing.expect(std.mem.indexOf(u8, r_st.stderr, "mounted as a READER") == null);
+        try testing.expect(std.mem.indexOf(u8, r_st.stderr, "info(squeezefs):") == null);
 
         const r_set = try rig.squeezefs(&.{ "quota", "set", "-p", "42", "--bytes-soft=4M", "--bytes-hard=8M", "--inodes-hard=10", rig.meta_uri });
         defer rig.freeRun(r_set);
@@ -23440,11 +23443,25 @@ test "smoke: QUOTA & PROJECT CLI (online + offline) + online quota_recount job +
         try testing.expect(qg.term.success());
         try testing.expect(std.mem.indexOf(u8, qg.stdout, "\"over_soft_bytes\":true") != null);
         try testing.expect(std.mem.indexOf(u8, qg.stdout, "\"over_hard_bytes\":false") != null);
+        try testing.expect(std.mem.indexOf(u8, qg.stderr, "mounted as a READER") == null);
+        try testing.expect(std.mem.indexOf(u8, qg.stderr, "info(squeezefs):") == null);
 
         const rs = try rig.squeezefs(&.{ "quota", "report", "--over-soft", "--json", b.mp });
         defer rig.freeRun(rs);
         try testing.expect(rs.term.success());
         try testing.expect(std.mem.indexOf(u8, rs.stdout, "\"id\":42") != null);
+        try testing.expect(std.mem.indexOf(u8, rs.stderr, "mounted as a READER") == null);
+
+        // Explicit `SQUEEZEFS_LOG_LEVEL=info` re-enables reader-mount `info` logs on stderr.
+        {
+            var env_info = try rig.env.clone(gpa);
+            defer env_info.deinit();
+            try env_info.put("SQUEEZEFS_LOG_LEVEL", "info");
+            const rs_info = try std.process.run(gpa, io, .{ .argv = &.{ rig.bin, "quota", "report", "--over-soft", "--json", b.mp }, .environ_map = &env_info });
+            defer rig.freeRun(rs_info);
+            try testing.expect(rs_info.term.success());
+            try testing.expect(std.mem.indexOf(u8, rs_info.stderr, "mounted as a READER") != null);
+        }
 
         const rh = try rig.squeezefs(&.{ "quota", "report", "--over-hard", "--json", b.mp });
         defer rig.freeRun(rh);

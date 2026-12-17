@@ -3873,6 +3873,119 @@ test "smoke: CONCURRENT MULTI-HOST SHARED-FILE WRITES — A (holder) + B + C JOI
     std.debug.print("smoke: concurrent multi-host shared-file: 3-way same-block 96×4KiB, 2-way disjoint 8×4MiB, and immediate W1 visibility all byte-exact; fsck clean\n", .{});
 }
 
+test "smoke: CONCURRENT MULTI-HOST EXTENDING UNALIGNED SHARED-FILE WRITES (IOR-HARD) — A (holder) + B + C JOINED with write cache ON: brand-new 0-byte file on A, 12 concurrent writers (4 on A, 4 on B, 4 on C) writing 20 segments × 47,008 B unaligned strided chunks from EOF=0 across promotion and block boundaries — every byte verified on A, B, and C (red before: servedWrite bypassed level-1 op_guard so zeroExtension clobbered concurrent extending writes, and concurrent foreign promoteToStriped could overwrite active layouts); fsck --offline --scrub 0 findings, 0 tripwires" {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    try rig.formatSet(true);
+    try rig.mountAsSet(&.{});
+    _ = try rig.awaitReady(0);
+    const b = try Peer.init(rig, "b");
+    defer b.deinit();
+    try b.spawnAsSet(&.{});
+    _ = try b.awaitReady();
+    const c = try Peer.init(rig, "c");
+    defer c.deinit();
+    try c.spawnAsSet(&.{});
+    _ = try c.awaitReady();
+    // Brand-new 0-byte file created on A (inline/staged initially, NOT pre-allocated!).
+    {
+        const out = try rig.onMount("mkdir ior && : > ior/shared && echo ok");
+        defer gpa.free(out);
+        try testing.expectEqualStrings("ok\n", out);
+    }
+    // 12 concurrent writers (ranks 0..3 on A, 4..7 on B, 8..11 on C), exact ior-hard
+    // 47,008 B unaligned strided pattern over 20 segments (11.28 MiB across blocks 0..2).
+    const py_ior_hard =
+        \\import os, struct, sys, threading
+        \\path, base_rank = sys.argv[1], int(sys.argv[2])
+        \\xfer, ranks, segs, sig = 47008, 12, 20, 0x12d687
+        \\errors = []
+        \\def worker(r):
+        \\    try:
+        \\        buf = struct.pack(f"<{xfer // 8}Q", *[((r << 32) | (sig + i)) for i in range(xfer // 8)])
+        \\        fd = os.open(path, os.O_RDWR)
+        \\        try:
+        \\            for s in range(segs):
+        \\                off = (s * ranks + r) * xfer
+        \\                os.pwrite(fd, buf, off)
+        \\            os.fsync(fd)
+        \\        finally:
+        \\            os.close(fd)
+        \\    except Exception as e:
+        \\        errors.append((r, repr(e)))
+        \\threads = [threading.Thread(target=worker, args=(base_rank + k,)) for k in range(4)]
+        \\for t in threads: t.start()
+        \\for t in threads: t.join()
+        \\if errors:
+        \\    print("WORKER ERRORS:", errors)
+        \\    sys.exit(1)
+    ;
+    var pa: [256]u8 = undefined;
+    var pb: [256]u8 = undefined;
+    var pc: [256]u8 = undefined;
+    const f_a = try std.fmt.bufPrint(&pa, "{s}/ior/shared", .{rig.mp});
+    const f_b = try std.fmt.bufPrint(&pb, "{s}/ior/shared", .{b.mp});
+    const f_c = try std.fmt.bufPrint(&pc, "{s}/ior/shared", .{c.mp});
+    var wa = try std.process.spawn(io, .{ .argv = &.{ "python3", "-c", py_ior_hard, f_a, "0" }, .stdin = .ignore });
+    var wb = try std.process.spawn(io, .{ .argv = &.{ "python3", "-c", py_ior_hard, f_b, "4" }, .stdin = .ignore });
+    var wc = try std.process.spawn(io, .{ .argv = &.{ "python3", "-c", py_ior_hard, f_c, "8" }, .stdin = .ignore });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try wa.wait(io));
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try wb.wait(io));
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try wc.wait(io));
+
+    const py_verify =
+        \\import os, struct, sys
+        \\xfer, ranks, segs, sig = 47008, 12, 20, 0x12d687
+        \\total = segs * ranks * xfer
+        \\exp = {r: struct.pack(f"<{xfer // 8}Q", *[((r << 32) | (sig + i)) for i in range(xfer // 8)]) for r in range(ranks)}
+        \\for label, path in [("A", sys.argv[1]), ("B", sys.argv[2]), ("C", sys.argv[3])]:
+        \\    data = open(path, "rb").read()
+        \\    if len(data) != total:
+        \\        print(f"FAIL {label}: size {len(data)} != {total}")
+        \\        sys.exit(1)
+        \\    bad = 0
+        \\    for s in range(segs):
+        \\        for r in range(ranks):
+        \\            off = (s * ranks + r) * xfer
+        \\            chunk = data[off:off + xfer]
+        \\            if chunk != exp[r]:
+        \\                bad += 1
+        \\                if bad <= 5:
+        \\                    first = next(i for i in range(xfer) if chunk[i] != exp[r][i])
+        \\                    last = next(i for i in range(xfer - 1, -1, -1) if chunk[i] != exp[r][i]) + 1
+        \\                    print(f"FAIL {label} s={s} r={r} abs=[{off+first}..{off+last}) len={last-first} zeros={chunk[first:last].count(0)}")
+        \\    if bad:
+        \\        print(f"FAIL {label}: {bad} corrupted chunks")
+        \\        sys.exit(1)
+        \\print("ior-hard ok")
+    ;
+    {
+        const r = try std.process.run(gpa, io, .{ .argv = &.{ "python3", "-c", py_verify, f_a, f_b, f_c } });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        if (r.term != .exited or r.term.exited != 0 or !std.mem.eql(u8, r.stdout, "ior-hard ok\n")) {
+            std.debug.print("\n--- ior-hard extending shared-file verify failed:\nstdout={s}\nstderr={s}\n", .{ r.stdout, r.stderr });
+            return error.SharedFileExtendingCorruption;
+        }
+    }
+    for ([_][]const u8{ try rig.stats(), try b.stats(), try c.stats() }) |st| {
+        defer gpa.free(st);
+        try expectMustStayZero(st);
+    }
+    try c.umount();
+    try c.expectCleanExit("C's clean unmount");
+    try b.umount();
+    try b.expectCleanExit("B's clean unmount");
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    _ = try fsckClean(rig, "the concurrent multi-host extending unaligned shared-file row");
+    std.debug.print("smoke: concurrent multi-host extending unaligned shared-file (ior-hard): 12 writers × 20 segs × 47,008 B from 0 B byte-exact on A, B, C; fsck clean\n", .{});
+}
+
 /// The foreign-write row (A JOINED MEMBER'S APPEND …) in one posture: A's
 /// files and their mirror in the work dir, B's writes applied to both, the
 /// mounts judged against the mirror before and after both remount.

@@ -152,9 +152,25 @@ pub const Error = conveyor.Error;
 /// the journal's, the store's, the checkpoint cycle's — refuses the mount
 /// AS ITSELF (decision 0003 §CS).
 pub const OpenError = Error || checkpoint_cycle.CycleError || error{
-    /// Layer A: another writer holds the flock; layer B2: a live (or, on a
-    /// non-PR substrate, a stale) foreign writer claim.
+    /// Layer A: another live writer holds the flock; layer B2: a fresh foreign
+    /// writer claim (or PR skew-window claim). On volume 0 under `join_door`,
+    /// this triggers `openJoined`.
     Busy,
+    /// Layer B2: a stale (or unparseable) foreign writer claim on a volume
+    /// without NVMe Persistent Reservations — automatic takeover is disabled;
+    /// requires operator attestation (`squeezefs claim clear <sqmeta-uri>`).
+    StaleClaim,
+    /// Join door: volume 0's manager guard is held, but appender 0's page is
+    /// not live, its endpoint was not published, or its cluster listener
+    /// answered no dial within the poll window.
+    ManagerUnreachable,
+    /// Join door: a live mount on this host already serves this mountpoint.
+    PredecessorLive,
+    /// Join door: the manager refused `JoinAppender` at writer capacity.
+    Capacity,
+    /// Device reservation (NVMe PR), host-fencing / stale-sibling admission,
+    /// fence-debt cap, or early claim probe refused this open (logged by name).
+    HostAdmissionRefused,
     /// `SQUEEZEFS_HOSTNQN`/`SQUEEZEFS_HOSTID` configured one without the
     /// other (pair-or-neither).
     InvalidIdentity,
@@ -175,12 +191,13 @@ pub const OpenError = Error || checkpoint_cycle.CycleError || error{
     ThreadSpawnFailed,
 };
 
-/// The mount refusals onto the ONE error set: the guard is `Busy`; a volume
-/// this binary does not mount is `UnsupportedVolume` (EINVAL); a device the
-/// io plane refuses is its `DirectOpenRefused`; everything broken is EIO.
+/// The mount refusals onto the ONE error set: the guard/join refusals are
+/// `Busy` (EBUSY); a volume this binary does not mount is `UnsupportedVolume`
+/// (EINVAL); a device the io plane refuses is its `DirectOpenRefused`;
+/// everything broken is EIO.
 pub fn openCoreError(e: OpenError) errors.Error {
     return switch (e) {
-        error.Busy => error.Busy,
+        error.Busy, error.StaleClaim, error.ManagerUnreachable, error.PredecessorLive, error.Capacity, error.HostAdmissionRefused => error.Busy,
         error.NotFormatted, error.LegacyFormat, error.UnsupportedFormat => error.UnsupportedVolume,
         error.DeviceRefused => error.DirectOpenRefused,
         error.Corrupt, error.Io, error.LaneSpawnFailed, error.ThreadSpawnFailed => error.InputOutput,
@@ -632,11 +649,11 @@ pub const KvBackend = struct {
             // this open registers nothing and writes nothing — no held tail,
             // no fold, no cover land in the live writer's volume.
             const probe = if (builtin.is_test) (opts.guard.test_pid_probe orelse guard.proc.probe) else guard.proc.probe;
-            if (try guard.gate.Guard.freshClaimEarly(gpa, io, opts.env, pool, path, local, probe)) |c| return guard.gate.Guard.refuseFresh(path, c);
+            if (try guard.gate.Guard.freshClaimEarly(gpa, io, opts.env, pool, path, local, probe)) |c| return guard.gate.Guard.refuseFresh(path, c, opts.join_door);
             holdEarlyIfArmed(io, opts.env, path, "SQUEEZEFS_TEST_EARLY_PROBE_HOLD", "the claim probed, the host not registered");
             var src: EarlyPages = .{ .dev = &dev, .sb = sb };
             early = guard.host_fence.registerBeforeWrites(gpa, opts.env, path, sb.set_uuid, opts.index, local, sym.join.nodeToken(local), .{ .ctx = &src, .read = &EarlyPages.read }) catch |e| return switch (e) {
-                error.Busy => error.Busy,
+                error.HostAdmissionRefused => error.HostAdmissionRefused,
                 error.OutOfMemory => error.OutOfMemory,
             };
             if (early) |e| {
@@ -644,9 +661,9 @@ pub const KvBackend = struct {
                 // above can outlast the claim's TTL (its 30 s lock, 10 s kill,
                 // 10 s drain) — a writer that took over meanwhile is a live
                 // manager, never preempted: the open refuses.
-                if (try guard.gate.Guard.freshClaimEarly(gpa, io, opts.env, pool, path, local, probe)) |c| return guard.gate.Guard.refuseFresh(path, c);
+                if (try guard.gate.Guard.freshClaimEarly(gpa, io, opts.env, pool, path, local, probe)) |c| return guard.gate.Guard.refuseFresh(path, c, opts.join_door);
                 holdEarlyIfArmed(io, opts.env, path, "SQUEEZEFS_TEST_EARLY_HOLD_PARK", "the claim probed again, the hold not taken");
-                e.takeHold(opts.env, path) catch return error.Busy;
+                e.takeHold(opts.env, path) catch return error.HostAdmissionRefused;
                 // Once more under the hold: a writer that committed its claim
                 // in the instant between that probe and the hold held the
                 // reservation then, so this hold preempted its host — fenced,
@@ -655,7 +672,7 @@ pub const KvBackend = struct {
                 // other fresh claim (this hold not a preempt, or preempted
                 // since) refuses, the hold kept.
                 if (try guard.gate.Guard.freshClaimEarly(gpa, io, opts.env, pool, path, local, probe)) |c| {
-                    if (e.hold != .preempted or !guard.host_fence.holdStands(e.posture.active)) return guard.gate.Guard.refuseFresh(path, c);
+                    if (e.hold != .preempted or !guard.host_fence.holdStands(e.posture.active)) return guard.gate.Guard.refuseFresh(path, c, opts.join_door);
                     log.warn("meta volume {s}: the writer {x:0>16} committed its claim between this open's last two probes; this open's hold preempted its host — taking over", .{ path, c.writer_id });
                     e.fenced_writer = c.writer_id;
                 }
@@ -951,6 +968,7 @@ pub const KvBackend = struct {
         const t_gate = clock.monotonicNs();
         var gate_opts = opts.guard;
         gate_opts.early = early;
+        gate_opts.join_door = opts.join_door;
         early = null;
         be.guard = try guard.gate.Guard.prepare(gpa, io, be, gate_opts);
         errdefer {
@@ -1217,7 +1235,10 @@ pub const KvBackend = struct {
         // the manager's endpoint is awaited, so the slot plane — whose
         // frame seam lives in the cache — arms after it.
         const js = sym.joined.JoinedSet.open(be, jopts.mountpoint, jopts.endpoint, jopts.predecessor, jopts.secret) catch |e| return switch (e) {
-            error.ManagerUnreachable, error.PredecessorLive, error.Capacity, error.HostAdmissionRefused => error.Busy,
+            error.ManagerUnreachable => error.ManagerUnreachable,
+            error.PredecessorLive => error.PredecessorLive,
+            error.Capacity => error.Capacity,
+            error.HostAdmissionRefused => error.HostAdmissionRefused,
             error.Rejected, error.Corrupt => error.Corrupt,
             error.Io => error.Io,
             error.OutOfMemory => error.OutOfMemory,

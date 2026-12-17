@@ -56,6 +56,8 @@ pub const Error = error{
     SetRefused,
     /// A member is live-mounted (its D0 door is held).
     LiveMounted,
+    /// A member carries a stale writer claim on a non-PR volume.
+    StaleClaim,
     AlreadyMember,
     NotMember,
     LastMember,
@@ -135,6 +137,7 @@ fn observations(gpa: Allocator, members: []const Member) Allocator.Error![]disco
 fn openMember(gpa: Allocator, io: Io, opts: Options, path: []const u8, index: u16) Error!*KvBackend {
     return KvBackend.open(gpa, io, path, .{ .env = opts.env, .pool = opts.pool, .index = index, .cache_budget_bytes = opts.cache_budget_bytes, .cpus = opts.cpus }) catch |e| switch (e) {
         error.Busy => error.LiveMounted,
+        error.StaleClaim => error.StaleClaim,
         error.OutOfMemory => error.OutOfMemory,
         error.Io, error.DeviceRefused, error.LaneSpawnFailed, error.ThreadSpawnFailed => error.Io,
         else => |other| errors.narrow(Error, other, "offline.openMember"),
@@ -672,6 +675,7 @@ pub fn writeError(w: *Io.Writer, e: Error, verb: []const u8) Io.Writer.Error!voi
     switch (e) {
         error.SetRefused => try w.writeAll("the members do not form one coherent set (see the log)"),
         error.LiveMounted => try w.writeAll("a member is live-mounted — the single-writer guard forbids an offline set change under a live write mount; unmount first (--force never overrides a live mount)"),
+        error.StaleClaim => try w.writeAll("a member carries a stale writer claim on a volume without NVMe Persistent Reservations — verify the previous holder is down, then run `squeezefs claim clear <sqmeta-uri>` (see the log)"),
         error.AlreadyMember => try w.writeAll("the device is already a member of the metadata set"),
         error.NotMember => try w.writeAll("the victim is not a member of the metadata set"),
         error.LastMember => try w.writeAll("cannot remove the last metadata volume"),

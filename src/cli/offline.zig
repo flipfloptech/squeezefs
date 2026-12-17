@@ -124,6 +124,8 @@ fn main(ctx: *Ctx) u8 {
     const io = ctx.sqz.io();
     const be = meta_set.MetaSet.open(gpa, io, ctx.paths, .{ .env = p.env, .cache_budget_bytes = node_cache.nodeCacheBudgetFromEnv(p.env, ctx.budget_bytes), .cpus = ctx.facts.possible_cpus }) catch |e| {
         if (e == error.Busy) return ctx.failed("refused: metadata set '{s}' is live-mounted (the writer guard is held) — the single-writer guard forbids offline mutations under a live write mount; run the verb on the mountpoint or unmount first", .{ctx.meta_uri});
+        if (e == error.StaleClaim) return ctx.failed("refused: metadata set '{s}' carries a stale writer claim on a volume without NVMe Persistent Reservations — verify the previous holder is down, then run `squeezefs claim clear {s}` (see the log)", .{ ctx.meta_uri, ctx.meta_uri });
+        if (e == error.HostAdmissionRefused) return ctx.failed("refused: metadata set '{s}' failed host fencing or NVMe Persistent Reservation admission (see the log)", .{ctx.meta_uri});
         return ctx.failed("cannot open metadata set {s}: {s} ({t}, {s})", .{ ctx.meta_uri, @errorName(e), meta_set.openErrno(e), @tagName(errors.classOf(meta_set.openCoreError(e))) });
     };
     defer be.close();

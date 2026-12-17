@@ -228,7 +228,7 @@ const Ctx = struct {
     /// Report a bring-up failure: the log, stderr (foreground) or the
     /// supervisor pipe (daemon); exit 1.
     fn failed(self: *Ctx, comptime fmt: []const u8, a: anytype) u8 {
-        var buf: [1024]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, fmt, a) catch buf[0..];
         log.err("mount: {s}", .{text});
         if (self.reporter) |*r| {
@@ -477,7 +477,12 @@ fn mountMain(ctx: *Ctx) u8 {
         .cpus = facts.possible_cpus,
         .read_only = ctx.opts.read_only,
         .join = .{ .mountpoint = ctx.mountpoint, .endpoint = join_ep },
-    }) catch |e| return ctx.failed("cannot open metadata set {s}: {s} ({t}, {s})", .{ ctx.meta_uri, openReason(e), meta_set.openErrno(e), @tagName(errors.classOf(meta_set.openCoreError(e))) });
+    }) catch |e| {
+        var rbuf: [1024]u8 = undefined;
+        var rw: Io.Writer = .fixed(&rbuf);
+        writeOpenReason(&rw, e, ctx.meta_uri) catch {};
+        return ctx.failed("cannot open metadata set {s}: {s} ({t}, {s})", .{ ctx.meta_uri, rw.buffered(), meta_set.openErrno(e), @tagName(errors.classOf(meta_set.openCoreError(e))) });
+    };
     var be_open = true;
     defer if (be_open) be.close();
     // The journal tails and the writer guards to the supervisor (decision
@@ -1693,22 +1698,27 @@ fn dataUriOf(gpa: Allocator, cfg: *const set_config.Config) Allocator.Error![]u8
     return out.toOwnedSlice();
 }
 
-fn openReason(e: meta_set.OpenError) []const u8 {
-    return switch (e) {
-        error.SetRefused => "the members do not form one set (see the log: the discovery refusal names the volumes)",
-        error.Busy => "another writer holds the single-writer guard (the flock, or a live writer claim — see the log)",
-        error.InvalidIdentity => "SQUEEZEFS_HOSTNQN / SQUEEZEFS_HOSTID must be configured as a pair or not at all",
-        error.NotFormatted => "not formatted (zeroed superblock) — run `squeezefs format` first",
-        error.LegacyFormat => "a pre-v5 squeezefs format, which this binary does not mount — reformat required",
-        error.UnsupportedFormat => "unknown or later-rung capability bits — reformat or a later binary",
-        error.Corrupt => "corruption outside the replay window (see the log)",
-        error.DeviceRefused => "the device refused registration (O_DIRECT posture) or does not exist",
-        error.Io => "device I/O failed",
-        error.OutOfMemory => "out of memory",
-        error.LaneSpawnFailed, error.ThreadSpawnFailed => "cannot spawn the journal lane or the checkpoint thread",
+fn writeOpenReason(w: *Io.Writer, e: meta_set.OpenError, meta_uri: []const u8) Io.Writer.Error!void {
+    switch (e) {
+        error.SetRefused => try w.writeAll("the members do not form one set (see the log: the discovery refusal names the volumes)"),
+        error.Busy => try w.writeAll("another live writer holds a member's writer guard (active flock or fresh writer claim — see the log)"),
+        error.StaleClaim => try w.print("stale writer claim from another holder on a volume without NVMe Persistent Reservations — verify the previous holder is down, then run `squeezefs claim clear {s}` (see the log)", .{meta_uri}),
+        error.ManagerUnreachable => try w.print("a manager claim stands on volume 0, but its cluster listener could not be reached to join — if the previous manager crashed, wait for its {d}s claim TTL to expire, or check the cluster network / --join endpoint (see the log)", .{guard.claim.STALE_TTL_S}),
+        error.PredecessorLive => try w.writeAll("another live mount on this host already serves this mountpoint (see the log)"),
+        error.Capacity => try w.writeAll("the manager refused the join at writer capacity — add metadata volumes (see the log)"),
+        error.HostAdmissionRefused => try w.writeAll("host fencing or NVMe Persistent Reservation admission was refused (see the log)"),
+        error.InvalidIdentity => try w.writeAll("SQUEEZEFS_HOSTNQN / SQUEEZEFS_HOSTID must be configured as a pair or not at all"),
+        error.NotFormatted => try w.writeAll("not formatted (zeroed superblock) — run `squeezefs format` first"),
+        error.LegacyFormat => try w.writeAll("a pre-v5 squeezefs format, which this binary does not mount — reformat required"),
+        error.UnsupportedFormat => try w.writeAll("unknown or later-rung capability bits — reformat or a later binary"),
+        error.Corrupt => try w.writeAll("corruption outside the replay window (see the log)"),
+        error.DeviceRefused => try w.writeAll("the device refused registration (O_DIRECT posture) or does not exist"),
+        error.Io => try w.writeAll("device I/O failed"),
+        error.OutOfMemory => try w.writeAll("out of memory"),
+        error.LaneSpawnFailed, error.ThreadSpawnFailed => try w.writeAll("cannot spawn the journal lane or the checkpoint thread"),
         // A bring-up step's own class, carried as itself (decision 0003 §CS).
-        else => "a bring-up step failed (see the log: the line names its class)",
-    };
+        else => try w.writeAll("a bring-up step failed (see the log: the line names its class)"),
+    }
 }
 
 fn watchdogMain(wd: *watchdog.Watchdog, io: Io) void {
@@ -2749,4 +2759,37 @@ test "SQUEEZEFS_TEST_TIMES_DRAIN_HOLD: a held cadence's ticks drain nothing — 
     cadence.tick();
     try testing.expectEqual(commits0 + 2, store.commits);
     try testing.expectEqual(@as(u64, 0), fs.pending.len());
+}
+
+test "writeOpenReason: distinguishes StaleClaim, ManagerUnreachable, PredecessorLive, Capacity, HostAdmissionRefused, and Busy with actionable remedies" {
+    const uri_str = "sqmeta:///dev/vdb";
+    var buf: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+
+    try writeOpenReason(&w, error.StaleClaim, uri_str);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "stale writer claim") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "squeezefs claim clear sqmeta:///dev/vdb") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "live writer") == null);
+
+    w = .fixed(&buf);
+    try writeOpenReason(&w, error.ManagerUnreachable, uri_str);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "could not be reached to join") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "45s claim TTL") != null);
+
+    w = .fixed(&buf);
+    try writeOpenReason(&w, error.PredecessorLive, uri_str);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "already serves this mountpoint") != null);
+
+    w = .fixed(&buf);
+    try writeOpenReason(&w, error.Capacity, uri_str);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "writer capacity") != null);
+
+    w = .fixed(&buf);
+    try writeOpenReason(&w, error.HostAdmissionRefused, uri_str);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "NVMe Persistent Reservation admission") != null);
+
+    w = .fixed(&buf);
+    try writeOpenReason(&w, error.Busy, uri_str);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "another live writer") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "single-writer guard") == null);
 }

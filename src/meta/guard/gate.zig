@@ -87,6 +87,10 @@ pub const Options = struct {
     /// The posture and the host's registration the backend made before its
     /// first write (`host_fence.registerBeforeWrites`; adopted, freed here).
     early: ?*host_fence.Early = null,
+    /// True on volume 0 when the caller has a join posture (`backend.OpenOptions.join_door`):
+    /// a fresh foreign writer claim triggers `openJoined` (`log.info`, no error log or
+    /// `claim_refusals` increment), matching layer A's flock handling.
+    join_door: bool = false,
 };
 
 /// The gate's own conveyor traffic at a writer open: ONE claim tx and
@@ -450,12 +454,12 @@ pub const Guard = struct {
                     log.warn("meta volume {s}: the writer claim of {x:0>16} is fresh, but its writer committed it between this open's two probes and this open's hold fenced it (review 4 minor 4) — taking over", .{ be.path, f.claim.writer_id });
                 } else {
                     if (f.future) log.warn("meta volume {s}: the writer claim is stamped {d} s in the FUTURE — check this host's clock (and the holder's)", .{ be.path, @divFloor(f.claim.ts_ns - now, std.time.ns_per_s) });
-                    return g.refuseClaim(.{ .fresh = f.claim }, now);
+                    return refuseFreshClaim(be.path, f.claim, now, opts.join_door);
                 }
             },
             .stale_foreign => |maybe| {
-                if (g.posture == .none) return g.refuseClaim(.{ .stale_non_pr = maybe }, now);
-                if (maybe) |c| if (!c.preemptable(now)) return g.refuseClaim(.{ .fresh = c }, now);
+                if (g.posture == .none) return refuseStaleNonPr(be.path, maybe, now);
+                if (maybe) |c| if (!c.preemptable(now)) return refuseFreshClaim(be.path, c, now, opts.join_door);
             },
             .reclaimable => |why| switch (why) {
                 .absent => {},
@@ -520,32 +524,40 @@ pub const Guard = struct {
         return g;
     }
 
-    const Refusal = union(enum) { fresh: claim.Claim, stale_non_pr: ?claim.Claim };
-
-    fn refuseClaim(g: *Guard, r: Refusal, now: i64) backend.OpenError {
-        return refuse(g.be.path, r, now);
-    }
-
-    fn refuse(path: []const u8, r: Refusal, now: i64) error{Busy} {
+    fn refuseFreshClaim(path: []const u8, c: claim.Claim, now: i64, join_door: bool) error{Busy} {
+        if (join_door) {
+            var buf: [256]u8 = undefined;
+            var w: Io.Writer = .fixed(&buf);
+            c.writeSummary(&w, now) catch {};
+            log.info("meta volume {s}: volume 0 carries a fresh writer claim ({s}); joining as appender over the wire", .{ path, w.buffered() });
+            return error.Busy;
+        }
         guard.stats.claim_refusals.inc();
         var buf: [1024]u8 = undefined;
         var w: Io.Writer = .fixed(&buf);
-        switch (r) {
-            .fresh => |c| claim.writeFreshRefusal(&w, path, c, now) catch {},
-            .stale_non_pr => |c| claim.writeStaleNonPrRefusal(&w, path, c, now) catch {},
-        }
+        claim.writeFreshRefusal(&w, path, c, now) catch {};
         log.err("{s}", .{w.buffered()});
         return error.Busy;
+    }
+
+    fn refuseStaleNonPr(path: []const u8, c: ?claim.Claim, now: i64) error{StaleClaim} {
+        guard.stats.claim_refusals.inc();
+        var buf: [1024]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        claim.writeStaleNonPrRefusal(&w, path, c, now) catch {};
+        log.err("{s}", .{w.buffered()});
+        return error.StaleClaim;
     }
 
     /// The backend's step 3b, off a private replay that writes nothing
     /// (review round 3, major 2): the claim the gate would refuse as fresh
     /// (live, or TTL-stale inside the skew term), or null. Unreadable →
-    /// refused.
-    pub fn freshClaimEarly(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, pool: *uring_fs.Pool, path: []const u8, local: claim.Identity, probe: claim.PidProbe) error{Busy}!?claim.Claim {
+    /// refused (`HostAdmissionRefused`, never `Busy` so the join door does
+    /// not treat an unreadable volume as a live manager).
+    pub fn freshClaimEarly(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, pool: *uring_fs.Pool, path: []const u8, local: claim.Identity, probe: claim.PidProbe) error{HostAdmissionRefused}!?claim.Claim {
         const raw = probeClaim(gpa, io, env, pool, path) catch |e| {
             log.err("meta volume {s}: the writer claim cannot be read before this open writes ({s}) — refusing the writer open", .{ path, @errorName(e) });
-            return error.Busy;
+            return error.HostAdmissionRefused;
         };
         defer if (raw) |r| gpa.free(r);
         const now = clock.realtimeCoarseNs();
@@ -557,8 +569,8 @@ pub const Guard = struct {
     }
 
     /// The gate's freshness refusal, by the same words.
-    pub fn refuseFresh(path: []const u8, c: claim.Claim) error{Busy} {
-        return refuse(path, .{ .fresh = c }, clock.realtimeCoarseNs());
+    pub fn refuseFresh(path: []const u8, c: claim.Claim, join_door: bool) error{Busy} {
+        return refuseFreshClaim(path, c, clock.realtimeCoarseNs(), join_door);
     }
 
     /// The PR substrate: the test namespace, else the block node's char
@@ -613,7 +625,7 @@ pub const Guard = struct {
                     // every mount of the set on this host rides one
                     // registration.
                     const fp = host_fence.plan(g.be.env, c, g.be.sb.set_uuid, incarnation_key, g.be.path);
-                    if (fp.refused) return error.Busy;
+                    if (fp.refused) return error.HostAdmissionRefused;
                     c.key = fp.key;
                     g.fence_reg = fp.reg;
                 }
@@ -648,19 +660,19 @@ pub const Guard = struct {
         });
         return host_fence.registerUnderRule(g.ruleContext(taking_manager), reg, c, .{ .ctx = g.be, .read = &pagesFn }, .{ .ctx = g, .run = &ladderFn }) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
-            error.SiblingLive, error.SiblingUnjudgeable => error.Busy,
+            error.SiblingLive, error.SiblingUnjudgeable => error.HostAdmissionRefused,
             error.RegisterFailed => g.prErrorLog(c, "register", error.DeviceStatus),
             // The registration lock's bound. A marker-create failure has
             // already dropped the lock, and the census then names nobody.
             error.RegistryUnavailable => {
                 g.observeFrozenHolder(reg.flockHolder(.registration));
                 log.err("meta volume {s}: the stale-sibling rule could not read its inputs ({s}; registry {s}) — refusing to register this host", .{ g.be.path, @errorName(e), reg.dir() });
-                return error.Busy;
+                return error.HostAdmissionRefused;
             },
             error.PagesUnreadable, error.ReportUnreadable => {
                 g.clearFrozenJoiner();
                 log.err("meta volume {s}: the stale-sibling rule could not read its inputs ({s}; registry {s}) — refusing to register this host", .{ g.be.path, @errorName(e), reg.dir() });
-                return error.Busy;
+                return error.HostAdmissionRefused;
             },
         };
     }
@@ -670,7 +682,7 @@ pub const Guard = struct {
         reg.lock() catch {
             g.observeFrozenHolder(reg.flockHolder(.registry));
             log.err("meta volume {s}: the host's registry of this set ({s}) cannot be opened — refusing to register this host (the stale-sibling rule cannot run)", .{ g.be.path, reg.dir() });
-            return error.Busy;
+            return error.HostAdmissionRefused;
         };
         return true;
     }
@@ -679,7 +691,7 @@ pub const Guard = struct {
         var lb: [64]u8 = undefined;
         reg.append(g.identity.pid, g.identity.start_ticks, join.nodeToken(g.identity), host_fence.regionLine(&lb, .{ .role = role, .slot = g.be.index, .writer_id = g.identity.writerId(g.be.index) })) catch |e| {
             log.err("meta volume {s}: this mount could not enter the host's registry of the set ({s}: {s}) — refusing the mount (a sibling's registration could not judge it)", .{ g.be.path, reg.dir(), @errorName(e) });
-            return error.Busy;
+            return error.HostAdmissionRefused;
         };
     }
 
@@ -692,7 +704,7 @@ pub const Guard = struct {
         const reg = &(g.fence_reg orelse return);
         reg.lock() catch {
             log.err("meta volume {s}: the host's registry of the set ({s}) cannot be locked — refusing the mount", .{ g.be.path, reg.dir() });
-            return error.Busy;
+            return error.HostAdmissionRefused;
         };
         defer reg.unlock();
         // `p` retired: from here the device's holder and appender 0's page
@@ -706,7 +718,7 @@ pub const Guard = struct {
         var w: Io.Writer = .fixed(&buf);
         c.writeError(&w, e) catch {};
         log.err("{s}: reservation {s} failed on the PR-capable namespace: {s} (single-writer guard)", .{ g.be.path, what, w.buffered() });
-        return error.Busy;
+        return error.HostAdmissionRefused;
     }
 
     /// §2.4's B1 half, on the blocking pool (a passthru command parks the
@@ -746,7 +758,7 @@ pub const Guard = struct {
 
     /// The hold: WEAR preempt-all (decision 0004 §4.4).
     fn hold(g: *Guard, c: *pr.Client) backend.OpenError!void {
-        const outcome = host_fence.takeSuccession(c, g.be.path, g.be.env) catch return error.Busy;
+        const outcome = host_fence.takeSuccession(c, g.be.path, g.be.env) catch return error.HostAdmissionRefused;
         g.keep_hold = outcome.kept();
         // A first manager acquires an unreserved namespace. A successor's
         // preempt-all is what opens the window (decision 0004 §4.6).
@@ -813,7 +825,7 @@ pub const Guard = struct {
         var merged_buf: [cr.FenceDebt.MAX_KEYS]u64 = undefined;
         const merged = cr.mergeFenceDebt(existing, add orelse 0, own, &merged_buf) catch {
             log.err("meta volume {s}: the fence debt already holds {d} unpaid host keys and this takeover would add another — refusing (decision 0004 §6.3, at most {d})", .{ g.be.path, existing.len, cr.FenceDebt.MAX_KEYS });
-            return error.Busy;
+            return error.HostAdmissionRefused;
         };
         if (std.mem.eql(u64, existing, merged)) return;
         const k = cr.metaFenceDebtKey();
@@ -1959,7 +1971,7 @@ test "a stale cross-host claim on a NON-PR volume refuses naming `claim clear`; 
     try testing.expect(!planted.isFresh(clock.realtimeCoarseNs()));
     // The mount: stale foreign on a non-PR substrate ⇒ refuse, naming the verb.
     log.testing.expectErrorLogs(1);
-    try testing.expectError(error.Busy, v.open(.{ .test_identity = ident(boot_a, 4000, 1), .test_pid_probe = PidTable.probe }, 0));
+    try testing.expectError(error.StaleClaim, v.open(.{ .test_identity = ident(boot_a, 4000, 1), .test_pid_probe = PidTable.probe }, 0));
     try log.testing.expectAllFired();
     // claim clear: stale ⇒ cleared.
     var uri_buf: [160]u8 = undefined;
@@ -2264,7 +2276,7 @@ test "the recovery ladder step 2 on PR (WEAR): a TTL-stale foreign claim with a 
     }
     ns.rtype = nvme.RTYPE_WRITE_EXCLUSIVE;
     log.testing.expectErrorLogs(1);
-    try testing.expectError(error.Busy, v.open(.{ .test_identity = ident(boot_a, 4000, 777), .test_namespace = host.face(), .test_pid_probe = PidTable.probe }, 0));
+    try testing.expectError(error.HostAdmissionRefused, v.open(.{ .test_identity = ident(boot_a, 4000, 777), .test_namespace = host.face(), .test_pid_probe = PidTable.probe }, 0));
     try log.testing.expectAllFired();
 }
 

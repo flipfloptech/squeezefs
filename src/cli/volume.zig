@@ -367,6 +367,10 @@ const MigrateCtx = struct {
                 self.p.stderr.writeAll("squeezefs volume migrate-meta-slot: the set is live-mounted — the online engine beside a serving daemon rides rung 8's admin channel (the job fabric); until then run the verb with the set unmounted (the same engine over an exclusively opened set)\n") catch {};
                 return cli.exit_failed;
             }
+            if (e == error.StaleClaim) {
+                self.p.stderr.writeAll("squeezefs volume migrate-meta-slot: a member carries a stale writer claim on a volume without NVMe Persistent Reservations — verify the previous holder is down, then run `squeezefs claim clear <sqmeta-uri>` (see the log)\n") catch {};
+                return cli.exit_failed;
+            }
             self.p.stderr.print("squeezefs volume migrate-meta-slot: cannot open the set: {s} ({t})\n", .{ @errorName(e), meta_set.openErrno(e) }) catch {};
             return cli.exit_failed;
         };

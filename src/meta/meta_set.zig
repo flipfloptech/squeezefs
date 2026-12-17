@@ -1965,3 +1965,76 @@ test "the try-only read contract through the SET face (decision 0003 §AB.1): a 
     try testing.expectEqualSlices(u8, got, again);
     try testing.expectEqual(@as(?usize, 4000), try set.lookupView(gpa, key.TREE_INODES, &last, usize, {}, Visit.len));
 }
+
+test "a stale foreign writer claim on a non-PR volume refuses StaleClaim without entering the join door (red: MetaSet.open mistook the stale-claim Busy for a live manager, bumped routing_joined_opens, entered openJoined, and failed Busy)" {
+    const gpa = testing.allocator;
+    const s = try TestSet.create(gpa, "stale-no-join", 1);
+    defer s.destroy();
+    const boot_a: [16]u8 = "meta-set-boot-a!".*;
+    const boot_b: [16]u8 = "meta-set-boot-b!".*;
+    const ident_a: guard.claim.Identity = .{ .boot_id = boot_a, .pid = 4000, .start_ticks = 1, .hostname_hash = 0xaaaa };
+    const ident_b: guard.claim.Identity = .{ .boot_id = boot_b, .pid = 900, .start_ticks = 9, .hostname_hash = 0xbbbb };
+    const cr = @import("sym/control_records.zig");
+    {
+        const be = try KvBackend.open(gpa, s.io(), s.paths[0], .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .guard = .{ .test_identity = ident_b } });
+        var old = be.guard.?.ourClaim();
+        old.ts_ns -= 100 * std.time.ns_per_s;
+        const t = try be.begin(@src());
+        try t.stagePut(key.TREE_CONTROL, cr.writerClaimKey().slice(), &old.encode());
+        try be.commit(t);
+        be.guard.?.claimed.store(false, .release);
+        be.close();
+    }
+    const joined0 = rstats.routing_joined_opens.load();
+    log.testing.expectErrorLogs(1);
+    try testing.expectError(error.StaleClaim, MetaSet.open(gpa, s.io(), s.pathList(), .{
+        .env = &s.env,
+        .cache_budget_bytes = 64 << 20,
+        .cpus = 4,
+        .guard = .{ .test_identity = ident_a },
+        .join = .{ .mountpoint = "/build/tmp/mnt-stale-no-join" },
+    }));
+    try log.testing.expectAllFired();
+    try testing.expectEqual(joined0, rstats.routing_joined_opens.load());
+}
+
+test "a fresh foreign writer claim enters the join door with zero error logs on the gate and returns ManagerUnreachable when no manager listens (red: gate logged a single-writer error and openJoined squashed ManagerUnreachable into Busy)" {
+    const gpa = testing.allocator;
+    const s = try TestSet.create(gpa, "fresh-unreachable", 1);
+    defer s.destroy();
+    const boot_a: [16]u8 = "meta-set-boot-a!".*;
+    const boot_b: [16]u8 = "meta-set-boot-b!".*;
+    const ident_a: guard.claim.Identity = .{ .boot_id = boot_a, .pid = 4000, .start_ticks = 1, .hostname_hash = 0xaaaa };
+    const ident_b: guard.claim.Identity = .{ .boot_id = boot_b, .pid = 900, .start_ticks = 9, .hostname_hash = 0xbbbb };
+    {
+        const be = try KvBackend.open(gpa, s.io(), s.paths[0], .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .guard = .{ .test_identity = ident_b } });
+        be.guard.?.claimed.store(false, .release);
+        be.close();
+    }
+    // Direct join_door probe on KvBackend.open: Busy with ZERO error logs and
+    // no claim_refusals bump (matching layer A's flock behavior).
+    const refusals0 = guard.stats.claim_refusals.load();
+    log.testing.expectErrorLogs(0);
+    try testing.expectError(error.Busy, KvBackend.open(gpa, s.io(), s.paths[0], .{
+        .env = &s.env,
+        .cache_budget_bytes = 64 << 20,
+        .cpus = 4,
+        .guard = .{ .test_identity = ident_a },
+        .join_door = true,
+    }));
+    try testing.expectEqual(refusals0, guard.stats.claim_refusals.load());
+    // Through MetaSet.open with .join: enters openJoined (1 error log from
+    // JoinedSet.open — appender 0's page is free / no endpoint) and surfaces
+    // ManagerUnreachable instead of Busy.
+    const joined0 = rstats.routing_joined_opens.load();
+    log.testing.expectErrorLogs(1);
+    try testing.expectError(error.ManagerUnreachable, MetaSet.open(gpa, s.io(), s.pathList(), .{
+        .env = &s.env,
+        .cache_budget_bytes = 64 << 20,
+        .cpus = 4,
+        .guard = .{ .test_identity = ident_a },
+        .join = .{ .mountpoint = "/build/tmp/mnt-fresh-unreachable" },
+    }));
+    try log.testing.expectAllFired();
+    try testing.expectEqual(joined0 + 1, rstats.routing_joined_opens.load());
+}

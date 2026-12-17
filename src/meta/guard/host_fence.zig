@@ -1777,13 +1777,13 @@ pub const Early = struct {
 };
 
 /// Null = no device fence here (a file, no char node, RESCAP 0, the seam):
-/// the gate's own path. `error.Busy` = refused (logged by name). The
-/// caller ran it only when the claim is not a fresh foreign one (review
-/// round 3, major 2: `gate.probeClaim` first), and reads the claim again
-/// before `Early.takeHold` (review 5 major 1: the rule here can outlast the
-/// claim's TTL): the device's arbitration precedes every device write — two
-/// successors' pre-gate writes cannot both land.
-pub fn registerBeforeWrites(gpa: Allocator, env: *const std.process.Environ.Map, path: []const u8, set_uuid: [16]u8, vol_index: u32, local: claim.Identity, node_token: u64, pages: PageSource) error{ Busy, OutOfMemory }!?*Early {
+/// the gate's own path. `error.HostAdmissionRefused` = refused (logged by
+/// name). The caller ran it only when the claim is not a fresh foreign one
+/// (review round 3, major 2: `gate.probeClaim` first), and reads the claim
+/// again before `Early.takeHold` (review 5 major 1: the rule here can outlast
+/// the claim's TTL): the device's arbitration precedes every device write —
+/// two successors' pre-gate writes cannot both land.
+pub fn registerBeforeWrites(gpa: Allocator, env: *const std.process.Environ.Map, path: []const u8, set_uuid: [16]u8, vol_index: u32, local: claim.Identity, node_token: u64, pages: PageSource) error{ HostAdmissionRefused, OutOfMemory }!?*Early {
     if (perMountIdentity(env)) return null;
     const dev = switch (pr_linux.resolve(gpa, path)) {
         .none => return null,
@@ -1805,41 +1805,41 @@ pub fn registerBeforeWrites(gpa: Allocator, env: *const std.process.Environ.Map,
         gpa.destroy(c);
     };
     const p = plan(env, c, set_uuid, incarnation_key, path);
-    if (p.refused) return error.Busy;
+    if (p.refused) return error.HostAdmissionRefused;
     c.key = p.key;
     var fresh = true;
     if (p.reg) |reg_in| {
         var reg = reg_in;
         reg.lock() catch {
             log.err("meta volume {s}: the host's registry of this set ({s}) cannot be locked — refusing the mount (the stale-sibling rule cannot run)", .{ path, reg.dir() });
-            return error.Busy;
+            return error.HostAdmissionRefused;
         };
         defer reg.unlock();
         const ctx: RuleContext = .{ .gpa = gpa, .env = env, .path = path, .local = local, .node_token = node_token, .vol_index = vol_index, .taking_manager = false };
         var path_word = path;
         fresh = registerUnderRule(ctx, &reg, c, pages, .{ .ctx = @ptrCast(&path_word), .run = &ladderRegisterFn }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.SiblingLive, error.SiblingUnjudgeable => return error.Busy,
+            error.SiblingLive, error.SiblingUnjudgeable => return error.HostAdmissionRefused,
             error.RegisterFailed => {
                 log.err("meta volume {s}: this host's registration (key {x:0>16}) failed — refusing the mount", .{ path, c.key });
-                return error.Busy;
+                return error.HostAdmissionRefused;
             },
             error.RegistryUnavailable, error.PagesUnreadable, error.ReportUnreadable => {
                 log.err("meta volume {s}: the stale-sibling rule could not read its inputs ({s}; registry {s}) — refusing to register this host", .{ path, @errorName(e), reg.dir() });
-                return error.Busy;
+                return error.HostAdmissionRefused;
             },
         };
         var lb: [64]u8 = undefined;
         reg.append(local.pid, local.start_ticks, node_token, regionLine(&lb, .{ .role = .pending, .slot = vol_index, .writer_id = local.writerId(@intCast(vol_index)) })) catch {
             log.err("meta volume {s}: this mount could not enter the host's registry of the set ({s}) — refusing the mount", .{ path, reg.dir() });
             if (fresh and departUnregisters(&reg, gpa, c, local.pid)) c.unregister(c.key) catch {};
-            return error.Busy;
+            return error.HostAdmissionRefused;
         };
     } else {
         var path_word = path;
         ladderRegisterFn(@ptrCast(&path_word), c) catch {
             log.err("meta volume {s}: this host's registration (key {x:0>16}) failed — refusing the mount", .{ path, c.key });
-            return error.Busy;
+            return error.HostAdmissionRefused;
         };
     }
     const e = gpa.create(Early) catch |err| {

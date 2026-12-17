@@ -478,6 +478,14 @@ pub const MapSeam = struct {
         /// Optional foreign holder's write epoch observed on the token page
         /// for `ino` (0 on local files or tests without a foreign token).
         foreign_write_epoch: ?*const fn (ctx: *anyopaque, ino: u64) u64 = null,
+        /// Highest byte offset already zero-covered in `block` by a foreign
+        /// `merge_blocks` whose `shipSizeClaim` has not yet landed (0 = none;
+        /// cleared on truncate / size-set). Prevents `zeroExtension` from
+        /// overwriting freshly merged foreign bytes with zeros.
+        zero_covered: ?*const fn (ctx: *anyopaque, ino: u64, block: u32) u64 = null,
+        /// Whether `ino`'s metadata slot is leased by another appender (zero-
+        /// alloc slot-table check; `false` on single-node mounts and tests).
+        is_foreign: ?*const fn (ctx: *anyopaque, ino: u64) bool = null,
     };
 
     /// A COLLAPSE_RANGE / INSERT_RANGE at the block grain (charter §6.6;
@@ -545,6 +553,16 @@ pub const MapSeam = struct {
 
     pub fn foreignWriteEpoch(self: MapSeam, ino: u64) u64 {
         const f = self.vtable.foreign_write_epoch orelse return 0;
+        return f(self.ctx, ino);
+    }
+
+    pub fn zeroCovered(self: MapSeam, ino: u64, block: u32) u64 {
+        const f = self.vtable.zero_covered orelse return 0;
+        return f(self.ctx, ino, block);
+    }
+
+    pub fn isForeign(self: MapSeam, ino: u64) bool {
+        const f = self.vtable.is_foreign orelse return false;
         return f(self.ctx, ino);
     }
 };

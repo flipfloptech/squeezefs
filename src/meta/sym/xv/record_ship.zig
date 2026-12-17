@@ -211,8 +211,11 @@ pub const Call = union(verbs.RecordShipKind) {
     setxattr: struct { name: []const u8, value: []const u8 },
     removexattr: struct { name: []const u8 },
     /// The encoded layout record (the `layout` xattr's value) with the
-    /// writer's completed DMAs behind every block it newly names.
-    publish_layout: struct { value: []const u8, proofs: []align(1) const verbs.DmaProofWire = &.{} },
+    /// writer's completed DMAs behind every block it newly names. `promote`
+    /// marks a non-striped → striped promotion (`promoteToStriped`): the holder
+    /// rejects with `Conflict` if the layout is already striped, ring-staged,
+    /// or resized concurrently.
+    publish_layout: struct { value: []const u8, proofs: []align(1) const verbs.DmaProofWire = &.{}, promote: bool = false },
 
     pub fn isPublish(self: Call) bool {
         return self == .publish_layout;
@@ -224,11 +227,17 @@ pub const Call = union(verbs.RecordShipKind) {
 /// in place into `t` — ONE tx, the refs living in the owner's slot tree
 /// (charter §5.6). `prev` is the stored xattr record value (null = a
 /// fresh file); the proofs are the writer's, carried over the wire.
+/// `lock_publish`/`unlock_publish` bracket the transaction with the holder's
+/// level-1 `op_guard` + level-3.7 `layout_lock` (and flush the holder's read
+/// view / write epoch on commit) so a foreign publish never races a local
+/// staged promotion or write.
 pub const PublishFace = struct {
     ctx: *anyopaque,
-    stage: *const fn (ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, prev: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire) PublishError!void,
+    stage: *const fn (ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, prev: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire, promote: bool) PublishError!void,
+    lock_publish: ?*const fn (ctx: *anyopaque, global_ino: u64, slot: *[64]u8) void = null,
+    unlock_publish: ?*const fn (ctx: *anyopaque, global_ino: u64, slot: *[64]u8, committed: bool) void = null,
 
-    pub const PublishError = error{ OutOfMemory, Rejected, ProofMissing, QuotaExceeded };
+    pub const PublishError = error{ OutOfMemory, Rejected, ProofMissing, QuotaExceeded, Conflict };
 };
 
 /// What a served verb answered.
@@ -305,7 +314,8 @@ pub fn writeCoreError(e: ShipWriteError) errors.Error {
 }
 
 /// `Gone`: the holder has no live record of the object (decision 0003 §DH).
-pub const ShipError = error{ OutOfMemory, SlotMoved, HolderUnreachable, Deferred, Io, Rejected, ValueTooLarge, NoAttribute, Gone, QuotaExceeded };
+/// `Conflict`: a promotion `publish_layout` raced a concurrent layout change.
+pub const ShipError = error{ OutOfMemory, SlotMoved, HolderUnreachable, Deferred, Io, Rejected, ValueTooLarge, NoAttribute, Gone, QuotaExceeded, Conflict };
 
 pub fn coreError(e: ShipError) errors.Error {
     return switch (e) {
@@ -320,6 +330,7 @@ pub fn coreError(e: ShipError) errors.Error {
         // A member's descriptor outlived the file: the stale handle.
         error.Gone => error.StaleHandle,
         error.QuotaExceeded => error.QuotaExceeded,
+        error.Conflict => error.WouldBlock,
     };
 }
 
@@ -390,6 +401,9 @@ pub fn ship(resolver: ops.Resolver, volume: u16, global: u64, call: Call, lease_
                     },
                 };
                 const r = rep.record_ship;
+                if (r.kind == @backingInt(verbs.RecordShipReplyKind.conflict)) {
+                    return error.Conflict;
+                }
                 if (r.kind == @backingInt(verbs.RecordShipReplyKind.gone)) {
                     if (call.isPublish()) stats.foreign_publish_refusals.inc();
                     return error.Gone;
@@ -417,7 +431,7 @@ pub fn ship(resolver: ops.Resolver, volume: u16, global: u64, call: Call, lease_
 }
 
 fn request(volume: u16, global: u64, call: Call, lease_epoch: u64) verbs.RecordShipReq {
-    var head: verbs.RecordShipHead = .{ .volume = volume, .kind = @backingInt(@as(verbs.RecordShipKind, call)), .reserved = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = global, .lease_epoch = lease_epoch, .setattr = .none };
+    var head: verbs.RecordShipHead = .{ .volume = volume, .kind = @backingInt(@as(verbs.RecordShipKind, call)), .flags = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = global, .lease_epoch = lease_epoch, .setattr = .none };
     var name: []const u8 = "";
     var value: []const u8 = "";
     var proofs: []align(1) const verbs.DmaProofWire = &.{};
@@ -432,6 +446,7 @@ fn request(volume: u16, global: u64, call: Call, lease_epoch: u64) verbs.RecordS
             name = layout.LAYOUT_XATTR_NAME;
             value = p.value;
             proofs = p.proofs;
+            if (p.promote) head.flags = verbs.RECORD_SHIP_PUBLISH_PROMOTE;
         },
     }
     head.name_len = @intCast(name.len);
@@ -850,12 +865,13 @@ pub fn RecordShipService(comptime Store: type) type {
                 .removexattr => .{ .removexattr = .{ .name = r.name } },
                 .publish_layout => blk: {
                     if (!std.mem.eql(u8, r.name, layout.LAYOUT_XATTR_NAME)) return service.Answer.rejected("a layout publish must name the layout record");
-                    break :blk .{ .publish_layout = .{ .value = r.value, .proofs = r.proofs } };
+                    break :blk .{ .publish_layout = .{ .value = r.value, .proofs = r.proofs, .promote = r.head.flags & verbs.RECORD_SHIP_PUBLISH_PROMOTE != 0 } };
                 },
             };
             const rep = self.apply(r.head.ino, call) catch |e| return switch (e) {
                 error.SlotMoved => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.slot_moved), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } },
                 error.Gone => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.gone), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } },
+                error.Conflict => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.conflict), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } },
                 error.Deferred => service.Answer.deferred("the holder's door deferred the verb"),
                 error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving the record verb"),
                 error.ValueTooLarge => service.Answer.refused(error.ValueTooLarge, "the record value is past the cap"),
@@ -950,6 +966,22 @@ pub fn RecordShipService(comptime Store: type) type {
             if (is_xfer) {
                 if (self.truncate.load(.acquire)) |face| if (face.settle_custody) |settle| settle(face.ctx, global);
             }
+            // Layout publish: take the holder's level-1 op_guard + level-3.7
+            // layout_lock BEFORE entering the slot door / tx (lock order 1 < 3.7 < 4a)
+            // so a foreign promotion/punch never interleaves with a local staged
+            // promotion or write's layout RMW.
+            var pub_lock_buf: [64]u8 = undefined;
+            var pub_lock_face: ?*const PublishFace = null;
+            if (call == .publish_layout) {
+                const face = self.publish.load(.acquire) orelse return error.Rejected;
+                if (face.lock_publish) |lock_fn| {
+                    lock_fn(face.ctx, global, &pub_lock_buf);
+                    pub_lock_face = face;
+                }
+            }
+            defer if (pub_lock_face) |face| {
+                if (face.unlock_publish) |unlock_fn| unlock_fn(face.ctx, global, &pub_lock_buf, false);
+            };
             // Retry loop in case `v.alloc_bytes` grew between pre-door reserve and door acquire.
             var attempts: u32 = 0;
             while (true) : (attempts += 1) {
@@ -1108,9 +1140,10 @@ pub fn RecordShipService(comptime Store: type) type {
                         defer if (prev) |pv| a.gpa.free(pv);
                         const coll: u8 = if (hit) |h| h.k[h.k.len - 1] else (key.firstFreeCollSeq(occ[0..n]) orelse return error.ValueTooLarge);
                         const staged_before = t.staged.items.len;
-                        face.stage(face.ctx, t, k, coll, prev, p.value, p.proofs) catch |e| return switch (e) {
+                        face.stage(face.ctx, t, k, coll, prev, p.value, p.proofs, p.promote) catch |e| return switch (e) {
                             error.OutOfMemory => error.OutOfMemory,
                             error.QuotaExceeded => error.QuotaExceeded,
+                            error.Conflict => error.Conflict,
                             error.Rejected, error.ProofMissing => error.Rejected,
                         };
                         if (self.qsd.load(.acquire)) |q| if (q.anyEnforced()) {
@@ -1143,6 +1176,12 @@ pub fn RecordShipService(comptime Store: type) type {
                     error.ValueTooLarge => error.ValueTooLarge,
                     else => error.Io,
                 };
+                // Drop layout_lock + op_guard after commit and before barrier,
+                // invalidating the holder's read view and bumping write_epoch.
+                if (pub_lock_face) |face| {
+                    pub_lock_face = null;
+                    if (face.unlock_publish) |unlock_fn| unlock_fn(face.ctx, global, &pub_lock_buf, true);
+                }
                 xfer_res.finish();
                 if (pub_credit_bytes != 0) {
                     if (self.qsd.load(.acquire)) |q| q.credit(pub_credit_trip, pub_credit_bytes, 0, null) catch {};

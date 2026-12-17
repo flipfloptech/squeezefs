@@ -593,6 +593,10 @@ fn mountMain(ctx: *Ctx) u8 {
             0 => null,
             else => |n| .{ .fsyncs = n, .fire = &holdBarriersFromCreate },
         },
+        .op_guards = &guards,
+        .op_probe = plane.probe(),
+        .op_shared_enabled = op_guard.sharedEnabled(env),
+        .opens = &opens,
     }) catch return ctx.failed("out of memory mounting the filesystem", .{});
     defer fs.unmount();
     // The corpse gather is the data plane's upstream supply (decision 0003
@@ -1390,10 +1394,12 @@ fn corpseDestroyHoldPath(env: *const std.process.Environ.Map) ?[]const u8 {
     return if (std.mem.eql(u8, raw, "off")) null else raw;
 }
 
-/// `PrepareSeam.pending`: a claim parked since the landing above.
+/// `PrepareSeam.pending`: a size claim or write-side custody parked since
+/// `landForGrant` ran (covers both extending and size-neutral writes in the
+/// Dekker window before `registerLocked`).
 fn grantPending(ctx: *anyopaque, object: u64) bool {
     const fs: *BackendFs = @ptrCast(@alignCast(ctx));
-    return fs.claimParked(object);
+    return fs.claimParked(object) or (fs.data_live and fs.data.hasWriteCustody(object));
 }
 
 /// `PrepareSeam.deleted`: this holder deleted the object (decision 0003 §DH).

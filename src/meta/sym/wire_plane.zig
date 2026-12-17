@@ -1966,7 +1966,12 @@ pub const WirePlane = struct {
     /// xattr off the holder's token page (the divert's serve; a `local`
     /// verdict reads the store).
     pub fn foreignLayout(self: *WirePlane) @import("../../data/plane.zig").DataPlane.ForeignLayout {
-        return .{ .ctx = self, .lookup = &foreignLayoutFn, .mapRecord = &foreignMapRecordFn, .writeEpoch = &foreignWriteEpochFn };
+        return .{ .ctx = self, .lookup = &foreignLayoutFn, .mapRecord = &foreignMapRecordFn, .writeEpoch = &foreignWriteEpochFn, .isForeign = &foreignIsForeignFn };
+    }
+
+    fn foreignIsForeignFn(ctx: *anyopaque, ino: u64) bool {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        return self.divert.isForeign(ino);
     }
 
     fn foreignWriteEpochFn(ctx: *anyopaque, ino: u64) u64 {
@@ -1989,13 +1994,17 @@ pub const WirePlane = struct {
         return .{ .ctx = self, .ship = &foreignPublishFn };
     }
 
-    fn foreignPublishFn(ctx: *anyopaque, ino: u64, value: []const u8, proofs: []const verbs.DmaProofWire) errors.Error!void {
+    fn foreignPublishFn(ctx: *anyopaque, ino: u64, value: []const u8, proofs: []const verbs.DmaProofWire, promote: bool) errors.Error!bool {
         const self: *WirePlane = @ptrCast(@alignCast(ctx));
         const p = self.steps.plane;
-        const rep = xv.record_ship.ship(p.resolver, p.volume, ino, .{ .publish_layout = .{ .value = value, .proofs = proofs } }, 0) catch |e| return xv.record_ship.coreError(e);
+        const rep = xv.record_ship.ship(p.resolver, p.volume, ino, .{ .publish_layout = .{ .value = value, .proofs = proofs, .promote = promote } }, 0) catch |e| {
+            if (e == error.Conflict) return false;
+            return xv.record_ship.coreError(e);
+        };
         // `null` = the slot is ours after a redirect: the merge re-runs
         // locally on the caller's retry.
         if (rep == null) return error.SlotMoved;
+        return true;
     }
 
     /// Arm the holder side of shipped publishes with the data plane's

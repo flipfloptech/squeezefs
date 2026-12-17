@@ -1176,8 +1176,10 @@ const HolderView = struct {
 const RamPublish = struct {
     staged: u32 = 0,
     proofs_seen: usize = 0,
-    fn stage(ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, _: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire) record_ship.PublishFace.PublishError!void {
+    conflict_promote: bool = false,
+    fn stage(ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, _: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire, promote: bool) record_ship.PublishFace.PublishError!void {
         const self: *RamPublish = @ptrCast(@alignCast(ctx));
+        if (promote and self.conflict_promote) return error.Conflict;
         self.staged += 1;
         self.proofs_seen += proofs.len;
         const layout_mod = @import("../../../data/layout.zig");
@@ -1454,6 +1456,14 @@ test "record ship: a chmod/setxattr/removexattr/layout publish of a FOREIGN-slot
     try testing.expectEqual(@as(usize, 1), ram_pub.proofs_seen);
     try testing.expectEqual(pub0 + 1, record_ship.stats.foreign_publish_ships.load());
     try testing.expectEqual(pubs0 + 1, record_ship.stats.foreign_publish_served.load());
+    // A promotion publish conflicting at the holder answers Conflict cleanly
+    // (no refusal counter incremented, nothing staged).
+    ram_pub.conflict_promote = true;
+    const refused_before_conflict = record_ship.stats.foreign_publish_refusals.load();
+    try testing.expectError(error.Conflict, record_ship.ship(f.a.plane.resolver, 0, file, .{ .publish_layout = .{ .value = "LAYOUT", .proofs = &proofs, .promote = true } }, 3));
+    try testing.expectEqual(refused_before_conflict, record_ship.stats.foreign_publish_refusals.load());
+    try testing.expectEqual(@as(u32, 1), ram_pub.staged);
+    ram_pub.conflict_promote = false;
     // A LOCAL file ships nothing.
     const mine = gino(51, 1);
     try f.a.seedFile(mine, 1);

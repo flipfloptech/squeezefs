@@ -53,8 +53,10 @@ pub const CLUSTER_WIRE_SCHEMA: u32 = 6;
 /// 2: `BlocksGranted` carries the holder's word (blocks, population, frontier).
 pub const MANAGER_SCHEMA: u32 = 2;
 /// The cross-owner / record-ship block (4: adds `ship_write`, `merge_blocks`,
-/// and `ship_fsync` for cross-node concurrent shared-file coherence).
-pub const META_SHIP_SCHEMA: u32 = 4;
+/// and `ship_fsync` for cross-node concurrent shared-file coherence; 5: adds
+/// `RECORD_SHIP_PUBLISH_PROMOTE` and `RecordShipReplyKind.conflict` for
+/// atomic conflict-safe foreign promotion).
+pub const META_SHIP_SCHEMA: u32 = 5;
 /// 2: `GrantPageHead` carries `write_epoch` for conditional delta-merge CAS.
 pub const TOKEN_SCHEMA: u32 = 2;
 /// The job fabric's block (`ops/jobs/frames.zig`): ours, starts at 1.
@@ -1713,10 +1715,15 @@ pub const DmaProofWire = extern struct {
 /// 32 B stays far inside the control cap.
 pub const PUBLISH_PROOFS_MAX: usize = 1400;
 
+/// Flag on `RecordShipHead.flags` for `.publish_layout`: marks a non-striped
+/// → striped promotion (`promoteToStriped`), which conflicts if the holder's
+/// layout is already striped, ring-staged, or resized concurrently.
+pub const RECORD_SHIP_PUBLISH_PROMOTE: u8 = 1 << 0;
+
 pub const RecordShipHead = extern struct {
     volume: u16,
     kind: u8,
-    reserved: u8,
+    flags: u8 = 0,
     name_len: u16,
     /// `publish_layout` alone: the `DmaProofWire` tail's count.
     n_proofs: u16,
@@ -1731,10 +1738,10 @@ pub const RecordShipHead = extern struct {
         if (self.kind < 1 or self.kind > 4) return false;
         if (self.name_len > record.NAME_MAX or self.value_len > RECORD_VALUE_MAX or self.n_proofs > PUBLISH_PROOFS_MAX) return false;
         return switch (@as(RecordShipKind, @fromBackingInt(@intCast(self.kind)))) {
-            .setattr => self.name_len == 0 and self.value_len == 0 and self.n_proofs == 0 and self.setattr.check(),
-            .setxattr => self.name_len != 0 and self.setattr.valid == 0 and self.n_proofs == 0,
-            .publish_layout => self.name_len != 0 and self.setattr.valid == 0,
-            .removexattr => self.name_len != 0 and self.value_len == 0 and self.setattr.valid == 0 and self.n_proofs == 0,
+            .setattr => self.flags == 0 and self.name_len == 0 and self.value_len == 0 and self.n_proofs == 0 and self.setattr.check(),
+            .setxattr => self.flags == 0 and self.name_len != 0 and self.setattr.valid == 0 and self.n_proofs == 0,
+            .publish_layout => self.flags & ~RECORD_SHIP_PUBLISH_PROMOTE == 0 and self.name_len != 0 and self.setattr.valid == 0,
+            .removexattr => self.flags == 0 and self.name_len != 0 and self.value_len == 0 and self.setattr.valid == 0 and self.n_proofs == 0,
         };
     }
 };
@@ -1825,8 +1832,11 @@ pub const StripeInosSupplied = HeadWithArray(StripeInosSuppliedHead, u64, "n", S
 
 /// `gone`: the object has no live record at its holder — destroyed, or
 /// deleted there and waiting for its destroy (decision 0003 §DH): nothing
-/// applied, the requester's ESTALE.
-pub const RecordShipReplyKind = enum(u8) { served = 0, slot_moved = 1, gone = 2 };
+/// applied, the requester's ESTALE. `conflict`: a promotion `publish_layout`
+/// met an already-striped, ring-staged, or resized layout at the holder —
+/// nothing applied; the requester abandons its mint and falls back to
+/// `ship_write` / retry.
+pub const RecordShipReplyKind = enum(u8) { served = 0, slot_moved = 1, gone = 2, conflict = 3 };
 
 pub const RecordShipReply = extern struct {
     kind: u8,
@@ -1837,7 +1847,7 @@ pub const RecordShipReply = extern struct {
     reserved2: [4]u8,
 
     pub fn check(self: RecordShipReply) bool {
-        return self.kind <= @backingInt(RecordShipReplyKind.gone) and self.has_inode <= 1;
+        return self.kind <= @backingInt(RecordShipReplyKind.conflict) and self.has_inode <= 1;
     }
 };
 
@@ -2548,16 +2558,18 @@ test "cross-owner payloads: a step with a name, the exact lookup, travelling gua
     try testing.expect(!claim_alone.check());
     try testing.expect(!(SetattrWire{ .valid = 0, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0, .projid = 9 }).check());
     try testing.expect(!(SetattrWire{ .valid = 1 << 13, .mode = 0, .uid = 0, .gid = 0, .size = 0, .atime = 0, .mtime = 0, .ctime = 0, .flags = 0 }).check());
-    try testing.expect(!(RecordShipHead{ .volume = 0, .kind = 1, .reserved = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = claim_alone }).check());
-    _ = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 1, .reserved = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = sa }, .name = "", .value = "" });
-    const rs = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 2, .reserved = 0, .name_len = 6, .n_proofs = 0, .value_len = 3, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = .none }, .name = "user.a", .value = "xyz" });
+    try testing.expect(!(RecordShipHead{ .volume = 0, .kind = 1, .flags = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = claim_alone }).check());
+    _ = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 1, .flags = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = sa }, .name = "", .value = "" });
+    const rs = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 2, .flags = 0, .name_len = 6, .n_proofs = 0, .value_len = 3, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = .none }, .name = "user.a", .value = "xyz" });
     try testing.expectEqualStrings("xyz", rs.value);
     // A publish carries its DMA proofs; a record verb never does.
     const proofs = [_]DmaProofWire{ .{ .vol_tag = 11, .offset = 1 << 22, .len = 1 << 22, .completed_ns = 5 }, .{ .vol_tag = 11, .offset = 1 << 23, .len = 4096, .completed_ns = 6 } };
-    const pl = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 4, .reserved = 0, .name_len = 6, .n_proofs = 2, .value_len = 3, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = .none }, .name = "layout", .value = "LAY", .proofs = &proofs });
+    const pl = try roundTrip(RecordShipReq, .{ .head = .{ .volume = 0, .kind = 4, .flags = RECORD_SHIP_PUBLISH_PROMOTE, .name_len = 6, .n_proofs = 2, .value_len = 3, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = .none }, .name = "layout", .value = "LAY", .proofs = &proofs });
     try testing.expectEqual(@as(u64, 1 << 23), pl.proofs[1].offset);
+    try testing.expectEqual(RECORD_SHIP_PUBLISH_PROMOTE, pl.head.flags);
+    try testing.expect(!(RecordShipHead{ .volume = 0, .kind = 1, .flags = RECORD_SHIP_PUBLISH_PROMOTE, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = sa }).check());
     var pb: Builder = .init(&buf);
-    try (RecordShipReq{ .head = .{ .volume = 0, .kind = 2, .reserved = 0, .name_len = 6, .n_proofs = 1, .value_len = 3, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = .none }, .name = "user.a", .value = "xyz", .proofs = proofs[0..1] }).encode(&pb);
+    try (RecordShipReq{ .head = .{ .volume = 0, .kind = 2, .flags = 0, .name_len = 6, .n_proofs = 1, .value_len = 3, .reserved3 = 0, .ino = 9, .lease_epoch = 2, .setattr = .none }, .name = "user.a", .value = "xyz", .proofs = proofs[0..1] }).encode(&pb);
     try testing.expectError(error.Malformed, codec.decodePayload(RecordShipReq, pb.written()));
     // The stripe supply: indices below the width, a batch per creator.
     const ss = try roundTrip(SupplyStripeInosReq, .{ .head = .{ .volume = 0, .n = 3, .reserved = 0, .dir = 1 << 40 | 9, .mode = 0o755, .uid = 1, .gid = 2, .reserved2 = 0, .ts_ns = 7 }, .indices = &.{ 0, 5, 63 } });
@@ -2568,9 +2580,10 @@ test "cross-owner payloads: a step with a name, the exact lookup, travelling gua
     const inos_ = [_]u64{ 1 << 40 | 100, 1 << 40 | 101 };
     _ = try roundTrip(StripeInosSupplied, .{ .head = .{ .n = 2, .reserved = @splat(0) }, .items = &inos_ });
     _ = try roundTrip(RecordShipReply, .{ .kind = 1, .has_inode = 0, .reserved = 0, .holder = 4, .inode = std.mem.zeroes(InodeValueWire), .reserved2 = @splat(0) });
-    // `gone` (decision 0003 §DH) is the last kind; past it the shape refuses.
+    // `conflict` is the last kind; past it the shape refuses.
     _ = try roundTrip(RecordShipReply, .{ .kind = @backingInt(RecordShipReplyKind.gone), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(InodeValueWire), .reserved2 = @splat(0) });
-    try testing.expect(!(RecordShipReply{ .kind = @backingInt(RecordShipReplyKind.gone) + 1, .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(InodeValueWire), .reserved2 = @splat(0) }).check());
+    _ = try roundTrip(RecordShipReply, .{ .kind = @backingInt(RecordShipReplyKind.conflict), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(InodeValueWire), .reserved2 = @splat(0) });
+    try testing.expect(!(RecordShipReply{ .kind = @backingInt(RecordShipReplyKind.conflict) + 1, .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(InodeValueWire), .reserved2 = @splat(0) }).check());
     const blocks = [_]u64{ 5, 6, 7 };
     _ = try roundTrip(FreeBlocksReq, .{ .head = .{ .volume = 0, .n = 3, .reserved = 0, .vol_tag = 11, .lease_epoch = 2 }, .items = &blocks });
     const fv = try roundTrip(FreeVerdicts, .{ .head = .{ .n = 3, .reserved = @splat(0) }, .verdicts = &.{ 0, 1, 2 } });

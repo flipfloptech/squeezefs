@@ -592,6 +592,15 @@ pub const Options = struct {
     /// `SQUEEZEFS_TEST_BARRIER_HOLD_FSYNCS`: the mount's first FUSE create
     /// fires the hold before its commit (null = no hold).
     barrier_hold: ?BarrierHold = null,
+    /// Level-1 per-inode FUSE op guards (`lifecycle.zig` shares this table so
+    /// holder-served `ship_write` / `servedTruncateAs` / `servedStaleClaim`
+    /// serialize against local FUSE writes and truncates under the same law).
+    op_guards: ?*op_guard.Table = null,
+    op_probe: op_guard.Probe = op_guard.Probe.none,
+    op_shared_enabled: bool = false,
+    /// Open table for noting non-durable custody landed via `servedWrite`
+    /// under the write-back timer posture.
+    opens: ?*open_table.OpenTable = null,
 };
 
 /// The landing-hold seam's trigger: `fire` runs once, on the `at_write`-th
@@ -1005,6 +1014,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// `Options.barrier_hold`; `barrier_hold_fired` once it fired.
         barrier_hold: ?BarrierHold = null,
         barrier_hold_fired: std.atomic.Value(bool) = .init(false),
+        /// Level-1 per-inode FUSE op guards (shared with `lifecycle.zig`).
+        op_guards: ?*op_guard.Table = null,
+        op_probe: op_guard.Probe = op_guard.Probe.none,
+        op_shared_enabled: bool = false,
+        opens: ?*open_table.OpenTable = null,
         /// `Options.promote_kill_after_commit` (`promoteToStriped`).
         promote_kill_after_commit: bool,
         /// Test seam: the times drain parks between its claims snapshot and
@@ -1171,6 +1185,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 .promote_kill_after_commit = opts.promote_kill_after_commit,
                 .landing_hold = opts.landing_hold,
                 .barrier_hold = opts.barrier_hold,
+                .op_guards = opts.op_guards,
+                .op_probe = opts.op_probe,
+                .op_shared_enabled = opts.op_shared_enabled,
+                .opens = opts.opens,
                 .locks = undefined,
                 .deleted = undefined,
                 .uid = opts.uid,
@@ -3647,8 +3665,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             after.push(e.block(), Mapping.decode(e.mapping, self.geo.chunk) catch return error.InputOutput);
                         }
                     }
-                    // The same size with nothing past EOF: the map stands.
-                    if (size == old_size and kept.items.len == r.layout.entries.len) return;
+                    // The same size with nothing past EOF (nor a foreign
+                    // merge's higher layout reach): the map stands.
+                    if (size == old_size and r.layout.size <= size and kept.items.len == r.layout.entries.len) return;
                     const new_l = Layout.stripedInline(size, kept.items);
                     try self.publishNoAlloc(t, ino, rec, new_l, &.{});
                     alloc_out.* = layout.quotaBytes(new_l, self.block_size);
@@ -5385,9 +5404,33 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return self.createChild(c, a.parent, a.name, .{ .mode = (a.mode & ~@as(u32, S.IFMT)) | S.IFDIR });
         }
 
+        const O_CREAT_BIT: u32 = @bitCast(linux.O{ .CREAT = true });
+        const O_EXCL_BIT: u32 = @bitCast(linux.O{ .EXCL = true });
+
         pub fn create(self: *Self, c: *Ctx, a: filesystem.CreateArgs) Error!filesystem.Created {
             if (self.barrier_hold) |h| if (!self.barrier_hold_fired.swap(true, .monotonic)) h.fire(h.fsyncs);
-            const e = try self.createChild(c, a.parent, a.name, .{ .mode = (a.mode & ~@as(u32, S.IFMT)) | S.IFREG });
+            const e = self.createChild(c, a.parent, a.name, .{ .mode = (a.mode & ~@as(u32, S.IFMT)) | S.IFREG }) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    // Cross-node `open(O_CREAT)` race without `O_EXCL`: another
+                    // node created the name after our kernel's negative lookup
+                    // and before `FUSE_CREATE` reached the directory's holder.
+                    // POSIX opens the existing regular file (and fails EISDIR
+                    // on a directory).
+                    if (a.flags & O_CREAT_BIT == 0 or a.flags & O_EXCL_BIT != 0) return error.PathAlreadyExists;
+                    const existing = try self.lookup(c, .{ .parent = a.parent, .name = a.name });
+                    if (existing.attr.mode & S.IFMT == S.IFDIR) return error.IsDir;
+                    if (existing.attr.mode & S.IFMT != S.IFREG) return error.PathAlreadyExists;
+                    if (a.flags & O_TRUNC != 0) {
+                        const g: ?op_guard.Guard = if (self.op_guards) |guards| guards.acquire(self.io, existing.nodeid, .exclusive) else null;
+                        defer if (g) |gg| gg.release(self.io);
+                        _ = try self.open(c, .{ .ino = existing.nodeid, .flags = a.flags, .open_flags = a.open_flags });
+                        const fresh = try self.lookup(c, .{ .parent = a.parent, .name = a.name });
+                        return .{ .entry = fresh, .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
+                    }
+                    return .{ .entry = existing, .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
+                },
+                else => return err,
+            };
             return .{ .entry = e, .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
         }
 
@@ -6545,13 +6588,55 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// §X.2).
         fn shipSizeClaim(self: *Self, c: *Ctx, local: u64, wl: filesystem.MoveAttempt.WriteLanded) Error!filesystem.Written {
             if (c.move) |m| m.write_landed = null;
+            const global = globalOf(local);
+            // If the slot moved TO THIS MOUNT while the write's data bytes were
+            // landing (or during a move-gate retry), `shipRecord` returns
+            // `SlotMoved` forever because a holder never ships to itself. Apply
+            // the landed write's size claim locally on this mount instead.
+            if (!self.foreignSlot(global)) {
+                return self.applyLandedSizeClaimLocal(c, local, wl);
+            }
             const stamp = now();
-            _ = self.shipRecord(globalOf(local), .{ .setattr = .{ .size = wl.size_claim, .size_claim = true, .claim_epoch = wl.size_epoch, .mtime = stamp, .ctime = stamp } }) catch |e| {
+            _ = self.shipRecord(global, .{ .setattr = .{ .size = wl.size_claim, .size_claim = true, .claim_epoch = wl.size_epoch, .mtime = stamp, .ctime = stamp } }) catch |e| {
                 if (errors.isMoveClass(e)) if (c.move) |m| {
                     m.write_landed = wl;
                 };
                 return e;
             };
+            fuse_write_striped.inc();
+            return .{ .size = @intCast(wl.written) };
+        }
+
+        fn applyLandedSizeClaimLocal(self: *Self, c: *Ctx, local: u64, wl: filesystem.MoveAttempt.WriteLanded) Error!filesystem.Written {
+            // The write's bytes and block-map bindings already landed and
+            // barriered before `shipSizeClaim`. Under the exclusive inode lock,
+            // commit the monotone size raise + times (matching `record_ship`'s
+            // `SETATTR_SIZE_CLAIM`), preserving `m.write_landed` if the slot
+            // moves away again before the commit lands.
+            const t = self.beginExclusive(local, @src()) catch |e| {
+                if (errors.isMoveClass(e)) if (c.move) |m| {
+                    m.write_landed = wl;
+                };
+                return e;
+            };
+            var t_owned = true;
+            errdefer if (t_owned) self.store.abandon(t);
+            var v = self.readHeld(local) catch |e| {
+                if (errors.isMoveClass(e)) if (c.move) |m| {
+                    m.write_landed = wl;
+                };
+                return e;
+            };
+            const target_size = @max(self.claimedSize(local, v), wl.size_claim);
+            try self.stageInodePostlude(t, local, &v, target_size, 0, null);
+            t_owned = false;
+            self.commit(c, t) catch |e| {
+                if (errors.isMoveClass(e)) if (c.move) |m| {
+                    m.write_landed = wl;
+                };
+                return e;
+            };
+            _ = self.pending.retire(local);
             fuse_write_striped.inc();
             return .{ .size = @intCast(wl.written) };
         }
@@ -6651,9 +6736,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     self.dropLayoutLock(layout_lock);
                     const bytes = try self.payloadBytes(a);
                     if (try self.shipForeignWrite(c, local, a, bytes)) |res| {
+                        self.markContendedForeign(local);
                         fuse_write_striped.inc();
                         return .{ .size = res.written };
                     }
+                    return error.SlotMoved;
                 }
             }
             // A foreign-slot file's holder size epoch, off the token BEFORE
@@ -6680,7 +6767,25 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var old_size = self.claimedSize(local, probe);
             // The promotion's layout RMW runs under the (3.7) guard the
             // write took; the data plane's own I/O below runs without it.
-            if (kind != .striped) old_size = try self.promoteToStriped(c, local, rec, probe.size, promo_qres);
+            // A foreign promotion that conflicts with a concurrent promotion,
+            // staged write, or resize at the holder abandons its mint, marks
+            // the file contended, and routes this write straight to the holder.
+            if (kind != .striped) {
+                if (try self.promoteToStriped(c, local, rec, probe.size, promo_qres)) |sz| {
+                    old_size = sz;
+                } else {
+                    self.markContendedForeign(local);
+                    self.dropLayoutLock(layout_lock);
+                    if (self.foreign_write != null and self.foreign_claim_hold == null) {
+                        const bytes = try self.payloadBytes(a);
+                        if (try self.shipForeignWrite(c, local, a, bytes)) |res| {
+                            fuse_write_striped.inc();
+                            return .{ .size = res.written };
+                        }
+                    }
+                    return error.SlotMoved;
+                }
+            }
             self.dropLayoutLock(layout_lock);
             // Reserve striped hole blocks strictly AFTER `(3.7)` dropped and
             // BEFORE entering write-path level-(3) locks.
@@ -6720,7 +6825,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             fuse_write_striped.inc();
                             return .{ .size = res.written };
                         }
+                        return error.SlotMoved;
                     }
+                    return error.Deferred;
+                }
+                if (self.data.hasWriteCustody(local)) {
+                    // `flushCustody` left foreign custody parked (transient
+                    // merge refusal or mid-write slot move): never ack a
+                    // foreign write whose bytes have not landed at the holder.
+                    return if (!self.foreignSlot(globalOf(local))) error.SlotMoved else error.Deferred;
                 }
                 try self.data.barrierData(self.io, &.{local});
                 if (self.foreign_claim_hold) |path| if (!self.foreign_claim_held.swap(true, .acq_rel)) holdClaimOnFifo(self.io, local, path);
@@ -7135,6 +7248,35 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (self.foreignSlot(global)) return error.SlotMoved;
             if (self.deletedHere(local)) return error.Gone;
             const is_append = flags & wire_verbs.SHIP_WRITE_APPEND != 0;
+            if (data.len == 0) {
+                const cur = (self.readInodeOpt(local) catch return error.Io) orelse return error.Gone;
+                return .{ .written = 0, .new_size = self.claimedSize(local, cur), .inode = cur };
+            }
+            // Level-1 per-inode op guard — the SAME admission law local FUSE
+            // writes take (`lifecycle.zig` `.write`): extending, non-striped,
+            // and `O_APPEND` writes take `.exclusive` (serializing `old_size`
+            // → `zeroExtension` → `data.write` → `parkWriteTimes` and
+            // `promoteToStriped` against local writes and sibling `ship_write`s);
+            // within-EOF striped writes take `.shared` so multi-block rewrites
+            // stay parallel.
+            var excl_guard: ?op_guard.Guard = null;
+            defer if (excl_guard) |g| g.release(self.io);
+            var adm: ?op_guard.Admission = null;
+            defer if (adm) |a| a.release(self.io);
+            var class: op_guard.Class = .entire_op;
+            var shared_size: ?u64 = null;
+            if (is_append) {
+                if (self.op_guards) |guards| excl_guard = guards.acquire(self.io, global, .exclusive);
+            } else {
+                const end = op_guard.validateRange(offset, data.len, self.maxFileSize()) catch return error.FileTooBig;
+                if (self.op_guards) |guards| {
+                    var a = op_guard.admitWrite(guards, self.io, self.op_probe, self.op_shared_enabled, global, offset, end);
+                    const candidate: op_guard.Class = if (a.shared_snapshot) |snap| op_guard.classify(snap.classifyInput(end)) else .entire_op;
+                    class = a.finalize(candidate);
+                    shared_size = if (class == .shared and a.shared_snapshot.?.striped_passthrough) a.shared_snapshot.?.meta_size else null;
+                    adm = a;
+                }
+            }
             if (is_append) self.append_ship_lock.lockUncancelable(self.io);
             defer if (is_append) self.append_ship_lock.unlock(self.io);
             var eff_offset = offset;
@@ -7156,6 +7298,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 .fh = 0,
                 .offset = eff_offset,
                 .data = data,
+                .class = class,
+                .shared_size = shared_size,
                 .write_flags = write_flags,
                 .flags = open_flags,
             }) catch |e| return switch (e) {
@@ -7170,6 +7314,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 error.InvalidArgument => error.InvalidArgument,
                 else => error.Io,
             };
+            if (self.opens) |opens| {
+                if (w.durable) {
+                    opens.noteDurableWrite(global);
+                } else {
+                    opens.noteWrite(global, clock.monotonicNs()) catch {
+                        self.closeDrain(&c, local) catch {};
+                    };
+                }
+            }
             const after = self.readInodeOpt(local) catch null;
             const sz: u64 = if (after) |v| self.claimedSize(local, v) else eff_offset + w.size;
             return .{ .written = w.size, .new_size = sz, .inode = after };
@@ -7204,6 +7357,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const local = try localOf(global);
             // The wire's epoch is biased by one (`GrantPageHead.size_epoch`).
             if (epoch == 0 or !self.data.hasVolumes() or !self.data.sizeSetSince(local, epoch - 1)) return false;
+            const g: ?op_guard.Guard = if (self.op_guards) |guards| guards.acquire(self.io, global, .exclusive) else null;
+            defer if (g) |guard| guard.release(self.io);
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
             var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
@@ -7238,6 +7393,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
 
         fn servedTruncateAs(ctx: *anyopaque, global: u64, size: u64, caller_root: bool) errors.Error!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            // Same level-1 exclusive op_guard as local FUSE `setattr(size)`
+            // (`lifecycle.zig`) so a foreign truncate never races a local
+            // shared/extending write.
+            const g: ?op_guard.Guard = if (self.op_guards) |guards| guards.acquire(self.io, global, .exclusive) else null;
+            defer if (g) |guard| guard.release(self.io);
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
             var c: Ctx = .{ .unique = 0, .uid = if (caller_root) 0 else 1, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
@@ -7364,7 +7524,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// it (a truncate-grown file) is the sparse zero run the striped
         /// layout's `size` names — never a second block of zeros (and never
         /// EFBIG: fstests generic/030).
-        fn promoteToStriped(self: *Self, c: *Ctx, local: u64, rec: ?LayoutRec, size: u64, promo_qres: *quota_qsd.QuotaReservation) Error!u64 {
+        fn promoteToStriped(self: *Self, c: *Ctx, local: u64, rec: ?LayoutRec, size: u64, promo_qres: *quota_qsd.QuotaReservation) Error!?u64 {
             var after: AfterCommit = .{};
             defer self.dropAfter(&after);
             var entries: [1]layout.MapEntryWire = undefined;
@@ -7387,10 +7547,18 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (self.foreignSlot(globalOf(local))) {
                 // A foreign-slot file: the promotion's publish is ONE record
                 // verb to the holder (charter §5.5 "the layout publish"); the
-                // holder stages the record and the `+ref` in its tree.
+                // holder stages the record and the `+ref` in its tree. If the
+                // holder already promoted, staged, or resized concurrently,
+                // `publishForeign` answers `false` — abandon any minted block
+                // and let the caller route via `ship_write`.
                 c.stage(.meta_backend_start);
                 defer c.stage(.meta_backend_done);
-                self.data.publishForeign(self.io, local, new, proofs) catch |e| return self.heldErr(local, e, &fuse_estale_ship_gone);
+                const ok = self.data.publishForeign(self.io, local, new, proofs, true) catch |e| return self.heldErr(local, e, &fuse_estale_ship_gone);
+                if (!ok) {
+                    if (ob) |o| self.data.abandonOwnBlock(o);
+                    ob = null;
+                    return null;
+                }
             } else {
                 const t = try self.beginExclusive(local, @src());
                 var t_owned = true;
@@ -8330,7 +8498,7 @@ pub const NoData = struct {
     }
     pub fn barrierData(_: *NoData, _: Io, _: []const u64) Error!void {}
     /// A volume-less set has no wire: a foreign publish cannot ship.
-    pub fn publishForeign(_: *NoData, _: Io, _: u64, _: Layout, _: []const layout.DmaProof) Error!void {
+    pub fn publishForeign(_: *NoData, _: Io, _: u64, _: Layout, _: []const layout.DmaProof, _: bool) Error!bool {
         return error.HolderUnreachable;
     }
     pub fn fsync(_: *NoData, _: Io, _: u64, _: ?staging.StagingKey) Error!void {}
@@ -9046,11 +9214,11 @@ fn HarnessOf(comptime Data: type) type {
         fn initWriteback(self: *Self, no_open: bool, writeback: open_table.Posture) !void {
             self.store = try MemStore.init(testing.allocator);
             self.data = .{};
-            self.fs = try Fs.mount(testing.allocator, testing.io, &self.store, &self.data, .{ .dlm_stripes = 64 });
-            self.lb = try Loopback.init(testing.allocator, 1, window_bytes);
-            self.reg = try watchdog.Registry.init(testing.allocator, 1);
             self.guards = try op_guard.Table.init(testing.allocator, 64);
             self.opens = try open_table.OpenTable.init(testing.allocator, 64);
+            self.fs = try Fs.mount(testing.allocator, testing.io, &self.store, &self.data, .{ .dlm_stripes = 64, .op_guards = &self.guards, .opens = &self.opens });
+            self.lb = try Loopback.init(testing.allocator, 1, window_bytes);
+            self.reg = try watchdog.Registry.init(testing.allocator, 1);
             self.unique = 2;
             self.d = LoopDispatcher.init(&self.lb, .{ .fs = filesystem.Filesystem.of(Fs, &self.fs), .io = testing.io, .registry = &self.reg, .guards = &self.guards, .opens = &self.opens, .no_open = no_open, .writeback = writeback });
             if (no_open or writeback == .timer) try self.d.initFilesystem(abi.FUSE_HANDLE_KILLPRIV_V2, 45, false, false);
@@ -9606,7 +9774,7 @@ const SettlingData = struct {
         self.data_barriers += 1;
         self.barrier_inos += claimants.len;
     }
-    pub fn publishForeign(_: *SettlingData, _: Io, _: u64, _: Layout, _: []const layout.DmaProof) Error!void {
+    pub fn publishForeign(_: *SettlingData, _: Io, _: u64, _: Layout, _: []const layout.DmaProof, _: bool) Error!bool {
         return error.HolderUnreachable;
     }
     /// fsync's DUR-1: the armed custody lands.
@@ -14803,4 +14971,198 @@ test "quotas in KvFs: hard byte & inode enforcement, Local Quota Valve zero-dela
 
     h.release(f1);
     h.release(f3);
+}
+
+test "servedWrite acquires level-1 op_guard: an extending ship_write waits for a concurrent local extending write to park its size claim rather than reading stale EOF and zeroing its bytes (red: servedWrite bypassed op_guard, ran concurrently with write_hold_pre_guard, and passed stale view_size 8192 instead of 12288 — the exact ior-hard zero-overwrite)" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    const image = try testing.allocator.alloc(u8, 8192);
+    defer testing.allocator.free(image);
+    @memset(image, 'A');
+    const f = try h.create(1, "f", 0o644);
+    try testing.expectEqual(@as(?linux.E, null), h.write(f, 0, image, 0).errno());
+
+    // Thread 1: local extending write [8192..12288) under level-1 exclusive op_guard,
+    // parked right after `data.write` and before `parkWriteTimes` (size claim 12288).
+    const LocalOp = struct {
+        h: *H,
+        ino: u64,
+        buf: []const u8,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            const g = self.h.guards.acquire(testing.io, self.ino, .exclusive);
+            defer g.release(testing.io);
+            var trace = op_trace.OpTrace.begin(0, .other);
+            defer trace.finish();
+            var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = testing.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            _ = self.h.fs.write(&c, .{ .ino = self.ino, .fh = 0, .offset = 8192, .data = self.buf, .write_flags = 0, .flags = 0 }) catch |e| {
+                self.err = e;
+            };
+        }
+    };
+    const held0 = h.fs.write_held.load(.acquire);
+    h.fs.write_hold_pre_guard = true;
+    var lop: LocalOp = .{ .h = &h, .ino = f, .buf = image[0..4096] };
+    const t_local = try std.Thread.spawn(.{}, LocalOp.run, .{&lop});
+    while (h.fs.write_held.load(.acquire) == held0) std.Thread.yield() catch {};
+    h.fs.write_hold_pre_guard = false;
+
+    // Thread 2: remote `ship_write` extending [16384..20480) via `servedWriteFace`.
+    const ShipOp = struct {
+        fs: *H.Fs,
+        ino: u64,
+        buf: []const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            const face = self.fs.servedWriteFace();
+            _ = face.write(face.ctx, self.ino, 16384, self.buf, 0) catch |e| {
+                self.err = e;
+            };
+            self.done.store(true, .release);
+        }
+    };
+    var sop: ShipOp = .{ .fs = &h.fs, .ino = f, .buf = image[0..4096] };
+    const t_ship = try std.Thread.spawn(.{}, ShipOp.run, .{&sop});
+    const stripe = h.guards.stripeOf(f);
+    while (!sop.done.load(.acquire) and h.guards.locks[stripe].waiters(testing.io) == 0) std.Thread.yield() catch {};
+    const parked_on_guard = !sop.done.load(.acquire);
+
+    h.fs.write_hold_release.notifyWaiters(testing.io);
+    t_local.join();
+    t_ship.join();
+    try testing.expectEqual(@as(?anyerror, null), lop.err);
+    try testing.expectEqual(@as(?anyerror, null), sop.err);
+    try testing.expect(parked_on_guard);
+    // Find the write at offset 16384: it must have observed view_size 12288 (not stale 8192).
+    var seen_view: ?u64 = null;
+    for (h.data.writes.items) |wr| {
+        if (wr.offset == 16384) seen_view = wr.view_size;
+    }
+    try testing.expectEqual(@as(?u64, 12288), seen_view);
+    h.release(f);
+}
+
+test "servedTruncateAs acquires level-1 exclusive op_guard: a foreign truncate waits for an active shared write guard before shrinking the inode" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    const image = try testing.allocator.alloc(u8, 8192);
+    defer testing.allocator.free(image);
+    @memset(image, 'T');
+    const f = try h.create(1, "f", 0o644);
+    try testing.expectEqual(@as(?linux.E, null), h.write(f, 0, image, 0).errno());
+
+    const shared_g = h.guards.acquire(testing.io, f, .shared);
+    var released = false;
+    defer if (!released) shared_g.release(testing.io);
+
+    const TruncOp = struct {
+        fs: *H.Fs,
+        ino: u64,
+        done: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            const face = self.fs.servedTruncateFace();
+            face.truncate_as.?(face.ctx, self.ino, 4096, true) catch |e| {
+                self.err = e;
+            };
+            self.done.store(true, .release);
+        }
+    };
+    var top: TruncOp = .{ .fs = &h.fs, .ino = f };
+    const t_trunc = try std.Thread.spawn(.{}, TruncOp.run, .{&top});
+    const stripe = h.guards.stripeOf(f);
+    while (!top.done.load(.acquire) and h.guards.locks[stripe].waiters(testing.io) == 0) std.Thread.yield() catch {};
+    const parked_on_guard = !top.done.load(.acquire);
+    shared_g.release(testing.io);
+    released = true;
+    t_trunc.join();
+    try testing.expectEqual(@as(?anyerror, null), top.err);
+    try testing.expect(parked_on_guard);
+    try testing.expectEqual(@as(u64, 4096), (try h.getattr(f)).size);
+    h.release(f);
+}
+
+test "shipSizeClaim applies write_landed locally when the slot moved to this mount instead of spinning SlotMoved" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    const f = try h.create(1, "f", 0o644);
+    var buf: [4096]u8 = @splat('W');
+    try testing.expectEqual(@as(?linux.E, null), h.write(f, 0, &buf, 0).errno());
+    try testing.expectEqual(@as(u64, 4096), (try h.getattr(f)).size);
+
+    // Simulate MoveGate re-issuing a foreign write whose data bytes already
+    // landed before the slot moved TO this mount (now `!foreignSlot(f)`).
+    var trace = op_trace.OpTrace.begin(0, .other);
+    defer trace.finish();
+    var attempt: filesystem.MoveAttempt = .{
+        .write_landed = .{ .size_claim = 12288, .written = 4096, .size_epoch = 7 },
+    };
+    var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = testing.io, .trace = &trace, .wd_slot = null, .window = &.{}, .move = &attempt };
+    const wr = try h.fs.write(&c, .{ .ino = f, .fh = 0, .offset = 8192, .data = &buf, .write_flags = 0, .flags = 0 });
+    try testing.expectEqual(@as(u32, 4096), wr.size);
+    try testing.expectEqual(@as(?filesystem.MoveAttempt.WriteLanded, null), attempt.write_landed);
+    try testing.expectEqual(@as(u64, 12288), (try h.getattr(f)).size);
+
+    // Monotonicity: a landed claim smaller than the current size never shrinks it.
+    attempt.write_landed = .{ .size_claim = 2048, .written = 512, .size_epoch = 7 };
+    const wr2 = try h.fs.write(&c, .{ .ino = f, .fh = 0, .offset = 0, .data = buf[0..512], .write_flags = 0, .flags = 0 });
+    try testing.expectEqual(@as(u32, 512), wr2.size);
+    try testing.expectEqual(@as(?filesystem.MoveAttempt.WriteLanded, null), attempt.write_landed);
+    try testing.expectEqual(@as(u64, 12288), (try h.getattr(f)).size);
+    h.release(f);
+}
+
+test "create with O_CREAT (without O_EXCL) opens an existing regular file instead of returning EEXIST; O_EXCL still fails EEXIST and a directory fails EISDIR" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    const f = try h.create(1, "f", 0o644);
+    try testing.expectEqual(@as(?linux.E, null), h.write(f, 0, "hello world 1234", 0).errno());
+    const d = try h.mkdir(1, "d");
+    _ = d;
+
+    const o_creat: u32 = @bitCast(linux.O{ .CREAT = true, .ACCMODE = .RDWR });
+    const o_excl: u32 = @bitCast(linux.O{ .CREAT = true, .EXCL = true, .ACCMODE = .RDWR });
+    const o_trunc: u32 = @bitCast(linux.O{ .CREAT = true, .TRUNC = true, .ACCMODE = .RDWR });
+
+    var trace = op_trace.OpTrace.begin(0, .other);
+    defer trace.finish();
+    var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = testing.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+
+    // Cross-node create race without O_EXCL: opens existing regular file, preserves contents.
+    const opened = try h.fs.create(&c, .{ .parent = 1, .name = "f", .mode = 0o644, .flags = o_creat, .umask = 0, .open_flags = 0 });
+    try testing.expectEqual(f, opened.entry.nodeid);
+    try testing.expectEqual(@as(u64, 16), opened.entry.attr.size);
+
+    // With O_TRUNC (without O_EXCL): opens existing regular file and truncates to 0.
+    const trunced = try h.fs.create(&c, .{ .parent = 1, .name = "f", .mode = 0o644, .flags = o_trunc, .umask = 0, .open_flags = 0 });
+    try testing.expectEqual(f, trunced.entry.nodeid);
+    try testing.expectEqual(@as(u64, 0), trunced.entry.attr.size);
+    try testing.expectEqual(@as(u64, 0), (try h.getattr(f)).size);
+
+    // With O_EXCL: still fails PathAlreadyExists.
+    try testing.expectError(error.PathAlreadyExists, h.fs.create(&c, .{ .parent = 1, .name = "f", .mode = 0o644, .flags = o_excl, .umask = 0, .open_flags = 0 }));
+
+    // Without O_CREAT (flags = 0): still fails PathAlreadyExists.
+    try testing.expectError(error.PathAlreadyExists, h.fs.create(&c, .{ .parent = 1, .name = "f", .mode = 0o644, .flags = 0, .umask = 0, .open_flags = 0 }));
+
+    // On an existing directory: fails IsDir.
+    try testing.expectError(error.IsDir, h.fs.create(&c, .{ .parent = 1, .name = "d", .mode = 0o644, .flags = o_creat, .umask = 0, .open_flags = 0 }));
+    h.release(f);
 }

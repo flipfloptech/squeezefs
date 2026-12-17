@@ -609,6 +609,13 @@ pub const DataPlane = struct {
     /// answers `conflict`; observed by `KvFs.writeStriped` to fall back to
     /// holder-serialized `ship_write`).
     conflict_epochs: [RESOLVE_FAULT_ROWS]Atomic(u64) = @splat(.init(0)),
+    /// Per-(ino, block) highest byte offset already zero-covered by a foreign
+    /// `merge_blocks` whose `shipSizeClaim` has not yet landed at this holder
+    /// (cleared for `ino` on `noteSizeSet` / truncate). Prevents a holder
+    /// extending write's `zeroExtension` from overwriting freshly merged
+    /// foreign bytes with zeros in the window before `shipSizeClaim`.
+    foreign_reach_lock: jc.SpinLock = .{},
+    foreign_reach: [FOREIGN_REACH_SLOTS]ForeignReachRow = @splat(.{}),
     /// The filesystem's parked size claims (decision 0003 §AL.5): an
     /// extending write's size is readable before it is durable, so the
     /// plane's reads and its write side fold it as the attr replies do.
@@ -620,6 +627,13 @@ pub const DataPlane = struct {
     custody_quota: std.AutoHashMapUnmanaged(CustodyQuotaKey, CustodyQuotaEntry) = .empty,
     /// `dismount` ran (once; `close` runs it if nobody did).
     dismounted: bool = false,
+
+    const FOREIGN_REACH_SLOTS: usize = RESOLVE_FAULT_ROWS;
+    const ForeignReachRow = struct {
+        ino: u64 = 0,
+        block: u32 = 0,
+        reach: u64 = 0,
+    };
 
     const CustodyQuotaKey = struct { ino: u64, block: u32 };
     const CustodyQuotaEntry = struct {
@@ -849,6 +863,9 @@ pub const DataPlane = struct {
         /// Zero-alloc read of the cached token entry's `write_epoch` for `ino`
         /// (0 if not foreign or not cached).
         writeEpoch: ?*const fn (ctx: *anyopaque, ino: u64) u64 = null,
+        /// Zero-alloc check of whether `ino`'s slot is currently foreign
+        /// (another appender's lease), by the resolver's slot table alone.
+        isForeign: ?*const fn (ctx: *anyopaque, ino: u64) bool = null,
 
         pub const MapVerdict = union(enum) {
             /// This mount's slot: read the tree.
@@ -918,10 +935,11 @@ pub const DataPlane = struct {
 
     /// A foreign-slot file's layout publish shipped to its holder as ONE
     /// record verb: the encoded layout record and the writer's DMA proofs
-    /// behind every block it newly names.
+    /// behind every block it newly names. Returns `false` when a promotion
+    /// publish (`promote == true`) conflicted at the holder.
     pub const ForeignPublish = struct {
         ctx: *anyopaque,
-        ship: *const fn (ctx: *anyopaque, ino: u64, value: []const u8, proofs: []const verbs.DmaProofWire) errors.Error!void,
+        ship: *const fn (ctx: *anyopaque, ino: u64, value: []const u8, proofs: []const verbs.DmaProofWire, promote: bool) errors.Error!bool,
     };
 
     pub fn bindForeignPublish(self: *DataPlane, f: ?ForeignPublish) void {
@@ -973,6 +991,37 @@ pub const DataPlane = struct {
         _ = self.conflictEpochCell(ino).fetchAdd(1, .release);
     }
 
+    fn foreignReachIdx(ino: u64, block: u32) usize {
+        return @intCast(dlm.splitmix64(ino ^ (@as(u64, block) << @bitSizeOf(u32))) % FOREIGN_REACH_SLOTS);
+    }
+
+    fn noteForeignMergedReach(self: *DataPlane, ino: u64, block: u32, reach: u64) void {
+        self.foreign_reach_lock.lock();
+        defer self.foreign_reach_lock.unlock();
+        const row = &self.foreign_reach[foreignReachIdx(ino, block)];
+        if (row.ino == ino and row.block == block) {
+            row.reach = @max(row.reach, reach);
+        } else {
+            row.* = .{ .ino = ino, .block = block, .reach = reach };
+        }
+    }
+
+    fn clearForeignMergedReach(self: *DataPlane, ino: u64) void {
+        self.foreign_reach_lock.lock();
+        defer self.foreign_reach_lock.unlock();
+        for (&self.foreign_reach) |*row| {
+            if (row.ino == ino) row.* = .{};
+        }
+    }
+
+    fn mapZeroCovered(ctx: *anyopaque, ino: u64, block: u32) u64 {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        self.foreign_reach_lock.lock();
+        defer self.foreign_reach_lock.unlock();
+        const row = self.foreign_reach[foreignReachIdx(ino, block)];
+        return if (row.ino == ino and row.block == block) row.reach else 0;
+    }
+
     /// Holder-side conditional block-delta merge (`record_ship.MergeFace`).
     pub fn servedMergeFace(self: *DataPlane) record_ship.MergeFace {
         return .{ .ctx = self, .merge = &servedMergeBlocks };
@@ -1014,6 +1063,14 @@ pub const DataPlane = struct {
         for (wire_req.proofs, 0..) |p, i| {
             proofs[i] = .{ .vol_tag = p.vol_tag, .offset = p.offset, .len = p.len, .completed_ns = p.completed_ns };
         }
+        // Level-1 exclusive op_guard BEFORE custody flush, level-3 block locks,
+        // and level-3.7 layout lock (lock order 1 < 3 < 3.7 < 4a): serializes
+        // `merge_blocks` against local extending writes (`old_size` →
+        // `zeroExtension`), shared overwrites, and truncates on this holder.
+        const op_g = self.ladder.guards.acquire(io, global_ino, .exclusive);
+        var op_held = true;
+        defer if (op_held) op_g.release(io);
+
         // If a full-block overwrite meets local custody at the holder, flush
         // it before locking so the merge cleanly replaces it.
         if (has_full_custody) self.flushCustody(io, ino);
@@ -1064,8 +1121,8 @@ pub const DataPlane = struct {
             if (self.wp.hasBlockCustody(ino, ins.block)) return .conflict;
             if (!is_full) any_sub_block = true;
         }
-        if (any_sub_block and wire_req.head.expected_write_epoch != 0) {
-            if (self.writeEpochOf(ino) != wire_req.head.expected_write_epoch) return .conflict;
+        if (any_sub_block) {
+            if (wire_req.head.expected_write_epoch == 0 or self.writeEpochOf(ino) != wire_req.head.expected_write_epoch) return .conflict;
         }
         if (any_sub_block) {
             const rec = (self.layoutRecord(ino) catch return error.Io);
@@ -1127,12 +1184,21 @@ pub const DataPlane = struct {
             error.BlockConflict => .conflict,
             else => error.Io,
         };
+        self.bumpWriteEpoch(ino);
+        for (req.inserts) |ins| {
+            const b_start = @as(u64, ins.block) * self.block_size;
+            if (req.min_size > b_start) {
+                self.noteForeignMergedReach(ino, ins.block, @min(req.min_size, b_start + self.block_size));
+            }
+        }
 
-        // Release locks BEFORE freeing displaced bindings (RES-1).
+        // Release locks in reverse order BEFORE freeing displaced bindings (RES-1).
         layout_lock.release(io);
         layout_held = false;
         self.wp.locks.releaseStripes(io, stripes);
         locks_held = false;
+        op_g.release(io);
+        op_held = false;
 
         for (out.slice()) |d| self.purgeSeam().purge(d);
         self.freeBindings(io, out.slice());
@@ -1141,18 +1207,58 @@ pub const DataPlane = struct {
         return .{ .served = .{ .clipped = clipped, .new_size = req.min_size } };
     }
 
+    /// True iff a foreign non-striped → striped promotion (`promoteToStriped`)
+    /// conflicts with the holder's current layout `prev`: the file is already
+    /// striped, holds live ring-staged data at the holder, or changed size
+    /// since the foreign writer's token snapshot.
+    pub fn promoteLayoutConflicts(prev: ?layout.Layout, new: layout.Layout) bool {
+        if (prev) |p| {
+            if (p.kind == .striped or p.kind == .staged) return true;
+            if (p.size != new.size) return true;
+            return false;
+        }
+        return new.size != 0;
+    }
+
+    const PublishLockState = struct {
+        op: op_guard.Guard,
+        layout: layout.LayoutLocks.Guard,
+    };
+
+    fn servedPublishLock(ctx: *anyopaque, global_ino: u64, slot: *[64]u8) void {
+        comptime std.debug.assert(@sizeOf(PublishLockState) <= 64);
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        const op_g = self.ladder.guards.acquire(self.io, global_ino, .exclusive);
+        const lay_g = self.lockLayout(self.io, route_table.effectiveIno(global_ino));
+        const state: PublishLockState = .{ .op = op_g, .layout = lay_g };
+        @memcpy(slot[0..@sizeOf(PublishLockState)], std.mem.asBytes(&state));
+    }
+
+    fn servedPublishUnlock(ctx: *anyopaque, global_ino: u64, slot: *[64]u8, committed: bool) void {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        const state = std.mem.bytesToValue(PublishLockState, slot[0..@sizeOf(PublishLockState)]);
+        if (committed) {
+            const ino = route_table.effectiveIno(global_ino);
+            self.view.forget(ino);
+            self.bumpWriteEpoch(ino);
+        }
+        state.layout.release(self.io);
+        state.op.release(self.io);
+    }
+
     /// The HOLDER's side of a shipped publish (`record_ship.PublishFace`):
     /// the layout record staged through `publishLayout` with its `±ref`
     /// diff against the record in place — the writer's proofs re-minted
     /// from the wire words, so a block without its DMA witness refuses.
     pub fn servedPublishFace(self: *DataPlane) record_ship.PublishFace {
-        return .{ .ctx = self, .stage = &servedPublishStage };
+        return .{ .ctx = self, .stage = &servedPublishStage, .lock_publish = &servedPublishLock, .unlock_publish = &servedPublishUnlock };
     }
 
-    fn servedPublishStage(ctx: *anyopaque, t: *tx_mod.KvTx, key_ino: u64, coll_seq: u8, prev_bytes: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire) record_ship.PublishFace.PublishError!void {
+    fn servedPublishStage(ctx: *anyopaque, t: *tx_mod.KvTx, key_ino: u64, coll_seq: u8, prev_bytes: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire, promote: bool) record_ship.PublishFace.PublishError!void {
         const self: *DataPlane = @ptrCast(@alignCast(ctx));
         const prev: ?layout.Layout = if (prev_bytes) |pb| (layout.XattrLayout.decode(pb, self.geo) catch return error.Rejected) else null;
         const new = layout.Layout.decode(value, self.geo) catch return error.Rejected;
+        if (promote and promoteLayoutConflicts(prev, new)) return error.Conflict;
         var pbuf: [verbs.PUBLISH_PROOFS_MAX]layout.DmaProof = undefined;
         for (proofs, 0..) |w, i| pbuf[i] = .{ .vol_tag = w.vol_tag, .offset = w.offset, .len = w.len, .completed_ns = w.completed_ns };
         layout.publishLayout(t, .{ .ino = key_ino, .name_key = self.name_key, .coll_seq = coll_seq, .prev = prev, .layout = new, .proofs = pbuf[0..proofs.len] }, self.refsSeam(), self.geo) catch |e| return switch (e) {
@@ -2119,6 +2225,7 @@ pub const DataPlane = struct {
     pub fn forgetShape(self: *DataPlane, ino: u64) void {
         lease_epoch.recallWrites(ino);
         self.size_epochs.forget(ino);
+        self.clearForeignMergedReach(ino);
         self.view.forget(ino);
     }
 
@@ -2126,6 +2233,7 @@ pub const DataPlane = struct {
     /// O_TRUNC open: under their exclusive guards, before the commit): every
     /// raise formed before this moment is stale (`sizeSetSince`).
     pub fn noteSizeSet(self: *DataPlane, ino: u64) Allocator.Error!void {
+        self.clearForeignMergedReach(ino);
         return self.size_epochs.bump(ino);
     }
 
@@ -3738,7 +3846,7 @@ pub const DataPlane = struct {
         return .{ .ctx = self, .vtable = &map_vtable };
     }
 
-    const map_vtable: seams.MapSeam.VTable = .{ .lookup = &mapLookup, .reserved = &mapReserved, .view = &mapView, .merge = &mapMerge, .punch = &mapPunch, .shift = &mapShift, .current_fencing = &mapFencing, .size_epoch = &mapSizeEpoch, .resolve_fault = &mapResolveFault, .foreign_write_epoch = &mapForeignWriteEpoch };
+    const map_vtable: seams.MapSeam.VTable = .{ .lookup = &mapLookup, .reserved = &mapReserved, .view = &mapView, .merge = &mapMerge, .punch = &mapPunch, .shift = &mapShift, .current_fencing = &mapFencing, .size_epoch = &mapSizeEpoch, .resolve_fault = &mapResolveFault, .foreign_write_epoch = &mapForeignWriteEpoch, .zero_covered = &mapZeroCovered, .is_foreign = &mapIsForeign };
 
     /// The layout record of `ino`: the xattr chain at the layout name's
     /// hash, the record named `layout` (owned bytes) and its chain slot.
@@ -4158,6 +4266,17 @@ pub const DataPlane = struct {
         return we(f.ctx, ino);
     }
 
+    fn isForeignIno(self: *const DataPlane, ino: u64) bool {
+        const f = self.foreign_layout orelse return false;
+        const is_f = f.isForeign orelse return false;
+        return is_f(f.ctx, ino);
+    }
+
+    fn mapIsForeign(ctx: *anyopaque, ino: u64) bool {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        return self.isForeignIno(ino);
+    }
+
     /// The inline map fold (pure): the current ascending entries and the
     /// inserts — in the CALLER's order (a rewrite epoch's save lists its
     /// shadowed blocks as they were fed) — folded into one ascending map,
@@ -4370,7 +4489,7 @@ pub const DataPlane = struct {
         defer gpa.free(value);
         var proofs: [verbs.PUBLISH_PROOFS_MAX]verbs.DmaProofWire = undefined;
         for (req.proofs, 0..) |p, i| proofs[i] = .{ .vol_tag = p.vol_tag, .offset = p.offset, .len = p.len, .completed_ns = p.completed_ns };
-        f.ship(f.ctx, route_table.globalOfEffective(req.ino), value, proofs[0..req.proofs.len]) catch |e| {
+        _ = f.ship(f.ctx, route_table.globalOfEffective(req.ino), value, proofs[0..req.proofs.len], false) catch |e| {
             // The holder deleted the file (decision 0003 §DH): nothing to
             // land — the upload discards its custody and returns its mint.
             if (e == error.StaleHandle) return error.NotFound;
@@ -4721,16 +4840,19 @@ pub const DataPlane = struct {
     /// The filesystem's promotion of a FOREIGN-slot file (the inline /
     /// staged / packed image on its own block, the striped layout naming
     /// it): the same ship as a merge — the holder stages the record and
-    /// its `+ref`.
-    pub fn publishForeign(self: *DataPlane, _: Io, ino: u64, l: layout.Layout, proofs: []const layout.DmaProof) errors.Error!void {
+    /// its `+ref`. Returns `false` if a concurrent promotion/write conflicted
+    /// at the holder (`promote == true`); the caller abandons its mint and
+    /// routes the write to the holder.
+    pub fn publishForeign(self: *DataPlane, _: Io, ino: u64, l: layout.Layout, proofs: []const layout.DmaProof, promote: bool) errors.Error!bool {
         const f = self.foreign_publish orelse return error.HolderUnreachable;
         if (proofs.len > verbs.PUBLISH_PROOFS_MAX) return error.InvalidArgument;
         const value = try l.encodeAlloc(self.gpa);
         defer self.gpa.free(value);
         var wire: [verbs.PUBLISH_PROOFS_MAX]verbs.DmaProofWire = undefined;
         for (proofs, 0..) |p, i| wire[i] = .{ .vol_tag = p.vol_tag, .offset = p.offset, .len = p.len, .completed_ns = p.completed_ns };
-        try f.ship(f.ctx, route_table.globalOfEffective(ino), value, wire[0..proofs.len]);
-        stats.layout_map_merges_shipped.inc();
+        const ok = try f.ship(f.ctx, route_table.globalOfEffective(ino), value, wire[0..proofs.len], promote);
+        if (ok) stats.layout_map_merges_shipped.inc();
+        return ok;
     }
 
     /// A tree-mapped shape on a FOREIGN file: refused, counted and named
@@ -5747,6 +5869,10 @@ pub const DataPlane = struct {
     pub fn sharedProbe(self: *DataPlane, nodeid: u64, offset: u64, end: u64) ?op_guard.SharedProbe {
         _ = offset;
         const ino = shapeProbeKey(nodeid) orelse return null;
+        // Foreign-slot writes must serialize on this mount's level-1 exclusive
+        // `op_guard` so concurrent local ranks never race on one per-ino
+        // `wp.table` / `conflictEpoch` / `flushCustody` sequence.
+        if (self.isForeignIno(ino)) return null;
         const s = self.view.lookupShape(ino) orelse return null;
         if (s.flags & record.INODE_FLAGS_RESTRICT != 0) return null;
         if (s.kind != .striped) return null;
@@ -6140,6 +6266,51 @@ test "the shared probe keys by the plane's effective ino: a nodeid answers its o
     try testing.expect(DataPlane.shapeProbeKey(std.math.maxInt(u64) - 7) == null);
 }
 
+test "sharedProbe declines foreign-slot files so concurrent foreign writers serialize on exclusive op_guard" {
+    const gpa = testing.allocator;
+    const pl = try gpa.create(DataPlane);
+    defer gpa.destroy(pl);
+    pl.view = try read_view.Table.init(gpa, 65536, .default);
+    defer pl.view.deinit();
+    var moves: Atomic(u64) = .init(1);
+    pl.view.bindMoves(&moves);
+    pl.block_size = 4 << 20;
+    pl.passthrough = true;
+    pl.claims = null;
+    pl.foreign_layout = null;
+
+    const striped = layout.Layout.stripedInline(4 << 20, &.{});
+    const rec = try striped.encodeAlloc(gpa);
+    defer gpa.free(rec);
+    const nodeid: u64 = 4;
+    const eff = DataPlane.shapeProbeKey(nodeid).?;
+    pl.view.fillHead(eff, .{ .size = 4 << 20, .flags = 0 }, rec, ino_witness.genOf(eff), 1);
+
+    // Local file: sharedProbe admits.
+    try testing.expect(pl.sharedProbe(nodeid, 0, 4096) != null);
+
+    // Foreign-slot file: sharedProbe MUST decline (return null).
+    const FakeForeign = struct {
+        foreign: bool = true,
+        target: u64,
+        fn lookup(_: *anyopaque, _: Allocator, _: u64) Error!DataPlane.ForeignLayout.Verdict {
+            return .local;
+        }
+        fn mapRecord(_: *anyopaque, _: Allocator, _: u64, _: u32) Error!DataPlane.ForeignLayout.MapVerdict {
+            return .local;
+        }
+        fn isForeign(ctx: *anyopaque, ino: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.foreign and ino == self.target;
+        }
+    };
+    var ff: FakeForeign = .{ .target = eff };
+    pl.bindForeignLayout(.{ .ctx = &ff, .lookup = &FakeForeign.lookup, .mapRecord = &FakeForeign.mapRecord, .isForeign = &FakeForeign.isForeign });
+    try testing.expect(pl.sharedProbe(nodeid, 0, 4096) == null);
+    ff.foreign = false;
+    try testing.expect(pl.sharedProbe(nodeid, 0, 4096) != null);
+}
+
 // leak67: the cache-path smoke row confirmed `[C2] … leaked` after `rm` on a
 // two-volume set. The refill picked the volume again, so key A's open pack sat
 // on B (the image transformed for A, landed on B), and fsck's open-pack face,
@@ -6271,6 +6442,31 @@ test "foldInserts displaces at most one binding per insert, so a merge of at mos
     try DataPlane.foldInserts(gpa, &old, &inserts, chunk, &merged, &out);
     try log.testing.expectAllFired();
     try testing.expectEqual(fired0 + 1, counters.tripwireCount(site));
+}
+
+test "promoteLayoutConflicts: allows matching inline/packed/null promotions and rejects striped, staged, or resized concurrent layouts" {
+    const fid: layout.FileId = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const m = Mapping.wholeBlock(0x10, 4 << 20, 1);
+    const entry = [_]layout.MapEntryWire{(layout.MapEntry{ .block = 0, .mapping = m }).encode()};
+    const empty_striped = layout.Layout.stripedInline(0, &.{});
+    const sized_striped = layout.Layout.stripedInline(100, &entry);
+    // Null (fresh 0-byte file): 0-byte promotion OK, non-zero conflicts.
+    try testing.expect(!DataPlane.promoteLayoutConflicts(null, empty_striped));
+    try testing.expect(DataPlane.promoteLayoutConflicts(null, sized_striped));
+    // Inline / packed with matching size: OK; mismatched size: conflict.
+    const inl_bytes: [100]u8 = @splat(0xAB);
+    const inl = layout.Layout.inlineData(100, &inl_bytes);
+    try testing.expect(!DataPlane.promoteLayoutConflicts(inl, sized_striped));
+    try testing.expect(DataPlane.promoteLayoutConflicts(inl, empty_striped));
+    const pck = layout.Layout.packedTenant(100, fid, Mapping.tenant(0x10, 4 << 20, 0, 100, 1));
+    try testing.expect(!DataPlane.promoteLayoutConflicts(pck, sized_striped));
+    try testing.expect(DataPlane.promoteLayoutConflicts(pck, empty_striped));
+    // Staged (live write-cache resident at holder) or already striped: ALWAYS conflict.
+    const stg = layout.Layout.staged(100, fid, null);
+    try testing.expect(DataPlane.promoteLayoutConflicts(stg, sized_striped));
+    try testing.expect(DataPlane.promoteLayoutConflicts(stg, empty_striped));
+    try testing.expect(DataPlane.promoteLayoutConflicts(empty_striped, empty_striped));
+    try testing.expect(DataPlane.promoteLayoutConflicts(sized_striped, sized_striped));
 }
 
 test "stats JSON names every plane instrument" {

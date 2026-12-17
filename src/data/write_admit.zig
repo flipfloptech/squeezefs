@@ -703,8 +703,19 @@ pub const WritePath = struct {
         return self.epochs.closeAllForSpace(self.io, self.closeSeams());
     }
 
+    fn soleOwnerCheck(ctx: ?*anyopaque, ino: u64, _: Binding) sole_owner_patch.SoleOwnerVerdict {
+        const self: *WritePath = @ptrCast(@alignCast(ctx.?));
+        // Foreign-slot files must never perform in-place device overwrites
+        // (W1 patch, W2 in-place fold, §AK/§AJ.7 in-place drain) even on
+        // blocks this mount itself allocated: the holder owns the block's
+        // level-3 lock and token visibility, so every foreign write must CoW
+        // and publish through conditional `merge_blocks`.
+        if (self.map.isForeign(ino)) return .foreign_custody;
+        return .sole;
+    }
+
     pub fn uploadDeps(self: *WritePath) accumulate.UploadDeps {
-        return .{ .device = self.device, .map = self.map, .free = self.free, .purge = self.purge, .vols = self.vols, .picker = self.picker.picker(), .valve = self.valve, .epochs = &self.epochs, .stripes = self.stripes, .locks = &self.locks, .transform = self.transform, .scratch = self.scratch, .touched = &touchedStamp, .touched_ctx = self, .image = self.image, .custody = .{ .ctx = self, .ram_custody = &epochCustody, .overlay_open = &overlayOpen }, .fence = self.fence, .deleted = &self.deleted };
+        return .{ .device = self.device, .map = self.map, .free = self.free, .purge = self.purge, .vols = self.vols, .picker = self.picker.picker(), .valve = self.valve, .epochs = &self.epochs, .stripes = self.stripes, .locks = &self.locks, .transform = self.transform, .scratch = self.scratch, .touched = &touchedStamp, .touched_ctx = self, .image = self.image, .custody = .{ .ctx = self, .ram_custody = &epochCustody, .overlay_open = &overlayOpen, .sole_owner = &soleOwnerCheck }, .fence = self.fence, .deleted = &self.deleted };
     }
 
     fn touchedStamp(ctx: ?*anyopaque, ino: u64, ordinal: u32) void {
@@ -714,7 +725,7 @@ pub const WritePath = struct {
     }
 
     pub fn patchDeps(self: *WritePath) sole_owner_patch.Deps {
-        return .{ .device = self.device, .map = self.map, .vols = self.vols, .purge = self.purge, .custody = .{ .ctx = self, .ram_custody = &ramCustody, .overlay_open = &overlayOpen }, .touched = .{ .ctx = self, .stamp = &touchedStamp } };
+        return .{ .device = self.device, .map = self.map, .vols = self.vols, .purge = self.purge, .custody = .{ .ctx = self, .ram_custody = &ramCustody, .overlay_open = &overlayOpen, .sole_owner = &soleOwnerCheck }, .touched = .{ .ctx = self, .stamp = &touchedStamp } };
     }
 
     /// The whole plaintext image of `b` (the seeded checkout's fill).
@@ -1043,14 +1054,20 @@ pub const WritePath = struct {
     /// `pages × P` in place, never a second landing.
     pub fn zeroExtension(self: *WritePath, io: Io, ino: u64, file: seams.FileView, upto: u64) Error!void {
         const bs = self.cfg.block_size;
-        const eof = file.size;
-        if (upto <= eof or eof % bs == 0) return;
-        if (eof / bs >= std.math.maxInt(u32)) return error.FileTooBig;
+        const eof0 = file.size;
+        if (upto <= eof0 or eof0 % bs == 0) return;
+        if (eof0 / bs >= std.math.maxInt(u32)) return error.FileTooBig;
+        const eof_blk: u32 = @intCast(eof0 / bs);
         // Unguarded: the grower holds the ino's exclusive op guard, so only
         // a landing changes the EOF block's binding meanwhile — one binding
         // for another, or a fresh custody's zero-completed block.
-        if (self.epochs.baseBinding(self.map, ino, @intCast(eof / bs)) == null) return;
-        const n: usize = @intCast(@min(upto, std.mem.alignForward(u64, eof + 1, bs)) - eof);
+        if (self.epochs.baseBinding(self.map, ino, eof_blk) == null) return;
+        const block_end = std.mem.alignForward(u64, eof0 + 1, bs);
+        // Skip bytes already zero-covered by a foreign `merge_blocks` on this
+        // block whose `shipSizeClaim` has not yet landed (cleared on truncate).
+        const eof = @min(@max(eof0, self.map.zeroCovered(ino, eof_blk)), block_end);
+        if (upto <= eof or eof >= block_end) return;
+        const n: usize = @intCast(@min(upto, block_end) - eof);
         assert(n < gap_zeros.len);
         _ = try self.write(io, .{ .ino = ino, .offset = eof, .payload = .{ .bytes = gap_zeros[0..n] }, .class = .entire_op, .file = file });
         stats.write_gap_zero_bytes.add(n);
@@ -5219,6 +5236,184 @@ test "the pre-clip custody settle of one ino waits for nothing of another: two s
     try testing.expect(!w.wp.table.has(1, 0) and !w.wp.table.has(3, 0));
     try testing.expect(w.f.map.seam().lookup(1, 0) != null and w.f.map.seam().lookup(3, 0) != null);
     try testing.expect(w.f.map.seam().lookup(2, 0) != null);
+}
+
+test "zeroExtension skips bytes already zero-covered by a foreign merge_blocks on the EOF block before shipSizeClaim lands, and zeroes strictly past that reach" {
+    const io = testing.io;
+    const w = try World.init(testing.allocator, .sync_inline, false);
+    defer w.deinit(testing.allocator);
+    // Seed block 0 with initial [0..4096) and simulate a foreign merge_blocks that
+    // already wrote [8192..12288) on block 0 while v.size is still 4096.
+    const k = try w.f.publishBlock(1, 0, 0x00);
+    var init_blk: [wt.BS]u8 align(PAGE) = @splat(0);
+    @memset(init_blk[0..PAGE], 0x11);
+    @memset(init_blk[2 * PAGE .. 3 * PAGE], 0x55);
+    var held_gen: u62 = 0;
+    try w.f.dev.seam().vtable.write(&w.f.dev, k.vol_tag, k.offset, &init_blk, &held_gen);
+    w.f.map.files.getPtr(1).?.size = PAGE;
+
+    // Wrap the map seam with `zero_covered` reporting `3 * PAGE` for (ino 1, block 0).
+    const Wrap = struct {
+        inner: seams.MapSeam,
+        covered: u64,
+        fn lookup(ctx: ?*anyopaque, ino: u64, block: u32) ?Binding {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.lookup(ino, block);
+        }
+        fn reserved(ctx: ?*anyopaque, ino: u64, block: u32) ?Binding {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.reserved(ino, block);
+        }
+        fn view(ctx: ?*anyopaque, ino: u64) ?seams.FileView {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.view(ino);
+        }
+        fn merge(ctx: ?*anyopaque, req: seams.MergeRequest) seams.MergeError!seams.MergeOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.merge(req);
+        }
+        fn punch(ctx: ?*anyopaque, ino: u64, first: u32, last: u32) seams.MergeError!seams.MergeOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.punch(ino, first, last);
+        }
+        fn shift(ctx: ?*anyopaque, ino: u64, s: seams.MapSeam.Shift) seams.MapSeam.ShiftError!seams.MergeOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.shift(ino, s);
+        }
+        fn fencing(ctx: ?*anyopaque, ino: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.currentFencing(ino);
+        }
+        fn sizeEpoch(ctx: ?*anyopaque, ino: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.sizeEpoch(ino);
+        }
+        fn resolveFault(ctx: ?*anyopaque, ino: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.inner.resolveFault(ino);
+        }
+        fn zeroCovered(ctx: ?*anyopaque, ino: u64, block: u32) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return if (ino == 1 and block == 0) self.covered else 0;
+        }
+        const vt: seams.MapSeam.VTable = .{ .lookup = &lookup, .reserved = &reserved, .view = &view, .merge = &merge, .punch = &punch, .shift = &shift, .current_fencing = &fencing, .size_epoch = &sizeEpoch, .resolve_fault = &resolveFault, .zero_covered = &zeroCovered };
+    };
+    var wrap: Wrap = .{ .inner = w.wp.map, .covered = 3 * PAGE };
+    w.wp.map = .{ .ctx = &wrap, .vtable = &Wrap.vt };
+
+    // Holder writes at 4 * PAGE while file.size is still 1 * PAGE (before shipSizeClaim):
+    // zeroExtension must zero ONLY [3*PAGE .. 4*PAGE), leaving foreign [2*PAGE .. 3*PAGE) intact!
+    var tail_data: [PAGE]u8 = @splat(0x77);
+    const z0 = stats.write_gap_zero_bytes.load();
+    _ = try w.wp.write(io, .{ .ino = 1, .offset = 4 * PAGE, .payload = .{ .bytes = &tail_data }, .class = .entire_op, .file = World.striped(PAGE) });
+    try testing.expectEqual(@as(u64, PAGE), stats.write_gap_zero_bytes.load() - z0);
+    w.wp.settleCustody(io, 1);
+    const cur = w.f.map.seam().lookup(1, 0).?;
+    var got: [wt.BS]u8 align(PAGE) = undefined;
+    w.f.dev.peek(cur.vol_tag, cur.offset, &got);
+    const exp11: [PAGE]u8 = @splat(0x11);
+    const exp55: [PAGE]u8 = @splat(0x55);
+    const exp00: [PAGE]u8 = @splat(0x00);
+    const exp77: [PAGE]u8 = @splat(0x77);
+    try testing.expectEqualSlices(u8, &exp11, got[0..PAGE]);
+    try testing.expectEqualSlices(u8, &exp55, got[2 * PAGE .. 3 * PAGE]);
+    try testing.expectEqualSlices(u8, &exp00, got[3 * PAGE .. 4 * PAGE]);
+    try testing.expectEqualSlices(u8, &exp77, got[4 * PAGE .. 5 * PAGE]);
+}
+
+test "foreign-slot files decline all in-place write arms (W1 patch, W2 in-place fold, deferred in-place drain) and force CoW merge" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const w = try World.init(gpa, .sync_inline, false);
+    defer w.deinit(gpa);
+    for (w.f.vols.rows[0..w.f.vols.n()]) |*slot| if (slot.*) |*v| {
+        v.passthrough = true;
+    };
+    // Seed block 0 on a passthrough volume so `alloc.beginPatchSoleOwner`
+    // would otherwise admit all three in-place arms (W1, W2 fold, §AK drain).
+    const b0 = try w.f.publishBlock(1, 0, 0x11);
+
+    // Wrap `w.wp.map` so `isForeign(1)` returns true.
+    const Wrap = struct {
+        inner: seams.MapSeam,
+        fn lookup(ctx: *anyopaque, ino: u64, block: u32) ?Binding {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.lookup(ino, block);
+        }
+        fn reserved(ctx: *anyopaque, ino: u64, block: u32) ?Binding {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.reserved(ino, block);
+        }
+        fn view(ctx: *anyopaque, ino: u64) ?seams.FileView {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.view(ino);
+        }
+        fn merge(ctx: *anyopaque, req: seams.MergeRequest) seams.MergeError!seams.MergeOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.merge(req);
+        }
+        fn punch(ctx: *anyopaque, ino: u64, first: u32, last: u32) seams.MergeError!seams.MergeOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.punch(ino, first, last);
+        }
+        fn shift(ctx: *anyopaque, ino: u64, s: seams.MapSeam.Shift) seams.MapSeam.ShiftError!seams.MergeOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.shift(ino, s);
+        }
+        fn fencing(ctx: *anyopaque, ino: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.currentFencing(ino);
+        }
+        fn sizeEpoch(ctx: *anyopaque, ino: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.sizeEpoch(ino);
+        }
+        fn resolveFault(ctx: *anyopaque, ino: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.resolveFault(ino);
+        }
+        fn isForeign(_: *anyopaque, ino: u64) bool {
+            return ino == 1;
+        }
+        const vt: seams.MapSeam.VTable = .{ .lookup = &lookup, .reserved = &reserved, .view = &view, .merge = &merge, .punch = &punch, .shift = &shift, .current_fencing = &fencing, .size_epoch = &sizeEpoch, .resolve_fault = &resolveFault, .is_foreign = &isForeign };
+    };
+    var wrap: Wrap = .{ .inner = w.wp.map };
+    w.wp.map = .{ .ctx = &wrap, .vtable = &Wrap.vt };
+
+    // 1. Page-aligned W1-eligible overwrite inside EOF: must decline
+    //    `foreign_custody`, never patch `b0` in place, and settle via CoW merge.
+    const fc0 = sole_owner_patch.stats.patch_ineligible[@backingInt(sole_owner_patch.Bucket.foreign_custody)].load();
+    const fold0 = extent.stats.fold_inplace_passes.load();
+    const drain0 = accumulate.stats.drain_inplace_drains.load();
+    var p1: [PAGE]u8 = @splat(0x22);
+    const r1 = try w.wp.write(io, .{ .ino = 1, .offset = PAGE, .payload = .{ .bytes = &p1 }, .class = .entire_op, .file = World.striped(wt.BS) });
+    try testing.expectEqual(@as(u32, 0), r1.count(.patch));
+    try testing.expectEqual(fc0 + 1, sole_owner_patch.stats.patch_ineligible[@backingInt(sole_owner_patch.Bucket.foreign_custody)].load());
+    w.wp.settleCustody(io, 1);
+    const b1 = w.f.map.seam().lookup(1, 0).?;
+    try testing.expect(!b1.eql(b0));
+    try testing.expectEqual(fold0, extent.stats.fold_inplace_passes.load());
+    try testing.expectEqual(drain0, accumulate.stats.drain_inplace_drains.load());
+
+    // 2. Unaligned sub-block W2 extent write (like ior-hard's 47,008 B): must
+    //    NOT fold in place onto `b1`; must escalate and CoW merge to `b2 != b1`.
+    var p2: [1000]u8 = @splat(0x33);
+    _ = try w.wp.write(io, .{ .ino = 1, .offset = 100, .payload = .{ .bytes = &p2 }, .class = .entire_op, .file = World.striped(wt.BS) });
+    w.wp.settleCustody(io, 1);
+    const b2 = w.f.map.seam().lookup(1, 0).?;
+    try testing.expect(!b2.eql(b1));
+    try testing.expectEqual(fold0, extent.stats.fold_inplace_passes.load());
+    try testing.expectEqual(drain0, accumulate.stats.drain_inplace_drains.load());
+
+    // 3. Stream-adjacent deferred full-buffer write (§AK): must NOT drain in
+    //    place onto `b2`; must CoW merge to `b3 != b2`.
+    var p3: [PAGE]u8 = @splat(0x44);
+    _ = try w.wp.write(io, .{ .ino = 1, .offset = 1100, .payload = .{ .bytes = &p3 }, .class = .entire_op, .file = World.striped(wt.BS) });
+    w.wp.settleCustody(io, 1);
+    const b3 = w.f.map.seam().lookup(1, 0).?;
+    try testing.expect(!b3.eql(b2));
+    try testing.expectEqual(fold0, extent.stats.fold_inplace_passes.load());
+    try testing.expectEqual(drain0, accumulate.stats.drain_inplace_drains.load());
 }
 
 test "writeStatsJson aggregates every family under its module key" {

@@ -1742,7 +1742,22 @@ pub fn uploadParkedBlock(table: *Table, deps: UploadDeps, io: Io, ino: u64, bloc
                             fenced = true;
                             return .fence_drop;
                         },
-                        error.NotFound, error.BlockConflict, error.QuotaExceeded => {
+                        error.BlockConflict => {
+                            fsck_guard.deinit();
+                            dest.abandon();
+                            if (superseded) {
+                                // A newer write merged into `e` during DMA:
+                                // keep `e` parked so the newer write is not
+                                // silently discarded alongside the stale snap.
+                                e.upload_inflight = false;
+                                owns_inflight = false;
+                                return .stay_parked;
+                            }
+                            table.retire(e);
+                            retired_by_us = true;
+                            return .discarded;
+                        },
+                        error.NotFound, error.QuotaExceeded => {
                             fsck_guard.deinit();
                             dest.abandon();
                             table.retire(e);
@@ -3071,4 +3086,123 @@ test "the transform scratch is held through the DMA (decision 0003 §K10): two u
     }
     // Both scratches came back.
     try testing.expectEqual(@as(usize, 2), pool.permits.available(io));
+}
+
+test "BlockConflict on a superseded upload leaves the newer write parked instead of retiring it" {
+    const io = testing.io;
+    const w = try UploadWorld.init(testing.allocator);
+    defer w.deinit(testing.allocator);
+    w.epochs.enabled = false;
+    try w.f.map.create(22, .striped, 0);
+
+    var v1: [wt.BS]u8 = @splat(0x11);
+    var v2: [wt.BS]u8 = @splat(0x22);
+    _ = try w.table.recordWrite(w.table.checkout(22, 0, false, null).?, 0, &v1);
+
+    // Pause during the first DMA so a newer write (`v2`) supersedes `e` before
+    // `map.merge` answers `error.BlockConflict`.
+    const PauseDev = struct {
+        inner: seams.DeviceSeam,
+        in_dma: std.atomic.Value(bool) = .init(false),
+        go: std.atomic.Value(bool) = .init(false),
+        fn seam(self: *@This()) seams.DeviceSeam {
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+        const vtable: seams.DeviceSeam.VTable = .{ .write = &write, .write_fixed = null, .read = &read, .flush = &flush };
+        fn write(ctx: *anyopaque, vol: u64, off: u64, data: []const u8, held_gen: *u62) seams.DmaError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.in_dma.store(true, .release);
+            while (!self.go.load(.acquire)) std.Thread.yield() catch {};
+            return self.inner.vtable.write(self.inner.ctx, vol, off, data, held_gen);
+        }
+        fn read(ctx: *anyopaque, vol: u64, off: u64, out: []u8) seams.ReadError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.vtable.read(self.inner.ctx, vol, off, out);
+        }
+        fn flush(ctx: *anyopaque, vol: u64, held_gen: *u62) seams.DmaError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.vtable.flush(self.inner.ctx, vol, held_gen);
+        }
+    };
+    const ConflictMap = struct {
+        inner: seams.MapSeam,
+        conflict_once: std.atomic.Value(bool) = .init(true),
+        fn seam(self: *@This()) seams.MapSeam {
+            return .{ .ctx = self, .vtable = &vt };
+        }
+        fn lookup(ctx: *anyopaque, ino: u64, block: u32) ?Binding {
+            return (@as(*@This(), @ptrCast(@alignCast(ctx)))).inner.lookup(ino, block);
+        }
+        fn reserved(ctx: *anyopaque, ino: u64, block: u32) ?Binding {
+            return (@as(*@This(), @ptrCast(@alignCast(ctx)))).inner.reserved(ino, block);
+        }
+        fn view(ctx: *anyopaque, ino: u64) ?seams.FileView {
+            return (@as(*@This(), @ptrCast(@alignCast(ctx)))).inner.view(ino);
+        }
+        fn merge(ctx: *anyopaque, req: seams.MergeRequest) seams.MergeError!seams.MergeOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.conflict_once.swap(false, .acq_rel)) return error.BlockConflict;
+            return self.inner.merge(req);
+        }
+        fn punch(ctx: *anyopaque, ino: u64, first: u32, last: u32) seams.MergeError!seams.MergeOutcome {
+            return (@as(*@This(), @ptrCast(@alignCast(ctx)))).inner.punch(ino, first, last);
+        }
+        fn shift(ctx: *anyopaque, ino: u64, s: seams.MapSeam.Shift) seams.MapSeam.ShiftError!seams.MergeOutcome {
+            return (@as(*@This(), @ptrCast(@alignCast(ctx)))).inner.shift(ino, s);
+        }
+        fn fencing(ctx: *anyopaque, ino: u64) u64 {
+            return (@as(*@This(), @ptrCast(@alignCast(ctx)))).inner.currentFencing(ino);
+        }
+        fn sizeEpoch(ctx: *anyopaque, ino: u64) u64 {
+            return (@as(*@This(), @ptrCast(@alignCast(ctx)))).inner.sizeEpoch(ino);
+        }
+        fn resolveFault(ctx: *anyopaque, ino: u64) u64 {
+            return (@as(*@This(), @ptrCast(@alignCast(ctx)))).inner.resolveFault(ino);
+        }
+        const vt: seams.MapSeam.VTable = .{ .lookup = &lookup, .reserved = &reserved, .view = &view, .merge = &merge, .punch = &punch, .shift = &shift, .current_fencing = &fencing, .size_epoch = &sizeEpoch, .resolve_fault = &resolveFault };
+    };
+    var pdev: PauseDev = .{ .inner = w.f.dev.seam() };
+    var cmap: ConflictMap = .{ .inner = w.f.map.seam() };
+    var deps = w.deps();
+    deps.device = pdev.seam();
+    deps.map = cmap.seam();
+
+    const Uploader = struct {
+        fn run(io_: Io, table: *Table, d: UploadDeps, out: *Disposition) void {
+            var prof = pipeline.Prof.start();
+            out.* = uploadParkedBlock(table, d, io_, 22, 0, std.math.maxInt(u64), &prof);
+        }
+    };
+    var d1: Disposition = .published;
+    const t = try std.Thread.spawn(.{}, Uploader.run, .{ io, &w.table, deps, &d1 });
+    while (!pdev.in_dma.load(.acquire)) try std.Thread.yield();
+
+    // Supersede the entry with `v2` while `v1`'s DMA is in flight.
+    {
+        const g = w.locks.acquire(io, 22, 0, .write_checkout);
+        defer g.release(io);
+        _ = try w.table.recordWrite(w.table.get(22, 0).?, 0, &v2);
+    }
+    pdev.go.store(true, .release);
+    t.join();
+
+    // `v1` hit BlockConflict while superseded by `v2`: MUST stay parked (not discard `v2`).
+    try testing.expectEqual(Disposition.stay_parked, d1);
+    try testing.expect(w.table.has(22, 0));
+    try testing.expect(!w.table.get(22, 0).?.upload_inflight);
+
+    // Subsequent flush publishes `v2` cleanly.
+    var prof2 = pipeline.Prof.start();
+    try testing.expectEqual(Disposition.published, uploadParkedBlock(&w.table, deps, io, 22, 0, std.math.maxInt(u64), &prof2));
+    const b = w.f.map.seam().lookup(22, 0).?;
+    var got: [wt.BS]u8 = undefined;
+    w.f.dev.peek(b.vol_tag, b.offset, &got);
+    try testing.expectEqualSlices(u8, &v2, &got);
+
+    // Non-superseded BlockConflict still discards and retires the entry.
+    _ = try w.table.recordWrite(w.table.checkout(22, 0, false, null).?, 0, &v1);
+    cmap.conflict_once.store(true, .release);
+    var prof3 = pipeline.Prof.start();
+    try testing.expectEqual(Disposition.discarded, uploadParkedBlock(&w.table, deps, io, 22, 0, std.math.maxInt(u64), &prof3));
+    try testing.expect(!w.table.has(22, 0));
 }

@@ -1,0 +1,1585 @@
+#!/usr/bin/env bash
+# Bring up a 5-node SqueezeFS + NVMe-oF + Slurm cluster as Incus VMs.
+#
+# Topology (defaults, configurable below or via SQZ_SLURM_* env vars):
+#   - 2 NVMe-oF TCP storage target nodes (stor1, stor2): 4 vCPU, 4 GiB RAM each,
+#     serving 1 MDT (8 GiB thin) + 1 OST (32 GiB thin) each = 2 MDTs + 2 OSTs.
+#   - 3 Slurm + SqueezeFS client nodes (node1, node2, node3): 8 vCPU, 12 GiB RAM
+#     each, all mounting /mnt/sqz as equal symmetric writers with unique NVMe
+#     host identities. node1 runs slurmctld + slurmd; node2..3 run slurmd
+#     (all 3 nodes participate in jobs).
+#
+# Isolated in its own Incus project (sqz-slurm) so sqz-y1/sqz-y2 in default and
+# other projects are never touched. Reuses the existing sqz-y-guest image
+# (Arch + Linux >= 7.4 with FUSE_IO_URING, FUSE_SYNCFS, nvme_core.multipath=Y)
+# to bake sqz-slurm-guest once with Slurm, Munge, OpenSSH, and IO500.
+#
+#   scripts/dev/slurm-lab image [--rebuild]     # bake sqz-slurm-guest once
+#   scripts/dev/slurm-lab up                    # full bring-up (VMs -> NVMe-oF -> SqueezeFS -> Slurm)
+#   scripts/dev/slurm-lab job io500 [opts]      # run 3-node MPI IO500 via Slurm on /mnt/sqz
+#   scripts/dev/slurm-lab status                # VMs, NVMe-oF, SqueezeFS, Slurm sinfo
+#   scripts/dev/slurm-lab stop [set|name]       # cleanly unmount & stop VMs
+#   scripts/dev/slurm-lab destroy [--volumes]   # delete VMs (and optionally MDT/OST volumes)
+#   scripts/dev/slurm-lab check                 # offline validation (no Incus calls)
+#
+# Modeled on infinia.sh: idempotent stages, fast destroy/up cycles (~35 s once
+# the guest image is baked).
+set -euo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+
+# --- configuration (edit here or override via SQZ_SLURM_* env vars) ---
+PROJECT=${SQZ_SLURM_PROJECT:-sqz-slurm}
+POOL=${SQZ_SLURM_POOL:-default}
+BASE_IMAGE=${SQZ_SLURM_BASE_IMAGE:-sqz-y-guest}
+IMAGE=${SQZ_SLURM_IMAGE:-sqz-slurm-guest}
+OUTBOUND_NETWORK=${SQZ_SLURM_OUTBOUND_NET:-incusbr0}
+
+NET_CLUSTER=${SQZ_SLURM_CLUSTER_NET:-sqz-slurm-net}
+CLUSTER_PREFIX=${SQZ_SLURM_CLUSTER_PREFIX:-10.50.0}
+CLUSTER_NET="${CLUSTER_PREFIX}.1/24"
+
+NET_STOR=${SQZ_SLURM_STOR_NET:-sqz-slurm-stor}
+STOR_PREFIX=${SQZ_SLURM_STOR_PREFIX:-10.51.0}
+STOR_NET="${STOR_PREFIX}.1/24"
+
+DOMAIN=${SQZ_SLURM_DOMAIN:-sqz.local}
+STOR_IP_BASE=10
+NODE_IP_BASE=20
+
+STORAGE_COUNT=${SQZ_SLURM_STORAGE_COUNT:-2}
+NODE_COUNT=${SQZ_SLURM_NODE_COUNT:-3}
+
+STORAGE_CPU=${SQZ_SLURM_STORAGE_CPU:-4}
+STORAGE_MEM=${SQZ_SLURM_STORAGE_MEM:-4GiB}
+NODE_CPU=${SQZ_SLURM_NODE_CPU:-8}
+NODE_MEM=${SQZ_SLURM_NODE_MEM:-12GiB}
+ROOT_SIZE=${SQZ_SLURM_ROOT_SIZE:-40GiB}
+
+MDTS_PER_STORAGE=${SQZ_SLURM_MDTS_PER_STORAGE:-1}
+OSTS_PER_STORAGE=${SQZ_SLURM_OSTS_PER_STORAGE:-1}
+MDT_SIZE=${SQZ_SLURM_MDT_SIZE:-8GiB}
+OST_SIZE=${SQZ_SLURM_OST_SIZE:-32GiB}
+
+NVMEOF_PORT=${SQZ_SLURM_NVMEOF_PORT:-4420}
+SUBNQN_PREFIX=${SQZ_SLURM_SUBNQN_PREFIX:-nqn.2026-12.io.squeezefs:slurm-lab}
+
+MOUNTPOINT=${SQZ_SLURM_MOUNTPOINT:-/mnt/sqz}
+SQZ_LOG=${SQZ_SLURM_LOG:-/var/log/squeezefs.log}
+SQZ_WRITE_CACHE_PCT=${SQZ_SLURM_WRITE_CACHE_PCT:-15}
+SQZ_READ_CACHE_PCT=${SQZ_SLURM_READ_CACHE_PCT:-15}
+SQZ_MOUNT_OPTS=${SQZ_SLURM_MOUNT_OPTS:-}
+SQZ_FORMAT_OPTS=${SQZ_SLURM_FORMAT_OPTS:-}
+SQZ_BIN=${SQZ_SLURM_BIN:-}
+
+IO500_REPO=${SQZ_SLURM_IO500_REPO:-https://github.com/IO500/io500.git}
+IO500_REF=${SQZ_SLURM_IO500_REF:-io500-sc26_v4}
+
+STATE_DIR=${SQZ_SLURM_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sqz-slurm}
+SSH_KEY="$STATE_DIR/id_ed25519"
+MUNGE_KEY="$STATE_DIR/munge.key"
+
+# --- helpers ---
+
+die() { echo "slurm-lab: $*" >&2; exit 1; }
+
+need_incus() {
+	command -v incus >/dev/null 2>&1 || die "incus is not installed"
+	incus info >/dev/null 2>&1 || die "cannot talk to incus (daemon down, or user not in incus-admin)"
+}
+
+inc() { incus --project "$PROJECT" "$@"; }
+
+resolve_sqz_bin() {
+	if [[ -n $SQZ_BIN ]]; then
+		[[ -x $SQZ_BIN ]] || die "SQZ_SLURM_BIN '$SQZ_BIN' is not executable"
+		echo "$SQZ_BIN"
+		return
+	fi
+	if [[ -x "$REPO/zig-out-linux/bin/squeezefs" ]]; then
+		echo "$REPO/zig-out-linux/bin/squeezefs"
+	elif [[ -x "$REPO/zig-out/bin/squeezefs" ]]; then
+		echo "$REPO/zig-out/bin/squeezefs"
+	elif [[ -x /usr/local/bin/squeezefs ]]; then
+		echo /usr/local/bin/squeezefs
+	else
+		die "no squeezefs binary found (build with 'scripts/venue zig build' or pass path to sync-bin)"
+	fi
+}
+
+octet_for() {
+	local role=$1 idx=$2 base=$STOR_IP_BASE
+	[[ $role == node ]] && base=$NODE_IP_BASE
+	echo $((base + idx))
+}
+cluster_ip() { echo "${CLUSTER_PREFIX}.$(octet_for "$@")"; }
+stor_ip() { echo "${STOR_PREFIX}.$(octet_for "$@")"; }
+
+# Deterministic locally-administered MACs. nic: 0 outbound, 1 cluster, 2 storage.
+mac_for() {
+	local role=$1 idx=$2 nic=$3 r=1
+	[[ $role == node ]] && r=2
+	printf '10:00:50:%02x:%02x:%02x' "$r" "$nic" "$idx"
+}
+
+storage_names() { local i; for ((i = 1; i <= STORAGE_COUNT; i++)); do echo "stor${i}"; done; }
+node_names() { local i; for ((i = 1; i <= NODE_COUNT; i++)); do echo "node${i}"; done; }
+all_names() { storage_names; node_names; }
+
+role_of() {
+	local n
+	case "$1" in
+	stor*) n=${1#stor} ;;
+	node*) n=${1#node} ;;
+	*) return 1 ;;
+	esac
+	[[ $n =~ ^[1-9][0-9]*$ ]] || return 1
+	if [[ $1 == stor* ]]; then echo storage; else echo node; fi
+}
+
+index_of() {
+	local role
+	role=$(role_of "$1") || return 1
+	if [[ $role == storage ]]; then echo "${1#stor}"; else echo "${1#node}"; fi
+}
+
+names_for() {
+	case "${1:-all}" in
+	storage | storages) storage_names ;;
+	nodes | compute | clients | slurm) node_names ;;
+	all) all_names ;;
+	*)
+		role_of "$1" >/dev/null || die "not a node set or VM name: $1"
+		echo "$1"
+		;;
+	esac
+}
+
+subnqn_for() {
+	local stor_idx=$1 kind=$2 disk_idx=$3
+	printf '%s-stor%d-%s%d' "$SUBNQN_PREFIX" "$stor_idx" "$kind" "$disk_idx"
+}
+
+all_mdt_nqns() {
+	local s m
+	for ((s = 1; s <= STORAGE_COUNT; s++)); do
+		for ((m = 1; m <= MDTS_PER_STORAGE; m++)); do
+			subnqn_for "$s" mdt "$m"
+			echo
+		done
+	done
+}
+
+all_ost_nqns() {
+	local s o
+	for ((s = 1; s <= STORAGE_COUNT; s++)); do
+		for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do
+			subnqn_for "$s" ost "$o"
+			echo
+		done
+	done
+}
+
+validate() {
+	local name role idx octet mac
+	[[ $STORAGE_COUNT -ge 1 && $NODE_COUNT -ge 1 ]] || die "STORAGE_COUNT and NODE_COUNT must be >= 1"
+	[[ $MDTS_PER_STORAGE -ge 1 && $OSTS_PER_STORAGE -ge 1 ]] || die "MDTS_PER_STORAGE and OSTS_PER_STORAGE must be >= 1"
+	[[ $CLUSTER_NET == "${CLUSTER_PREFIX}.1/24" ]] || die "CLUSTER_NET does not match CLUSTER_PREFIX"
+	[[ $STOR_NET == "${STOR_PREFIX}.1/24" ]] || die "STOR_NET does not match STOR_PREFIX"
+	[[ $CLUSTER_PREFIX != "$STOR_PREFIX" ]] || die "CLUSTER_PREFIX and STOR_PREFIX must differ"
+	declare -A seen_octet=() seen_mac=()
+	while IFS= read -r name; do
+		[[ -n $name ]] || continue
+		role=$(role_of "$name")
+		idx=$(index_of "$name")
+		octet=$(octet_for "$role" "$idx")
+		if [[ $octet -le 1 || $octet -ge 254 ]]; then
+			die "$name would use .$octet (.0, .1, .254 reserved)"
+		fi
+		if [[ -n ${seen_octet[$octet]:-} ]]; then
+			die "octet .$octet used by both ${seen_octet[$octet]} and $name"
+		fi
+		seen_octet[$octet]=$name
+		for nic in 0 1 2; do
+			mac=$(mac_for "$role" "$idx" "$nic")
+			[[ -z ${seen_mac[$mac]:-} ]] || die "duplicate mac $mac"
+			seen_mac[$mac]=1
+		done
+	done < <(all_names)
+}
+
+vm_state() {
+	local out
+	if ! out=$(inc info "$1" </dev/null 2>/dev/null); then
+		echo missing
+		return
+	fi
+	awk '/^Status:/ { print $2; exit }' <<<"$out"
+}
+
+require_running() {
+	local state
+	state=$(vm_state "$1")
+	[[ $state == RUNNING ]] || die "$1 is ${state} — run 'scripts/dev/slurm-lab start' first"
+}
+
+gexec() {
+	local name=$1
+	shift
+	inc exec --force-noninteractive "$name" -- bash -c "$*" </dev/null
+}
+
+wait_agent() {
+	local name=$1 i
+	for ((i = 1; i <= 90; i++)); do
+		if inc exec --force-noninteractive "$name" -- true </dev/null >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 2
+	done
+	echo "slurm-lab: $name: incus agent did not answer in 180 s" >&2
+	return 1
+}
+
+ensure_keys() {
+	mkdir -p "$STATE_DIR"
+	chmod 700 "$STATE_DIR"
+	if [[ ! -f $SSH_KEY ]]; then
+		ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY" -C "sqz-slurm-lab"
+	fi
+	if [[ ! -f $MUNGE_KEY ]]; then
+		dd if=/dev/urandom of="$MUNGE_KEY" bs=1024 count=1 status=none
+		chmod 600 "$MUNGE_KEY"
+	fi
+}
+
+ensure_project() {
+	if ! incus project show "$PROJECT" >/dev/null 2>&1; then
+		incus project create "$PROJECT" \
+			-c features.images=false \
+			-c features.profiles=true \
+			-c features.networks=false \
+			-c features.storage.volumes=true \
+			--description "SqueezeFS + NVMe-oF + Slurm test lab"
+	fi
+	local nets vols imgs
+	nets=$(incus project get "$PROJECT" features.networks)
+	vols=$(incus project get "$PROJECT" features.storage.volumes)
+	imgs=$(incus project get "$PROJECT" features.images)
+	[[ $nets == "false" ]] || die "project $PROJECT has features.networks=$nets (need false)"
+	[[ $vols == "true" ]] || die "project $PROJECT has features.storage.volumes=$vols (need true)"
+	[[ $imgs == "false" ]] || die "project $PROJECT has features.images=$imgs (need false to reuse $IMAGE)"
+}
+
+ensure_network() {
+	local name=$1 address=$2 cidr=$3
+	if incus --project default network show "$name" >/dev/null 2>&1; then
+		local got
+		got=$(incus --project default network get "$name" ipv4.address)
+		[[ $got == "$address" ]] || die "network $name has ipv4.address=$got, want $address"
+		return
+	fi
+	if ip -4 route show "$cidr" | grep -q .; then
+		die "subnet $cidr is already routed on host; refusing to create $name"
+	fi
+	incus --project default network create "$name" \
+		"ipv4.address=$address" \
+		ipv4.nat=false \
+		ipv6.address=none \
+		ipv4.dhcp.gateway=none \
+		dns.mode=none
+}
+
+ensure_networks() {
+	incus --project default network show "$OUTBOUND_NETWORK" >/dev/null 2>&1 \
+		|| die "outbound network $OUTBOUND_NETWORK does not exist"
+	ensure_network "$NET_CLUSTER" "$CLUSTER_NET" "${CLUSTER_PREFIX}.0/24"
+	ensure_network "$NET_STOR" "$STOR_NET" "${STOR_PREFIX}.0/24"
+}
+
+ensure_profile() {
+	if inc profile device get default root type >/dev/null 2>&1; then
+		inc profile device set default root "size=$ROOT_SIZE" "pool=$POOL"
+	else
+		inc profile device add default root disk "path=/" "pool=$POOL" "size=$ROOT_SIZE"
+	fi
+	if inc profile device get default eth0 type >/dev/null 2>&1; then
+		local net
+		net=$(inc profile device get default eth0 network)
+		[[ $net == "$OUTBOUND_NETWORK" ]] || die "profile eth0 is on '$net', want $OUTBOUND_NETWORK"
+	else
+		inc profile device add default eth0 nic "network=$OUTBOUND_NETWORK" name=eth0
+	fi
+}
+
+ensure_hwaddr() {
+	local inst=$1 mac=$2 current
+	current=$(inc config device get "$inst" eth0 hwaddr 2>/dev/null || true)
+	[[ $current == "$mac" ]] && return
+	if ! inc config device override "$inst" eth0 "hwaddr=$mac" >/dev/null 2>&1; then
+		inc config device set "$inst" eth0 "hwaddr=$mac"
+	fi
+}
+
+ensure_nic() {
+	local inst=$1 dev=$2 network=$3 guest=$4 mac=$5 ip=$6
+	if inc config device get "$inst" "$dev" type >/dev/null 2>&1; then
+		return
+	fi
+	inc config device add "$inst" "$dev" nic \
+		"network=$network" "name=$guest" "hwaddr=$mac" "ipv4.address=$ip"
+}
+
+ensure_storage_disks() {
+	local inst=$1 m o dev vol
+	for ((m = 1; m <= MDTS_PER_STORAGE; m++)); do
+		dev="mdt${m}"
+		vol="${inst}-${dev}"
+		if ! inc storage volume show "$POOL" "$vol" >/dev/null 2>&1; then
+			inc storage volume create "$POOL" "$vol" --type=block "size=$MDT_SIZE" --description "SqueezeFS MDT ${inst}/${dev}"
+		fi
+		if ! inc config device get "$inst" "$dev" type >/dev/null 2>&1; then
+			inc config device add "$inst" "$dev" disk "pool=$POOL" "source=$vol" dependent=true io.bus=virtio-scsi
+		fi
+	done
+	for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do
+		dev="ost${o}"
+		vol="${inst}-${dev}"
+		if ! inc storage volume show "$POOL" "$vol" >/dev/null 2>&1; then
+			inc storage volume create "$POOL" "$vol" --type=block "size=$OST_SIZE" --description "SqueezeFS OST ${inst}/${dev}"
+		fi
+		if ! inc config device get "$inst" "$dev" type >/dev/null 2>&1; then
+			inc config device add "$inst" "$dev" disk "pool=$POOL" "source=$vol" dependent=true io.bus=virtio-scsi
+		fi
+	done
+}
+
+render_guest_hosts() {
+	local name role idx cip sip
+	echo "127.0.0.1 localhost"
+	echo "::1 ip6-localhost ip6-loopback"
+	while IFS= read -r name; do
+		[[ -n $name ]] || continue
+		role=$(role_of "$name")
+		idx=$(index_of "$name")
+		cip=$(cluster_ip "$role" "$idx")
+		sip=$(stor_ip "$role" "$idx")
+		printf '%s %s %s.%s\n' "$cip" "$name" "$name" "$DOMAIN"
+		printf '%s %s-stor %s-stor.%s\n' "$sip" "$name" "$name" "$DOMAIN"
+	done < <(all_names)
+}
+
+render_networkd() {
+	local role=$1 idx=$2 dir=$3
+	local mac0 mac1 mac2 cip sip
+	mac0=$(mac_for "$role" "$idx" 0)
+	mac1=$(mac_for "$role" "$idx" 1)
+	mac2=$(mac_for "$role" "$idx" 2)
+	cip=$(cluster_ip "$role" "$idx")
+	sip=$(stor_ip "$role" "$idx")
+
+	cat >"$dir/10-outbound.network" <<EOF
+[Match]
+MACAddress=${mac0}
+
+[Network]
+DHCP=ipv4
+
+[DHCPv4]
+UseMTU=true
+ClientIdentifier=mac
+EOF
+	cat >"$dir/20-cluster.network" <<EOF
+[Match]
+MACAddress=${mac1}
+
+[Network]
+Address=${cip}/24
+EOF
+	cat >"$dir/30-storage.network" <<EOF
+[Match]
+MACAddress=${mac2}
+
+[Network]
+Address=${sip}/24
+EOF
+}
+
+render_slurm_conf() {
+	local node_mem_mb=$1 mpi_default=$2
+	local ctrl_ip
+	ctrl_ip=$(cluster_ip node 1)
+	cat <<EOF
+ClusterName=sqz-slurm
+SlurmctldHost=node1(${ctrl_ip})
+SlurmUser=slurm
+SlurmctldPort=6817
+SlurmdPort=6818
+AuthType=auth/munge
+StateSaveLocation=/var/spool/slurmctld
+SlurmdSpoolDir=/var/spool/slurmd
+SwitchType=switch/none
+MpiDefault=${mpi_default}
+SlurmctldPidFile=/run/slurmctld/slurmctld.pid
+SlurmdPidFile=/run/slurm/slurmd.pid
+ProctrackType=proctrack/linuxproc
+TaskPlugin=task/none
+ReturnToService=2
+SlurmctldTimeout=120
+SlurmdTimeout=300
+InactiveLimit=0
+MinJobAge=300
+KillWait=30
+Waittime=0
+SchedulerType=sched/backfill
+SelectType=select/cons_tres
+SelectTypeParameters=CR_Core
+SlurmctldDebug=info
+SlurmctldLogFile=/var/log/slurm/slurmctld.log
+SlurmdDebug=info
+SlurmdLogFile=/var/log/slurm/slurmd.log
+JobCompType=jobcomp/none
+AccountingStorageType=accounting_storage/none
+
+EOF
+	local i nip
+	for ((i = 1; i <= NODE_COUNT; i++)); do
+		nip=$(cluster_ip node "$i")
+		printf 'NodeName=node%d NodeAddr=%s CPUs=%d RealMemory=%d State=UNKNOWN\n' \
+			"$i" "$nip" "$NODE_CPU" "$node_mem_mb"
+	done
+	printf 'PartitionName=sqz Nodes=node[1-%d] Default=YES MaxTime=INFINITE State=UP\n' "$NODE_COUNT"
+}
+
+# --- image bake (one-time) ---
+
+cmd_image() {
+	local rebuild=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--rebuild) rebuild=1 ;;
+		*) die "image: unknown option $1" ;;
+		esac
+		shift
+	done
+	need_incus
+	validate
+	if [[ $rebuild -eq 0 ]] && incus image info "$IMAGE" >/dev/null 2>&1; then
+		echo "== image $IMAGE already exists (pass --rebuild to recreate)"
+		incus image list "$IMAGE" -c l,t,s,d
+		return 0
+	fi
+	incus image info "$BASE_IMAGE" >/dev/null 2>&1 \
+		|| die "base image '$BASE_IMAGE' not found — build it first with: scripts/dev/y-rig image"
+
+	local base=sqz-slurm-base
+	echo "== baking $IMAGE from $BASE_IMAGE (Slurm + Munge + OpenSSH + IO500)"
+	incus --project default info "$base" >/dev/null 2>&1 && incus --project default delete -f "$base"
+	incus --project default launch "$BASE_IMAGE" "$base" --vm \
+		-c limits.cpu=8 -c limits.memory=8GiB -c security.secureboot=false -d root,size=20GiB
+
+	local i
+	for ((i = 1; i <= 90; i++)); do
+		incus --project default exec --force-noninteractive "$base" -- true </dev/null >/dev/null 2>&1 && break
+		sleep 2
+	done
+	incus --project default exec --force-noninteractive "$base" -- true </dev/null >/dev/null 2>&1 \
+		|| die "$base: agent did not come up"
+
+	echo "== installing Slurm, Munge, OpenSSH, and IO500 build deps"
+	incus --project default exec --force-noninteractive "$base" -- bash -euo pipefail -c '
+		# Refresh userland packages while keeping the SqueezeFS >=7.4 kernel untouched.
+		pacman -Sy --needed --noconfirm archlinux-keyring
+		pacman -Syu --ignore "linux*" --noconfirm
+		pacman -S --needed --noconfirm \
+			slurm-llnl munge openssh jq \
+			autoconf automake libtool pkgconf make gcc cmake which diffutils bzip2 m4 patch tar gzip
+
+		# Create system users/dirs for slurm & munge if tmpfiles/sysusers have not run yet.
+		systemd-sysusers || true
+		id munge >/dev/null 2>&1 || useradd -r -s /sbin/nologin munge
+		id slurm >/dev/null 2>&1 || useradd -r -s /sbin/nologin slurm
+		install -d -o slurm -g slurm -m 0755 /etc/slurm-llnl /etc/slurm /var/spool/slurmctld /var/spool/slurmd /var/log/slurm /run/slurm /run/slurmctld
+		install -d -o munge -g munge -m 0700 /etc/munge /var/lib/munge /var/log/munge
+		install -d -o munge -g munge -m 0755 /run/munge
+		cat > /etc/tmpfiles.d/sqz-slurm.conf <<TMP
+d /run/slurm 0755 slurm slurm -
+d /run/slurmctld 0755 slurm slurm -
+d /run/munge 0755 munge munge -
+TMP
+
+		# Kernel modules needed on storage & compute nodes.
+		printf "nvmet\nnvmet_tcp\nnvme_loop\nnvme_tcp\nnvme_fabrics\nfuse\n" > /etc/modules-load.d/sqz.conf
+
+		# Move wildcard DHCP to 99-fallback so MAC-matched 10/20/30 rules always win.
+		rm -f /etc/systemd/network/enp5s0.network
+		cat > /etc/systemd/network/99-fallback.network <<NET
+[Match]
+Name=en*
+
+[Network]
+DHCP=ipv4
+
+[DHCPv4]
+UseMTU=true
+ClientIdentifier=mac
+NET
+
+		# Enable sshd; slurm/munge are enabled at cluster bring-up once keys/conf are pushed.
+		systemctl enable sshd
+		systemctl disable slurmctld slurmd munge 2>/dev/null || true
+	' </dev/null
+
+	echo "== building IO500 ($IO500_REF) into /opt/io500"
+	incus --project default exec --force-noninteractive "$base" -- \
+		env IO500_REPO="$IO500_REPO" IO500_REF="$IO500_REF" bash -euo pipefail -c '
+		rm -rf /opt/io500
+		git clone "$IO500_REPO" /opt/io500
+		cd /opt/io500
+		if git rev-parse --verify "origin/$IO500_REF" >/dev/null 2>&1 || git rev-parse --verify "refs/tags/$IO500_REF" >/dev/null 2>&1; then
+			git checkout "$IO500_REF"
+		else
+			echo "warning: ref $IO500_REF not found, building default branch" >&2
+		fi
+		./prepare.sh
+		test -x /opt/io500/io500
+		ln -sf /opt/io500/io500 /usr/local/bin/io500
+		for b in ior mdtest pfind md-workbench; do
+			if [[ -x "/opt/io500/bin/$b" ]]; then
+				ln -sf "/opt/io500/bin/$b" "/usr/local/bin/$b"
+			fi
+		done
+		io500 --version || true
+		# Clean caches and template-unique identities so every clone mints its own.
+		pacman -Scc --noconfirm >/dev/null 2>&1 || true
+		rm -f /etc/nvme/hostnqn /etc/nvme/hostid /etc/ssh/ssh_host_* /etc/sqz-lab-identity-set
+		truncate -s 0 /etc/machine-id
+	' </dev/null
+
+	echo "== publishing $IMAGE"
+	incus --project default stop "$base" --timeout 60
+	local kver
+	kver=$(incus image info "$BASE_IMAGE" | awk '/Description:/ {sub(/^[^:]*: /,""); print; exit}')
+	incus --project default publish "$base" --alias "$IMAGE" --reuse \
+		description="squeezefs Slurm+IO500 guest (from ${BASE_IMAGE}): Slurm, Munge, OpenMPI, IO500; ${kver}"
+	incus --project default delete "$base"
+	incus image list "$IMAGE" -c l,t,s,d
+}
+
+# --- VM lifecycle ---
+
+ensure_vm() {
+	local name=$1 role idx cpu mem state
+	role=$(role_of "$name")
+	idx=$(index_of "$name")
+	if [[ $role == storage ]]; then
+		cpu=$STORAGE_CPU
+		mem=$STORAGE_MEM
+	else
+		cpu=$NODE_CPU
+		mem=$NODE_MEM
+	fi
+
+	state=$(vm_state "$name")
+	if [[ $state == missing ]]; then
+		echo "creating $name ($cpu cpu, $mem, $role)"
+		inc init "$IMAGE" "$name" --vm \
+			-c "limits.cpu=$cpu" \
+			-c "limits.memory=$mem" \
+			-c security.secureboot=false \
+			--description "SqueezeFS Slurm lab (${role})"
+		state=STOPPED
+	fi
+	if [[ $state != RUNNING ]]; then
+		inc config set "$name" "limits.cpu=$cpu" "limits.memory=$mem" security.secureboot=false
+	fi
+
+	ensure_hwaddr "$name" "$(mac_for "$role" "$idx" 0)"
+	ensure_nic "$name" nic-cluster "$NET_CLUSTER" cluster0 "$(mac_for "$role" "$idx" 1)" "$(cluster_ip "$role" "$idx")"
+	ensure_nic "$name" nic-stor "$NET_STOR" stor0 "$(mac_for "$role" "$idx" 2)" "$(stor_ip "$role" "$idx")"
+	if [[ $role == storage ]]; then
+		ensure_storage_disks "$name"
+	fi
+}
+
+apply_guest_config() {
+	local name=$1 role idx tmp
+	role=$(role_of "$name")
+	idx=$(index_of "$name")
+	tmp=$(mktemp -d)
+	# shellcheck disable=SC2064
+	trap "rm -rf '$tmp'" RETURN
+
+	render_networkd "$role" "$idx" "$tmp"
+	render_guest_hosts >"$tmp/hosts"
+	cat >"$tmp/ssh_config" <<EOF
+Host ${CLUSTER_PREFIX}.* ${STOR_PREFIX}.* stor* node*
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  IdentityFile /root/.ssh/id_ed25519
+  User root
+EOF
+
+	inc file push -p "$tmp/10-outbound.network" "${name}/etc/systemd/network/10-outbound.network" </dev/null
+	inc file push -p "$tmp/20-cluster.network" "${name}/etc/systemd/network/20-cluster.network" </dev/null
+	inc file push -p "$tmp/30-storage.network" "${name}/etc/systemd/network/30-storage.network" </dev/null
+	inc file push -p "$tmp/hosts" "${name}/etc/hosts" </dev/null
+	gexec "$name" "mkdir -p /root/.ssh /etc/ssh/sshd_config.d /etc/nvme"
+	inc file push -p "$SSH_KEY" "${name}/root/.ssh/id_ed25519" </dev/null
+	inc file push -p "${SSH_KEY}.pub" "${name}/root/.ssh/id_ed25519.pub" </dev/null
+	inc file push -p "${SSH_KEY}.pub" "${name}/root/.ssh/authorized_keys" </dev/null
+	inc file push -p "$tmp/ssh_config" "${name}/root/.ssh/config" </dev/null
+
+	gexec "$name" '
+		set -euo pipefail
+		rm -f /etc/systemd/network/enp5s0.network
+		chmod 700 /root/.ssh
+		chmod 600 /root/.ssh/id_ed25519 /root/.ssh/id_ed25519.pub /root/.ssh/authorized_keys /root/.ssh/config
+		cat > /etc/ssh/sshd_config.d/sqz-lab.conf <<SSH
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+SSH
+		hostnamectl set-hostname "'"$name"'"
+
+		# Mint unique machine-id, SSH host keys, and NVMe hostnqn/hostid once per VM.
+		if [[ "$(cat /etc/sqz-lab-identity-set 2>/dev/null || true)" != "'"$name"'" ]]; then
+			rm -f /etc/machine-id
+			systemd-machine-id-setup >/dev/null 2>&1
+			uuid=$(cat /proc/sys/kernel/random/uuid)
+			printf "%s\n" "$uuid" > /etc/nvme/hostid
+			printf "nqn.2014-08.org.nvmexpress:uuid:%s\n" "$uuid" > /etc/nvme/hostnqn
+			rm -f /etc/ssh/ssh_host_*
+			ssh-keygen -A >/dev/null 2>&1
+			printf "%s\n" "'"$name"'" > /etc/sqz-lab-identity-set
+		fi
+
+		modprobe -a nvmet nvmet_tcp nvme_tcp nvme_fabrics fuse 2>/dev/null || true
+		networkctl reload >/dev/null 2>&1 || true
+		for link in $(networkctl list --no-legend --no-pager | awk "{print \$2}" | grep -E "^en"); do
+			networkctl reconfigure "$link" >/dev/null 2>&1 || true
+		done
+		systemctl restart sshd
+	'
+	rm -rf "$tmp"
+	trap - RETURN
+}
+
+wait_ready() {
+	local name=$1 role idx cip sip i out
+	role=$(role_of "$name")
+	idx=$(index_of "$name")
+	cip=$(cluster_ip "$role" "$idx")
+	sip=$(stor_ip "$role" "$idx")
+	for ((i = 1; i <= 60; i++)); do
+		out=$(gexec "$name" "ip -4 addr" 2>/dev/null || true)
+		if [[ $out == *"${cip}/"* && $out == *"${sip}/"* ]]; then
+			echo "$name is up (cluster=${cip}, stor=${sip})"
+			return 0
+		fi
+		sleep 2
+	done
+	echo "slurm-lab: $name did not configure ${cip} and ${sip}" >&2
+	return 1
+}
+
+boot_vm() {
+	local name=$1 state
+	state=$(vm_state "$name")
+	case "$state" in
+	RUNNING) echo "$name is already running" ;;
+	STOPPED)
+		echo "starting $name"
+		inc start "$name"
+		;;
+	*)
+		echo "slurm-lab: $name is in unexpected state '$state'" >&2
+		return 1
+		;;
+	esac
+	wait_agent "$name"
+	apply_guest_config "$name"
+	wait_ready "$name"
+}
+
+cmd_start() {
+	local which=${1:-all}
+	[[ $# -le 1 ]] || die "usage: slurm-lab start [storage|nodes|all|<name>]"
+	need_incus
+	validate
+	incus image info "$IMAGE" >/dev/null 2>&1 \
+		|| die "image '$IMAGE' not found — run: scripts/dev/slurm-lab image"
+	ensure_keys
+	ensure_project
+	ensure_networks
+	ensure_profile
+
+	local -a names=()
+	mapfile -t names < <(names_for "$which")
+	[[ ${#names[@]} -gt 0 ]] || die "nothing to start for '$which'"
+	echo "== starting VMs: ${names[*]}"
+	local name
+	for name in "${names[@]}"; do
+		ensure_vm "$name"
+	done
+	local -a pids=()
+	for name in "${names[@]}"; do
+		boot_vm "$name" &
+		pids+=("$!")
+	done
+	local pid rc=0
+	for pid in "${pids[@]}"; do
+		wait "$pid" || rc=1
+	done
+	return "$rc"
+}
+
+cmd_stop() {
+	local which=${1:-all}
+	[[ $# -le 1 ]] || die "usage: slurm-lab stop [storage|nodes|all|<name>]"
+	need_incus
+	validate
+	local -a names=()
+	mapfile -t names < <(names_for "$which")
+
+	# Unmount SqueezeFS gracefully on compute nodes before stopping VMs.
+	local name state
+	for ((i = ${#names[@]} - 1; i >= 0; i--)); do
+		name=${names[$i]}
+		if [[ $(role_of "$name") == node && $(vm_state "$name") == RUNNING ]]; then
+			gexec "$name" "if mountpoint -q '$MOUNTPOINT'; then squeezefs umount '$MOUNTPOINT' || umount -l '$MOUNTPOINT' || true; fi" 2>/dev/null || true
+		fi
+	done
+
+	local rc=0
+	# Stop compute nodes before storage targets so NVMe-oF disconnects cleanly.
+	local -a ordered=()
+	for name in "${names[@]}"; do [[ $(role_of "$name") == node ]] && ordered+=("$name"); done
+	for name in "${names[@]}"; do [[ $(role_of "$name") == storage ]] && ordered+=("$name"); done
+	for name in "${ordered[@]}"; do
+		state=$(vm_state "$name")
+		case "$state" in
+		missing) echo "$name does not exist" ;;
+		STOPPED) echo "$name is already stopped" ;;
+		RUNNING)
+			echo "stopping $name"
+			inc stop --timeout 90 "$name" || inc stop --force "$name" || rc=1
+			;;
+		*)
+			echo "slurm-lab: $name is $state" >&2
+			rc=1
+			;;
+		esac
+	done
+	return "$rc"
+}
+
+cmd_reboot() {
+	local which=${1:-all}
+	need_incus
+	validate
+	local -a names=()
+	mapfile -t names < <(names_for "$which")
+	local name i
+	for name in "${names[@]}"; do
+		require_running "$name"
+		echo "rebooting $name"
+		inc exec --force-noninteractive "$name" -- systemctl reboot </dev/null || true
+		for ((i = 1; i <= 30; i++)); do
+			inc exec --force-noninteractive "$name" -- true </dev/null >/dev/null 2>&1 || break
+			sleep 1
+		done
+		wait_agent "$name"
+		apply_guest_config "$name"
+		wait_ready "$name"
+	done
+}
+
+cmd_destroy() {
+	local vols=0 all_infra=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--volumes) vols=1 ;;
+		--all) vols=1; all_infra=1 ;;
+		*) die "destroy: unknown option $1" ;;
+		esac
+		shift
+	done
+	need_incus
+	validate
+	if ! incus project show "$PROJECT" >/dev/null 2>&1; then
+		echo "project $PROJECT does not exist"
+		return 0
+	fi
+	local name
+	while IFS= read -r name; do
+		[[ -n $name ]] || continue
+		echo "deleting VM $name"
+		inc delete -f "$name"
+	done < <(inc list --format csv -c n 2>/dev/null || true)
+
+	if [[ $vols -eq 1 ]]; then
+		local vol
+		while IFS= read -r vol; do
+			[[ -n $vol ]] || continue
+			echo "deleting volume $vol"
+			inc storage volume delete "$POOL" "$vol"
+		done < <(inc storage volume list "$POOL" --format csv -c t,n 2>/dev/null | awk -F, '$1=="custom"{print $2}')
+	fi
+
+	if [[ $all_infra -eq 1 ]]; then
+		incus project delete "$PROJECT" 2>/dev/null || true
+		incus --project default network delete "$NET_CLUSTER" 2>/dev/null || true
+		incus --project default network delete "$NET_STOR" 2>/dev/null || true
+		echo "deleted project $PROJECT and networks $NET_CLUSTER, $NET_STOR"
+	fi
+}
+
+# --- Squeezefs binary sync ---
+
+cmd_sync_bin() {
+	local bin=${1:-}
+	if [[ -z $bin ]]; then
+		bin=$(resolve_sqz_bin)
+	else
+		[[ -x $bin ]] || die "binary '$bin' is not executable"
+	fi
+	need_incus
+	validate
+	echo "== syncing $bin -> /usr/local/bin/squeezefs on running VMs"
+	local -a pids=()
+	local name
+	while IFS= read -r name; do
+		[[ -n $name ]] || continue
+		[[ $(vm_state "$name") == RUNNING ]] || continue
+		(
+			inc file push -p --mode 0755 "$bin" "${name}/usr/local/bin/squeezefs.new" </dev/null
+			gexec "$name" "mv -f /usr/local/bin/squeezefs.new /usr/local/bin/squeezefs"
+			echo "  $name: $(gexec "$name" "squeezefs --version")"
+		) &
+		pids+=("$!")
+	done < <(all_names)
+	local pid rc=0
+	for pid in "${pids[@]}"; do
+		wait "$pid" || rc=1
+	done
+	return "$rc"
+}
+
+# --- NVMe-oF storage fabric ---
+
+cmd_nvmeof_up() {
+	need_incus
+	validate
+	echo "== configuring NVMe-oF TCP targets on storage nodes"
+	local s m o name sip nqn dev
+	for ((s = 1; s <= STORAGE_COUNT; s++)); do
+		name="stor${s}"
+		require_running "$name"
+		sip=$(stor_ip storage "$s")
+		gexec "$name" "squeezefs nvmeof target setup && squeezefs nvmeof restore || true"
+		for ((m = 1; m <= MDTS_PER_STORAGE; m++)); do
+			nqn=$(subnqn_for "$s" mdt "$m")
+			dev="mdt${m}"
+			gexec "$name" '
+				set -euo pipefail
+				if squeezefs nvmeof list 2>/dev/null | grep -Fq "'"$nqn"'"; then
+					echo "  '"$name"': already sharing '"$nqn"'"
+					exit 0
+				fi
+				backing=$(readlink -f /dev/disk/by-id/*incus_'"$dev"' | head -1)
+				[[ -b "$backing" ]] || { echo "missing block device for '"$dev"'" >&2; exit 1; }
+				squeezefs nvmeof share --subnqn "'"$nqn"'" --transport tcp --ip "'"$sip"'" --port "'"$NVMEOF_PORT"'" "$backing"
+			'
+		done
+		for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do
+			nqn=$(subnqn_for "$s" ost "$o")
+			dev="ost${o}"
+			gexec "$name" '
+				set -euo pipefail
+				if squeezefs nvmeof list 2>/dev/null | grep -Fq "'"$nqn"'"; then
+					echo "  '"$name"': already sharing '"$nqn"'"
+					exit 0
+				fi
+				backing=$(readlink -f /dev/disk/by-id/*incus_'"$dev"' | head -1)
+				[[ -b "$backing" ]] || { echo "missing block device for '"$dev"'" >&2; exit 1; }
+				squeezefs nvmeof share --subnqn "'"$nqn"'" --transport tcp --ip "'"$sip"'" --port "'"$NVMEOF_PORT"'" "$backing"
+			'
+		done
+	done
+
+	echo "== connecting NVMe-oF TCP namespaces on compute nodes"
+	local -a connect_specs=()
+	for ((s = 1; s <= STORAGE_COUNT; s++)); do
+		sip=$(stor_ip storage "$s")
+		for ((m = 1; m <= MDTS_PER_STORAGE; m++)); do
+			connect_specs+=("${sip}|$(subnqn_for "$s" mdt "$m")")
+		done
+		for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do
+			connect_specs+=("${sip}|$(subnqn_for "$s" ost "$o")")
+		done
+	done
+	local specs_str
+	specs_str=$(printf '%s\n' "${connect_specs[@]}")
+
+	local k
+	for ((k = 1; k <= NODE_COUNT; k++)); do
+		name="node${k}"
+		require_running "$name"
+		inc exec --force-noninteractive "$name" -- env NVMEOF_PORT="$NVMEOF_PORT" bash -euo pipefail -c '
+			modprobe -a nvme_tcp nvme_fabrics
+			is_connected() {
+				local want=$1 f
+				for f in /sys/class/nvme-subsystem/*/subsysnqn; do
+					[[ -r "$f" ]] && [[ "$(cat "$f")" == "$want" ]] && return 0
+				done
+				return 1
+			}
+			while IFS="|" read -r ip nqn; do
+				[[ -n "$nqn" ]] || continue
+				if is_connected "$nqn"; then
+					echo "  $(hostname): already connected $nqn"
+				else
+					squeezefs nvmeof connect --transport tcp --ip "$ip" --port "$NVMEOF_PORT" "$nqn"
+				fi
+			done
+			udevadm settle --timeout=15 || true
+			# Wait for namespace block nodes to appear.
+			for _ in $(seq 1 30); do
+				missing=0
+				for f in /sys/class/nvme-subsystem/*/subsysnqn; do
+					[[ -r "$f" ]] || continue
+					sub=$(dirname "$f")
+					ls "$sub"/nvme*n* >/dev/null 2>&1 || missing=1
+				done
+				[[ $missing -eq 0 ]] && break
+				sleep 0.5
+			done
+		' <<<"$specs_str"
+	done
+}
+
+cmd_nvmeof_down() {
+	need_incus
+	validate
+	local k s name nqn
+	for ((k = 1; k <= NODE_COUNT; k++)); do
+		name="node${k}"
+		[[ $(vm_state "$name") == RUNNING ]] || continue
+		while IFS= read -r nqn; do
+			[[ -n $nqn ]] || continue
+			gexec "$name" "squeezefs nvmeof disconnect '$nqn' 2>/dev/null || true"
+		done < <(all_mdt_nqns; all_ost_nqns)
+	done
+	for ((s = 1; s <= STORAGE_COUNT; s++)); do
+		name="stor${s}"
+		[[ $(vm_state "$name") == RUNNING ]] || continue
+		gexec "$name" '
+			for nqn in $(squeezefs nvmeof list 2>/dev/null | awk "/^nqn\./{print \$1}"); do
+				squeezefs nvmeof unshare "$nqn" || true
+			done
+		'
+	done
+}
+
+# --- SqueezeFS format, mount, umount ---
+
+# Resolve a newline list of subnqns to their local /dev/nvmeXnY paths inside a node.
+resolve_nqn_devs_snippet='
+resolve_nqn() {
+	local want=$1 f sub ns
+	for f in /sys/class/nvme-subsystem/*/subsysnqn; do
+		[[ -r "$f" ]] || continue
+		if [[ "$(cat "$f")" == "$want" ]]; then
+			sub=$(dirname "$f")
+			ns=$(basename "$(ls -d "$sub"/nvme*n[0-9]* 2>/dev/null | head -1)")
+			if [[ -b "/dev/$ns" ]]; then
+				echo "/dev/$ns"
+				return 0
+			fi
+		fi
+	done
+	echo "cannot find local /dev/nvme* block device for subnqn $want" >&2
+	return 1
+}
+'
+
+cmd_sqz_format() {
+	local force=0
+	[[ ${1:-} == --force ]] && force=1
+	need_incus
+	validate
+	require_running node1
+
+	local mdt_list ost_specs="" s o sip
+	mdt_list=$(all_mdt_nqns | tr '\n' ' ')
+	for ((s = 1; s <= STORAGE_COUNT; s++)); do
+		sip=$(stor_ip storage "$s")
+		for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do
+			ost_specs+="${sip}|$(subnqn_for "$s" ost "$o")"$'\n'
+		done
+	done
+
+	echo "== formatting SqueezeFS set from node1 ($((STORAGE_COUNT * MDTS_PER_STORAGE)) MDT, $((STORAGE_COUNT * OSTS_PER_STORAGE)) OST)"
+	inc exec --force-noninteractive node1 -- \
+		env MDT_NQNS="$mdt_list" NVMEOF_PORT="$NVMEOF_PORT" FORCE="$force" LAB_FORMAT_OPTS="$SQZ_FORMAT_OPTS" \
+		bash -euo pipefail -c "$resolve_nqn_devs_snippet"'
+		mdts=(); for n in $MDT_NQNS; do mdts+=("$(resolve_nqn "$n")"); done
+		mdt_csv=$(IFS=,; echo "${mdts[*]}")
+		declare -A dev_to_ep=()
+		osts=()
+		while IFS="|" read -r ip nqn; do
+			[[ -n "$nqn" ]] || continue
+			d=$(resolve_nqn "$nqn")
+			osts+=("$d")
+			dev_to_ep["$d"]="tcp:${ip}:${NVMEOF_PORT}:${nqn}"
+		done
+		if [[ "$FORCE" -eq 0 ]]; then
+			if squeezefs status "sqmeta://${mdt_csv}" >/dev/null 2>&1; then
+				echo "  already formatted (pass --force to reformat)"
+				exit 0
+			fi
+		fi
+		args=()
+		[[ "$FORCE" -eq 1 ]] && args+=(--force)
+		if [[ -n "$LAB_FORMAT_OPTS" ]]; then
+			# shellcheck disable=SC2206
+			args+=($LAB_FORMAT_OPTS)
+		fi
+		args+=("sqmeta://${mdt_csv}")
+		for d in "${osts[@]}"; do
+			args+=("sqdata://${d}")
+		done
+		squeezefs format "${args[@]}"
+
+		# Bind NVMe-oF fabric_endpoint records on every OST so mount connects/reuses
+		# them by (tcp, ip, port, subnqn) regardless of /dev/nvme* numbering across nodes.
+		cfg_json=$(squeezefs config show --json "sqmeta://${mdt_csv}")
+		ep_specs=()
+		while IFS=$'\''\t'\'' read -r tag uri; do
+			[[ -n "$tag" && -n "$uri" ]] || continue
+			ep=${dev_to_ep[$uri]:-}
+			[[ -n "$ep" ]] || { echo "cannot map formatted data uri $uri to fabric endpoint" >&2; exit 1; }
+			ep_specs+=("${tag}=${ep}")
+		done < <(printf "%s" "$cfg_json" | jq -r ".data[] | select(.state != \"retired\") | [.vol_tag, .uri] | @tsv")
+		if [[ ${#ep_specs[@]} -gt 0 ]]; then
+			squeezefs config set-fabric-endpoints "sqmeta://${mdt_csv}" "${ep_specs[@]}"
+		fi
+	' <<<"$ost_specs"
+}
+
+cmd_sqz_mount() {
+	need_incus
+	validate
+	local mdt_list
+	mdt_list=$(all_mdt_nqns | tr '\n' ' ')
+
+	echo "== mounting SqueezeFS at $MOUNTPOINT on node1..node${NODE_COUNT}"
+	local k name cip
+	for ((k = 1; k <= NODE_COUNT; k++)); do
+		name="node${k}"
+		require_running "$name"
+		cip=$(cluster_ip node "$k")
+		inc exec --force-noninteractive "$name" -- \
+			env MDT_NQNS="$mdt_list" \
+				MOUNTPOINT="$MOUNTPOINT" \
+				LAB_LOG="$SQZ_LOG" \
+				BIND_IP="$cip" \
+				LAB_WRITE_CACHE_PCT="$SQZ_WRITE_CACHE_PCT" \
+				LAB_READ_CACHE_PCT="$SQZ_READ_CACHE_PCT" \
+				LAB_MOUNT_OPTS="$SQZ_MOUNT_OPTS" \
+			bash -euo pipefail -c "$resolve_nqn_devs_snippet"'
+			mkdir -p "$MOUNTPOINT"
+			if mountpoint -q "$MOUNTPOINT"; then
+				echo "  $(hostname): already mounted at $MOUNTPOINT"
+				exit 0
+			fi
+			mdts=(); for n in $MDT_NQNS; do mdts+=("$(resolve_nqn "$n")"); done
+			mdt_csv=$(IFS=,; echo "${mdts[*]}")
+			args=()
+			if [[ -n "$LAB_MOUNT_OPTS" ]]; then
+				args+=(-o "$LAB_MOUNT_OPTS")
+			fi
+			args+=(--daemon --supervise --log-file "$LAB_LOG" "sqmeta://${mdt_csv}" "$MOUNTPOINT")
+			SQUEEZEFS_MW_BIND="${BIND_IP}:0" \
+			SQUEEZEFS_WRITE_CACHE_PCT="$LAB_WRITE_CACHE_PCT" \
+			SQUEEZEFS_READ_CACHE_PCT="$LAB_READ_CACHE_PCT" \
+				squeezefs mount "${args[@]}"
+			echo "  $(hostname): mounted $MOUNTPOINT (wire=${BIND_IP}, mdts=${mdt_csv})"
+		' </dev/null
+	done
+
+	# Quick cross-node coherence check.
+	gexec node1 "printf 'sqz-ok-%s\n' \$(date +%s) > '${MOUNTPOINT}/.lab-probe' && sync -d '${MOUNTPOINT}/.lab-probe'"
+	for ((k = 2; k <= NODE_COUNT; k++)); do
+		gexec "node${k}" "grep -q '^sqz-ok-' '${MOUNTPOINT}/.lab-probe'"
+	done
+	gexec node1 "rm -f '${MOUNTPOINT}/.lab-probe' && squeezefs clients '${MOUNTPOINT}'"
+}
+
+cmd_sqz_umount() {
+	need_incus
+	validate
+	local k name
+	# Unmount joiners first, then manager (node1).
+	for ((k = NODE_COUNT; k >= 1; k--)); do
+		name="node${k}"
+		[[ $(vm_state "$name") == RUNNING ]] || continue
+		gexec "$name" "if mountpoint -q '$MOUNTPOINT'; then squeezefs umount '$MOUNTPOINT'; echo '  $name: unmounted $MOUNTPOINT'; else echo '  $name: not mounted'; fi"
+	done
+}
+
+# --- Slurm cluster ---
+
+cmd_slurm_up() {
+	need_incus
+	validate
+	ensure_keys
+	require_running node1
+
+	local mem_mb mpi_default
+	mem_mb=$(gexec node1 "awk '/MemTotal/ { print int(\$2 / 1024 * 0.90) }' /proc/meminfo")
+	mpi_default=$(gexec node1 '
+		if ls /usr/lib/slurm/mpi_pmix*.so >/dev/null 2>&1; then
+			echo pmix
+		elif ls /usr/lib/slurm/mpi_pmi2*.so >/dev/null 2>&1; then
+			echo pmi2
+		else
+			echo none
+		fi
+	')
+
+	local tmp
+	tmp=$(mktemp -d)
+	# shellcheck disable=SC2064
+	trap "rm -rf '$tmp'" RETURN
+	render_slurm_conf "$mem_mb" "$mpi_default" >"$tmp/slurm.conf"
+
+	echo "== configuring Munge + Slurm on node1..node${NODE_COUNT} (RealMemory=${mem_mb} MiB, MpiDefault=${mpi_default})"
+	local k name
+	for ((k = 1; k <= NODE_COUNT; k++)); do
+		name="node${k}"
+		require_running "$name"
+		inc file push -p "$MUNGE_KEY" "${name}/etc/munge/munge.key" </dev/null
+		inc file push -p "$tmp/slurm.conf" "${name}/etc/slurm-llnl/slurm.conf" </dev/null
+		gexec "$name" '
+			set -euo pipefail
+			chown munge:munge /etc/munge/munge.key
+			chmod 0400 /etc/munge/munge.key
+			chown slurm:slurm /etc/slurm-llnl/slurm.conf
+			chmod 0644 /etc/slurm-llnl/slurm.conf
+			ln -sf /etc/slurm-llnl/slurm.conf /etc/slurm/slurm.conf
+			install -d -o slurm -g slurm -m 0755 /var/spool/slurmctld /var/spool/slurmd /var/log/slurm /run/slurm /run/slurmctld
+			install -d -o munge -g munge -m 0755 /run/munge
+			systemctl enable --now munge
+			systemctl restart munge
+		'
+	done
+
+	# Start controller on node1, then slurmd on ALL compute nodes (including node1).
+	gexec node1 "systemctl enable --now slurmctld && systemctl restart slurmctld"
+	for ((k = 1; k <= NODE_COUNT; k++)); do
+		name="node${k}"
+		gexec "$name" "systemctl enable --now slurmd && systemctl restart slurmd"
+	done
+
+	# Wait for all nodes to register and become IDLE.
+	local i ready
+	for ((i = 1; i <= 30; i++)); do
+		gexec node1 "scontrol update nodename=node[1-${NODE_COUNT}] state=RESUME 2>/dev/null || true"
+		ready=$(gexec node1 "sinfo -h -o '%D %t' | awk '\$2==\"idle\"{sum+=\$1} END{print sum+0}'" 2>/dev/null || echo 0)
+		if [[ $ready -ge $NODE_COUNT ]]; then
+			break
+		fi
+		sleep 1
+	done
+	rm -rf "$tmp"
+	trap - RETURN
+
+	gexec node1 "sinfo -N -l"
+	[[ $ready -ge $NODE_COUNT ]] || die "only ${ready}/${NODE_COUNT} Slurm nodes reached idle"
+}
+
+# --- End-to-end up & reset ---
+
+cmd_up() {
+	cmd_start all
+	cmd_sync_bin
+	cmd_nvmeof_up
+	cmd_sqz_format
+	cmd_sqz_mount
+	cmd_slurm_up
+	echo
+	echo "== cluster ready! Try:"
+	echo "   scripts/dev/slurm-lab job io500"
+	echo "   scripts/dev/slurm-lab job fio"
+	echo "   scripts/dev/slurm-lab status"
+}
+
+cmd_reset() {
+	need_incus
+	validate
+	echo "== resetting SqueezeFS + Slurm state (keeping VMs)"
+	cmd_sqz_umount || true
+	cmd_nvmeof_up
+	cmd_sqz_format --force
+	cmd_sqz_mount
+	cmd_slurm_up
+}
+
+# --- Slurm jobs against /mnt/sqz ---
+
+cmd_job() {
+	local kind=${1:-io500}
+	shift || true
+	need_incus
+	validate
+	require_running node1
+	case "$kind" in
+	io500) job_io500 "$@" ;;
+	mdtest) job_mdtest "$@" ;;
+	fio) job_fio "$@" ;;
+	clean)
+		gexec node1 "rm -rf '${MOUNTPOINT}'/io500-* '${MOUNTPOINT}'/mdtest-* '${MOUNTPOINT}'/fio-* '${MOUNTPOINT}'/slurm-jobs"
+		echo "cleaned job directories under $MOUNTPOINT"
+		;;
+	*) die "job: unknown workload '$kind' (use: io500 | mdtest | fio | clean)" ;;
+	esac
+}
+
+job_io500() {
+	local nodes=$NODE_COUNT np_per_node=4 stonewall=15 block_size=256m seg_count=4000 md_easy=40000 md_hard=10000 ini="" keep=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--nodes | -N) nodes=$2; shift 2 ;;
+		--np-per-node | --ntasks-per-node) np_per_node=$2; shift 2 ;;
+		--stonewall) stonewall=$2; shift 2 ;;
+		--block-size) block_size=$2; shift 2 ;;
+		--segment-count) seg_count=$2; shift 2 ;;
+		--md-easy) md_easy=$2; shift 2 ;;
+		--md-hard) md_hard=$2; shift 2 ;;
+		--ini) ini=$2; shift 2 ;;
+		--keep) keep=1; shift ;;
+		*) die "job io500: unknown option $1" ;;
+		esac
+	done
+
+	local total_np=$((nodes * np_per_node))
+	local run_id="io500-$(date -u +%Y%m%dT%H%M%SZ)"
+	local run_dir="${MOUNTPOINT}/slurm-jobs/${run_id}"
+	local tmp
+	tmp=$(mktemp -d)
+	# shellcheck disable=SC2064
+	trap "rm -rf '$tmp'" RETURN
+
+	if [[ -n $ini ]]; then
+		[[ -f $ini ]] || die "ini file not found: $ini"
+		cp "$ini" "$tmp/config.ini"
+	else
+		cat >"$tmp/config.ini" <<EOF
+[global]
+datadir = ${run_dir}/datafiles
+resultdir = ${run_dir}/results
+timestamp-datadir = FALSE
+timestamp-resultdir = TRUE
+
+[debug]
+stonewall-time = ${stonewall}
+
+[ior-easy]
+blockSize = ${block_size}
+
+[ior-hard]
+segmentCount = ${seg_count}
+
+[mdtest-easy]
+n = ${md_easy}
+
+[mdtest-hard]
+n = ${md_hard}
+
+[find]
+nproc = ${total_np}
+EOF
+	fi
+
+	cat >"$tmp/run.sbatch" <<EOF
+#!/usr/bin/env bash
+#SBATCH --job-name=sqz-io500
+#SBATCH --partition=sqz
+#SBATCH --nodes=${nodes}
+#SBATCH --ntasks-per-node=${np_per_node}
+#SBATCH --output=${run_dir}/slurm-%j.out
+set -euo pipefail
+echo "=== IO500 on SqueezeFS (${nodes} nodes x ${np_per_node} ranks = ${total_np} ranks) ==="
+echo "Nodes: \$SLURM_JOB_NODELIST"
+echo "Run dir: ${run_dir}"
+mkdir -p "${run_dir}/datafiles" "${run_dir}/results"
+cd "${run_dir}"
+echo "Rank placement:"
+mpirun --allow-run-as-root --map-by "ppr:${np_per_node}:node" \
+	--mca btl_tcp_if_include "${CLUSTER_PREFIX}.0/24" \
+	--mca oob_tcp_if_include "${CLUSTER_PREFIX}.0/24" \
+	hostname | sort | uniq -c
+# Use Slurm's native allocation + OpenMPI over the dedicated cluster subnet (${CLUSTER_PREFIX}.0/24).
+mpirun --allow-run-as-root --map-by "ppr:${np_per_node}:node" \
+	--mca btl_tcp_if_include "${CLUSTER_PREFIX}.0/24" \
+	--mca oob_tcp_if_include "${CLUSTER_PREFIX}.0/24" \
+	/opt/io500/io500 "${run_dir}/config.ini"
+echo "=== IO500 summary ==="
+res=\$(find "${run_dir}/results" -name result_summary.txt | head -1)
+[[ -n "\$res" ]] && cat "\$res"
+EOF
+
+	gexec node1 "mkdir -p '${run_dir}'"
+	inc file push -p "$tmp/config.ini" "node1${run_dir}/config.ini" </dev/null
+	inc file push -p --mode 0755 "$tmp/run.sbatch" "node1${run_dir}/run.sbatch" </dev/null
+	rm -rf "$tmp"
+	trap - RETURN
+
+	echo "== submitting Slurm job: ${nodes} nodes x ${np_per_node} ranks = ${total_np} ranks (stonewall=${stonewall}s)"
+	local jid
+	jid=$(gexec node1 "sbatch --parsable '${run_dir}/run.sbatch'")
+	echo "== job ${jid} submitted (log: ${run_dir}/slurm-${jid}.out); streaming output..."
+
+	# Wait for output file and tail it until the job exits squeue.
+	gexec node1 "
+		out='${run_dir}/slurm-${jid}.out'
+		for _ in \$(seq 1 60); do [[ -f \"\$out\" ]] && break; sleep 0.5; done
+		tail -n +1 -f \"\$out\" &
+		tpid=\$!
+		while squeue -h -j '${jid}' | grep -q .; do sleep 1; done
+		sleep 1
+		kill \$tpid 2>/dev/null || true
+		wait \$tpid 2>/dev/null || true
+		state=\$(scontrol show job '${jid}' | awk -F'JobState=' 'NF>1{split(\$2,a,\" \"); print a[1]; exit}')
+		echo \"== job ${jid} finished: \${state}\"
+		[[ \"\$state\" == COMPLETED ]]
+	"
+	echo
+	echo "== SqueezeFS cluster summary after IO500 =="
+	gexec node1 "squeezefs clients '${MOUNTPOINT}' && squeezefs df '${MOUNTPOINT}'"
+	if [[ $keep -eq 0 ]]; then
+		gexec node1 "rm -rf '${run_dir}/datafiles'"
+	fi
+}
+
+job_mdtest() {
+	local nodes=$NODE_COUNT np_per_node=4 count=10000
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--nodes | -N) nodes=$2; shift 2 ;;
+		--np-per-node) np_per_node=$2; shift 2 ;;
+		-n | --count) count=$2; shift 2 ;;
+		*) die "job mdtest: unknown option $1" ;;
+		esac
+	done
+	local total_np=$((nodes * np_per_node))
+	local run_dir="${MOUNTPOINT}/slurm-jobs/mdtest-$(date -u +%Y%m%dT%H%M%SZ)"
+	echo "== running Slurm mdtest: ${nodes} nodes x ${np_per_node} ranks, n=${count}/rank"
+	gexec node1 "
+		set -euo pipefail
+		mkdir -p '${run_dir}'
+		sbatch --wait --partition=sqz -N ${nodes} --ntasks-per-node=${np_per_node} \
+			--output='${run_dir}/slurm-%j.out' --wrap=\"
+				set -euo pipefail
+				mpirun --allow-run-as-root --map-by ppr:${np_per_node}:node \
+					--mca btl_tcp_if_include '${CLUSTER_PREFIX}.0/24' \
+					--mca oob_tcp_if_include '${CLUSTER_PREFIX}.0/24' \
+					mdtest -d '${run_dir}/tree' -n ${count} -u -C -T -r
+			\"
+		cat '${run_dir}'/slurm-*.out
+		rm -rf '${run_dir}'
+	"
+}
+
+job_fio() {
+	local nodes=$NODE_COUNT numjobs=4 runtime=15 bs=64k size=512M rw=randrw
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--nodes | -N) nodes=$2; shift 2 ;;
+		--numjobs) numjobs=$2; shift 2 ;;
+		--runtime) runtime=$2; shift 2 ;;
+		--bs) bs=$2; shift 2 ;;
+		--size) size=$2; shift 2 ;;
+		--rw) rw=$2; shift 2 ;;
+		*) die "job fio: unknown option $1" ;;
+		esac
+	done
+	local run_dir="${MOUNTPOINT}/slurm-jobs/fio-$(date -u +%Y%m%dT%H%M%SZ)"
+	echo "== running Slurm fio: ${nodes} nodes x ${numjobs} jobs, rw=${rw} bs=${bs} size=${size} runtime=${runtime}s"
+	gexec node1 "
+		set -euo pipefail
+		mkdir -p '${run_dir}'
+		srun --partition=sqz -N ${nodes} --ntasks-per-node=1 bash -c '
+			set -euo pipefail
+			d=\"${run_dir}/\$(hostname)\"
+			mkdir -p \"\$d\"
+			fio --name=sqz-\$(hostname) --directory=\"\$d\" \
+				--rw=${rw} --bs=${bs} --size=${size} --numjobs=${numjobs} \
+				--iodepth=16 --ioengine=io_uring --direct=1 \
+				--time_based --runtime=${runtime} --group_reporting --eta=never
+		'
+		rm -rf '${run_dir}'
+	"
+}
+
+# --- inspection & shell ---
+
+cmd_status() {
+	need_incus
+	validate
+	if ! incus project show "$PROJECT" >/dev/null 2>&1; then
+		echo "project ${PROJECT} does not exist yet — run: scripts/dev/slurm-lab up"
+		return 0
+	fi
+	echo "=== Incus VMs (project: $PROJECT) ==="
+	inc list -c ns4t --format table
+	echo
+	echo "=== NVMe-oF targets ==="
+	local s name
+	for ((s = 1; s <= STORAGE_COUNT; s++)); do
+		name="stor${s}"
+		if [[ $(vm_state "$name") == RUNNING ]]; then
+			echo "--- $name ($(stor_ip storage "$s")) ---"
+			gexec "$name" "squeezefs nvmeof list 2>/dev/null || true"
+		fi
+	done
+	echo
+	echo "=== SqueezeFS mounts & clients ==="
+	if [[ $(vm_state node1) == RUNNING ]]; then
+		gexec node1 "
+			if mountpoint -q '${MOUNTPOINT}'; then
+				squeezefs status '${MOUNTPOINT}' || true
+				echo
+				squeezefs clients '${MOUNTPOINT}' || true
+			else
+				echo 'not mounted on node1'
+			fi
+		"
+		echo
+		echo "=== Slurm cluster ==="
+		gexec node1 "sinfo -N -l 2>/dev/null || echo 'slurmctld not running'; echo; squeue 2>/dev/null || true"
+	fi
+}
+
+cmd_ssh() {
+	[[ $# -ge 1 ]] || die "usage: slurm-lab ssh <name> [-- command...]"
+	local name=$1
+	shift
+	need_incus
+	validate
+	role_of "$name" >/dev/null || die "unknown node '$name'"
+	require_running "$name"
+	[[ ${1:-} == -- ]] && shift
+	if [[ $# -eq 0 ]]; then
+		exec incus --project "$PROJECT" exec --force-interactive "$name" -- bash -l
+	fi
+	exec incus --project "$PROJECT" exec --force-noninteractive "$name" -- "$@"
+}
+
+cmd_squeue() {
+	need_incus
+	require_running node1
+	inc exec --force-noninteractive node1 -- squeue "$@"
+}
+
+cmd_check() {
+	validate
+	local tmp
+	tmp=$(mktemp -d)
+	# shellcheck disable=SC2064
+	trap "rm -rf '$tmp'" RETURN
+	render_guest_hosts >"$tmp/hosts"
+	grep -q "${CLUSTER_PREFIX}.11 stor1 " "$tmp/hosts" || die "hosts missing stor1 cluster IP"
+	grep -q "${STOR_PREFIX}.11 stor1-stor " "$tmp/hosts" || die "hosts missing stor1 storage IP"
+	grep -q "${CLUSTER_PREFIX}.21 node1 " "$tmp/hosts" || die "hosts missing node1 cluster IP"
+	render_networkd node 1 "$tmp"
+	grep -q "Address=${CLUSTER_PREFIX}.21/24" "$tmp/20-cluster.network" || die "cluster networkd mismatch"
+	grep -q "Address=${STOR_PREFIX}.21/24" "$tmp/30-storage.network" || die "storage networkd mismatch"
+	render_slurm_conf 11000 pmix >"$tmp/slurm.conf"
+	grep -q "SlurmctldHost=node1(${CLUSTER_PREFIX}.21)" "$tmp/slurm.conf" || die "slurm.conf controller mismatch"
+	grep -q "PartitionName=sqz Nodes=node\[1-${NODE_COUNT}\]" "$tmp/slurm.conf" || die "slurm.conf partition mismatch"
+	local mdt_count ost_count total_cpu
+	mdt_count=$((STORAGE_COUNT * MDTS_PER_STORAGE))
+	ost_count=$((STORAGE_COUNT * OSTS_PER_STORAGE))
+	total_cpu=$((STORAGE_COUNT * STORAGE_CPU + NODE_COUNT * NODE_CPU))
+	echo "ok: project=${PROJECT}, ${STORAGE_COUNT} storage (${STORAGE_CPU} cpu, ${STORAGE_MEM}) + ${NODE_COUNT} compute (${NODE_CPU} cpu, ${NODE_MEM}) = ${total_cpu} vCPU"
+	echo "    storage: ${mdt_count} MDT (${MDT_SIZE}) + ${ost_count} OST (${OST_SIZE}) on ${STOR_NET}"
+	echo "    cluster: node1..node${NODE_COUNT} on ${CLUSTER_NET}, mount ${MOUNTPOINT}"
+	rm -rf "$tmp"
+	trap - RETURN
+}
+
+cmd_help() {
+	cat <<EOF
+Usage: scripts/dev/slurm-lab <command> [args...]
+
+One-time image:
+  image [--rebuild]                     Bake ${IMAGE} from ${BASE_IMAGE} (Slurm, Munge, OpenSSH, IO500)
+
+Full lifecycle:
+  up                                    Full bring-up: start -> sync-bin -> nvmeof-up -> sqz-format -> sqz-mount -> slurm-up
+  reset                                 Unmount, reformat SqueezeFS, remount, restart Slurm (keeps VMs)
+  status                                Show Incus VMs, NVMe-oF shares, SqueezeFS status/clients, Slurm sinfo/squeue
+  check                                 Validate config and rendered files offline (no Incus calls)
+
+VMs (project: ${PROJECT}):
+  start [storage|nodes|all|<name>]      Create & boot VMs in parallel (default: all)
+  stop  [storage|nodes|all|<name>]      Cleanly unmount SqueezeFS and stop VMs (default: all)
+  reboot [storage|nodes|all|<name>]     Reboot VMs and wait for ready
+  destroy [--volumes|--all]             Delete VMs (--volumes also deletes MDT/OST disks; --all removes project/nets)
+  ssh <name> [-- cmd...]                Root shell or command on stor1..${STORAGE_COUNT} / node1..${NODE_COUNT}
+
+Individual stages:
+  sync-bin [path]                       Push squeezefs binary to /usr/local/bin/squeezefs on running VMs
+  nvmeof-up / nvmeof-down               Share MDT/OST devices via nvmet-tcp and connect/disconnect compute nodes
+  sqz-format [--force]                  Format the SqueezeFS set across all MDT + OST NVMe-oF namespaces
+  sqz-mount / sqz-umount                Mount or unmount ${MOUNTPOINT} across node1..${NODE_COUNT}
+  slurm-up                              Push Munge key + slurm.conf and start slurmctld (node1) + slurmd (node1..${NODE_COUNT})
+
+Workloads (via Slurm across all ${NODE_COUNT} nodes on ${MOUNTPOINT}):
+  job io500 [--nodes N] [--np-per-node P] [--stonewall S] [--block-size SZ] [--ini FILE] [--keep]
+  job mdtest [--nodes N] [--np-per-node P] [--count N]
+  job fio [--nodes N] [--numjobs J] [--runtime S] [--bs SZ] [--size SZ] [--rw MODE]
+  job clean                             Remove job artifacts under ${MOUNTPOINT}
+  squeue [args...]                      Run squeue on node1
+
+Topology: ${STORAGE_COUNT} storage (stor1..${STORAGE_COUNT}: ${STORAGE_CPU} vCPU, ${STORAGE_MEM}, ${MDTS_PER_STORAGE}x ${MDT_SIZE} MDT + ${OSTS_PER_STORAGE}x ${OST_SIZE} OST)
+          ${NODE_COUNT} compute (node1..${NODE_COUNT}: ${NODE_CPU} vCPU, ${NODE_MEM}; all ${NODE_COUNT} run slurmd & mount ${MOUNTPOINT})
+EOF
+}
+
+main() {
+	local cmd=${1:-help}
+	shift || true
+	case "$cmd" in
+	image) cmd_image "$@" ;;
+	up) cmd_up "$@" ;;
+	reset) cmd_reset "$@" ;;
+	start) cmd_start "$@" ;;
+	stop) cmd_stop "$@" ;;
+	reboot) cmd_reboot "$@" ;;
+	destroy) cmd_destroy "$@" ;;
+	sync-bin) cmd_sync_bin "$@" ;;
+	nvmeof-up) cmd_nvmeof_up "$@" ;;
+	nvmeof-down) cmd_nvmeof_down "$@" ;;
+	sqz-format) cmd_sqz_format "$@" ;;
+	sqz-mount) cmd_sqz_mount "$@" ;;
+	sqz-umount) cmd_sqz_umount "$@" ;;
+	slurm-up) cmd_slurm_up "$@" ;;
+	job) cmd_job "$@" ;;
+	status) cmd_status "$@" ;;
+	ssh) cmd_ssh "$@" ;;
+	squeue) cmd_squeue "$@" ;;
+	check) cmd_check "$@" ;;
+	help | -h | --help) cmd_help ;;
+	*)
+		echo "slurm-lab: unknown command: $cmd" >&2
+		cmd_help >&2
+		exit 1
+		;;
+	esac
+}
+
+main "$@"

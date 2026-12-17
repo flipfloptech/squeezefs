@@ -1834,19 +1834,53 @@ pub const JoinedSet = struct {
         }
     }
 
+    const PeerPagesReader = struct {
+        ctx: *anyopaque,
+        read: *const fn (ctx: *anyopaque, gpa: Allocator, be: *KvBackend) error{ Io, Corrupt, OutOfMemory }![]page.Page,
+    };
+
+    fn devicePagesRead(_: *anyopaque, gpa: Allocator, be: *KvBackend) error{ Io, Corrupt, OutOfMemory }![]page.Page {
+        return devicePages(gpa, be);
+    }
+
     /// C2: this incarnation is Live under its writer id, node token and
     /// term on every joined volume. An unreadable volume is not a death.
     fn liveOnEveryJoined(self: *JoinedSet, who: member_fence.SelfView) member_fence.Currency {
+        var dummy: u8 = 0;
+        return self.liveOnEveryJoinedWith(who, .{ .ctx = &dummy, .read = &devicePagesRead });
+    }
+
+    /// Identity of `be`'s own joined incarnation for per-volume C2 checks.
+    /// Each metadata volume allocates its appender slot and advances its term
+    /// independently, so comparing a peer volume's pages against `self`'s term
+    /// falsely declares a live multi-MDT member dead whenever volumes' join
+    /// histories diverge. Reads only immutable fields set before join returns.
+    fn peerSelfView(self: *const JoinedSet, be: *const KvBackend, fallback: member_fence.SelfView) member_fence.SelfView {
+        if (be == self.be) return fallback;
+        const peer = be.joined orelse return fallback;
+        const jr = &(peer.joiner.region orelse return fallback);
+        return .{
+            .appender_id = jr.appenderId(),
+            .writer_id = jr.core.page.identity.writer_id,
+            .node_token = jr.core.page.identity.node_token,
+            .term = jr.core.page.term,
+            .mgr_writer = 0,
+            .meta_rtype = nvme.RTYPE_WEAR,
+        };
+    }
+
+    fn liveOnEveryJoinedWith(self: *JoinedSet, who: member_fence.SelfView, reader: PeerPagesReader) member_fence.Currency {
         const backends: []const *KvBackend = if (self.peers.len > 0) self.peers else (&[_]*KvBackend{self.be})[0..];
         var unreadable = false;
         for (backends) |be| {
-            const raw = devicePages(self.be.gpa, be) catch {
+            const raw = reader.read(reader.ctx, self.be.gpa, be) catch {
                 unreadable = true;
                 continue;
             };
             defer self.be.gpa.free(raw);
             var views: [64]member_fence.PageView = undefined;
-            if (!member_fence.pageFacts(who, fillPageViews(raw, &views), self.readmit.seen).own_page_live) return .dead;
+            const peer_who = self.peerSelfView(be, who);
+            if (!member_fence.pageFacts(peer_who, fillPageViews(raw, &views), .{}).own_page_live) return .dead;
         }
         return if (unreadable) .unreadable else .live;
     }
@@ -1855,15 +1889,21 @@ pub const JoinedSet = struct {
     /// Recovered under this incarnation (the manager evicted us). A
     /// usurped or missing page is not this case.
     fn evictedOnEveryJoined(self: *JoinedSet, who: member_fence.SelfView) bool {
+        var dummy: u8 = 0;
+        return self.evictedOnEveryJoinedWith(who, .{ .ctx = &dummy, .read = &devicePagesRead });
+    }
+
+    fn evictedOnEveryJoinedWith(self: *JoinedSet, who: member_fence.SelfView, reader: PeerPagesReader) bool {
         const backends: []const *KvBackend = if (self.peers.len > 0) self.peers else (&[_]*KvBackend{self.be})[0..];
         var any_evicted = false;
         for (backends) |be| {
-            const raw = devicePages(self.be.gpa, be) catch return false;
+            const raw = reader.read(reader.ctx, self.be.gpa, be) catch return false;
             defer self.be.gpa.free(raw);
             var views: [64]member_fence.PageView = undefined;
             const mapped = fillPageViews(raw, &views);
-            if (member_fence.pageFacts(who, mapped, self.readmit.seen).own_page_live) continue;
-            if (!member_fence.ownPageAwaitingRejoin(who, mapped)) return false;
+            const peer_who = self.peerSelfView(be, who);
+            if (member_fence.pageFacts(peer_who, mapped, .{}).own_page_live) continue;
+            if (!member_fence.ownPageAwaitingRejoin(peer_who, mapped)) return false;
             any_evicted = true;
         }
         return any_evicted;
@@ -3189,4 +3229,74 @@ test "classifyRecoveredPage accepts releaseRecovered's Free page carrying our ex
     foreign.identity.node_token = 0xbbbb;
     try testing.expectEqual(JoinedSet.RecoveredPage.foreign, JoinedSet.classifyRecoveredPage(foreign, id, term));
     try testing.expectEqual(JoinedSet.RecoveredPage.unreadable, JoinedSet.classifyRecoveredPage(null, id, term));
+}
+
+test "member fence: liveOnEveryJoined and evictedOnEveryJoined use each peer volume's own appender term and id" {
+    const FakePages = struct {
+        be0: *KvBackend,
+        p0: page.Page,
+        p1: page.Page,
+        fn read(ctx: *anyopaque, gpa: Allocator, be: *KvBackend) error{ Io, Corrupt, OutOfMemory }![]page.Page {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const out = try gpa.alloc(page.Page, 1);
+            out[0] = if (be == self.be0) self.p0 else self.p1;
+            return out;
+        }
+    };
+
+    const id: page.Identity = .{ .node_token = 0x11ff, .mount_slot = 0xb693, .writer_id = 0x5555 };
+    var p0 = page.Page.free(1, 4, .{});
+    p0.state = .live;
+    p0.identity = id;
+    p0.term = 4;
+    var p1 = page.Page.free(1, 2, .{});
+    p1.state = .live;
+    p1.identity = id;
+    p1.term = 2;
+
+    var be0: KvBackend = undefined;
+    var be1: KvBackend = undefined;
+    be0.gpa = testing.allocator;
+    be1.gpa = testing.allocator;
+    var js0: JoinedSet = undefined;
+    var js1: JoinedSet = undefined;
+    var peers = [_]*KvBackend{ &be0, &be1 };
+    inline for (.{ .{ &js0, &be0, p0 }, .{ &js1, &be1, p1 } }) |row| {
+        const js: *JoinedSet = row[0];
+        const be: *KvBackend = row[1];
+        const pg: page.Page = row[2];
+        be.joined = js;
+        js.be = be;
+        js.peers = &peers;
+        js.readmit = member_fence.Readmit.joiner();
+        js.joiner.region = .{
+            .core = undefined,
+            .grant = undefined,
+            .seq = undefined,
+            .identity = .{ .node_token = id.node_token, .mount_slot = id.mount_slot, .writer_id = id.writer_id },
+            .already = false,
+        };
+        js.joiner.region.?.core.appender_id = pg.appender_id;
+        js.joiner.region.?.core.page = pg;
+    }
+
+    var fake: FakePages = .{ .be0 = &be0, .p0 = p0, .p1 = p1 };
+    const reader: JoinedSet.PeerPagesReader = .{ .ctx = &fake, .read = &FakePages.read };
+    const who0: member_fence.SelfView = .{ .appender_id = 1, .writer_id = id.writer_id, .node_token = id.node_token, .term = 4, .mgr_writer = 0xA0 };
+    const who1: member_fence.SelfView = .{ .appender_id = 1, .writer_id = id.writer_id, .node_token = id.node_token, .term = 2, .mgr_writer = 0xA0 };
+
+    // Both volumes are Live under their own distinct terms (4 vs 2): must be `.live` from either side.
+    try testing.expectEqual(member_fence.Currency.live, js0.liveOnEveryJoinedWith(who0, reader));
+    try testing.expectEqual(member_fence.Currency.live, js1.liveOnEveryJoinedWith(who1, reader));
+
+    // Peer volume 1 evicted to Recovering at its own term 2: `.dead` AND `evictedOnEveryJoined` is true.
+    fake.p1.state = .recovering;
+    try testing.expectEqual(member_fence.Currency.dead, js0.liveOnEveryJoinedWith(who0, reader));
+    try testing.expect(js0.evictedOnEveryJoinedWith(who0, reader));
+
+    // Peer volume 1 usurped by a newer term 3: `.dead` AND `evictedOnEveryJoined` is false (must fence).
+    fake.p1.state = .live;
+    fake.p1.term = 3;
+    try testing.expectEqual(member_fence.Currency.dead, js0.liveOnEveryJoinedWith(who0, reader));
+    try testing.expect(!js0.evictedOnEveryJoinedWith(who0, reader));
 }

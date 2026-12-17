@@ -324,12 +324,22 @@ pub const ManagerHandlers = struct {
         if (self.mgr.peer_gate) |g| g.enter(g.ctx);
         const out = self.mgr.joinAppender(.{ .identity = pageIdentity(r.identity), .ring_want_bytes = r.ring_want_bytes, .home_volume = r.volume, .host_key = r.host_key }) catch |e| return classifyVerb(e);
         // The tails ride the scratch: the segments, then the grant runs.
-        const segs: []align(1) verbs.RunWire = @ptrCast(scratch[0 .. out.ring_segments.len * @sizeOf(verbs.RunWire)]);
+        const tails = packJoinTails(&out, scratch);
+        return .{ .ok = .{ .join_appender = .{ .head = .{ .appender_id = out.appender_id, .already = @intFromBool(out.already), .n_segments = out.ring_segments.len, .n_grant = out.n_grant, .reserved = 0, .page_addr = out.page_addr, .node_seq_base = out.node_seq_base, .ring_bytes = out.ring_segments.totalBytes() }, .segments = tails.segs, .grant = tails.grant } } };
+    }
+
+    /// Pack a `Joined` reply's ring-segment and grant-run wire tails into
+    /// `scratch`. Widen the `u8` counts to `usize` before multiplying by
+    /// `@sizeOf` (16 B) — `n_grant >= 16` or `n_segments >= 16` otherwise
+    /// overflows `u8` (observed on remount after a fragmented metadata heap).
+    fn packJoinTails(out: *const manager.Joined, scratch: []u8) struct { segs: []align(1) verbs.RunWire, grant: []align(1) verbs.GrantRunWire } {
+        const seg_bytes = @as(usize, out.ring_segments.len) * @sizeOf(verbs.RunWire);
+        const segs: []align(1) verbs.RunWire = @ptrCast(scratch[0..seg_bytes]);
         for (out.ring_segments.slice(), 0..) |s, i| segs[i] = .{ .start = s.start, .len = s.len };
-        const gstart = segs.len * @sizeOf(verbs.RunWire);
-        const grant: []align(1) verbs.GrantRunWire = @ptrCast(scratch[gstart .. gstart + out.n_grant * @sizeOf(verbs.GrantRunWire)]);
+        const grant_bytes = @as(usize, out.n_grant) * @sizeOf(verbs.GrantRunWire);
+        const grant: []align(1) verbs.GrantRunWire = @ptrCast(scratch[seg_bytes .. seg_bytes + grant_bytes]);
         for (out.grantRuns(), 0..) |g, i| grant[i] = .{ .start = g.start, .len = g.len, .reserved = 0 };
-        return .{ .ok = .{ .join_appender = .{ .head = .{ .appender_id = out.appender_id, .already = @intFromBool(out.already), .n_segments = out.ring_segments.len, .n_grant = out.n_grant, .reserved = 0, .page_addr = out.page_addr, .node_seq_base = out.node_seq_base, .ring_bytes = out.ring_segments.totalBytes() }, .segments = segs, .grant = grant } } };
+        return .{ .segs = segs, .grant = grant };
     }
 
     fn serveLeave(ctx: *anyopaque, req: *const service.Request, _: []u8) service.Answer {
@@ -1406,4 +1416,34 @@ test "linux: two in-process daemons over REAL TCP on loopback — B dials A's li
     try testing.expectEqual(reclaims0 + 1, park.stats.slot_lease_reclaims.load());
     try testing.expect(!gate.isParked());
     try testing.expectEqual(shard.Liveness.live, succ.liveness(member.id, t_self_at + 5_000));
+}
+
+test "serveJoin packs >= 16 ring segments and grant runs without u8 * @sizeOf overflow (red: fragmented heap rejoin panicked with integer overflow at n_grant >= 16)" {
+    var joined: manager.Joined = .{
+        .appender_id = 2,
+        .page_addr = 4096,
+        .term = 3,
+        .generation = 1,
+        .head_hint = 0,
+        .ring_segments = .{},
+        .grant = undefined,
+        .n_grant = 0,
+        .already = false,
+        .node_seq_base = 1 << 38,
+    };
+    const seg_n: u8 = @intCast(joined.ring_segments.items.len);
+    for (0..seg_n) |i| {
+        joined.ring_segments.items[i] = .{ .start = @as(u64, i + 1) * 4096, .len = 4096 };
+    }
+    joined.ring_segments.len = seg_n;
+    const grant_n: u8 = @intCast(@min(joined.grant.len, 24));
+    for (0..grant_n) |i| {
+        joined.grant[i] = .{ .start = @as(u64, i) * 10, .len = 2 };
+    }
+    joined.n_grant = grant_n;
+    var scratch: [4096]u8 = undefined;
+    const tails = ManagerHandlers.packJoinTails(&joined, &scratch);
+    try testing.expectEqual(@as(usize, seg_n), tails.segs.len);
+    try testing.expectEqual(@as(usize, grant_n), tails.grant.len);
+    try testing.expectEqual(@as(u64, @as(u64, grant_n - 1) * 10), tails.grant[grant_n - 1].start);
 }

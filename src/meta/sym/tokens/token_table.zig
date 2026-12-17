@@ -574,6 +574,10 @@ pub fn coreError(e: Error) errors.Error {
 const Grant = struct {
     client: ClientId,
     under_recall: bool = false,
+    /// Monotone per-grant recall generation: bumped whenever `recallAndWait`
+    /// transitions `under_recall` to true so `serveGrant` detects a recall
+    /// that ran and already settled during `buildPage`.
+    recall_gen: u64 = 0,
     /// A recalled grant stays registered until this instant (decision
     /// 0003 §AG.2's pin, at the holder): the reader's kernel may serve
     /// what it was told under the token for the kernel's longest TTL, and
@@ -612,9 +616,18 @@ const Client = struct {
     grants: u32 = 0,
     /// The client's latest grant ask (the lease oracle's `since_ns`).
     contact_ns: u64 = 0,
-    /// At most ONE in-flight frame per client: the pass is serialized per
-    /// volume and waits for the frames it issued before it proceeds.
-    frame: ?Frame = null,
+    /// In-flight recall frames for this client. A multi-MDT holder runs one
+    /// conveyor per metadata volume (plus on-demand `recallObject` calls)
+    /// concurrently against one `Holder`, so multiple frames may be in flight
+    /// to one client at once. Each `(object, client)` grant is owned by at
+    /// most one frame (`g.under_recall`), and a frame's `objects` list is
+    /// immutable once its issuing `recallAndWait` releases `lock`.
+    frames: std.ArrayListUnmanaged(Frame) = .empty,
+
+    fn findFrame(self: *const Client, frame_id: u64) ?usize {
+        for (self.frames.items, 0..) |f, i| if (f.frame_id == frame_id) return i;
+        return null;
+    }
 };
 
 pub const GrantAsk = struct {
@@ -680,9 +693,9 @@ pub const Holder = struct {
     /// Acks, retirements and sweeps wake the pass AND the grants waiting
     /// out a pending recall.
     ack_wake: sync.Notify = .init,
-    /// The RTT cut points of the batch in flight.
-    last_send_ns: u64 = 0,
-    last_ack_ns: u64 = 0,
+    /// The latest recall ack timestamp (atomic so concurrent `recallAndWait`
+    /// passes on distinct metadata volumes read the RTT cut race-free).
+    last_ack_ns: std.atomic.Value(u64) = .init(0),
     /// The test holds (`Seams`): released by `releaseHold`.
     hold: std.atomic.Value(u32) = .init(0),
     hold_wake: sync.Notify = .init,
@@ -760,7 +773,10 @@ pub const Holder = struct {
         while (it.next()) |h| h.list.deinit(self.gpa);
         self.objects.deinit(self.gpa);
         var ct = self.clients.valueIterator();
-        while (ct.next()) |c| if (c.frame) |*f| f.objects.deinit(self.gpa);
+        while (ct.next()) |c| {
+            for (c.frames.items) |*f| f.objects.deinit(self.gpa);
+            c.frames.deinit(self.gpa);
+        }
         self.clients.deinit(self.gpa);
         self.recalled.deinit(self.gpa);
         self.gate.deinit();
@@ -784,9 +800,10 @@ pub const Holder = struct {
 
     // ---- the lane (every function below runs under `lock`) ----
 
-    /// Register `(object, client)` asked at `now_ns`; true when it was
-    /// already held.
-    fn registerLocked(self: *Holder, object: Object, client: ClientId, now_ns: u64) Error!bool {
+    /// Register `(object, client)` asked at `now_ns`; returns the grant's
+    /// current `recall_gen` so `serveGrant` detects any recall that ran (and
+    /// even finished) during `buildPage`.
+    fn registerLocked(self: *Holder, object: Object, client: ClientId, now_ns: u64) Error!u64 {
         const c = self.clients.getPtr(client) orelse blk: {
             if (self.clients.count() >= self.cap_clients) return error.TableFull;
             self.clients.putAssumeCapacity(client, .{});
@@ -806,12 +823,12 @@ pub const Holder = struct {
         if (h.find(client)) |i| {
             // A fresh ask on a pinned-recalled grant: live again.
             h.list.items[i].recalled_until_ns = 0;
-            return true;
+            return h.list.items[i].recall_gen;
         }
         try h.list.append(self.gpa, .{ .client = client });
         c.grants += 1;
         stats.dlm_token_outstanding.add(1);
-        return false;
+        return 0;
     }
 
     /// Drop `(object, client)`; true when it was held.
@@ -830,23 +847,26 @@ pub const Holder = struct {
     }
 
     fn pendingRecallLocked(self: *Holder, object: Object, client: ClientId) bool {
-        const c = self.clients.getPtr(client) orelse return false;
-        const f = &(c.frame orelse return false);
-        for (f.objects.items) |o| if (o == object) return true;
-        return false;
+        const h = self.objects.getPtr(object) orelse return false;
+        const i = h.find(client) orelse return false;
+        return h.list.items[i].under_recall;
     }
 
-    /// Retire a client's frame: every object it names leaves the table.
-    /// The frame's grants retire: unregistered, or — an ACK at a holder
-    /// with a kernel pin (`pin_from_ns` = the ack's instant) — kept
-    /// registered until the pin's end, so the next change recalls the
-    /// reader again while its kernel may still serve the token's answers.
-    /// An expiry or a sweep (`pin_from_ns` null) unregisters: a reader
-    /// that stopped acking is owed nothing.
-    fn retireFrameLocked(self: *Holder, client: ClientId, pin_from_ns: ?u64) u32 {
+    fn grantUnrecalledLocked(self: *const Holder, object: Object, client: ClientId, reg_gen: u64) bool {
+        const h = self.objects.getPtr(object) orelse return false;
+        const i = h.find(client) orelse return false;
+        const g = h.list.items[i];
+        return !g.under_recall and g.recalled_until_ns == 0 and g.recall_gen == reg_gen;
+    }
+
+    /// Retire one frame of `client` (`idx` in `c.frames`): every object it
+    /// names leaves `under_recall` — unregistered, or (an ACK at a holder
+    /// with a kernel pin) kept registered until the pin's end, so the next
+    /// change recalls the reader again while its kernel may still serve the
+    /// token's answers. An expiry or a sweep (`pin_from_ns` null) unregisters.
+    fn retireFrameAtLocked(self: *Holder, client: ClientId, idx: usize, pin_from_ns: ?u64) u32 {
         const c = self.clients.getPtr(client) orelse return 0;
-        var f = c.frame orelse return 0;
-        c.frame = null;
+        var f = c.frames.swapRemove(idx);
         var n: u32 = 0;
         for (f.objects.items) |o| {
             if (pin_from_ns != null and self.kernel_pin_ns != 0) {
@@ -858,6 +878,15 @@ pub const Holder = struct {
             n += @intFromBool(self.unregisterLocked(o, client));
         }
         f.objects.deinit(self.gpa);
+        return n;
+    }
+
+    fn retireAllFramesLocked(self: *Holder, client: ClientId, pin_from_ns: ?u64) u32 {
+        const c = self.clients.getPtr(client) orelse return 0;
+        var n: u32 = 0;
+        while (c.frames.items.len != 0) {
+            n += self.retireFrameAtLocked(client, c.frames.items.len - 1, pin_from_ns);
+        }
         return n;
     }
 
@@ -916,11 +945,11 @@ pub const Holder = struct {
     }
 
     /// A client the owner says EXPIRED loses every grant NOW; its pending
-    /// frame completes as `expired_with_lease`.
+    /// frames complete as `expired_with_lease`.
     fn sweepClientLocked(self: *Holder, client: ClientId, summary: ?*RecallSummary) void {
         const c = self.clients.getPtr(client) orelse return;
-        if (c.frame != null) {
-            const n = self.retireFrameLocked(client, null);
+        if (c.frames.items.len != 0) {
+            const n = self.retireAllFramesLocked(client, null);
             stats.dlm_token_recall_expired_with_lease.add(n);
             if (summary) |s| s.expired_with_lease += n;
         }
@@ -933,7 +962,10 @@ pub const Holder = struct {
         }
         for (gone.items) |o| swept += @intFromBool(self.unregisterLocked(o, client));
         stats.dlm_token_lease_swept_grants.add(swept);
-        _ = self.clients.remove(client);
+        if (self.clients.fetchRemove(client)) |kv| {
+            var cl = kv.value;
+            cl.frames.deinit(self.gpa);
+        }
     }
 
     fn sweepExpiredLocked(self: *Holder, now_ns: u64, summary: ?*RecallSummary) void {
@@ -951,15 +983,20 @@ pub const Holder = struct {
     /// `expired_with_lease`; a LIVE client is the must-stay-0 — the token
     /// is retired and the commit PROCEEDS either way.
     fn expireOverdueLocked(self: *Holder, now_ns: u64, summary: *RecallSummary) void {
-        var overdue: std.ArrayListUnmanaged(ClientId) = .empty;
+        const Overdue = struct { client: ClientId, frame_id: u64 };
+        var overdue: std.ArrayListUnmanaged(Overdue) = .empty;
         defer overdue.deinit(self.gpa);
         var it = self.clients.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.frame) |f| if (now_ns >= f.deadline_ns) overdue.append(self.gpa, e.key_ptr.*) catch break;
+            for (e.value_ptr.frames.items) |f| {
+                if (now_ns >= f.deadline_ns) overdue.append(self.gpa, .{ .client = e.key_ptr.*, .frame_id = f.frame_id }) catch break;
+            }
         }
-        for (overdue.items) |c| {
-            const verdict = self.oracle.verdict(self.oracle.ctx, c, self.clients.get(c).?.contact_ns, now_ns);
-            const n = self.retireFrameLocked(c, null);
+        for (overdue.items) |ov| {
+            const cl = self.clients.getPtr(ov.client) orelse continue;
+            const idx = cl.findFrame(ov.frame_id) orelse continue;
+            const verdict = self.oracle.verdict(self.oracle.ctx, ov.client, cl.contact_ns, now_ns);
+            const n = self.retireFrameAtLocked(ov.client, idx, null);
             if (verdict == .live) {
                 stats.dlm_token_recall_timeouts_live.fire("a recall stood unacked past the lease TTL by a member the owner lists LIVE; the token is retired and the commit proceeds");
                 summary.timeouts_live += n;
@@ -984,8 +1021,8 @@ pub const Holder = struct {
         var wake = now_ns + expiryTickNs(self.recallDeadlineNs());
         var it = self.clients.iterator();
         while (it.next()) |e| {
-            const f = e.value_ptr.frame orelse continue;
-            wake = @min(wake, f.deadline_ns);
+            if (e.value_ptr.frames.items.len == 0) continue;
+            for (e.value_ptr.frames.items) |f| wake = @min(wake, f.deadline_ns);
             if (self.oracle.remaining(self.oracle.ctx, e.key_ptr.*, now_ns)) |rem| wake = @min(wake, now_ns + rem);
         }
         return wake;
@@ -1002,28 +1039,45 @@ pub const Holder = struct {
         const t0 = clock.monotonicNs();
         try self.gate.passBegin(io, objects);
         const deadline = self.recallDeadlineNs();
-        var clients_hit: std.ArrayListUnmanaged(ClientId) = .empty;
-        defer clients_hit.deinit(self.gpa);
+        const IssuedFrame = struct { client: ClientId, frame_id: u64 };
+        var issued: std.ArrayListUnmanaged(IssuedFrame) = .empty;
+        defer issued.deinit(self.gpa);
+        var already_outstanding: u32 = 0;
         {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
             self.sweepExpiredLocked(t0, &summary);
-            self.last_send_ns = t0;
-            self.last_ack_ns = t0;
             for (objects) |o| {
                 self.dropExpiredPinsLocked(o, t0);
                 const h = self.objects.getPtr(o) orelse continue;
                 var fanout: usize = 0;
                 for (h.list.items) |*g| {
-                    if (g.under_recall) continue;
-                    const c = self.clients.getPtr(g.client).?;
-                    if (c.frame == null) {
-                        c.frame = .{ .frame_id = self.next_frame_id, .issued_ns = t0, .deadline_ns = t0 + deadline };
-                        self.next_frame_id += 1;
-                        try clients_hit.append(self.gpa, g.client);
+                    if (g.under_recall) {
+                        already_outstanding += 1;
+                        continue;
                     }
-                    try c.frame.?.objects.append(self.gpa, o);
+                    const c = self.clients.getPtr(g.client).?;
+                    // Each `recallAndWait` allocates its own frame per client
+                    // so concurrent passes (multi-MDT conveyors or on-demand
+                    // `recallObject`) never append objects onto a frame whose
+                    // push already copied its slice.
+                    const frame_ptr: *Frame = blk: {
+                        for (issued.items) |iss| {
+                            if (iss.client == g.client) {
+                                const fi = c.findFrame(iss.frame_id).?;
+                                break :blk &c.frames.items[fi];
+                            }
+                        }
+                        const fid = self.next_frame_id;
+                        self.next_frame_id += 1;
+                        try c.frames.append(self.gpa, .{ .frame_id = fid, .issued_ns = t0, .deadline_ns = t0 + deadline });
+                        errdefer _ = c.frames.pop();
+                        try issued.append(self.gpa, .{ .client = g.client, .frame_id = fid });
+                        break :blk &c.frames.items[c.frames.items.len - 1];
+                    };
+                    try frame_ptr.objects.append(self.gpa, o);
                     g.under_recall = true;
+                    g.recall_gen +%= 1;
                     fanout += 1;
                 }
                 if (fanout != 0) {
@@ -1032,38 +1086,37 @@ pub const Holder = struct {
                 }
             }
         }
-        if (summary.recalled == 0) {
+        if (summary.recalled == 0 and already_outstanding == 0) {
             self.holdIfArmed(io, self.seams.conveyor_hold_post_recall);
             return summary;
         }
-        stats.dlm_token_recalls.add(summary.recalled);
-        stats.dlm_token_recall_batches.inc();
-        summary.frames = @intCast(clients_hit.items.len);
+        if (summary.recalled != 0) {
+            stats.dlm_token_recalls.add(summary.recalled);
+            stats.dlm_token_recall_batches.inc();
+        }
+        summary.frames = @intCast(issued.items.len);
         // Push one frame per reader; a frame the push acked inline retires
         // at once (the reply IS the ack).
-        for (clients_hit.items) |c| {
-            var frame_id: u64 = 0;
+        var last_send_ns: u64 = t0;
+        for (issued.items) |iss| {
             var objs: []const Object = &.{};
             {
                 self.lock.lockUncancelable(io);
                 defer self.lock.unlock(io);
-                const cl = self.clients.getPtr(c) orelse continue;
-                const f = cl.frame orelse continue;
-                frame_id = f.frame_id;
-                objs = self.gpa.dupe(Object, f.objects.items) catch continue;
+                const cl = self.clients.getPtr(iss.client) orelse continue;
+                const fi = cl.findFrame(iss.frame_id) orelse continue;
+                objs = self.gpa.dupe(Object, cl.frames.items[fi].objects.items) catch continue;
             }
             defer self.gpa.free(objs);
             const own = namesUnder(self.gpa, objs, names) catch RecallNames{ .unnamed = names.unnamed or names.notes.len != 0 };
             defer self.gpa.free(own.notes);
-            const verdict = pusher.push(pusher.ctx, c, frame_id, objs, own);
-            self.last_send_ns = clock.monotonicNs();
-            if (verdict == .acked) _ = self.serveAck(io, c, frame_id);
+            const verdict = pusher.push(pusher.ctx, iss.client, iss.frame_id, objs, own);
+            last_send_ns = clock.monotonicNs();
+            if (verdict == .acked) _ = self.serveAck(io, iss.client, iss.frame_id);
         }
-        // Wait for the recalls this pass ISSUED: a grant registered after
-        // the union went in flight is parked on the gate, never counted.
-        // The owner's word is read AFTER the wake is armed (register-then-
-        // check): a census that lands between the two is swept here, one
-        // that lands after wakes the wait (`sweepExpired`).
+        // Wait for the recalls covering `objects` (both frames this pass
+        // issued and any concurrent pass's frame already recalling an object
+        // in `objects`).
         while (true) {
             var n = self.ack_wake.notified();
             const pre = n.enable(io);
@@ -1092,8 +1145,8 @@ pub const Holder = struct {
         }
         const t_end = clock.monotonicNs();
         // The exact-sum cuts: clamp monotone into [t0, t_end].
-        const t_send = std.math.clamp(self.last_send_ns, t0, t_end);
-        const t_drain = std.math.clamp(self.last_ack_ns, t_send, t_end);
+        const t_send = std.math.clamp(last_send_ns, t0, t_end);
+        const t_drain = std.math.clamp(self.last_ack_ns.load(.monotonic), t_send, t_end);
         stats.dlm_token_recall_rtt_send.record(t_send - t0);
         stats.dlm_token_recall_rtt_drain.record(t_drain - t_send);
         stats.dlm_token_recall_rtt_ack.record(t_end - t_drain);
@@ -1128,14 +1181,15 @@ pub const Holder = struct {
         {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
-            const c = self.clients.getPtr(client);
-            const live = if (c) |cl| (if (cl.frame) |f| f.frame_id == frame_id else false) else false;
-            if (!live) {
+            const cl = self.clients.getPtr(client);
+            const idx = if (cl) |c| c.findFrame(frame_id) else null;
+            if (idx == null) {
                 log.debug("tokens: stale recall ack frame {d} from client {x} matched nothing", .{ frame_id, client });
                 return 0;
             }
-            self.last_ack_ns = clock.monotonicNs();
-            n = self.retireFrameLocked(client, self.last_ack_ns);
+            const ack_ns = clock.monotonicNs();
+            self.last_ack_ns.store(ack_ns, .monotonic);
+            n = self.retireFrameAtLocked(client, idx.?, ack_ns);
             stats.dlm_token_recall_acks.add(n);
         }
         self.ack_wake.notifyWaiters(io);
@@ -1207,7 +1261,7 @@ pub const Holder = struct {
             while (it.next()) |e| {
                 if (self.oracle.verdict(self.oracle.ctx, e.key_ptr.*, e.value_ptr.contact_ns, now_ns) != .expired) continue;
                 n += 1;
-                if (e.value_ptr.frame == null) expired.append(self.gpa, e.key_ptr.*) catch break;
+                if (e.value_ptr.frames.items.len == 0) expired.append(self.gpa, e.key_ptr.*) catch break;
             }
             for (expired.items) |c| self.sweepClientLocked(c, null);
         }
@@ -1258,11 +1312,11 @@ pub const Holder = struct {
             // when the member stopped acking.
             if (self.refuseExpired(ask.client)) return .not_member;
             // Register FIRST (the lane's lock), THEN check the gate.
-            {
+            const reg_gen = blk: {
                 self.lock.lockUncancelable(io);
                 defer self.lock.unlock(io);
-                _ = try self.registerLocked(ask.object, ask.client, now);
-            }
+                break :blk try self.registerLocked(ask.object, ask.client, now);
+            };
             // THEN the holder state a write parked after `prepare` ran: that
             // write's look at the filter may have preceded the registration
             // above, so it landed nothing — this check, after the
@@ -1297,14 +1351,15 @@ pub const Holder = struct {
             // A pass that took the object in flight DURING the read: the
             // records may be pre-commit — re-park and re-read.
             if (self.gate.admission(io, ask.object) == .park) continue;
-            // A recall landed inside the read: the registration is doomed;
-            // repeat (the wait above drains it).
-            const recalled = blk: {
+            // A recall landed (or even completed + pinned/unregistered!) inside
+            // the read: the registration is no longer live at `reg_gen`; repeat
+            // so we never return a pre-commit page or an untracked token.
+            const still_live = blk: {
                 self.lock.lockUncancelable(io);
                 defer self.lock.unlock(io);
-                break :blk self.pendingRecallLocked(ask.object, ask.client);
+                break :blk self.grantUnrecalledLocked(ask.object, ask.client, reg_gen);
             };
-            if (recalled) continue;
+            if (!still_live) continue;
             stats.dlm_token_grants_served.inc();
             return .{ .granted = page };
         }
@@ -1603,4 +1658,180 @@ test "the gate is a refcount: two users keep an object in flight until the LAST 
     try testing.expectEqual(Admission.proceed, g.admission(io, 2));
     g.settle(io, &.{99});
     try testing.expectEqual(@as(usize, 0), g.inflightCount(io));
+}
+
+test "concurrent recallAndWait on distinct objects (multi-MDT) never drops a recall onto an already-copied frame" {
+    const io = testing.io;
+    var h = try Holder.init(testing.allocator, io, 1, LeaseOracle.none, 16, 4);
+    defer h.deinit();
+    h.setKernelPin(io, 1000 * ns_per_ms);
+
+    const DummySource = struct {
+        fn inode(_: *anyopaque, _: Object) SourceError!?record.InodeValue {
+            return .{ .mode = 0o040755, .nlink = 2 };
+        }
+        fn xattrs(_: *anyopaque, _: Allocator, _: Object, _: *std.ArrayList(XattrRec)) SourceError!void {}
+        fn dentries(_: *anyopaque, _: Allocator, _: Object, _: u64, _: usize, _: *std.ArrayList(DirRec)) SourceError!bool {
+            return false;
+        }
+        fn blockMap(_: *anyopaque, _: Allocator, _: Object, _: u32, _: usize, _: *std.ArrayList(record.MapRecordView)) SourceError!bool {
+            return false;
+        }
+    };
+    var dummy: u8 = 0;
+    const src: RecordSource = .{ .ctx = &dummy, .inode = &DummySource.inode, .xattrs = &DummySource.xattrs, .dentries = &DummySource.dentries, .blockMap = &DummySource.blockMap };
+    const scratch = try testing.allocator.alloc(u8, frame.CONTROL_CAP);
+    defer testing.allocator.free(scratch);
+
+    // Client 7 holds live grants on obj 10 (vol 1) and obj 20 (vol 0).
+    for ([_]Object{ 10, 20 }) |o| {
+        const rep = try h.serveGrant(io, .{ .client = 7, .object = o, .wants_dentries = false, .wants_records = false, .after = 0, .xattr_after = "" }, src, scratch);
+        try testing.expect(rep == .granted);
+    }
+
+    const PushState = struct {
+        io: Io,
+        in_push10: std.atomic.Value(bool) = .init(false),
+        release10: std.atomic.Value(bool) = .init(false),
+        wake_in: sync.Notify = .init,
+        wake_rel: sync.Notify = .init,
+        mu: sync.Mutex = .init,
+        pushed_10: u32 = 0,
+        pushed_20: u32 = 0,
+
+        fn push(ctx: *anyopaque, _: ClientId, _: u64, objects: []const Object, _: RecallNames) PushVerdict {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var has_10 = false;
+            self.mu.lockUncancelable(self.io);
+            for (objects) |o| {
+                if (o == 10) {
+                    self.pushed_10 += 1;
+                    has_10 = true;
+                }
+                if (o == 20) self.pushed_20 += 1;
+            }
+            self.mu.unlock(self.io);
+            if (has_10) {
+                self.in_push10.store(true, .release);
+                self.wake_in.notifyWaiters(self.io);
+                while (!self.release10.load(.acquire)) {
+                    var n = self.wake_rel.notified();
+                    const pre = n.enable(self.io);
+                    if (self.release10.load(.acquire)) {
+                        n.cancel(self.io);
+                        break;
+                    }
+                    if (!pre) n.waitUncancelable(self.io) else n.cancel(self.io);
+                }
+            }
+            return .acked;
+        }
+    };
+    var ps: PushState = .{ .io = io };
+    const pusher: Pusher = .{ .ctx = &ps, .push = &PushState.push };
+
+    // Thread A recalls obj 10 (vol 1) and parks mid-push (after copying its frame's objects).
+    const tA = try std.Thread.spawn(.{}, struct {
+        fn run(holder: *Holder, io_: Io, p: Pusher) void {
+            _ = holder.recallAndWait(io_, &.{10}, .{}, p) catch unreachable;
+            holder.settle(io_, &.{10});
+        }
+    }.run, .{ &h, io, pusher });
+
+    while (!ps.in_push10.load(.acquire)) {
+        var n = ps.wake_in.notified();
+        const pre = n.enable(io);
+        if (ps.in_push10.load(.acquire)) {
+            n.cancel(io);
+            break;
+        }
+        if (!pre) n.waitUncancelable(io) else n.cancel(io);
+    }
+
+    // While Thread A is mid-push on client 7, Thread B recalls obj 20 (vol 0).
+    // Thread B MUST issue its own frame to client 7 (never piggyback onto Thread A's already-copied frame).
+    const tB = try std.Thread.spawn(.{}, struct {
+        fn run(holder: *Holder, io_: Io, p: Pusher) void {
+            _ = holder.recallAndWait(io_, &.{20}, .{}, p) catch unreachable;
+            holder.settle(io_, &.{20});
+        }
+    }.run, .{ &h, io, pusher });
+
+    // Wait until obj 20 has entered recall (under_recall or already pushed/acked).
+    while (true) {
+        const progressed = blk: {
+            ps.mu.lockUncancelable(io);
+            defer ps.mu.unlock(io);
+            if (ps.pushed_20 > 0) break :blk true;
+            h.lock.lockUncancelable(io);
+            defer h.lock.unlock(io);
+            break :blk h.pendingRecallLocked(20, 7);
+        };
+        if (progressed) break;
+        std.Thread.yield() catch {};
+    }
+
+    // Let Thread A finish its push (which only delivered obj 10) and join both threads.
+    ps.release10.store(true, .release);
+    ps.wake_rel.notifyWaiters(io);
+    tA.join();
+    tB.join();
+
+    // Client 7 MUST have received a push for BOTH obj 10 AND obj 20.
+    try testing.expectEqual(@as(u32, 1), ps.pushed_10);
+    try testing.expectEqual(@as(u32, 1), ps.pushed_20);
+}
+
+test "serveGrant re-reads when a full recall + settle completes during buildPage" {
+    const io = testing.io;
+    var h = try Holder.init(testing.allocator, io, 1, LeaseOracle.none, 16, 4);
+    defer h.deinit();
+    h.setKernelPin(io, 1000 * ns_per_ms);
+
+    const RacingSource = struct {
+        holder: *Holder,
+        io: Io,
+        size: std.atomic.Value(u64) = .init(100),
+        raced: std.atomic.Value(bool) = .init(false),
+
+        fn push(_: *anyopaque, _: ClientId, _: u64, _: []const Object, _: RecallNames) PushVerdict {
+            return .acked;
+        }
+        fn inode(ctx: *anyopaque, obj: Object) SourceError!?record.InodeValue {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const s = self.size.load(.acquire);
+            if (!self.raced.swap(true, .acq_rel)) {
+                // Simulate a full commit (recall + ack + mutate + settle) completing
+                // AFTER serveGrant read `s = 100` inside `buildPage` and BEFORE
+                // serveGrant reaches its post-buildPage re-check!
+                const pusher: Pusher = .{ .ctx = self, .push = &push };
+                _ = self.holder.recallAndWait(self.io, &.{obj}, .{}, pusher) catch unreachable;
+                self.size.store(200, .release);
+                self.holder.settle(self.io, &.{obj});
+            }
+            return .{ .mode = 0o100644, .nlink = 1, .size = s };
+        }
+        fn xattrs(_: *anyopaque, _: Allocator, _: Object, _: *std.ArrayList(XattrRec)) SourceError!void {}
+        fn dentries(_: *anyopaque, _: Allocator, _: Object, _: u64, _: usize, _: *std.ArrayList(DirRec)) SourceError!bool {
+            return false;
+        }
+        fn blockMap(_: *anyopaque, _: Allocator, _: Object, _: u32, _: usize, _: *std.ArrayList(record.MapRecordView)) SourceError!bool {
+            return false;
+        }
+    };
+    var rs: RacingSource = .{ .holder = &h, .io = io };
+    const src: RecordSource = .{ .ctx = &rs, .inode = &RacingSource.inode, .xattrs = &RacingSource.xattrs, .dentries = &RacingSource.dentries, .blockMap = &RacingSource.blockMap };
+    const scratch = try testing.allocator.alloc(u8, frame.CONTROL_CAP);
+    defer testing.allocator.free(scratch);
+
+    const rep = try h.serveGrant(io, .{ .client = 9, .object = 42, .wants_dentries = false, .wants_records = false, .after = 0, .xattr_after = "" }, src, scratch);
+    try testing.expect(rep == .granted);
+    const decoded = try record.InodeValue.decode(&std.mem.toBytes(rep.granted.head.attrs));
+    // Must have looped and read the post-commit size 200, AND left the grant live (not pinned-recalled).
+    try testing.expectEqual(@as(u64, 200), decoded.size);
+    h.lock.lockUncancelable(io);
+    defer h.lock.unlock(io);
+    const holders = h.objects.getPtr(42).?;
+    const idx = holders.find(9).?;
+    try testing.expectEqual(@as(u64, 0), holders.list.items[idx].recalled_until_ns);
 }

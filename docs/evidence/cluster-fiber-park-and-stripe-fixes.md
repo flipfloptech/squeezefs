@@ -22,6 +22,10 @@ Follow-up profiling and root-cause analysis on the live 3-node Slurm cluster (`4
    - Carried `expected_write_epoch` on `RECORD_SHIP_PUBLISH_PROMOTE`, bumped `writeEpoch` on `writeInline` / `writeStaged` / `promoteStaged`, and required matching non-zero `write_epoch` in `promoteLayoutConflicts` when `p.size > 0` (preserving uncontended foreign inline promotions per charter §5.5 while rejecting stale-token races).
    - Fixed `SHIP_WRITE_MAX` from `1 << 20` (which overflowed `frame.CONTROL_CAP = 1 << 20` once the 24 B `ShipWriteHead` was added, poisoning TCP sessions on 1 MiB `shipForeignWrite` calls) to `frame.CONTROL_CAP - @sizeOf(ShipWriteHead) - codec.TAIL_ALIGN` with a `comptime` size assertion.
 
+7. **`servedMergeBlocks` mapped transient `SlotBusy` / `Deferred` commits to `error.Io` + `cluster_wire_service_refusals` tripwire** (`src/data/plane.zig`):
+   - Caught by full-gate smoke shard `6/16` (`A LIVE MEMBER EVICTED WITH NOTHING UN-LANDED RE-JOINS IN PLACE`): right after A evicted B and recovered B's slot, B re-joined in place and sent `merge_blocks` while A's slot was under the coherence hold / handover (`KvBackend.commit` returning `error.SlotBusy`). `mergeLocked` / `crossing` / `kvmapMerge` / `barrierSweep` logged `log.err` and collapsed `SlotBusy`/`Deferred` into `error.Transient`, which `servedMergeBlocks` turned into `error.Io` and 24 `cluster_wire_service_refusals` tripwires.
+   - Preserved `SlotBusy` and `Deferred` through `MergeLockedError` without `log.err`, mapping `SlotBusy` → `error.SlotMoved` (matching `record_ship.zig` decision 0003 §CQ so the caller refreshes its holder cache and retries cleanly) and `Deferred` → `error.Deferred` in `mapServedMergeError`.
+
 ## Verification & Before/After Numbers (3-node 12-rank Slurm IO500, `--stonewall 5`)
 
 - **Red-first unit tests (all verified RED → GREEN):**
@@ -32,6 +36,7 @@ Follow-up profiling and root-cause analysis on the live 3-node Slurm cluster (`4
   - `fuse.handler.kv_fs`: `contended foreign sub-block write shortcuts to shipForeignWrite before layoutKindView/readLayout`.
   - `meta.sym.xv.two_holders`: `stripe migrateOne revalidates under guards`.
   - `meta.tree`: `descend evicts a stale clean cached child node`.
+  - `data.plane`: `servedMergeBlocks maps SlotBusy and Deferred commits to SlotMoved/Deferred instead of Io tripwire`.
 - **Static checks & targeted suites:** `zig build fmt`, `zig build rails`, unit suites (`exec.lane`, `wire`, `meta.sym.joined`, `meta.sym.xv`, `meta.tree`, `data.warm_ladder`, `fuse.handler.kv_fs`), and multi-host smoke rows (`IOR-HARD`, `THE SHARED HOT DIRECTORY ACROSS DAEMONS`, `THE TWO-DAEMON MATRIX`) all PASS.
 - **Live 3-node Slurm cluster (2 MDT + 2 OST, NVMe-oF TCP):**
   - Standalone 3-node `ior-hard` (200 segs × 3): **39.3–51.0 MiB/s** write (2.1–2.7 s vs 10.0 MiB/s / 10.5 s before — **4.8–5.1× faster**), 257–371 MiB/s read, **0 read mismatches**.

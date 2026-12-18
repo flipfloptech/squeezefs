@@ -1178,12 +1178,7 @@ pub const DataPlane = struct {
             if (clipped != 0) stats.layout_map_merge_clipped_blocks.add(clipped);
             if (kn == 0) return .{ .served = .{ .clipped = clipped, .new_size = cur_sz } };
         };
-        var out = self.mergeLocked(req, if (host_res.active) &host_res else null) catch |e| return switch (e) {
-            error.NotFound => error.Gone,
-            error.OutOfMemory => error.OutOfMemory,
-            error.BlockConflict => .conflict,
-            else => error.Io,
-        };
+        var out = self.mergeLocked(req, if (host_res.active) &host_res else null) catch |e| return mapServedMergeError(e);
         self.bumpWriteEpoch(ino);
         for (req.inserts) |ins| {
             const b_start = @as(u64, ins.block) * self.block_size;
@@ -4370,12 +4365,43 @@ pub const DataPlane = struct {
             if (clipped != 0) stats.layout_map_merge_clipped_blocks.add(clipped);
             if (n == 0) return .{ .clipped = clipped };
         };
-        var out = try self.mergeLocked(req, null);
+        var out = self.mergeLocked(req, null) catch |e| return switch (e) {
+            error.SlotBusy, error.Deferred => error.Transient,
+            else => |err| err,
+        };
         out.clipped = clipped;
         return out;
     }
 
-    fn mergeLocked(self: *DataPlane, req: seams.MergeRequest, host_res: ?*quota_qsd.QuotaReservation) seams.MergeError!seams.MergeOutcome {
+    const MergeLockedError = seams.MergeError || error{ SlotBusy, Deferred };
+
+    fn classifyMergeCommitError(e: meta_set.Error) MergeLockedError {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
+            error.SlotBusy => error.SlotBusy,
+            error.Deferred => error.Deferred,
+            else => error.Transient,
+        };
+    }
+
+    /// Map a `mergeLocked` error onto `record_ship.MergeFace`'s typed wire
+    /// outcomes (decision 0003 §CQ): a slot in coherence-hold or handover
+    /// (`SlotBusy`) answers `SlotMoved` so the caller refreshes its holder
+    /// cache and retries cleanly instead of firing `cluster_wire_service_refusals`,
+    /// and `Deferred` answers `Deferred`.
+    fn mapServedMergeError(e: MergeLockedError) record_ship.MergeFace.MergeResultError!record_ship.MergeFace.MergeResult {
+        return switch (e) {
+            error.NotFound => error.Gone,
+            error.OutOfMemory => error.OutOfMemory,
+            error.BlockConflict => .conflict,
+            error.SlotBusy => error.SlotMoved,
+            error.Deferred => error.Deferred,
+            else => error.Io,
+        };
+    }
+
+    fn mergeLocked(self: *DataPlane, req: seams.MergeRequest, host_res: ?*quota_qsd.QuotaReservation) MergeLockedError!seams.MergeOutcome {
         const gpa = self.gpa;
         // A FOREIGN-slot file (the record under its holder's token): the
         // merge is computed here and the publish SHIPS to the holder.
@@ -4463,12 +4489,10 @@ pub const DataPlane = struct {
             holds.drop(out.slice());
             stats.layout_map_merge_failures.inc();
             stats.layout_map_commit_failures.inc();
-            if (self.vols.admitsLine(.block_map_commit)) log.err("ino {d}: the block-map commit of {d} binding(s) failed ({s})", .{ req.ino, req.inserts.len, @errorName(e) });
-            return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
-                else => error.Transient,
-            };
+            if (e != error.SlotBusy and e != error.Deferred and self.vols.admitsLine(.block_map_commit)) {
+                log.err("ino {d}: the block-map commit of {d} binding(s) failed ({s})", .{ req.ino, req.inserts.len, @errorName(e) });
+            }
+            return classifyMergeCommitError(e);
         };
         self.settleMergedBlocks(req.ino, trip_opt, req.inserts, added_blocks, host_res);
         out.holds = holds;
@@ -4894,7 +4918,7 @@ pub const DataPlane = struct {
     /// window's own `±ref`. Every mid-train crash leaves records staged and
     /// the head not flipped: invisible after remount, reconciled by the
     /// next crossing's diff. The crossing counts, logs ONE INFO line.
-    fn crossing(self: *DataPlane, req: seams.MergeRequest, prev: layout.Layout, coll_seq: u8, merged: []const layout.MapEntryWire, out: *seams.MergeOutcome, host_res: ?*quota_qsd.QuotaReservation) seams.MergeError!seams.MergeOutcome {
+    fn crossing(self: *DataPlane, req: seams.MergeRequest, prev: layout.Layout, coll_seq: u8, merged: []const layout.MapEntryWire, out: *seams.MergeOutcome, host_res: ?*quota_qsd.QuotaReservation) MergeLockedError!seams.MergeOutcome {
         const gpa = self.gpa;
         const ino = req.ino;
         self.backend.stampBlockMapTree() catch |e| {
@@ -4961,12 +4985,10 @@ pub const DataPlane = struct {
                 }
                 self.backend.commit(t) catch |e| {
                     stats.layout_map_merge_failures.inc();
-                    log.err("ino {d}: a block-map-tree crossing tx failed to commit ({s}) — the records so far are invisible residue the next crossing reconciles", .{ ino, @errorName(e) });
-                    return switch (e) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
-                        else => error.Transient,
-                    };
+                    if (e != error.SlotBusy and e != error.Deferred) {
+                        log.err("ino {d}: a block-map-tree crossing tx failed to commit ({s}) — the records so far are invisible residue the next crossing reconciles", .{ ino, @errorName(e) });
+                    }
+                    return classifyMergeCommitError(e);
                 };
                 self.settleMergedBlocks(ino, cross_trip, req.inserts, cross_added_blocks, host_res);
                 pos += n;
@@ -4976,12 +4998,10 @@ pub const DataPlane = struct {
             }
             self.backend.commit(t) catch |e| {
                 stats.layout_map_merge_failures.inc();
-                log.err("ino {d}: a block-map-tree crossing tx failed to commit ({s}) — the records so far are invisible residue the next crossing reconciles", .{ ino, @errorName(e) });
-                return switch (e) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
-                    else => error.Transient,
-                };
+                if (e != error.SlotBusy and e != error.Deferred) {
+                    log.err("ino {d}: a block-map-tree crossing tx failed to commit ({s}) — the records so far are invisible residue the next crossing reconciles", .{ ino, @errorName(e) });
+                }
+                return classifyMergeCommitError(e);
             };
             pos += n;
             kvmap.stats.map_migrate_records.add(n);
@@ -5023,7 +5043,7 @@ pub const DataPlane = struct {
     /// extend barrier when the size floor passes a live sweep cursor, then
     /// ONE tx = `kvmap.stageWindow` (the records + the window's `±ref`) and
     /// the head Put only when size or cursor moved. Tree reads are O(window).
-    fn kvmapMerge(self: *DataPlane, req: seams.MergeRequest, prev: layout.Layout, coll_seq: u8, host_res: ?*quota_qsd.QuotaReservation) seams.MergeError!seams.MergeOutcome {
+    fn kvmapMerge(self: *DataPlane, req: seams.MergeRequest, prev: layout.Layout, coll_seq: u8, host_res: ?*quota_qsd.QuotaReservation) MergeLockedError!seams.MergeOutcome {
         const gpa = self.gpa;
         const ino = req.ino;
         for (req.inserts) |ins| {
@@ -5105,12 +5125,10 @@ pub const DataPlane = struct {
             holds.drop(out.slice());
             stats.layout_map_merge_failures.inc();
             stats.layout_map_commit_failures.inc();
-            if (self.vols.admitsLine(.block_map_commit)) log.err("ino {d}: the block-map commit of {d} binding(s) failed ({s})", .{ ino, window.len, @errorName(e) });
-            return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
-                else => error.Transient,
-            };
+            if (e != error.SlotBusy and e != error.Deferred and self.vols.admitsLine(.block_map_commit)) {
+                log.err("ino {d}: the block-map commit of {d} binding(s) failed ({s})", .{ ino, window.len, @errorName(e) });
+            }
+            return classifyMergeCommitError(e);
         };
         self.settleMergedBlocks(ino, kv_trip, window, out.added_blocks, host_res);
         out.holds = holds;
@@ -5156,7 +5174,7 @@ pub const DataPlane = struct {
     /// instant it commits, so it is swept first — chunked txs, each with the
     /// cursor advance (a crash re-runs record-true). Returns the cursor the
     /// merge's head carries: `floor` (or null when the whole residue went).
-    fn barrierSweep(self: *DataPlane, ino: u64, k: u32, floor: u64, frees: *std.ArrayList(Mapping)) seams.MergeError!?u32 {
+    fn barrierSweep(self: *DataPlane, ino: u64, k: u32, floor: u64, frees: *std.ArrayList(Mapping)) MergeLockedError!?u32 {
         const gpa = self.gpa;
         const end: u32 = @intCast(@min(floor, std.math.maxInt(u32)));
         var start = k;
@@ -5219,11 +5237,7 @@ pub const DataPlane = struct {
             self.backend.commit(t) catch |e| {
                 self.releaseHolds().drop(frees.items[before..]);
                 frees.shrinkRetainingCapacity(before);
-                return switch (e) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.VolumeFailed, error.VolumeClosed => error.WriterGuardFenced,
-                    else => error.Transient,
-                };
+                return classifyMergeCommitError(e);
             };
             if (barrier_freed_bytes != 0) if (barrier_trip) |trip| if (self.qsd.load(.acquire)) |q| {
                 q.credit(trip, barrier_freed_bytes, 0, null) catch {};
@@ -6492,6 +6506,21 @@ test "promoteLayoutConflicts: allows matching empty or write-epoch-checked inlin
     try testing.expect(DataPlane.promoteLayoutConflicts(stg, empty_striped, 7, 7));
     try testing.expect(DataPlane.promoteLayoutConflicts(empty_striped, empty_striped, 7, 7));
     try testing.expect(DataPlane.promoteLayoutConflicts(sized_striped, sized_striped, 7, 7));
+}
+
+test "servedMergeBlocks maps SlotBusy and Deferred commits to SlotMoved/Deferred instead of Io tripwire (decision 0003 §CQ)" {
+    try testing.expectEqual(DataPlane.MergeLockedError.SlotBusy, DataPlane.classifyMergeCommitError(error.SlotBusy));
+    try testing.expectEqual(DataPlane.MergeLockedError.Deferred, DataPlane.classifyMergeCommitError(error.Deferred));
+    try testing.expectEqual(DataPlane.MergeLockedError.WriterGuardFenced, DataPlane.classifyMergeCommitError(error.VolumeFailed));
+    try testing.expectEqual(DataPlane.MergeLockedError.OutOfMemory, DataPlane.classifyMergeCommitError(error.OutOfMemory));
+    try testing.expectEqual(DataPlane.MergeLockedError.Transient, DataPlane.classifyMergeCommitError(error.Io));
+
+    try testing.expectError(error.SlotMoved, DataPlane.mapServedMergeError(error.SlotBusy));
+    try testing.expectError(error.Deferred, DataPlane.mapServedMergeError(error.Deferred));
+    try testing.expectError(error.Gone, DataPlane.mapServedMergeError(error.NotFound));
+    try testing.expectError(error.OutOfMemory, DataPlane.mapServedMergeError(error.OutOfMemory));
+    try testing.expectError(error.Io, DataPlane.mapServedMergeError(error.Transient));
+    try testing.expectEqual(record_ship.MergeFace.MergeResult.conflict, try DataPlane.mapServedMergeError(error.BlockConflict));
 }
 
 test "stats JSON names every plane instrument" {

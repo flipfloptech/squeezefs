@@ -359,6 +359,12 @@ pub const Mux = struct {
             return error.ConnectionLost;
         };
         self.last_activity_ns.store(clock.monotonicNs(), .monotonic);
+        // Park through `self.io` (never raw `futex.wait`) so a FUSE worker
+        // fiber awaiting a cluster wire reply yields its cooperative lane to
+        // sibling fibers (e.g. self-applied journal windows) instead of
+        // freezing the worker thread and deadlocking the volume ring.
+        const old_cancel = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(old_cancel);
         const deadline = clock.monotonicNs() + @as(u64, CALL_REPLY_BOUND_MS) * std.time.ns_per_ms;
         while (cell.done.load(.acquire) == 0) {
             const now = clock.monotonicNs();
@@ -369,10 +375,10 @@ pub const Mux = struct {
                     log.warn("cluster wire: {t} to {f} got no reply within {d} ms — its serve parked past the bound, or the peer is gone", .{ @as(verbs.Verb, req), self.link.stream.socket.address, CALL_REPLY_BOUND_MS });
                     return error.HolderUnreachable;
                 }
-                while (cell.done.load(.acquire) == 0) futex.wait(&cell.done, 0);
+                while (cell.done.load(.acquire) == 0) self.io.futexWaitUncancelable(u32, &cell.done.raw, 0);
                 break;
             }
-            _ = futex.waitTimeout(&cell.done, 0, deadline - now);
+            futex.ioWaitTimeout(self.io, &cell.done, 0, deadline - now) catch {};
         }
         const result: CallResult = .{ .status = @fromBackingInt(@intCast(cell.status)), .payload = out[0..cell.len] };
         const err = cell.err;
@@ -429,7 +435,7 @@ pub const Mux = struct {
             if (frame.Status.fromWire(in.header.status) == null) cell.err = error.WireSchemaRefused;
         }
         cell.done.store(1, .release);
-        futex.wakeAll(&cell.done);
+        futex.ioWake(self.io, &cell.done, std.math.maxInt(u32));
     }
 
     /// Poison: every armed call fails `HolderUnreachable` (its frame may
@@ -448,7 +454,7 @@ pub const Mux = struct {
                 cell.err = error.HolderUnreachable;
                 cell.len = 0;
                 cell.done.store(1, .release);
-                futex.wakeAll(&cell.done);
+                futex.ioWake(self.io, &cell.done, std.math.maxInt(u32));
             }
         }
     }

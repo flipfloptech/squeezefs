@@ -1177,7 +1177,7 @@ const RamPublish = struct {
     staged: u32 = 0,
     proofs_seen: usize = 0,
     conflict_promote: bool = false,
-    fn stage(ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, _: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire, promote: bool) record_ship.PublishFace.PublishError!void {
+    fn stage(ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, _: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire, promote: bool, _: u64) record_ship.PublishFace.PublishError!void {
         const self: *RamPublish = @ptrCast(@alignCast(ctx));
         if (promote and self.conflict_promote) return error.Conflict;
         self.staged += 1;
@@ -1785,6 +1785,45 @@ test "the automatic trigger: foreign ships into one directory from MORE THAN ONE
     defer off.deinit();
     try f.b.seedDir(gino(3, 3));
     try testing.expectError(error.StripingOff, off.flip(gino(3, 3), 1, &.{}));
+}
+
+test "stripe migrateOne revalidates under guards: a stale scan record whose dentry was already unlinked from D is never resurrected into the stripe" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    var src_b: StripeSource = .{ .h = &f.b };
+    var st = try Striping.init(&f.b.plane, src_b.src(), src_b.minter(), 2, .{ .fixed = 1 });
+    defer st.deinit();
+    try f.b.seedDir(DIR_B);
+    const dead_ino = try f.b.create(DIR_B, "stale_file", S.IFREG | 0o644);
+    var map = try st.flip(DIR_B, 2, &.{});
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const seed = f.b.store.nameKey();
+
+    // Capture the DirRec as `migratePage`'s pre-lock scan sees it before unlink.
+    var recs: std.ArrayList(stripe.DirRec) = .empty;
+    _ = try src_b.src().page(&src_b, arena, DIR_B, 0, 64, &recs);
+    var stale_rec: ?stripe.DirRec = null;
+    for (recs.items) |r| if (std.mem.eql(u8, r.name, "stale_file")) {
+        stale_rec = r;
+    };
+    try testing.expect(stale_rec != null);
+    const target_stripe = map.routeName("stale_file", seed).stripe;
+
+    // Concurrent unlink re-homes `"stale_file"` into `target_stripe` and removes it.
+    const mut_parent = try st.mutationParent(&map, "stale_file", 2_000);
+    try testing.expectEqual(target_stripe, mut_parent);
+    try f.b.unlink(mut_parent, "stale_file", false);
+    try testing.expect((try stripe.locate(src_b.src(), arena, &map, "stale_file", seed)) == null);
+    try testing.expectEqual(@as(u32, 0), (try f.b.inode(dead_ino)).?.nlink);
+
+    // Background `migratePage` now reaches the stale `DirRec` it scanned earlier:
+    // MUST revalidate under guards and NOT resurrect `"stale_file"` into the stripe!
+    try st.migrateOne(&map, target_stripe, stale_rec.?, 3_000);
+    try testing.expect((try stripe.locate(src_b.src(), arena, &map, "stale_file", seed)) == null);
 }
 
 test "the stats family names every instrument of the xv namespaces" {

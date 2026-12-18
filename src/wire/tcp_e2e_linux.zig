@@ -377,3 +377,124 @@ test "tcp e2e: a stranger without the set's secret is refused at the handshake (
     try testing.expectEqual(retries_before, stats.cluster_wire_dial_retries.load());
     _ = thread_name.classify(listener.CONN_THREAD_NAME);
 }
+
+test "tcp e2e: Mux.call parks only its fiber — a sibling fiber on the same cooperative lane runs while a wire RPC awaits its reply" {
+    const exec = @import("../exec/sqz_io.zig");
+    const sqz = try exec.SqzIo.testInstance();
+    defer sqz.deinit();
+    const io = sqz.io();
+
+    const HoldSvc = struct {
+        entered: futex.Word = .init(0),
+        release: futex.Word = .init(0),
+        fn serve(ctx: *anyopaque, req: *const service.Request, _: []u8) service.Answer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.store(1, .release);
+            futex.wakeAll(&self.entered);
+            while (self.release.load(.acquire) == 0) futex.wait(&self.release, 0);
+            return switch (req.payload) {
+                .resolve_slot => |r| .{ .ok = .{ .resolve_slot = .{ .kind = 0, .reserved = @splat(0), .appender_id = 1, .g = r.slot, .reserved2 = 0 } } },
+                else => .{ .status = .{ .status = .not_manager } },
+            };
+        }
+    };
+    var hold: HoldSvc = .{};
+    var svc: service.Service = .init;
+    svc.register(.resolve_slot, .{ .ctx = &hold, .serve = HoldSvc.serve });
+    const l = try startListener(&svc);
+    defer l.stop();
+
+    const peer_id = identityOf(7).peerId();
+    const m = try dialer.connect(testing.allocator, io, l.advertised, &secret, &peer_id);
+    defer m.close();
+
+    const Caller = struct {
+        fn call(mux: *dialer.Mux) errors.Error!u64 {
+            var buf: [256]u8 = undefined;
+            const rep = try mux.callTyped(.{ .resolve_slot = .{ .volume = 0, .slot = 42, .reserved = 0 } }, &buf);
+            return rep.resolve_slot.g;
+        }
+        fn bystander(ran: *futex.Word) void {
+            ran.store(1, .release);
+            futex.wakeAll(ran);
+        }
+    };
+
+    const lane = sqz.metaLanes()[0];
+    var rpc = try sqz.spawnOn(lane, Caller.call, .{m});
+    defer {
+        hold.release.store(1, .release);
+        futex.wakeAll(&hold.release);
+        _ = rpc.await(io) catch {};
+    }
+
+    // Wait until the RPC reached the server and the caller fiber is parked.
+    while (hold.entered.load(.acquire) == 0) futex.wait(&hold.entered, 0);
+    // Give the caller a moment to enter its wait after `sendCall`.
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+
+    var ran: futex.Word = .init(0);
+    var by = try sqz.spawnOn(lane, Caller.bystander, .{&ran});
+    const wait_res = futex.waitTimeout(&ran, 0, 2 * std.time.ns_per_s);
+    const ran_during_rpc = ran.load(.acquire) != 0;
+    hold.release.store(1, .release);
+    futex.wakeAll(&hold.release);
+    const got_g = try rpc.await(io);
+    by.await(io);
+    _ = wait_res;
+    try testing.expect(ran_during_rpc);
+    try testing.expectEqual(@as(u64, 42), got_g);
+}
+
+test "tcp e2e: Mux.poison wakes a parked cooperative fiber immediately without waiting for CALL_REPLY_BOUND_MS" {
+    const exec = @import("../exec/sqz_io.zig");
+    const sqz = try exec.SqzIo.testInstance();
+    defer sqz.deinit();
+    const io = sqz.io();
+
+    const HoldSvc = struct {
+        entered: futex.Word = .init(0),
+        release: futex.Word = .init(0),
+        fn serve(ctx: *anyopaque, _: *const service.Request, _: []u8) service.Answer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.store(1, .release);
+            futex.wakeAll(&self.entered);
+            while (self.release.load(.acquire) == 0) futex.wait(&self.release, 0);
+            return .{ .ok = .{ .resolve_slot = .{ .kind = 0, .reserved = @splat(0), .appender_id = 1, .g = 0, .reserved2 = 0 } } };
+        }
+    };
+    var hold: HoldSvc = .{};
+    var svc: service.Service = .init;
+    svc.register(.resolve_slot, .{ .ctx = &hold, .serve = HoldSvc.serve });
+    const l = try startListener(&svc);
+    defer {
+        hold.release.store(1, .release);
+        futex.wakeAll(&hold.release);
+        l.stop();
+    }
+
+    const peer_id = identityOf(8).peerId();
+    const m = try dialer.connect(testing.allocator, io, l.advertised, &secret, &peer_id);
+    defer m.close();
+
+    const Caller = struct {
+        fn call(mux: *dialer.Mux) errors.Error!void {
+            var buf: [256]u8 = undefined;
+            _ = try mux.callTyped(.{ .resolve_slot = .{ .volume = 0, .slot = 1, .reserved = 0 } }, &buf);
+        }
+    };
+
+    const lane = sqz.metaLanes()[0];
+    var rpc = try sqz.spawnOn(lane, Caller.call, .{m});
+    while (hold.entered.load(.acquire) == 0) futex.wait(&hold.entered, 0);
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+
+    const t0 = clock.monotonicNs();
+    _ = l.severAllConnections();
+    hold.release.store(1, .release);
+    futex.wakeAll(&hold.release);
+
+    try testing.expectError(error.HolderUnreachable, rpc.await(io));
+    const elapsed_ms = (clock.monotonicNs() -| t0) / std.time.ns_per_ms;
+    try testing.expect(elapsed_ms < 2_000);
+}

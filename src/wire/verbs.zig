@@ -1732,16 +1732,19 @@ pub const RecordShipHead = extern struct {
     ino: u64,
     /// The per-holder custody lease epoch the mutation presents.
     lease_epoch: u64,
+    /// `publish_layout` with `RECORD_SHIP_PUBLISH_PROMOTE` alone: the holder's
+    /// `write_epoch` from the token the promoter read (0 on non-promote verbs).
+    expected_write_epoch: u64 = 0,
     setattr: SetattrWire,
 
     pub fn check(self: RecordShipHead) bool {
         if (self.kind < 1 or self.kind > 4) return false;
         if (self.name_len > record.NAME_MAX or self.value_len > RECORD_VALUE_MAX or self.n_proofs > PUBLISH_PROOFS_MAX) return false;
         return switch (@as(RecordShipKind, @fromBackingInt(@intCast(self.kind)))) {
-            .setattr => self.flags == 0 and self.name_len == 0 and self.value_len == 0 and self.n_proofs == 0 and self.setattr.check(),
-            .setxattr => self.flags == 0 and self.name_len != 0 and self.setattr.valid == 0 and self.n_proofs == 0,
-            .publish_layout => self.flags & ~RECORD_SHIP_PUBLISH_PROMOTE == 0 and self.name_len != 0 and self.setattr.valid == 0,
-            .removexattr => self.flags == 0 and self.name_len != 0 and self.value_len == 0 and self.setattr.valid == 0 and self.n_proofs == 0,
+            .setattr => self.flags == 0 and self.expected_write_epoch == 0 and self.name_len == 0 and self.value_len == 0 and self.n_proofs == 0 and self.setattr.check(),
+            .setxattr => self.flags == 0 and self.expected_write_epoch == 0 and self.name_len != 0 and self.setattr.valid == 0 and self.n_proofs == 0,
+            .publish_layout => self.flags & ~RECORD_SHIP_PUBLISH_PROMOTE == 0 and (self.flags & RECORD_SHIP_PUBLISH_PROMOTE != 0 or self.expected_write_epoch == 0) and self.name_len != 0 and self.setattr.valid == 0,
+            .removexattr => self.flags == 0 and self.expected_write_epoch == 0 and self.name_len != 0 and self.value_len == 0 and self.setattr.valid == 0 and self.n_proofs == 0,
         };
     }
 };
@@ -1853,11 +1856,17 @@ pub const RecordShipReply = extern struct {
 
 // ---- Cross-node shared-file writes (`ship_write`, `merge_blocks`, `ship_fsync`) ----
 
-/// FUSE `max_write` bound (1 MiB): one FUSE write ships in one `ship_write` frame.
-pub const SHIP_WRITE_MAX: u32 = 1 << 20;
+/// Per-frame `ship_write` payload bound: leaves headroom for `ShipWriteHead`
+/// and tail alignment inside `frame.CONTROL_CAP` (a 1 MiB FUSE write splits
+/// cleanly into two frames instead of overflowing the session send buffer).
+pub const SHIP_WRITE_MAX: u32 = frame.CONTROL_CAP - @sizeOf(ShipWriteHead) - codec.TAIL_ALIGN;
+comptime {
+    std.debug.assert(@sizeOf(ShipWriteHead) + SHIP_WRITE_MAX + codec.TAIL_ALIGN <= frame.CONTROL_CAP);
+}
 pub const SHIP_WRITE_APPEND: u16 = 1 << 0;
 pub const SHIP_WRITE_SYNC: u16 = 1 << 1;
 pub const SHIP_WRITE_KILL_SUIDGID: u16 = 1 << 2;
+/// Wire flag bit 3: caller is root (uid == 0) for quota hard-limit bypass.
 pub const SHIP_WRITE_CALLER_ROOT: u16 = 1 << 3;
 pub const SHIP_WRITE_KNOWN: u16 = SHIP_WRITE_APPEND | SHIP_WRITE_SYNC | SHIP_WRITE_KILL_SUIDGID | SHIP_WRITE_CALLER_ROOT;
 

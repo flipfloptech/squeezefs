@@ -215,7 +215,7 @@ pub const Call = union(verbs.RecordShipKind) {
     /// marks a non-striped → striped promotion (`promoteToStriped`): the holder
     /// rejects with `Conflict` if the layout is already striped, ring-staged,
     /// or resized concurrently.
-    publish_layout: struct { value: []const u8, proofs: []align(1) const verbs.DmaProofWire = &.{}, promote: bool = false },
+    publish_layout: struct { value: []const u8, proofs: []align(1) const verbs.DmaProofWire = &.{}, promote: bool = false, expected_write_epoch: u64 = 0 },
 
     pub fn isPublish(self: Call) bool {
         return self == .publish_layout;
@@ -233,7 +233,7 @@ pub const Call = union(verbs.RecordShipKind) {
 /// staged promotion or write.
 pub const PublishFace = struct {
     ctx: *anyopaque,
-    stage: *const fn (ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, prev: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire, promote: bool) PublishError!void,
+    stage: *const fn (ctx: *anyopaque, t: *tx.KvTx, key_ino: u64, coll_seq: u8, prev: ?[]const u8, value: []const u8, proofs: []align(1) const verbs.DmaProofWire, promote: bool, expected_write_epoch: u64) PublishError!void,
     lock_publish: ?*const fn (ctx: *anyopaque, global_ino: u64, slot: *[64]u8) void = null,
     unlock_publish: ?*const fn (ctx: *anyopaque, global_ino: u64, slot: *[64]u8, committed: bool) void = null,
 
@@ -446,7 +446,10 @@ fn request(volume: u16, global: u64, call: Call, lease_epoch: u64) verbs.RecordS
             name = layout.LAYOUT_XATTR_NAME;
             value = p.value;
             proofs = p.proofs;
-            if (p.promote) head.flags = verbs.RECORD_SHIP_PUBLISH_PROMOTE;
+            if (p.promote) {
+                head.flags = verbs.RECORD_SHIP_PUBLISH_PROMOTE;
+                head.expected_write_epoch = p.expected_write_epoch;
+            }
         },
     }
     head.name_len = @intCast(name.len);
@@ -865,7 +868,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 .removexattr => .{ .removexattr = .{ .name = r.name } },
                 .publish_layout => blk: {
                     if (!std.mem.eql(u8, r.name, layout.LAYOUT_XATTR_NAME)) return service.Answer.rejected("a layout publish must name the layout record");
-                    break :blk .{ .publish_layout = .{ .value = r.value, .proofs = r.proofs, .promote = r.head.flags & verbs.RECORD_SHIP_PUBLISH_PROMOTE != 0 } };
+                    break :blk .{ .publish_layout = .{ .value = r.value, .proofs = r.proofs, .promote = r.head.flags & verbs.RECORD_SHIP_PUBLISH_PROMOTE != 0, .expected_write_epoch = r.head.expected_write_epoch } };
                 },
             };
             const rep = self.apply(r.head.ino, call) catch |e| return switch (e) {
@@ -1140,7 +1143,7 @@ pub fn RecordShipService(comptime Store: type) type {
                         defer if (prev) |pv| a.gpa.free(pv);
                         const coll: u8 = if (hit) |h| h.k[h.k.len - 1] else (key.firstFreeCollSeq(occ[0..n]) orelse return error.ValueTooLarge);
                         const staged_before = t.staged.items.len;
-                        face.stage(face.ctx, t, k, coll, prev, p.value, p.proofs, p.promote) catch |e| return switch (e) {
+                        face.stage(face.ctx, t, k, coll, prev, p.value, p.proofs, p.promote, p.expected_write_epoch) catch |e| return switch (e) {
                             error.OutOfMemory => error.OutOfMemory,
                             error.QuotaExceeded => error.QuotaExceeded,
                             error.Conflict => error.Conflict,

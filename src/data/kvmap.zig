@@ -191,7 +191,7 @@ pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
 // The store face.
 // ---------------------------------------------------------------------------
 
-pub const Error = error{ OutOfMemory, Io, Corrupt };
+pub const Error = error{ OutOfMemory, Io, Corrupt, WouldBlock };
 
 /// What the map tree needs of a store: the inclusive range scan and the
 /// point lookup over kind 7 — the kv_fs Store shape, bound as a vtable so
@@ -224,6 +224,7 @@ pub const Store = struct {
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.Corrupt => error.Corrupt,
+            error.WouldBlock => error.WouldBlock,
             else => error.Io,
         };
     }

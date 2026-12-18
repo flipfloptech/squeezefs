@@ -343,7 +343,7 @@ pub const Meta = struct {
     file: *const fn (ctx: *anyopaque, ino: u64) ?FileInfo,
     binding: *const fn (ctx: *anyopaque, ino: u64, block: u64) ?Mapping,
     /// The inline payload copied into `out`; bytes copied.
-    inline_data: *const fn (ctx: *anyopaque, ino: u64, offset: u64, out: []u8) usize,
+    inline_data: *const fn (ctx: *anyopaque, ino: u64, offset: u64, out: []u8) ?usize,
     /// `file` and `binding(block)` from one layout read — the warm
     /// ladder's probe asks both for one request (each was a layout-record
     /// lookup and decode: `docs/evidence/rung-10-dev-perf.md` §3.6); null =
@@ -1085,7 +1085,7 @@ pub const ReadPath = struct {
     }
 
     fn readInline(self: *ReadPath, ino: u64, offset: u64, out: []u8) usize {
-        const n = self.meta.inline_data(self.meta.ctx, ino, offset, out);
+        const n = self.meta.inline_data(self.meta.ctx, ino, offset, out) orelse 0;
         @memset(out[n..], 0);
         stats.read_copy_dest_bytes.add(out.len);
         return out.len;
@@ -2340,7 +2340,7 @@ const Fixture = struct {
         if (block >= MaxBlocks) return null;
         return self.bindings[block];
     }
-    fn metaInline(ctx: *anyopaque, _: u64, offset: u64, out: []u8) usize {
+    fn metaInline(ctx: *anyopaque, _: u64, offset: u64, out: []u8) ?usize {
         const self: *Fixture = @ptrCast(@alignCast(ctx));
         if (offset >= self.inline_data.len) return 0;
         const n = @min(out.len, self.inline_data.len - offset);
@@ -3849,7 +3849,7 @@ const DeviceFixture = if (builtin.os.tag == .linux) struct {
         if (block >= self.bindings.len) return null;
         return self.bindings[block];
     }
-    fn metaInline(_: *anyopaque, _: u64, _: u64, _: []u8) usize {
+    fn metaInline(_: *anyopaque, _: u64, _: u64, _: []u8) ?usize {
         return 0;
     }
     fn volAlloc(ctx: *anyopaque, tag: u64) ?*block_alloc.BlockAllocator {

@@ -340,6 +340,8 @@ pub const Lane = struct {
         self.fibers = try gpa.alloc(Fiber, options.fiber_capacity);
         for (self.fibers, 0..) |*f, i| {
             f.stack = null;
+            f.wire_reply_buf = null;
+            f.wire_reply_trimmed = false;
             f.idle_tick = 0;
             f.reset(self, @intCast(i));
             assert(self.free.tryPush(f));
@@ -351,7 +353,10 @@ pub const Lane = struct {
     /// (quiescent lanes only — the product's lanes are process-lifetime).
     pub fn deinit(self: *Lane) void {
         self.stopAndJoin();
-        for (self.fibers) |*f| if (f.stack) |s| s.unmap();
+        for (self.fibers) |*f| {
+            if (f.stack) |s| s.unmap();
+            f.freeWireReplyBuf();
+        }
         self.gpa.free(self.fibers);
         self.gpa.free(self.claims);
         self.timers.deinit(self.gpa);
@@ -753,10 +758,13 @@ pub const Lane = struct {
             if (c.cmpxchgStrong(CLAIM_FREE, CLAIM_TRIMMING, .acquire, .monotonic) != null) continue;
             defer c.store(CLAIM_FREE, .release);
             if (self.trim_station) |st| st.holding(st.ctx, f);
-            if (f.stack) |*s| if (!s.trimmed and now -| f.idle_tick >= min_idle_ticks) {
-                s.trim();
-                trimmed += 1;
-            };
+            if (now -| f.idle_tick >= min_idle_ticks) {
+                if (f.stack) |*s| if (!s.trimmed) {
+                    s.trim();
+                    trimmed += 1;
+                };
+                f.trimWireReplyBuf(self.page);
+            }
         }
         return trimmed;
     }

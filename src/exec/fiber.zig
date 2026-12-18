@@ -39,6 +39,7 @@ const linux = std.os.linux;
 const Io = std.Io;
 const assert = std.debug.assert;
 const derive = @import("../core/derive.zig");
+const lazy = @import("../mem/lazy.zig");
 const futex = @import("../sync/futex.zig");
 const task_state = @import("task_state.zig");
 const timer_heap = @import("timer_heap.zig");
@@ -342,6 +343,12 @@ pub const Fiber = struct {
     /// returns one unit of the lane's `optional_cap`.
     optional: bool,
     stack: ?Stack,
+    /// Lazily mapped per-fiber cluster-wire reply buffer (`SharedLink.call`),
+    /// so two cooperative fibers sharing one lane thread never overwrite each
+    /// other's in-flight or borrowed wire reply (`mem/lazy.zig`: unbacked
+    /// until touched, `MADV_DONTNEED` on idle trim, unmapped on lane `deinit`).
+    wire_reply_buf: ?[]u8,
+    wire_reply_trimmed: bool,
     /// The budget tick of this slot's last recycle (the idle clock the
     /// stack trim reads); written by `Lane.recycle` before the push.
     idle_tick: u64,
@@ -383,10 +390,41 @@ pub const Fiber = struct {
             .slot = slot,
             .optional = false,
             .stack = f.stack,
+            .wire_reply_buf = f.wire_reply_buf,
+            .wire_reply_trimmed = f.wire_reply_trimmed,
             .idle_tick = f.idle_tick,
             .result = undefined,
             .context = undefined,
         };
+    }
+
+    /// This fiber's lazily-mapped scratch buffer for a borrowed cluster-wire
+    /// reply (`SharedLink.call`). Never aliased with another fiber on the same
+    /// lane thread; survives until this fiber's next call or return.
+    pub fn wireReplyBuf(self: *Fiber, len: usize) error{OutOfMemory}![]u8 {
+        if (self.wire_reply_buf) |b| {
+            assert(b.len == len);
+            self.wire_reply_trimmed = false;
+            return b;
+        }
+        const b = try lazy.alloc(u8, len);
+        self.wire_reply_buf = b;
+        self.wire_reply_trimmed = false;
+        return b;
+    }
+
+    pub fn trimWireReplyBuf(self: *Fiber, page: usize) void {
+        const b = self.wire_reply_buf orelse return;
+        if (self.wire_reply_trimmed) return;
+        _ = linux.madvise(@alignCast(b.ptr), std.mem.alignForward(usize, b.len, page), linux.MADV.DONTNEED);
+        self.wire_reply_trimmed = true;
+    }
+
+    pub fn freeWireReplyBuf(self: *Fiber) void {
+        const b = self.wire_reply_buf orelse return;
+        lazy.free(u8, b);
+        self.wire_reply_buf = null;
+        self.wire_reply_trimmed = false;
     }
 
     /// Arm a slot for a spawn: copy the context, set the start, the delivery

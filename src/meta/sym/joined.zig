@@ -78,6 +78,7 @@ const dialer = @import("../../wire/dialer.zig");
 const endpoint = @import("../../wire/endpoint.zig");
 const wire_session = @import("../../wire/session.zig");
 const verbs = @import("../../wire/verbs.zig");
+const exec_lane = @import("../../exec/lane.zig");
 
 comptime {
     if (builtin.os.tag != .linux) @compileError("sym/joined is Linux only (charter §1.2); gate the import on builtin.os.tag");
@@ -250,11 +251,18 @@ pub const SharedLink = struct {
         call: *const fn (ctx: ?*anyopaque) void,
     };
 
-    /// The reply a call decodes into (borrowed until this thread's next
-    /// call): per thread, mapped at its first call (`mem/lazy.zig` — a
-    /// `threadlocal` array was 1 MiB resident in every thread of the
-    /// process).
+    /// The reply a call decodes into (borrowed until this fiber's — or, off
+    /// a lane, this thread's — next call): per fiber on a cooperative lane
+    /// (`Fiber.wireReplyBuf`, so sibling fibers on the same OS thread never
+    /// alias one reply buffer across a yielding `Mux.call`), and per thread
+    /// off a lane (`mem/lazy.zig` — mapped lazily at first use, never a 1 MiB
+    /// static TLS block).
     const ReplyBuf = @import("../../mem/lazy.zig").PerThread(REPLY_CAP);
+
+    fn replyBuf() error{OutOfMemory}![]u8 {
+        if (exec_lane.currentFiber()) |f| return f.wireReplyBuf(REPLY_CAP);
+        return try ReplyBuf.get();
+    }
 
     pub fn init(gpa: Allocator, io: Io, ep: endpoint.EndpointWire, secret: wire_auth.Secret, identity: verbs.WireIdentity) SharedLink {
         return .{ .gpa = gpa, .io = io, .ep = ep, .secret = secret, .identity = identity };
@@ -344,7 +352,7 @@ pub const SharedLink = struct {
             if (now_ns -| cur.lastActivityNs() < idle_ns) return false;
             break :blk cur;
         };
-        const reply_buf = ReplyBuf.get() catch return false;
+        const reply_buf = replyBuf() catch return false;
         _ = m.callTyped(.{ .ping = .{} }, reply_buf) catch return false;
         return true;
     }
@@ -388,7 +396,7 @@ pub const SharedLink = struct {
 
     pub fn call(self: *SharedLink, req: verbs.Request) errors.Error!verbs.Reply {
         const m = try self.ensure();
-        const reply_buf = ReplyBuf.get() catch return error.OutOfMemory;
+        const reply_buf = replyBuf() catch return error.OutOfMemory;
         return m.callTyped(req, reply_buf);
     }
 
@@ -3299,4 +3307,178 @@ test "member fence: liveOnEveryJoined and evictedOnEveryJoined use each peer vol
     fake.p1.term = 3;
     try testing.expectEqual(member_fence.Currency.dead, js0.liveOnEveryJoinedWith(who0, reader));
     try testing.expect(!js0.evictedOnEveryJoinedWith(who0, reader));
+}
+
+test "SharedLink.call gives each cooperative fiber on the same lane its own reply buffer" {
+    const listener_mod = @import("../../wire/listener.zig");
+    const service_mod = @import("../../wire/service.zig");
+    const codec_mod = @import("../../wire/codec.zig");
+    const sqz_io = @import("../../exec/sqz_io.zig");
+    const futex = @import("../../sync/futex.zig");
+
+    const gpa = testing.allocator;
+    const sqz = try sqz_io.SqzIo.testInstance();
+    defer sqz.deinit();
+    const io = sqz.io();
+
+    const TwoPageSvc = struct {
+        entered1: futex.Word = .init(0),
+        release1: futex.Word = .init(0),
+        entered2: futex.Word = .init(0),
+        release2: futex.Word = .init(0),
+
+        fn serve(ctx: *anyopaque, req: *const service_mod.Request, scratch: []u8) service_mod.Answer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const tg = switch (req.payload) {
+                .token_grant => |g| g,
+                else => return .{ .status = .{ .status = .not_manager } },
+            };
+            if (tg.head.object == 1) {
+                self.entered1.store(1, .release);
+                futex.wakeAll(&self.entered1);
+                while (self.release1.load(.acquire) == 0) futex.wait(&self.release1, 0);
+                var db = codec_mod.Builder.init(scratch);
+                var i: u32 = 0;
+                while (i < 16) : (i += 1) {
+                    var name_buf: [16]u8 = undefined;
+                    const name = std.fmt.bufPrint(&name_buf, "alpha_{d:0>2}", .{i}) catch unreachable;
+                    verbs.GrantPage.encodeDir(&db, .{
+                        .head = .{ .cookie = i + 1, .child_ino = 100 + i, .file_type = 8, .name_len = @intCast(name.len), .reserved = @splat(0) },
+                        .name = name,
+                    }) catch unreachable;
+                }
+                return .{ .ok = .{ .token_grant = .{
+                    .head = .{
+                        .kind = @backingInt(verbs.GrantPageKind.granted),
+                        .flags = verbs.PAGE_XATTRS_COMPLETE | verbs.PAGE_HAS_DIR | verbs.PAGE_DIR_COMPLETE,
+                        .reserved = 0,
+                        .n_xattrs = 0,
+                        .n_dir = 16,
+                        .holder = 1,
+                        .attrs = std.mem.zeroes(@import("../record.zig").InodeValueWire),
+                        .size_epoch = 0,
+                        .write_epoch = 0,
+                        .reserved2 = @splat(0),
+                    },
+                    .xattrs_bytes = "",
+                    .dir_bytes = db.written(),
+                } } };
+            } else {
+                self.entered2.store(1, .release);
+                futex.wakeAll(&self.entered2);
+                while (self.release2.load(.acquire) == 0) futex.wait(&self.release2, 0);
+                var xb = codec_mod.Builder.init(scratch);
+                var i: u32 = 0;
+                while (i < 24) : (i += 1) {
+                    var kbuf: [16]u8 = undefined;
+                    const k = std.fmt.bufPrint(&kbuf, "user.k{d:0>2}", .{i}) catch unreachable;
+                    verbs.GrantPage.encodeXattr(&xb, .{ .name = k, .value = "overwrite-payload-bytes" }) catch unreachable;
+                }
+                return .{ .ok = .{ .token_grant = .{
+                    .head = .{
+                        .kind = @backingInt(verbs.GrantPageKind.granted),
+                        .flags = verbs.PAGE_XATTRS_COMPLETE,
+                        .reserved = 0,
+                        .n_xattrs = 24,
+                        .n_dir = 0,
+                        .holder = 1,
+                        .attrs = std.mem.zeroes(@import("../record.zig").InodeValueWire),
+                        .size_epoch = 0,
+                        .write_epoch = 0,
+                        .reserved2 = @splat(0),
+                    },
+                    .xattrs_bytes = xb.written(),
+                    .dir_bytes = "",
+                } } };
+            }
+        }
+    };
+
+    var svc_state: TwoPageSvc = .{};
+    var svc: service_mod.Service = .init;
+    svc.register(.token_grant, .{ .ctx = &svc_state, .serve = TwoPageSvc.serve });
+    const secret: wire_auth.Secret = @splat(0x73);
+    const l = try listener_mod.Listener.start(gpa, testing.io, .{ .explicit = try endpoint.parseEndpoint("127.0.0.1:0") }, &svc, secret, .{ .raw_cpus = 2, .nofile = 1 << 16 });
+    defer l.stop();
+
+    var link = SharedLink.init(gpa, io, l.advertised, secret, .{ .node_token = 0xE, .writer_id = 0xE0, .mount_slot = 1, .reserved = 0 });
+    defer link.deinit();
+    try link.dial();
+
+    const Gate = struct {
+        fiber1_got: futex.Word = .init(0),
+        allow_parse1: futex.Word = .init(0),
+    };
+    var gate: Gate = .{};
+
+    const Workers = struct {
+        fn fiber1(sh: *SharedLink, g: *Gate, io_h: Io) !void {
+            const rep = try sh.call(.{ .token_grant = .{
+                .head = .{ .volume = 0, .wants = verbs.WANT_RECORDS | verbs.WANT_DENTRIES, .mode = 0, .xattr_after_len = 0, .client_id = 1, .object = 1, .after = 0 },
+                .bytes = "",
+            } });
+            const page_v = rep.token_grant;
+            var snapshot: [4096]u8 = undefined;
+            if (page_v.dir_bytes.len > snapshot.len) return error.Unexpected;
+            @memcpy(snapshot[0..page_v.dir_bytes.len], page_v.dir_bytes);
+            g.fiber1_got.store(1, .release);
+            futex.wakeAll(&g.fiber1_got);
+            while (g.allow_parse1.load(.acquire) == 0) {
+                io_h.futexWaitUncancelable(u32, &g.allow_parse1.raw, 0);
+            }
+            // If Fiber 2 aliased the same ReplyBuf, `page_v.dir_bytes` was
+            // overwritten in place (live panic: `attempt to unwrap error: Malformed`).
+            if (!std.mem.eql(u8, snapshot[0..page_v.dir_bytes.len], page_v.dir_bytes)) return error.ReplyBufferAliased;
+            var ds = page_v.dir();
+            var count: u32 = 0;
+            while (ds.next()) |d| {
+                var exp_buf: [16]u8 = undefined;
+                const exp = std.fmt.bufPrint(&exp_buf, "alpha_{d:0>2}", .{count}) catch unreachable;
+                if (!std.mem.eql(u8, exp, d.name)) return error.ReplyBufferAliased;
+                count += 1;
+            }
+            if (count != 16) return error.ReplyBufferAliased;
+        }
+        fn fiber2(sh: *SharedLink) !void {
+            const rep = try sh.call(.{ .token_grant = .{
+                .head = .{ .volume = 0, .wants = verbs.WANT_RECORDS, .mode = 0, .xattr_after_len = 0, .client_id = 1, .object = 2, .after = 0 },
+                .bytes = "",
+            } });
+            var xs = rep.token_grant.xattrs();
+            var count: u32 = 0;
+            while (xs.next()) |_| count += 1;
+            if (count != 24) return error.Unexpected;
+        }
+    };
+
+    const lane = sqz.metaLanes()[0];
+    var f1 = try sqz.spawnOn(lane, Workers.fiber1, .{ &link, &gate, io });
+    defer {
+        svc_state.release1.store(1, .release);
+        futex.wakeAll(&svc_state.release1);
+        svc_state.release2.store(1, .release);
+        futex.wakeAll(&svc_state.release2);
+        gate.allow_parse1.store(1, .release);
+        futex.ioWake(io, &gate.allow_parse1, std.math.maxInt(u32));
+        _ = f1.await(io) catch {};
+    }
+    while (svc_state.entered1.load(.acquire) == 0) futex.wait(&svc_state.entered1, 0);
+
+    var f2 = try sqz.spawnOn(lane, Workers.fiber2, .{&link});
+    while (svc_state.entered2.load(.acquire) == 0) futex.wait(&svc_state.entered2, 0);
+
+    // Deliver Reply 1 first; wait until Fiber 1 holds its decoded `GrantPage`.
+    svc_state.release1.store(1, .release);
+    futex.wakeAll(&svc_state.release1);
+    while (gate.fiber1_got.load(.acquire) == 0) futex.wait(&gate.fiber1_got, 0);
+
+    // Now deliver Reply 2 while Fiber 1 still holds slices into its reply buffer.
+    svc_state.release2.store(1, .release);
+    futex.wakeAll(&svc_state.release2);
+    try f2.await(io);
+
+    // Let Fiber 1 parse its `GrantPage`: its buffer must be untouched.
+    gate.allow_parse1.store(1, .release);
+    futex.ioWake(io, &gate.allow_parse1, std.math.maxInt(u32));
+    try f1.await(io);
 }

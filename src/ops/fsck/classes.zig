@@ -303,7 +303,11 @@ pub const Host = struct {
         if (rec.layout.isKvmap()) {
             var binds: std.ArrayList(block_refs.Binding) = .empty;
             defer binds.deinit(gpa);
-            try kvmap.deriveBindings(self.store.mapStore(), gpa, key_ino, self.geo.chunk, &binds);
+            kvmap.deriveBindings(self.store.mapStore(), gpa, key_ino, self.geo.chunk, &binds) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Corrupt => error.Corrupt,
+                error.Io, error.WouldBlock => error.Io,
+            };
             for (binds.items) |b| try out.append(gpa, .{ .ino = key_ino, .block_index = b.block_index, .mapping = layout.Mapping.wholeBlock(b.vol_tag, b.block_idx * self.geo.chunk, 0) });
         } else {
             var it = rec.layout.named(self.geo.chunk);
@@ -327,7 +331,11 @@ pub const Host = struct {
         if (rec.layout.isKvmap()) {
             var binds: std.ArrayList(block_refs.Binding) = .empty;
             defer binds.deinit(gpa);
-            try kvmap.deriveBindings(self.store.mapStore(), gpa, key_ino, self.geo.chunk, &binds);
+            kvmap.deriveBindings(self.store.mapStore(), gpa, key_ino, self.geo.chunk, &binds) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Corrupt => error.Corrupt,
+                error.Io, error.WouldBlock => error.Io,
+            };
             return @as(u64, binds.items.len) * bs;
         }
         return layout.quotaBytes(rec.layout, bs);

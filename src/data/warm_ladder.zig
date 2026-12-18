@@ -51,6 +51,7 @@ const hot_tier = @import("hot_tier.zig");
 const fsv = @import("../fuse/transport/filesystem_vtable.zig");
 const codec = @import("../fuse/codec.zig");
 const op_guard = @import("../fuse/handler/op_guard.zig");
+const node_cache = @import("../meta/node_cache.zig");
 
 pub const BlockKey = rsc.BlockKey;
 
@@ -196,6 +197,13 @@ pub const WarmLadder = struct {
     }
 
     fn probeWith(self: *WarmLadder, ino: u64, offset: u64, size: u32, odirect: bool, window: []u8, fd_source_allowed: bool) Verdict {
+        // Runs on the FUSE drain worker thread (off a fiber, driving its own
+        // handler lane): metadata and foreign-layout lookups must be try-only
+        // so a miss or foreign RPC demotes to a lane fiber instead of parking
+        // the worker thread behind its own fibers (`exec_driven_owner_queued_parks`).
+        const was_try_only = node_cache.try_only;
+        node_cache.try_only = true;
+        defer node_cache.try_only = was_try_only;
         resolved = null;
         const rp = self.rp;
         // 0. Pre-screen.
@@ -305,7 +313,7 @@ pub const WarmLadder = struct {
         const bs = rp.cfg.block_size;
         switch (info.kind) {
             .inline_ => {
-                const n = rp.meta.inline_data(rp.meta.ctx, ino, offset, out);
+                const n = rp.meta.inline_data(rp.meta.ctx, ino, offset, out) orelse return error.Miss;
                 @memset(out[n..], 0);
                 return .{ .n = out.len, .arm = .inline_ };
             },
@@ -438,6 +446,9 @@ pub const WarmLadder = struct {
     /// session arena on its own ring, whatever the FUSE session's buffer
     /// mode — its arming is `SQUEEZEFS_IL_DIRECT_READ`.
     pub fn resolveDirectLeg(self: *WarmLadder, ino: u64, offset: u64, size: u32, odirect: bool) ?fsv.DirectLeg {
+        const was_try_only = node_cache.try_only;
+        node_cache.try_only = true;
+        defer node_cache.try_only = was_try_only;
         const rp = self.rp;
         const device_true = rp.cfg.direct_device_true and odirect;
         if (!directLegEligible(rp.cfg.passthrough, device_true, offset, size, rp.cfg.block_size)) return null;
@@ -907,4 +918,65 @@ test "warm ladder serves cached packed small files inline from ReadCache and dem
     // Epoch bump invalidates the cached grains -> probe demotes `.miss`.
     lease_epoch.bump(88);
     try testing.expectEqual(Verdict{ .demote = .miss }, ladder.probe(88, 0, 4096, false, window));
+}
+
+test "WarmLadder.probe and resolveDirectLeg set node_cache.try_only so off-fiber probes never park the driven worker" {
+    const F = read_path.TestFixture;
+    const f = try F.init(testing.allocator, .{});
+    defer f.deinit();
+    f.size = 4096;
+    f.kind = .striped;
+    f.bind(0, 2);
+    var guards = try op_guard.Table.init(testing.allocator, 64);
+    defer guards.deinit();
+    var ladder: WarmLadder = .{ .rp = f.rp, .guards = &guards, .io = testing.io };
+    const window = try testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), 8192);
+    defer testing.allocator.free(window);
+
+    const Spy = struct {
+        orig_ctx: *anyopaque,
+        orig_file_at: *const fn (*anyopaque, u64, u64) ?read_path.FileAt,
+        orig_file: *const fn (*anyopaque, u64) ?read_path.FileInfo,
+        saw_try_only_probe: bool = false,
+        saw_try_only_leg: bool = false,
+        saw_try_only_inline: bool = false,
+        fn fileAt(ctx: *anyopaque, ino: u64, block: u64) ?read_path.FileAt {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_try_only_probe = node_cache.try_only;
+            return self.orig_file_at(self.orig_ctx, ino, block);
+        }
+        fn file(ctx: *anyopaque, ino: u64) ?read_path.FileInfo {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_try_only_leg = node_cache.try_only;
+            return self.orig_file(self.orig_ctx, ino);
+        }
+        fn inlineMiss(ctx: *anyopaque, _: u64, _: u64, _: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.saw_try_only_inline = node_cache.try_only;
+            return null;
+        }
+    };
+    const saved = f.rp.meta;
+    defer f.rp.meta = saved;
+    var spy: Spy = .{ .orig_ctx = saved.ctx, .orig_file_at = saved.file_at.?, .orig_file = saved.file };
+    f.rp.meta.ctx = &spy;
+    f.rp.meta.file_at = &Spy.fileAt;
+    f.rp.meta.file = &Spy.file;
+    f.rp.meta.inline_data = &Spy.inlineMiss;
+
+    try testing.expect(!node_cache.try_only);
+    _ = ladder.probe(7, 0, 4096, false, window);
+    try testing.expect(!node_cache.try_only);
+    try testing.expect(spy.saw_try_only_probe);
+
+    resolved = null;
+    _ = ladder.resolveDirectLeg(7, 0, 4096, false);
+    try testing.expect(!node_cache.try_only);
+    try testing.expect(spy.saw_try_only_leg);
+
+    // Inline try-only miss (`inline_data` returns null) must demote `.miss`, never serve zeros.
+    f.kind = .inline_;
+    try testing.expectEqual(Verdict{ .demote = .miss }, ladder.probe(7, 0, 4096, false, window));
+    try testing.expect(spy.saw_try_only_inline);
+    try testing.expect(!node_cache.try_only);
 }

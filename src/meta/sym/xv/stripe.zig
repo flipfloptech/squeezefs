@@ -1173,37 +1173,63 @@ pub fn Striping(comptime Store: type) type {
             return r.stripe;
         }
 
-        fn migrateOne(self: *Self, map: *const StripeMap, stripe: u64, rec: DirRec, now: u64) Error!void {
+        pub fn migrateOne(self: *Self, map: *const StripeMap, stripe: u64, rec: DirRec, now: u64) Error!void {
             var arena_state = std.heap.ArenaAllocator.init(self.plane.gpa);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            var loser: ?struct { ino: u64, nlink: u32 } = null;
-            if (findName(self.src, arena, stripe, rec.name) catch return error.Io) |winner| {
-                if (winner.child != rec.child) {
+            const ft_bits = @as(u32, rec.file_type) << 12; // the dentry byte is the mode's S_IFMT >> 12 (economy.ftByte)
+            // Pre-guard guess of whether a different winner already sits in
+            // `stripe`, so the initial guard plan covers `rec.child` when needed.
+            var guess_loser = blk: {
+                const winner = (findName(self.src, arena, stripe, rec.name) catch return error.Io) orelse break :blk false;
+                break :blk winner.child != rec.child;
+            };
+            var tries: u8 = 0;
+            while (tries < 2) : (tries += 1) {
+                var loser_count: ?LoserCount = null;
+                if (guess_loser) {
                     // The LWW loser: a file goes with its count; a directory
                     // is LEFT and named loud (C17 `unmigrated-name`).
                     const lv = (self.plane.readWitness(rec.child) catch null) orelse return;
                     if (economy.isDirMode(lv.mode)) return;
-                    loser = .{ .ino = rec.child, .nlink = lv.nlink };
+                    loser_count = .{ .ino = rec.child, .nlink = lv.nlink };
                 }
+                // The guards first (D and the stripe are parents: exclusive),
+                // then revalidate D and stripe under them so a concurrent unlink
+                // or re-home can never be resurrected as a dangling dentry.
+                const skeleton = planMigrateOne(map.dir, stripe, rec.name, rec.child, ft_bits, loser_count, null, now);
+                const scope = self.plane.mintScope();
+                var held = try self.plane.acquirePlanGuards(&skeleton, scope, false);
+                defer held.release(self.plane.gpa);
+
+                const still_in_dir = (findName(self.src, arena, map.dir, rec.name) catch return error.Io) orelse return;
+                if (still_in_dir.child != rec.child) return;
+
+                const winner_now = findName(self.src, arena, stripe, rec.name) catch return error.Io;
+                const has_other_winner = winner_now != null and winner_now.?.child != rec.child;
+                if (has_other_winner and !guess_loser) {
+                    guess_loser = true;
+                    continue;
+                }
+                if (!has_other_winner) {
+                    loser_count = null;
+                } else {
+                    const lv = (self.plane.readWitness(rec.child) catch null) orelse return;
+                    if (economy.isDirMode(lv.mode)) return;
+                    loser_count = .{ .ino = rec.child, .nlink = lv.nlink };
+                }
+
+                var counts: ?MigrateCounts = null;
+                if (economy.isDirMode(ft_bits)) {
+                    const dv = (self.plane.readWitness(map.dir) catch return error.Io) orelse return error.Io;
+                    const sv = (self.plane.readWitness(stripe) catch return error.Io) orelse return error.Io;
+                    counts = .{ .dir_nlink = dv.nlink, .stripe_nlink = sv.nlink };
+                }
+                const plan = planMigrateOne(map.dir, stripe, rec.name, rec.child, ft_bits, loser_count, counts, now);
+                _ = try self.plane.execute(&plan, scope, now);
+                stats.dir_stripe_migrated_names.inc();
+                return;
             }
-            const ft_bits = @as(u32, rec.file_type) << 12; // the dentry byte is the mode's S_IFMT >> 12 (economy.ftByte)
-            const loser_count: ?LoserCount = if (loser) |l| .{ .ino = l.ino, .nlink = l.nlink } else null;
-            // The guards first (D and the stripe are parents: exclusive),
-            // then a directory's two counts under them.
-            const skeleton = planMigrateOne(map.dir, stripe, rec.name, rec.child, ft_bits, loser_count, null, now);
-            const scope = self.plane.mintScope();
-            var held = try self.plane.acquirePlanGuards(&skeleton, scope, false);
-            defer held.release(self.plane.gpa);
-            var counts: ?MigrateCounts = null;
-            if (economy.isDirMode(ft_bits)) {
-                const dv = (self.plane.readWitness(map.dir) catch return error.Io) orelse return error.Io;
-                const sv = (self.plane.readWitness(stripe) catch return error.Io) orelse return error.Io;
-                counts = .{ .dir_nlink = dv.nlink, .stripe_nlink = sv.nlink };
-            }
-            const plan = planMigrateOne(map.dir, stripe, rec.name, rec.child, ft_bits, loser_count, counts, now);
-            _ = try self.plane.execute(&plan, scope, now);
-            stats.dir_stripe_migrated_names.inc();
         }
 
         /// The background migration: every non-marker name in `D`'s tree

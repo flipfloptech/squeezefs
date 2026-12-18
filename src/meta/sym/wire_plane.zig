@@ -66,6 +66,7 @@ const errors = @import("../../core/errors.zig");
 const checksum = @import("../../core/checksum.zig");
 const key = @import("../key.zig");
 const checkpoint = @import("../checkpoint.zig");
+const node_cache = @import("../node_cache.zig");
 const tree = @import("../tree.zig");
 const record = @import("../record.zig");
 const backend = @import("../backend.zig");
@@ -1994,10 +1995,10 @@ pub const WirePlane = struct {
         return .{ .ctx = self, .ship = &foreignPublishFn };
     }
 
-    fn foreignPublishFn(ctx: *anyopaque, ino: u64, value: []const u8, proofs: []const verbs.DmaProofWire, promote: bool) errors.Error!bool {
+    fn foreignPublishFn(ctx: *anyopaque, ino: u64, value: []const u8, proofs: []const verbs.DmaProofWire, promote: bool, expected_write_epoch: u64) errors.Error!bool {
         const self: *WirePlane = @ptrCast(@alignCast(ctx));
         const p = self.steps.plane;
-        const rep = xv.record_ship.ship(p.resolver, p.volume, ino, .{ .publish_layout = .{ .value = value, .proofs = proofs, .promote = promote } }, 0) catch |e| {
+        const rep = xv.record_ship.ship(p.resolver, p.volume, ino, .{ .publish_layout = .{ .value = value, .proofs = proofs, .promote = promote, .expected_write_epoch = expected_write_epoch } }, 0) catch |e| {
             if (e == error.Conflict) return false;
             return xv.record_ship.coreError(e);
         };
@@ -3058,6 +3059,10 @@ const PeerLinks = struct {
 /// a slot this mount reads itself, `.gone` for an object its holder no
 /// longer has, else the size and the layout xattr record.
 pub fn foreignLayoutOf(divert: *tokens.Divert, io: Io, gpa: Allocator, ino: u64) errors.Error!@import("../../data/plane.zig").DataPlane.ForeignLayout.Verdict {
+    // A try-only read (`WarmLadder.probeRead` / `resolveDirectLeg` on the FUSE
+    // drain worker thread, off a fiber) never asks a holder or parks on
+    // `token_cache`: demote to a handler lane fiber.
+    if (node_cache.try_only and divert.isForeign(ino)) return error.WouldBlock;
     const served = (divert.serve(io, ino, .{ .records = true }) catch |e| return tokens.divert.coreError(e)) orelse return .local;
     defer served.release(io);
     const e = served.entry orelse return .gone;
@@ -3078,6 +3083,7 @@ pub fn foreignLayoutOf(divert: *tokens.Divert, io: Io, gpa: Allocator, ino: u64)
 /// The record resolving `block` of foreign tree-mapped file `ino`, off the
 /// map window its holder's token carries (fetched from `block` on a miss).
 pub fn foreignMapRecordOf(divert: *tokens.Divert, io: Io, gpa: Allocator, ino: u64, block: u32) errors.Error!@import("../../data/plane.zig").DataPlane.ForeignLayout.MapVerdict {
+    if (node_cache.try_only and divert.isForeign(ino)) return error.WouldBlock;
     const served = (divert.serve(io, ino, .{ .records = true, .map = true, .after = block }) catch |e| return tokens.divert.coreError(e)) orelse return .local;
     defer served.release(io);
     const e = served.entry orelse return .hole;
@@ -3978,4 +3984,48 @@ test "the start refusals name their rung and cause" {
     try testing.expect(std.mem.indexOf(u8, startReason(error.MembershipOff), "rung 3") != null);
     try testing.expect(std.mem.indexOf(u8, startReason(error.EnrollMissing), "job:enroll") != null);
     try testing.expect(std.mem.indexOf(u8, startReason(error.MalformedBind), "SQUEEZEFS_MW_BIND") != null);
+}
+
+test "foreignLayoutOf and foreignMapRecordOf refuse WouldBlock without dialing under node_cache.try_only" {
+    const FakeRes = struct {
+        dials: u32 = 0,
+        fn homeOf(_: *anyopaque, _: u16) tokens.divert.Home {
+            return .{ .foreign = .{ .holder = 2, .identity = 2 } };
+        }
+        fn refresh(_: *anyopaque, _: u16, _: u32) tokens.divert.Home {
+            return .{ .foreign = .{ .holder = 2, .identity = 2 } };
+        }
+        fn dial(ctx: *anyopaque, _: u64, _: u32) ?tokens.cache.Link {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.dials += 1;
+            return null;
+        }
+    };
+    const LiveLease = struct {
+        fn live(_: ?*anyopaque, _: u64) bool {
+            return true;
+        }
+    };
+    var res: FakeRes = .{};
+    var rs: RecallSink = .{};
+    var lease_ctx: u8 = 0;
+    var divert = tokens.Divert.init(
+        testing.allocator,
+        testing.io,
+        .{ .ctx = &res, .homeOf = &FakeRes.homeOf, .refresh = &FakeRes.refresh, .dial = &FakeRes.dial },
+        1,
+        0,
+        rs.sink(),
+        .{ .ctx = &lease_ctx, .live = &LiveLease.live },
+        1 << 20,
+    );
+    defer divert.deinit();
+
+    const was = node_cache.try_only;
+    node_cache.try_only = true;
+    defer node_cache.try_only = was;
+
+    try testing.expectError(error.WouldBlock, foreignLayoutOf(&divert, testing.io, testing.allocator, 42));
+    try testing.expectError(error.WouldBlock, foreignMapRecordOf(&divert, testing.io, testing.allocator, 42, 0));
+    try testing.expectEqual(@as(u32, 0), res.dials);
 }

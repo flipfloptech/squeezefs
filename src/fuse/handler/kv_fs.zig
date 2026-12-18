@@ -543,7 +543,7 @@ pub fn assertStore(comptime T: type) void {
 /// the product; `NoData` is the volume-less set).
 pub fn assertData(comptime T: type) void {
     comptime {
-        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "inlineMapCap", "kvmapChunk", "stampBlockMapTree", "sealOpenPackForClone", "pinForClone", "unpinForClone", "invalidateMapCache", "refsSeam", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "conflictEpoch", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
+        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "inlineMapCap", "kvmapChunk", "stampBlockMapTree", "sealOpenPackForClone", "pinForClone", "unpinForClone", "invalidateMapCache", "refsSeam", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "conflictEpoch", "bumpWriteEpoch", "foreignWriteEpoch", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
             if (!@hasDecl(T, name)) @compileError(@typeName(T) ++ " is not a kv_fs Data face: lacks `" ++ name ++ "`");
         }
     }
@@ -2048,6 +2048,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         var ch: kvmap.CloneChunk = if (src_is_kvmap)
                             kvmap.planCloneChunk(map_store, gpa, src, from, src_limit, src_first, dst_first, budget, chunk) catch |e| return switch (e) {
                                 error.OutOfMemory => error.OutOfMemory,
+                                error.WouldBlock => error.WouldBlock,
                                 error.MappingDamaged, error.Corrupt, error.Io => error.InputOutput,
                             }
                         else blk: {
@@ -2515,10 +2516,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         defer promo_qres.release();
                         var lock: ?Data.LayoutGuard = self.data.lockLayout(self.io, dest);
                         defer self.dropLayoutLock(&lock);
+                        const d_we: u64 = if (self.foreignSlot(globalOf(dest))) self.data.foreignWriteEpoch(dest) else 0;
                         const drec_locked = try self.readLayout(dest);
                         defer self.freeLayout(drec_locked);
                         if (kindOf(drec_locked) != .striped) {
-                            _ = try self.promoteToStriped(c, dest, drec_locked, dest_size, &promo_qres);
+                            _ = try self.promoteToStriped(c, dest, drec_locked, dest_size, &promo_qres, d_we);
                         }
                         dest_kind = .striped;
                     }
@@ -4934,13 +4936,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             }
             var layout_lock: ?Data.LayoutGuard = self.data.lockLayout(self.io, local);
             defer self.dropLayoutLock(&layout_lock);
+            const res_we: u64 = if (is_foreign) self.data.foreignWriteEpoch(local) else 0;
             const rec = try self.readLayout(local);
             defer self.freeLayout(rec);
             const kind = kindOf(rec);
             if (kind != .striped) {
                 if (kind == .inline_ and end <= self.inline_max and !is_foreign) return false;
                 const v = try self.readInode(local);
-                _ = try self.promoteToStriped(c, local, rec, v.size, &promo_qres);
+                _ = try self.promoteToStriped(c, local, rec, v.size, &promo_qres, res_we);
                 fuse_fallocate_promotions.inc();
             }
             self.dropLayoutLock(&layout_lock);
@@ -4970,12 +4973,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const bs = self.block_size;
             var layout_lock: ?Data.LayoutGuard = if (self.data.hasVolumes()) self.data.lockLayout(self.io, local) else null;
             defer self.dropLayoutLock(&layout_lock);
+            const zero_we: u64 = if (self.foreignSlot(globalOf(local))) self.data.foreignWriteEpoch(local) else 0;
             const rec = try self.readLayout(local);
             defer self.freeLayout(rec);
             var kind = kindOf(rec);
             if (kind != .striped and self.data.hasVolumes() and self.foreignSlot(globalOf(local))) {
                 var noop_qres: quota_qsd.QuotaReservation = .noop;
-                _ = try self.promoteToStriped(c, local, rec, probe.size, &noop_qres);
+                _ = try self.promoteToStriped(c, local, rec, probe.size, &noop_qres, zero_we);
                 fuse_fallocate_promotions.inc();
                 kind = .striped;
             }
@@ -5096,10 +5100,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 }
                 var layout_lock: ?Data.LayoutGuard = self.data.lockLayout(self.io, local);
                 defer self.dropLayoutLock(&layout_lock);
+                const shift_we: u64 = if (self.foreignSlot(globalOf(local))) self.data.foreignWriteEpoch(local) else 0;
                 const rec = try self.readLayout(local);
                 defer self.freeLayout(rec);
                 if (kindOf(rec) != .striped) {
-                    _ = try self.promoteToStriped(c, local, rec, probe.size, &promo_qres);
+                    _ = try self.promoteToStriped(c, local, rec, probe.size, &promo_qres, shift_we);
                     fuse_fallocate_promotions.inc();
                 }
             }
@@ -6177,6 +6182,26 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     return .{ .size = res.written };
                 }
             }
+            // Contended foreign sub-block write: route straight to the holder
+            // (`ship_write`) BEFORE `(3.7)` and `layoutKindView`/`readLayout`
+            // so we never fetch a fresh token (and trigger `landForGrant` +
+            // `recallAndWait` ping-pong on the holder) just to discard it.
+            if (is_foreign and self.foreign_write != null and self.foreign_claim_hold == null and self.isContendedForeign(local)) {
+                if (len < self.block_size or a.offset % self.block_size != 0) {
+                    if (end > self.maxFileSize()) {
+                        fuse_write_u32_index_refused.inc();
+                        return error.FileTooBig;
+                    }
+                    const bytes = try self.payloadBytes(a);
+                    if (try self.shipForeignWrite(c, local, a, bytes)) |res| {
+                        self.markContendedForeign(local);
+                        fuse_write_foreign_striped.inc();
+                        fuse_write_striped.inc();
+                        return .{ .size = res.written };
+                    }
+                    return error.SlotMoved;
+                }
+            }
             // Pre-reserve quota for non-striped / promotion writes strictly
             // BEFORE acquiring `(3.7)` `layout_lock` (lock-order law).
             var pre_qres: quota_qsd.QuotaReservation = .noop;
@@ -6237,6 +6262,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 if (staged_pt) |sp| if (end <= sp.size) {
                     const data = try self.payloadBytes(a);
                     if (try self.data.overwriteStaged(self.io, staging.StagingKey.init(sp.file_id, local), a.offset, data)) |_| {
+                        self.data.bumpWriteEpoch(local);
                         {
                             var g = self.locks.lockManyUncancelable(self.io, &.{.{ .ino = local, .mode = .shared }}, &.{}) catch unreachable; // one request fits every plan
                             defer g.release(self.io);
@@ -6274,6 +6300,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // A striped file's write needs its layout's kind alone (the
             // plane resolves the blocks): reuse the compact header lookup
             // above (zero KV lookup on warm local inos), else the store view.
+            // Capture the holder's `write_epoch` BEFORE reading a foreign
+            // layout so `promoteToStriped` carries an epoch <= `rec`'s snapshot
+            // (a concurrent size-neutral overwrite/repack at the holder moves
+            // `write_epoch` and makes `RECORD_SHIP_PUBLISH_PROMOTE` conflict).
+            const promote_write_epoch: u64 = if (is_foreign) self.data.foreignWriteEpoch(local) else 0;
             const cached_kind: ?layout.Kind = if (cached_head) |h| h.kind else if (self.data.hasVolumes()) self.data.cachedLayoutKind(local) else null;
             const striped = self.data.hasVolumes() and ((cached_kind orelse try self.layoutKindView(local)) orelse .inline_) == .striped;
             const rec = if (striped) null else try self.readLayout(local);
@@ -6295,7 +6326,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // holder's door refuses.
             if (is_foreign) {
                 fuse_write_foreign_striped.inc();
-                return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, null, &pre_qres);
+                return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, null, &pre_qres, promote_write_epoch);
             }
             // A small write takes the WRITE CACHE where the mount holds one
             // (decision 0003 §CD, the owner's ruling "small files should go
@@ -6343,9 +6374,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 var in_hand = a;
                 in_hand.data = try self.payloadBytes(a);
                 in_hand.held = null;
-                return self.writeStriped(c, local, in_hand, rec, kind, end, &layout_lock, cached_head, &pre_qres);
+                return self.writeStriped(c, local, in_hand, rec, kind, end, &layout_lock, cached_head, &pre_qres, 0);
             }
-            return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, cached_head, &pre_qres);
+            return self.writeStriped(c, local, a, rec, kind, end, &layout_lock, cached_head, &pre_qres, 0);
         }
 
         /// The (3.7) guard leaves right after its commit landed (before
@@ -6402,6 +6433,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             } else {
                 qres.release();
             }
+            self.data.bumpWriteEpoch(local);
             self.dropLayoutLock(layout_lock);
             _ = self.pending.retire(local);
             fuse_write_inline.inc();
@@ -6489,6 +6521,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // never lengthens the image.
             const record_names_image = keep_identity and (in_place or rec.?.layout.size == size);
             if (record_names_image and end <= probe.size and self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0) {
+                self.data.bumpWriteEpoch(local);
                 {
                     var g = self.locks.lockManyUncancelable(self.io, &.{.{ .ino = local, .mode = .shared }}, &.{}) catch unreachable; // one request fits every plan
                     defer g.release(self.io);
@@ -6544,6 +6577,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             } else {
                 qres.release();
             }
+            self.data.bumpWriteEpoch(local);
             self.dropLayoutLock(layout_lock);
             _ = self.pending.retire(local);
             self.afterCommit(&after);
@@ -6720,29 +6754,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// payload DMA'd to its own block, the striped layout naming it
         /// published — block I/O before the type flip), then the data
         /// plane's admission per piece, then the inode's size claim.
-        fn writeStriped(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, kind: layout.Kind, end: u64, layout_lock: *?Data.LayoutGuard, cached_head: ?Data.CachedReadHead, promo_qres: *quota_qsd.QuotaReservation) Error!filesystem.Written {
+        fn writeStriped(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, kind: layout.Kind, end: u64, layout_lock: *?Data.LayoutGuard, cached_head: ?Data.CachedReadHead, promo_qres: *quota_qsd.QuotaReservation, promote_write_epoch: u64) Error!filesystem.Written {
             if (end > self.maxFileSize()) {
                 fuse_write_u32_index_refused.inc();
                 return error.FileTooBig;
             }
             const is_foreign = self.foreignSlot(globalOf(local));
-            // Contended foreign sub-block write: route straight to the holder
-            // (`ship_write`) so concurrent nodes serialize under the holder's
-            // single level-3 block lock with W1 1× write amp instead of
-            // racing 4 MiB RMWs.
-            if (is_foreign and self.foreign_write != null and self.foreign_claim_hold == null and self.isContendedForeign(local)) {
-                const len: u64 = if (a.held) |h| h.src.len else a.data.len;
-                if (len < self.block_size or a.offset % self.block_size != 0) {
-                    self.dropLayoutLock(layout_lock);
-                    const bytes = try self.payloadBytes(a);
-                    if (try self.shipForeignWrite(c, local, a, bytes)) |res| {
-                        self.markContendedForeign(local);
-                        fuse_write_striped.inc();
-                        return .{ .size = res.written };
-                    }
-                    return error.SlotMoved;
-                }
-            }
             // A foreign-slot file's holder size epoch, off the token BEFORE
             // the size below: the claim carries it, and the holder refuses
             // the claim if a size set landed there since (a truncate crossed
@@ -6771,7 +6788,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // staged write, or resize at the holder abandons its mint, marks
             // the file contended, and routes this write straight to the holder.
             if (kind != .striped) {
-                if (try self.promoteToStriped(c, local, rec, probe.size, promo_qres)) |sz| {
+                if (try self.promoteToStriped(c, local, rec, probe.size, promo_qres, promote_write_epoch)) |sz| {
                     old_size = sz;
                 } else {
                     self.markContendedForeign(local);
@@ -7524,7 +7541,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// it (a truncate-grown file) is the sparse zero run the striped
         /// layout's `size` names — never a second block of zeros (and never
         /// EFBIG: fstests generic/030).
-        fn promoteToStriped(self: *Self, c: *Ctx, local: u64, rec: ?LayoutRec, size: u64, promo_qres: *quota_qsd.QuotaReservation) Error!?u64 {
+        fn promoteToStriped(self: *Self, c: *Ctx, local: u64, rec: ?LayoutRec, size: u64, promo_qres: *quota_qsd.QuotaReservation, promote_write_epoch: u64) Error!?u64 {
             var after: AfterCommit = .{};
             defer self.dropAfter(&after);
             var entries: [1]layout.MapEntryWire = undefined;
@@ -7553,7 +7570,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 // and let the caller route via `ship_write`.
                 c.stage(.meta_backend_start);
                 defer c.stage(.meta_backend_done);
-                const ok = self.data.publishForeign(self.io, local, new, proofs, true) catch |e| return self.heldErr(local, e, &fuse_estale_ship_gone);
+                const ok = self.data.publishForeign(self.io, local, new, proofs, true, promote_write_epoch) catch |e| return self.heldErr(local, e, &fuse_estale_ship_gone);
                 if (!ok) {
                     if (ob) |o| self.data.abandonOwnBlock(o);
                     ob = null;
@@ -8498,7 +8515,7 @@ pub const NoData = struct {
     }
     pub fn barrierData(_: *NoData, _: Io, _: []const u64) Error!void {}
     /// A volume-less set has no wire: a foreign publish cannot ship.
-    pub fn publishForeign(_: *NoData, _: Io, _: u64, _: Layout, _: []const layout.DmaProof, _: bool) Error!bool {
+    pub fn publishForeign(_: *NoData, _: Io, _: u64, _: Layout, _: []const layout.DmaProof, _: bool, _: u64) Error!bool {
         return error.HolderUnreachable;
     }
     pub fn fsync(_: *NoData, _: Io, _: u64, _: ?staging.StagingKey) Error!void {}
@@ -8545,6 +8562,10 @@ pub const NoData = struct {
         return null;
     }
     pub fn conflictEpoch(_: *NoData, _: u64) u64 {
+        return 0;
+    }
+    pub fn bumpWriteEpoch(_: *NoData, _: u64) void {}
+    pub fn foreignWriteEpoch(_: *NoData, _: u64) u64 {
         return 0;
     }
     pub fn appendStaged(_: *NoData, _: staging.StagingKey, _: u64, _: []const u8) Error!?u64 {
@@ -9774,7 +9795,7 @@ const SettlingData = struct {
         self.data_barriers += 1;
         self.barrier_inos += claimants.len;
     }
-    pub fn publishForeign(_: *SettlingData, _: Io, _: u64, _: Layout, _: []const layout.DmaProof, _: bool) Error!bool {
+    pub fn publishForeign(_: *SettlingData, _: Io, _: u64, _: Layout, _: []const layout.DmaProof, _: bool, _: u64) Error!bool {
         return error.HolderUnreachable;
     }
     /// fsync's DUR-1: the armed custody lands.
@@ -9845,6 +9866,10 @@ const SettlingData = struct {
         return null;
     }
     pub fn conflictEpoch(_: *SettlingData, _: u64) u64 {
+        return 0;
+    }
+    pub fn bumpWriteEpoch(_: *SettlingData, _: u64) void {}
+    pub fn foreignWriteEpoch(_: *SettlingData, _: u64) u64 {
         return 0;
     }
     pub fn stagedPoint(self: *SettlingData, ino: u64) Error!?NoData.StagedPoint {
@@ -15164,5 +15189,94 @@ test "create with O_CREAT (without O_EXCL) opens an existing regular file instea
 
     // On an existing directory: fails IsDir.
     try testing.expectError(error.IsDir, h.fs.create(&c, .{ .parent = 1, .name = "d", .mode = 0o644, .flags = o_creat, .umask = 0, .open_flags = 0 }));
+    h.release(f);
+}
+
+test "contended foreign sub-block write shortcuts to shipForeignWrite before layoutKindView/readLayout (zero token lookups)" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    const f = try h.create(1, "f", 0o644);
+    const local = route_table.effectiveIno(f);
+
+    // Mark `f` foreign and contended, and bind a mock `foreign_write` + a
+    // `divert` whose resolver says foreign and whose serve counts token fetches.
+    const MockFw = struct {
+        calls: u32 = 0,
+        fn write(ctx: *anyopaque, _: u64, _: u64, data: []const u8, _: u16) Error!?sym_xv.record_ship.WriteFace.WriteResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{ .written = @intCast(data.len), .new_size = data.len, .inode = null };
+        }
+        fn fsync(_: *anyopaque, _: u64, _: bool) Error!?void {
+            return {};
+        }
+    };
+    var fw: MockFw = .{};
+    h.fs.bindForeignWrite(.{ .ctx = &fw, .write = &MockFw.write, .fsync = &MockFw.fsync });
+
+    const sym_tokens = @import("../../meta/sym/tokens.zig");
+    const Res = struct {
+        grants: u32 = 0,
+        fn homeOf(_: *anyopaque, _: u16) read_divert.Home {
+            return .{ .foreign = .{ .holder = 2, .identity = 2 } };
+        }
+        fn refresh(_: *anyopaque, _: u16, _: u32) read_divert.Home {
+            return .{ .foreign = .{ .holder = 2, .identity = 2 } };
+        }
+        fn dial(ctx: *anyopaque, _: sym_tokens.table.ClientId, _: u32) ?sym_tokens.cache.Link {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.grants += 1;
+            return null; // any attempt to fetch a token fails HolderUnreachable!
+        }
+    };
+    const XvRes = struct {
+        fn homeOf(_: *anyopaque, _: u16) sym_xv.ops.Home {
+            return .{ .unreachable_ = .{ .holder = 2 } };
+        }
+        fn refresh(_: *anyopaque, _: u16) sym_xv.ops.Home {
+            return .{ .unreachable_ = .{ .holder = 2 } };
+        }
+        fn localSlots(_: *anyopaque, _: []u16) []u16 {
+            return &.{};
+        }
+        fn ownHome(_: *anyopaque) ?u16 {
+            return null;
+        }
+        fn linkOf(_: *anyopaque, _: u32) ?sym_xv.ops.Link {
+            return null;
+        }
+    };
+    var xv_marker: u8 = 0;
+    var xv_plane = try H.Fs.XvPlane.init(testing.allocator, testing.io, &h.store, &h.fs.locks, 1, 0, 1, .{
+        .ctx = &xv_marker,
+        .homeOf = &XvRes.homeOf,
+        .refresh = &XvRes.refresh,
+        .localSlots = &XvRes.localSlots,
+        .ownHome = &XvRes.ownHome,
+        .linkOf = &XvRes.linkOf,
+    }, .{}, 4096);
+    defer xv_plane.deinit();
+    h.fs.xv = &xv_plane;
+    defer h.fs.xv = null;
+
+    var res: Res = .{};
+    var div = read_divert.Divert.init(testing.allocator, testing.io, .{ .ctx = &res, .homeOf = &Res.homeOf, .refresh = &Res.refresh, .dial = &Res.dial }, 1, 0, sym_tokens.cache.RecallSink.none, sym_tokens.cache.SelfLease.always, 64 * 1024);
+    defer div.deinit();
+    h.fs.bindDivert(&div);
+    defer h.fs.divert = null;
+    h.fs.markContendedForeign(local);
+
+    var trace = op_trace.OpTrace.begin(0, .other);
+    defer trace.finish();
+    var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = testing.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+    const buf: [512]u8 = @splat('X');
+    const wr = try h.fs.write(&c, .{ .ino = f, .fh = 0, .offset = 0, .data = &buf, .write_flags = 0, .flags = 0 });
+    try testing.expectEqual(@as(u32, 512), wr.size);
+    try testing.expectEqual(@as(u32, 1), fw.calls);
+    try testing.expectEqual(@as(u32, 0), res.grants);
     h.release(f);
 }

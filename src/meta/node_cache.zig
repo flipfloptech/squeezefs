@@ -1950,6 +1950,10 @@ pub const NodeCache = struct {
                     n.release();
                     continue;
                 }
+                if (slot != null and n.forestSlot() != null and n.forestSlot().? != slot.? and self.evictIfClean(addr, n)) {
+                    n.release();
+                    continue;
+                }
                 n.touch();
                 stats.meta_kv_node_cache_hits.inc();
                 return n;
@@ -2348,6 +2352,20 @@ pub const NodeCache = struct {
     }
 
     // ---- the recovery's cache barrier (charter §5.5 "Death and recovery") ----
+
+    /// Drop a clean, unfreezing cached mapping for `addr` (e.g. a recycled
+    /// extent whose cached image came from another slot or a stale seq before
+    /// another node rewrote it on disk). Dirty or freezing nodes stay intact.
+    pub fn evictIfClean(self: *NodeCache, addr: u64, n: *CachedNode) bool {
+        if (n.dirtyFloor() != no_floor or n.state.isDirty() or n.state.isFreezing()) return false;
+        const removed = self.mapRemoveIf(addr, n) catch return false;
+        if (removed) {
+            self.cached_bytes.sub(self.cfg.layout.node_size);
+            _ = self.mapped.fetchSub(1, .monotonic);
+            stats.meta_kv_node_cache_evictions.inc();
+        }
+        return removed;
+    }
 
     /// Drop every mapping of `slot`'s nodes, DIRTY ONES INCLUDED — the
     /// recovery's cache barrier before a root install (a stale image would

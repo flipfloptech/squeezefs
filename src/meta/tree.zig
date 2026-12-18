@@ -769,6 +769,7 @@ pub const KvTree = struct {
             errdefer cur.release();
             if (cur.node_seq != root.seq) {
                 root_extent_seq = cur.node_seq;
+                if (attempt >= 1) _ = self.cache.evictIfClean(root.addr, cur);
                 cur.release();
                 reasons[1] += 1;
                 continue :restart;
@@ -801,6 +802,7 @@ pub const KvTree = struct {
                 };
                 nodes.* += 1;
                 if (child.node_seq != iv.childSeq()) {
+                    if (attempt >= 1) _ = self.cache.evictIfClean(iv.childAddr(), child);
                     child.release();
                     cur.release();
                     reasons[4] += 1;
@@ -2148,4 +2150,66 @@ test "forest slot roots: level-0 leaf roots stay unpinned inside the node-cache 
         try testing.expect(!collapsed.isPinned());
         try testing.expectEqual(grow_tree.forest_slot, collapsed.forestSlot());
     }
+}
+
+test "descend evicts a stale clean cached child node from a recycled extent and reloads the fresh node from disk instead of exhausting the retry budget" {
+    const gpa = testing.allocator;
+    var vol = try smo.TestVolume.init(gpa, .{});
+    defer vol.deinit();
+    const slot_a = key.guestForestSlot(96); // forest_slot = 97
+    const slot_b = key.guestForestSlot(42);
+    const t = try vol.createTree(.{ .slot = slot_a });
+
+    // Grow `t` to height >= 1 and flush all nodes cleanly to the mock device.
+    var payload: [4096]u8 = @splat(0xCD);
+    for (0..40) |i| {
+        const k = key.inodeKey(key.guestLocalIno(96, @intCast(i + 1)));
+        try t.insert(&k, &payload);
+    }
+    try vol.flushDirty(t);
+    try testing.expect(try t.rootLevel() >= 1);
+
+    // Find the first child extent pointed to by the root interior node.
+    const target_key = key.inodeKey(key.guestLocalIno(96, 1));
+    const root_node = try t.getNode(t.rootPtr().addr);
+    defer root_node.release();
+    const snap = root_node.snapshotLoad();
+    defer snap.release();
+    var live = (try snap.value.nextLive(gpa, &target_key, null)).?;
+    defer live.deinit();
+    const iv = key.InteriorValue.decode(live.value) catch unreachable;
+    const child_addr = iv.childAddr();
+    const good_seq = iv.childSeq();
+
+    // Case 1: poison `vol.cache[child_addr]` with a stale CLEAN node from a
+    // DIFFERENT slot (`slot_b`) and stale `node_seq` (simulating a recycled
+    // extent still cached from another slot on a joiner after handover), while
+    // the on-disk image at `child_addr` still holds the valid `good_seq` leaf.
+    const stale_seq = good_seq - 1;
+    var stale_frame = try node.writeNode(gpa, vol.cache.cfg.layout, .{ .node_addr = child_addr, .node_seq = stale_seq, .tree_id = 0, .level = 0, .min_key = "", .max_key = &KEY_SPACE_MAX }, &.{}, 0, null);
+    defer stale_frame.deinit(gpa);
+    const stale_buf = try snapshot.SharedBuf.createExtent(gpa, vol.cache.cfg.layout.node_size);
+    @memcpy(stale_buf.data[0..stale_frame.image.len], stale_frame.image);
+    const loaded1 = try node.verifyNodeExtent(gpa, stale_buf.data, vol.cache.cfg.layout, child_addr, 0, null);
+    const stale_node1 = try CachedNode.fromLoaded(vol.cache, loaded1, stale_buf, false);
+    defer stale_node1.release();
+    stale_node1.stampForestSlot(slot_b);
+    _ = try vol.cache.publish(stale_node1);
+
+    const got1 = (try t.lookup(gpa, &target_key)).?;
+    defer gpa.free(got1);
+    try testing.expectEqualSlices(u8, &payload, got1);
+
+    // Case 2: poison `vol.cache[child_addr]` with a stale CLEAN node whose
+    // `forestSlot` is null (e.g. loaded via a non-slot walk) and stale seq.
+    const stale_buf2 = try snapshot.SharedBuf.createExtent(gpa, vol.cache.cfg.layout.node_size);
+    @memcpy(stale_buf2.data[0..stale_frame.image.len], stale_frame.image);
+    const loaded2 = try node.verifyNodeExtent(gpa, stale_buf2.data, vol.cache.cfg.layout, child_addr, 0, null);
+    const stale_node2 = try CachedNode.fromLoaded(vol.cache, loaded2, stale_buf2, false);
+    defer stale_node2.release();
+    _ = try vol.cache.publish(stale_node2);
+
+    const got2 = (try t.lookup(gpa, &target_key)).?;
+    defer gpa.free(got2);
+    try testing.expectEqualSlices(u8, &payload, got2);
 }

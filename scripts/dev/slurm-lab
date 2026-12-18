@@ -2,12 +2,16 @@
 # Bring up a 5-node SqueezeFS + NVMe-oF + Slurm cluster as Incus VMs.
 #
 # Topology (defaults, configurable below or via SQZ_SLURM_* env vars):
-#   - 2 NVMe-oF TCP storage target nodes (stor1, stor2): 4 vCPU, 4 GiB RAM each,
-#     serving 1 MDT (8 GiB thin) + 1 OST (32 GiB thin) each = 2 MDTs + 2 OSTs.
+#   - 2 NVMe-oF TCP storage target nodes (stor1, stor2):
+#     * RAM backing (default, SQZ_SLURM_STORAGE_BACKING=ram): 8 vCPU, 20 GiB RAM
+#       each, serving GPT partitions on a lazy brd RAM disk (1x 2 GiB MDT +
+#       1x 14 GiB OST each = 2 MDTs + 2 OSTs, mirroring scripts/perf/ramnvme.sh).
+#     * Disk backing (SQZ_SLURM_STORAGE_BACKING=disk): 4 vCPU, 4 GiB RAM each,
+#       serving thin Incus block volumes (1x 8 GiB MDT + 1x 32 GiB OST each).
 #   - 3 Slurm + SqueezeFS client nodes (node1, node2, node3): 8 vCPU, 12 GiB RAM
 #     each, all mounting /mnt/sqz as equal symmetric writers with unique NVMe
-#     host identities. node1 runs slurmctld + slurmd; node2..3 run slurmd
-#     (all 3 nodes participate in jobs).
+#     host identities over MTU 9000 cluster/storage bridges. node1 runs slurmctld
+#     + slurmd; node2..3 run slurmd (all 3 nodes participate in jobs).
 #
 # Isolated in its own Incus project (sqz-slurm) so sqz-y1/sqz-y2 in default and
 # other projects are never touched. Reuses the existing sqz-y-guest image
@@ -50,16 +54,26 @@ NODE_IP_BASE=20
 STORAGE_COUNT=${SQZ_SLURM_STORAGE_COUNT:-2}
 NODE_COUNT=${SQZ_SLURM_NODE_COUNT:-3}
 
-STORAGE_CPU=${SQZ_SLURM_STORAGE_CPU:-4}
-STORAGE_MEM=${SQZ_SLURM_STORAGE_MEM:-4GiB}
+STORAGE_BACKING=${SQZ_SLURM_STORAGE_BACKING:-ram} # ram (brd in stor VMs) | disk (Incus block vols)
+LAB_MTU=${SQZ_SLURM_MTU:-9000}
+
+if [[ $STORAGE_BACKING == ram ]]; then
+	STORAGE_CPU=${SQZ_SLURM_STORAGE_CPU:-8}
+	STORAGE_MEM=${SQZ_SLURM_STORAGE_MEM:-20GiB}
+	MDT_SIZE=${SQZ_SLURM_MDT_SIZE:-2GiB}
+	OST_SIZE=${SQZ_SLURM_OST_SIZE:-14GiB}
+else
+	STORAGE_CPU=${SQZ_SLURM_STORAGE_CPU:-4}
+	STORAGE_MEM=${SQZ_SLURM_STORAGE_MEM:-4GiB}
+	MDT_SIZE=${SQZ_SLURM_MDT_SIZE:-8GiB}
+	OST_SIZE=${SQZ_SLURM_OST_SIZE:-32GiB}
+fi
 NODE_CPU=${SQZ_SLURM_NODE_CPU:-8}
 NODE_MEM=${SQZ_SLURM_NODE_MEM:-12GiB}
 ROOT_SIZE=${SQZ_SLURM_ROOT_SIZE:-40GiB}
 
 MDTS_PER_STORAGE=${SQZ_SLURM_MDTS_PER_STORAGE:-1}
 OSTS_PER_STORAGE=${SQZ_SLURM_OSTS_PER_STORAGE:-1}
-MDT_SIZE=${SQZ_SLURM_MDT_SIZE:-8GiB}
-OST_SIZE=${SQZ_SLURM_OST_SIZE:-32GiB}
 
 NVMEOF_PORT=${SQZ_SLURM_NVMEOF_PORT:-4420}
 SUBNQN_PREFIX=${SQZ_SLURM_SUBNQN_PREFIX:-nqn.2026-12.io.squeezefs:slurm-lab}
@@ -180,10 +194,29 @@ all_ost_nqns() {
 	done
 }
 
+size_to_gib() {
+	local raw=$1
+	if [[ $raw =~ ^([1-9][0-9]*)(GiB|G)$ ]]; then
+		echo "${BASH_REMATCH[1]}"
+		return 0
+	fi
+	return 1
+}
+
 validate() {
 	local name role idx octet mac
+	[[ $STORAGE_BACKING == ram || $STORAGE_BACKING == disk ]] \
+		|| die "SQZ_SLURM_STORAGE_BACKING must be 'ram' or 'disk' (got '$STORAGE_BACKING')"
+	[[ $LAB_MTU =~ ^[0-9]+$ && $LAB_MTU -ge 1500 && $LAB_MTU -le 9000 ]] \
+		|| die "SQZ_SLURM_MTU must be an integer in 1500..9000 (got '$LAB_MTU')"
 	[[ $STORAGE_COUNT -ge 1 && $NODE_COUNT -ge 1 ]] || die "STORAGE_COUNT and NODE_COUNT must be >= 1"
 	[[ $MDTS_PER_STORAGE -ge 1 && $OSTS_PER_STORAGE -ge 1 ]] || die "MDTS_PER_STORAGE and OSTS_PER_STORAGE must be >= 1"
+	if [[ $STORAGE_BACKING == ram ]]; then
+		local mdt_gib ost_gib
+		mdt_gib=$(size_to_gib "$MDT_SIZE") || die "in ram mode, MDT_SIZE must be <N>GiB (got '$MDT_SIZE')"
+		ost_gib=$(size_to_gib "$OST_SIZE") || die "in ram mode, OST_SIZE must be <N>GiB (got '$OST_SIZE')"
+		[[ $((MDTS_PER_STORAGE + OSTS_PER_STORAGE)) -le 15 ]] || die "brd max_part=16 supports at most 15 partitions per storage node"
+	fi
 	[[ $CLUSTER_NET == "${CLUSTER_PREFIX}.1/24" ]] || die "CLUSTER_NET does not match CLUSTER_PREFIX"
 	[[ $STOR_NET == "${STOR_PREFIX}.1/24" ]] || die "STOR_NET does not match STOR_PREFIX"
 	[[ $CLUSTER_PREFIX != "$STOR_PREFIX" ]] || die "CLUSTER_PREFIX and STOR_PREFIX must differ"
@@ -274,9 +307,13 @@ ensure_project() {
 ensure_network() {
 	local name=$1 address=$2 cidr=$3
 	if incus --project default network show "$name" >/dev/null 2>&1; then
-		local got
+		local got mtu
 		got=$(incus --project default network get "$name" ipv4.address)
 		[[ $got == "$address" ]] || die "network $name has ipv4.address=$got, want $address"
+		mtu=$(incus --project default network get "$name" bridge.mtu 2>/dev/null || true)
+		if [[ $mtu != "$LAB_MTU" ]]; then
+			incus --project default network set "$name" "bridge.mtu=$LAB_MTU"
+		fi
 		return
 	fi
 	if ip -4 route show "$cidr" | grep -q .; then
@@ -284,6 +321,7 @@ ensure_network() {
 	fi
 	incus --project default network create "$name" \
 		"ipv4.address=$address" \
+		"bridge.mtu=$LAB_MTU" \
 		ipv4.nat=false \
 		ipv6.address=none \
 		ipv4.dhcp.gateway=none \
@@ -395,6 +433,9 @@ MACAddress=${mac1}
 
 [Network]
 Address=${cip}/24
+
+[Link]
+MTUBytes=${LAB_MTU}
 EOF
 	cat >"$dir/30-storage.network" <<EOF
 [Match]
@@ -402,6 +443,9 @@ MACAddress=${mac2}
 
 [Network]
 Address=${sip}/24
+
+[Link]
+MTUBytes=${LAB_MTU}
 EOF
 }
 
@@ -597,7 +641,7 @@ ensure_vm() {
 	ensure_hwaddr "$name" "$(mac_for "$role" "$idx" 0)"
 	ensure_nic "$name" nic-cluster "$NET_CLUSTER" cluster0 "$(mac_for "$role" "$idx" 1)" "$(cluster_ip "$role" "$idx")"
 	ensure_nic "$name" nic-stor "$NET_STOR" stor0 "$(mac_for "$role" "$idx" 2)" "$(stor_ip "$role" "$idx")"
-	if [[ $role == storage ]]; then
+	if [[ $role == storage && $STORAGE_BACKING == disk ]]; then
 		ensure_storage_disks "$name"
 	fi
 }
@@ -871,41 +915,101 @@ cmd_sync_bin() {
 cmd_nvmeof_up() {
 	need_incus
 	validate
-	echo "== configuring NVMe-oF TCP targets on storage nodes"
-	local s m o name sip nqn dev
+	echo "== configuring NVMe-oF TCP targets on storage nodes (backing=${STORAGE_BACKING})"
+	local s m o name sip nqn dev part_idx
 	for ((s = 1; s <= STORAGE_COUNT; s++)); do
 		name="stor${s}"
 		require_running "$name"
 		sip=$(stor_ip storage "$s")
-		gexec "$name" "squeezefs nvmeof target setup && squeezefs nvmeof restore || true"
-		for ((m = 1; m <= MDTS_PER_STORAGE; m++)); do
-			nqn=$(subnqn_for "$s" mdt "$m")
-			dev="mdt${m}"
-			gexec "$name" '
-				set -euo pipefail
-				if squeezefs nvmeof list 2>/dev/null | grep -Fq "'"$nqn"'"; then
-					echo "  '"$name"': already sharing '"$nqn"'"
-					exit 0
-				fi
-				backing=$(readlink -f /dev/disk/by-id/*incus_'"$dev"' | head -1)
-				[[ -b "$backing" ]] || { echo "missing block device for '"$dev"'" >&2; exit 1; }
-				squeezefs nvmeof share --subnqn "'"$nqn"'" --transport tcp --ip "'"$sip"'" --port "'"$NVMEOF_PORT"'" "$backing"
-			'
-		done
-		for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do
-			nqn=$(subnqn_for "$s" ost "$o")
-			dev="ost${o}"
-			gexec "$name" '
-				set -euo pipefail
-				if squeezefs nvmeof list 2>/dev/null | grep -Fq "'"$nqn"'"; then
-					echo "  '"$name"': already sharing '"$nqn"'"
-					exit 0
-				fi
-				backing=$(readlink -f /dev/disk/by-id/*incus_'"$dev"' | head -1)
-				[[ -b "$backing" ]] || { echo "missing block device for '"$dev"'" >&2; exit 1; }
-				squeezefs nvmeof share --subnqn "'"$nqn"'" --transport tcp --ip "'"$sip"'" --port "'"$NVMEOF_PORT"'" "$backing"
-			'
-		done
+		if [[ $STORAGE_BACKING == ram ]]; then
+			local mdt_gib ost_gib total_gib total_parts sfdisk_spec=""
+			mdt_gib=$(size_to_gib "$MDT_SIZE")
+			ost_gib=$(size_to_gib "$OST_SIZE")
+			total_gib=$((MDTS_PER_STORAGE * mdt_gib + OSTS_PER_STORAGE * ost_gib + 1))
+			total_parts=$((MDTS_PER_STORAGE + OSTS_PER_STORAGE))
+			sfdisk_spec="label: gpt"$'\n'
+			for ((m = 1; m <= MDTS_PER_STORAGE; m++)); do sfdisk_spec+="size=${mdt_gib}GiB"$'\n'; done
+			for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do sfdisk_spec+="size=${ost_gib}GiB"$'\n'; done
+			inc exec --force-noninteractive "$name" -- \
+				env TOTAL_KIB="$((total_gib * 1024 * 1024))" TOTAL_PARTS="$total_parts" \
+				bash -euo pipefail -c '
+					modprobe -a nvmet nvmet_tcp
+					have_ram=1
+					for p in $(seq 1 "$TOTAL_PARTS"); do
+						[[ -b "/dev/ram0p$p" ]] || have_ram=0
+					done
+					if [[ $have_ram -eq 0 ]]; then
+						for nqn in $(squeezefs nvmeof list 2>/dev/null | awk "/^nqn\./{print \$1}"); do
+							squeezefs nvmeof unshare "$nqn" || true
+						done
+						rm -rf /var/lib/squeezefs/nvmeof/*
+						modprobe -r brd 2>/dev/null || true
+						modprobe brd rd_nr=1 rd_size="$TOTAL_KIB" max_part=16
+						sfdisk -q /dev/ram0 >/dev/null
+						udevadm settle --timeout=15
+					fi
+					squeezefs nvmeof target setup
+				' <<<"$sfdisk_spec"
+			part_idx=1
+			for ((m = 1; m <= MDTS_PER_STORAGE; m++)); do
+				nqn=$(subnqn_for "$s" mdt "$m")
+				gexec "$name" '
+					set -euo pipefail
+					if squeezefs nvmeof list 2>/dev/null | grep -Fq "'"$nqn"'"; then
+						echo "  '"$name"': already sharing '"$nqn"'"
+						exit 0
+					fi
+					backing="/dev/ram0p'"$part_idx"'"
+					[[ -b "$backing" ]] || { echo "missing RAM partition $backing" >&2; exit 1; }
+					squeezefs nvmeof share --subnqn "'"$nqn"'" --transport tcp --ip "'"$sip"'" --port "'"$NVMEOF_PORT"'" "$backing"
+				'
+				part_idx=$((part_idx + 1))
+			done
+			for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do
+				nqn=$(subnqn_for "$s" ost "$o")
+				gexec "$name" '
+					set -euo pipefail
+					if squeezefs nvmeof list 2>/dev/null | grep -Fq "'"$nqn"'"; then
+						echo "  '"$name"': already sharing '"$nqn"'"
+						exit 0
+					fi
+					backing="/dev/ram0p'"$part_idx"'"
+					[[ -b "$backing" ]] || { echo "missing RAM partition $backing" >&2; exit 1; }
+					squeezefs nvmeof share --subnqn "'"$nqn"'" --transport tcp --ip "'"$sip"'" --port "'"$NVMEOF_PORT"'" "$backing"
+				'
+				part_idx=$((part_idx + 1))
+			done
+		else
+			gexec "$name" "squeezefs nvmeof target setup && squeezefs nvmeof restore || true"
+			for ((m = 1; m <= MDTS_PER_STORAGE; m++)); do
+				nqn=$(subnqn_for "$s" mdt "$m")
+				dev="mdt${m}"
+				gexec "$name" '
+					set -euo pipefail
+					if squeezefs nvmeof list 2>/dev/null | grep -Fq "'"$nqn"'"; then
+						echo "  '"$name"': already sharing '"$nqn"'"
+						exit 0
+					fi
+					backing=$(readlink -f /dev/disk/by-id/*incus_'"$dev"' | head -1)
+					[[ -b "$backing" ]] || { echo "missing block device for '"$dev"'" >&2; exit 1; }
+					squeezefs nvmeof share --subnqn "'"$nqn"'" --transport tcp --ip "'"$sip"'" --port "'"$NVMEOF_PORT"'" "$backing"
+				'
+			done
+			for ((o = 1; o <= OSTS_PER_STORAGE; o++)); do
+				nqn=$(subnqn_for "$s" ost "$o")
+				dev="ost${o}"
+				gexec "$name" '
+					set -euo pipefail
+					if squeezefs nvmeof list 2>/dev/null | grep -Fq "'"$nqn"'"; then
+						echo "  '"$name"': already sharing '"$nqn"'"
+						exit 0
+					fi
+					backing=$(readlink -f /dev/disk/by-id/*incus_'"$dev"' | head -1)
+					[[ -b "$backing" ]] || { echo "missing block device for '"$dev"'" >&2; exit 1; }
+					squeezefs nvmeof share --subnqn "'"$nqn"'" --transport tcp --ip "'"$sip"'" --port "'"$NVMEOF_PORT"'" "$backing"
+				'
+			done
+		fi
 	done
 
 	echo "== connecting NVMe-oF TCP namespaces on compute nodes"
@@ -978,6 +1082,13 @@ cmd_nvmeof_down() {
 			for nqn in $(squeezefs nvmeof list 2>/dev/null | awk "/^nqn\./{print \$1}"); do
 				squeezefs nvmeof unshare "$nqn" || true
 			done
+			if [[ "'"$STORAGE_BACKING"'" == ram && -d /sys/module/brd ]]; then
+				rm -rf /var/lib/squeezefs/nvmeof/*
+				for _ in 1 2 3; do
+					udevadm settle --timeout=5 || true
+					rmmod brd 2>/dev/null || break
+				done
+			fi
 		'
 	done
 }
@@ -1497,6 +1608,8 @@ cmd_check() {
 	render_networkd node 1 "$tmp"
 	grep -q "Address=${CLUSTER_PREFIX}.21/24" "$tmp/20-cluster.network" || die "cluster networkd mismatch"
 	grep -q "Address=${STOR_PREFIX}.21/24" "$tmp/30-storage.network" || die "storage networkd mismatch"
+	grep -q "MTUBytes=${LAB_MTU}" "$tmp/20-cluster.network" || die "cluster MTU mismatch"
+	grep -q "MTUBytes=${LAB_MTU}" "$tmp/30-storage.network" || die "storage MTU mismatch"
 	render_slurm_conf 11000 pmix >"$tmp/slurm.conf"
 	grep -q "SlurmctldHost=node1(${CLUSTER_PREFIX}.21)" "$tmp/slurm.conf" || die "slurm.conf controller mismatch"
 	grep -q "PartitionName=sqz Nodes=node\[1-${NODE_COUNT}\]" "$tmp/slurm.conf" || die "slurm.conf partition mismatch"
@@ -1504,7 +1617,8 @@ cmd_check() {
 	mdt_count=$((STORAGE_COUNT * MDTS_PER_STORAGE))
 	ost_count=$((STORAGE_COUNT * OSTS_PER_STORAGE))
 	total_cpu=$((STORAGE_COUNT * STORAGE_CPU + NODE_COUNT * NODE_CPU))
-	echo "ok: project=${PROJECT}, ${STORAGE_COUNT} storage (${STORAGE_CPU} cpu, ${STORAGE_MEM}) + ${NODE_COUNT} compute (${NODE_CPU} cpu, ${NODE_MEM}) = ${total_cpu} vCPU"
+	echo "ok: project=${PROJECT}, backing=${STORAGE_BACKING}, mtu=${LAB_MTU}"
+	echo "    nodes: ${STORAGE_COUNT} storage (${STORAGE_CPU} cpu, ${STORAGE_MEM}) + ${NODE_COUNT} compute (${NODE_CPU} cpu, ${NODE_MEM}) = ${total_cpu} vCPU"
 	echo "    storage: ${mdt_count} MDT (${MDT_SIZE}) + ${ost_count} OST (${OST_SIZE}) on ${STOR_NET}"
 	echo "    cluster: node1..node${NODE_COUNT} on ${CLUSTER_NET}, mount ${MOUNTPOINT}"
 	rm -rf "$tmp"
@@ -1545,8 +1659,9 @@ Workloads (via Slurm across all ${NODE_COUNT} nodes on ${MOUNTPOINT}):
   job clean                             Remove job artifacts under ${MOUNTPOINT}
   squeue [args...]                      Run squeue on node1
 
-Topology: ${STORAGE_COUNT} storage (stor1..${STORAGE_COUNT}: ${STORAGE_CPU} vCPU, ${STORAGE_MEM}, ${MDTS_PER_STORAGE}x ${MDT_SIZE} MDT + ${OSTS_PER_STORAGE}x ${OST_SIZE} OST)
-          ${NODE_COUNT} compute (node1..${NODE_COUNT}: ${NODE_CPU} vCPU, ${NODE_MEM}; all ${NODE_COUNT} run slurmd & mount ${MOUNTPOINT})
+Topology: ${STORAGE_COUNT} storage (stor1..${STORAGE_COUNT}: backing=${STORAGE_BACKING}, ${STORAGE_CPU} vCPU, ${STORAGE_MEM}, ${MDTS_PER_STORAGE}x ${MDT_SIZE} MDT + ${OSTS_PER_STORAGE}x ${OST_SIZE} OST)
+          ${NODE_COUNT} compute (node1..${NODE_COUNT}: ${NODE_CPU} vCPU, ${NODE_MEM}; MTU ${LAB_MTU}; all ${NODE_COUNT} run slurmd & mount ${MOUNTPOINT})
+          Override via SQZ_SLURM_STORAGE_BACKING=ram|disk, SQZ_SLURM_MTU=9000|1500, SQZ_SLURM_STORAGE_CPU, SQZ_SLURM_STORAGE_MEM.
 EOF
 }
 

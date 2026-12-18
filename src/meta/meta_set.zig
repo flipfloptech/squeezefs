@@ -413,6 +413,17 @@ pub const MetaSet = struct {
         return self.route.volumeOf(slot);
     }
 
+    /// True while `slot`'s lease is actively releasing or migrating: writers
+    /// check this under `SlotWriteGate`'s Dekker handshake (`.seq_cst` load of
+    /// `LeaseTable.view`) and back out with `error.SlotMoved` so no local
+    /// write enters RAM write-back custody once handover Step 1 closes `slot`.
+    pub fn isSlotReleasing(self: *MetaSet, slot: u16) bool {
+        const be = self.volumeOfSlot(slot);
+        if (!be.slots.armed) return false;
+        const st = be.slots.table.view(slot).state;
+        return st == .releasing or st == .migrating;
+    }
+
     /// The member and routing slot a slot-tree key lives on.
     fn homeOfKey(self: *MetaSet, kind: u8, k: []const u8) Error!struct { be: *KvBackend, slot: u16 } {
         if (kind == key.TREE_CONTROL) return .{ .be = self.volumes[0], .slot = 0 };
@@ -647,6 +658,30 @@ pub const MetaSet = struct {
         defer fsync_marks.stats.meta_fsync_ino_ns.record(clock.monotonicNs() -| t0);
         if (self.fsync_scope == .set) return self.fsyncEveryMember(ino);
         return self.barrierMembers(ino);
+    }
+
+    /// Barrier ONLY the member hosting routing `slot` through its current
+    /// reserved HWM: cross-owner intent Phase 1 and served steps mutate a
+    /// single slot on a single MDT, so flushing unrelated MDTs adds pure
+    /// latency with no durability gain. Respects `SQUEEZEFS_META_FSYNC_SCOPE=set`.
+    pub fn fsyncSlot(self: *MetaSet, slot: u16) Error!void {
+        if (self.posture == .reader) return;
+        if (self.fsync_scope == .set) return self.fsync();
+        const v = self.route.volumeOf(slot);
+        const be = self.volumes[v];
+        if (be.isFailed()) return error.VolumeFailed;
+        const floor = be.durableFloor();
+        const cover = be.cv.reservedHwm();
+        if (cover <= floor) {
+            self.fsync_counts[v].skips.inc();
+            fsync_marks.stats.meta_fsync_member_skips.inc();
+            return;
+        }
+        var waiter: journal_lane.BarrierWaiter = undefined;
+        try be.requestDurable(&waiter, cover);
+        self.fsync_counts[v].requests.inc();
+        fsync_marks.stats.meta_fsync_member_requests.inc();
+        try KvBackend.awaitDurable(&waiter);
     }
 
     /// The control arm (`SQUEEZEFS_META_FSYNC_SCOPE=set`): every member's
@@ -917,10 +952,15 @@ pub const MetaSet = struct {
         } else self.mints[v].files.inc();
         const plane = self.volumes[v].slots;
         const minter = routing_slots.mint_window.minterToken(caller);
+        // A directory that opted to spread (`!home`, depth <= dir_spread_depth)
+        // must not fuse back into `parent_slot` when its ordinal picks `parent_v`
+        // (unless the parent opted into `gather`), so each spread subtree stays
+        // an independent handover unit.
+        const affinity_parent = v == parent_v and !(is_dir and !home and !gather);
         var burns: u64 = 0;
         while (true) {
             const rr = self.slot_rr.fetchAdd(1, .monotonic);
-            const m = plane.mintSlot(parent_slot, v == parent_v, gather, rr, minter) orelse SlotPlane.Mint{ .slot = self.rotors[v].pickSlot() };
+            const m = plane.mintSlot(parent_slot, affinity_parent, gather, rr, minter) orelse SlotPlane.Mint{ .slot = self.rotors[v].pickSlot() };
             plane.holdMintForTest(m.slot);
             const be = self.volumeOfSlot(m.slot);
             const local = be.allocateInoInSlot(m.slot) catch |e| return switch (e) {
@@ -1729,6 +1769,55 @@ test "mdtest's shape on a two-member set (decision 0003 §BZ; RED on §AA.1 alon
     }
 }
 
+test "spreading directories at depth <= D never fuse into parent_slot under active parent affinity (each rank subtree stays an independent handover unit)" {
+    const gpa = testing.allocator;
+    const s = try TestSet.create(gpa, "spread-slot-isolate", 2);
+    defer s.destroy();
+    // Raise A_max above one leaf (matching any populated volume) so parent
+    // affinity is active; files under a directory still use parent affinity,
+    // while spreading directories at depth <= D take distinct rotor slots.
+    try s.env.put("SQUEEZEFS_SYM_AFFINITY_MAX_MB", "1");
+    const set = try s.open();
+    defer set.close();
+    set.setDirSpreadDepth(dir_place.DEFAULT_DEPTH);
+    const md = try createChild(set, inos.ROOT_INO, "md", economy.S.IFDIR | 0o755);
+    const tdir = try createChild(set, md, "#test-dir.0", economy.S.IFDIR | 0o755);
+    const tdir_slot = route_table.slotOf(tdir);
+    try testing.expect(tdir_slot != route_table.slotOf(md));
+    var nb: [32]u8 = undefined;
+    for (0..8) |r| {
+        const d = try createChild(set, tdir, try std.fmt.bufPrint(&nb, "mdtest_tree.{d}.0", .{r}), economy.S.IFDIR | 0o755);
+        try testing.expect(route_table.slotOf(d) != tdir_slot);
+    }
+    // Deep child (depth 4 > D=3) under a rank directory still honors parent affinity.
+    const r0 = try createChild(set, tdir, "mdtest_tree.deep.0", economy.S.IFDIR | 0o755);
+    const f = try createFile(set, r0, "f0");
+    try testing.expectEqual(route_table.slotOf(r0), route_table.slotOf(f));
+}
+
+test "rotor mints and mint windows evacuate a slot receiving foreign ships so local spills never starve a dominating peer's handover" {
+    const gpa = testing.allocator;
+    const s = try TestSet.create(gpa, "rotor-evacuate-foreign", 1);
+    defer s.destroy();
+    const set = try s.open();
+    defer set.close();
+    // Open a concurrent mint window for caller 101 by making caller 102 active.
+    _ = try set.allocateIno(set.effectiveIno(inos.ROOT_INO), true, false, 102, .file);
+    _ = try set.allocateIno(set.effectiveIno(inos.ROOT_INO), true, false, 102, .file);
+    const first = try set.allocateIno(set.effectiveIno(inos.ROOT_INO), true, false, 101, .file);
+    const pressured_slot = route_table.slotOfEffective(first);
+    // Confirm caller 101's window rides `pressured_slot` before any foreign ship.
+    const second = try set.allocateIno(set.effectiveIno(inos.ROOT_INO), true, false, 101, .file);
+    try testing.expectEqual(pressured_slot, route_table.slotOfEffective(second));
+    // A remote peer ships an op into `pressured_slot`: caller 101's window
+    // and rotor census must immediately evacuate `pressured_slot`.
+    _ = set.volumeOfSlot(pressured_slot).slots.noteWireShip(pressured_slot, 7);
+    for (0..16) |_| {
+        const next = try set.allocateIno(set.effectiveIno(inos.ROOT_INO), true, false, 101, .file);
+        try testing.expect(route_table.slotOfEffective(next) != pressured_slot);
+    }
+}
+
 test "the spread depth is the set's dial (decision 0003 §BZ): raised 3 → 10 on a live tree, new directories at depths 4 … 10 take the rotor and depth 11 stays local; a directory made before the field (depth byte 0) roots a subtree that never spreads (its children record 255); a saturated chain stays saturated" {
     const gpa = testing.allocator;
     const s = try TestSet.create(gpa, "spread-dial", 2);
@@ -2037,4 +2126,38 @@ test "a fresh foreign writer claim enters the join door with zero error logs on 
     }));
     try log.testing.expectAllFired();
     try testing.expectEqual(joined0 + 1, rstats.routing_joined_opens.load());
+}
+
+test "fsyncSlot barriers only the member hosting the slot, skipping dirty sibling volumes" {
+    const gpa = testing.allocator;
+    const s = try TestSet.create(gpa, "fsync-slot-2mdt", 2);
+    defer s.destroy();
+    const set = try s.open();
+    defer set.close();
+    // Pick one slot hosted by volume 0 and one hosted by volume 1.
+    var slot0: u16 = 0;
+    var slot1: u16 = 0;
+    for (0..route_table.W) |sl| {
+        const u: u16 = @intCast(sl);
+        if (slot0 == 0 and set.volumeIndexOfSlot(u) == 0 and u != 0) slot0 = u;
+        if (slot1 == 0 and set.volumeIndexOfSlot(u) == 1) slot1 = u;
+        if (slot0 != 0 and slot1 != 0) break;
+    }
+    try testing.expect(slot0 != 0 and slot1 != 0);
+    // Commit an un-barriered inode put on BOTH volumes.
+    inline for (.{ slot0, slot1 }) |sl| {
+        const g = inos.makeGlobalIno(inos.LOCAL_INO_BASE + 1, sl, inos.ROUTING_WIDTH);
+        const eff = set.effectiveIno(g);
+        const iv: record.InodeValue = .{ .mode = 0o100644, .uid = 0, .gid = 0, .nlink = 1, .size = 0, .atime = 1, .mtime = 1, .ctime = 1, .rdev = 0, .flags = 0 };
+        const t = try set.begin(@src());
+        t.kernel_origin = true;
+        try t.stagePut(key.TREE_INODES, &key.inodeKey(eff), &iv.encode());
+        try set.commit(t);
+    }
+    const req0_before = set.fsync_counts[0].requests.load();
+    const req1_before = set.fsync_counts[1].requests.load();
+    try set.fsyncSlot(slot1);
+    try testing.expectEqual(req0_before, set.fsync_counts[0].requests.load());
+    try testing.expectEqual(req1_before + 1, set.fsync_counts[1].requests.load());
+    try testing.expect(set.volumes[1].durableFloor() >= set.volumes[1].cv.reservedHwm());
 }

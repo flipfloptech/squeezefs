@@ -787,11 +787,18 @@ pub const Verbs = struct {
         const now = clock.monotonicNs();
         if (self.table.offeredTo(slot, now)) |to| if (to == requester) {
             const holder = self.table.view(slot).holder;
+            // A foreign wire holder runs its own flush-then-transfer locally
+            // and calls ReleaseSlot; do not invoke local transfer on a region
+            // we do not own. Defer until its ReleaseSlot lands (keeping the
+            // offer's reservation stand for `requester`).
+            if (!self.seams.ownsRegion(self.seams.ctx, holder)) return error.Deferred;
             self.handover_lock.lockUncancelable(self.io);
             defer self.handover_lock.unlock(self.io);
             // Re-read under the hold: a lapse or a racing accept took it.
             if (self.table.offeredTo(slot, clock.monotonicNs()) != requester) return self.acquireSlots(gpa, .{ .appender_id = requester, .explicit = &.{slot}, .admit = admit });
-            try self.seams.transfer(self.seams.ctx, slot, holder, requester);
+            const cur_holder = self.table.view(slot).holder;
+            if (!self.seams.ownsRegion(self.seams.ctx, cur_holder)) return error.Deferred;
+            try self.seams.transfer(self.seams.ctx, slot, cur_holder, requester);
             const out = try self.acquireSlots(gpa, .{ .appender_id = requester, .explicit = &.{slot}, .admit = admit });
             self.door.wakeParkers();
             return out;
@@ -807,8 +814,6 @@ pub const Verbs = struct {
     /// second dominating ship before the accept is `busy` (legal).
     pub fn offerSlot(self: *Verbs, holder: AppenderId, slot: u16, to: AppenderId, expires_ns: u64) Error!OfferResult {
         try self.requireLease();
-        // In-process the manager's own region (id 0) is a requester like
-        // any other; the wire screen (`screen.offer`) refuses `to == 0`.
         if (!screen.slot(slot).isOk() or to == holder) return error.Rejected;
         return switch (try self.table.offer(slot, holder, to, expires_ns)) {
             .offered => blk: {
@@ -1078,6 +1083,7 @@ pub const Verbs = struct {
         const req = verbs.decodeRequest(.offer_slot, payload) catch return .{ .status = .malformed };
         const r = req.offer_slot;
         if (!screen.offer(r).isOk()) return .{ .status = .rejected, .reason = .screen_rejected };
+        if (self.seams.ownsRegion(self.seams.ctx, r.appender_id)) return .{ .status = .rejected, .reason = .screen_rejected };
         const expires = clock.monotonicNs() + self.offerStandNs(true);
         const out = self.offerSlot(r.appender_id, r.slot, r.to, expires) catch |e| return classify(e);
         return ack(gpa, out == .busy);
@@ -1124,12 +1130,16 @@ pub const Verbs = struct {
     /// 1 ms)`; on the wire `beat + handover_bound` (the recall is a PUSH
     /// verb, spec §9 Q10 — the renewal carriage is the belt).
     pub fn offerStandNs(self: *const Verbs, wire: bool) u64 {
-        const beat = HEARTBEAT_NS;
-        const t_idle = self.door.t_idle_ns;
-        if (!wire) return @max(@min(beat, t_idle / 3), std.time.ns_per_ms);
-        return beat + HANDOVER_BOUND_FLOOR_NS;
+        return offerStandNsFor(self.door.t_idle_ns, wire);
     }
 };
+
+/// Pure offer-stand duration for both manager (`Verbs`) and joiner planes.
+pub fn offerStandNsFor(t_idle_ns: u64, wire: bool) u64 {
+    const beat = HEARTBEAT_NS;
+    if (!wire) return @max(@min(beat, t_idle_ns / 3), std.time.ns_per_ms);
+    return beat + HANDOVER_BOUND_FLOOR_NS;
+}
 
 /// The renewal BEAT: `claim.HEARTBEAT_INTERVAL_S` (10 s).
 pub const HEARTBEAT_NS: u64 = 10 * std.time.ns_per_s;
@@ -1758,4 +1768,43 @@ test "an AcquireSlot REPLAYED by the slot's holder answers the grant's words (00
     try testing.expectEqual(@as(u16, 1), dec.acquire_slot.head.already);
     try testing.expectEqual(@as(usize, 1), dec.acquire_slot.items.len);
     try testing.expectEqual(@as(u16, 5), dec.acquire_slot.items[0].slot);
+}
+
+test "foreign wire holder offer: acquireSlot defers instead of local transfer, and release preserves stand for both peer joiner and manager 0" {
+    const gpa = testing.allocator;
+    const p = try TestPlane.init(gpa);
+    defer p.deinit();
+    // Only region 0 is owned in-process; appenders 2 and 3 are wire joiners.
+    p.own_n = 1;
+    // Case 1: joiner 2 holds slot 4 and offers to peer joiner 3.
+    const g4 = try p.verbs.acquireSlots(gpa, .{ .appender_id = 2, .explicit = &.{4} });
+    defer g4.deinit(gpa);
+    try testing.expectEqual(Verbs.OfferResult.offered, try p.verbs.offerSlot(2, 4, 3, std.math.maxInt(u64)));
+    // Joiner 3 accepting while joiner 2 is still flushing/releasing MUST defer
+    // without invoking local seams.transfer on the foreign holder.
+    try testing.expectError(error.Deferred, p.verbs.acquireSlot(gpa, 3, 4, .try_));
+    try testing.expectEqual(@as(u32, 0), p.transfers);
+    // Once joiner 2's ReleaseSlot lands, slot 4 is reserved for 3 and 3 takes it.
+    const w4 = p.table.wordsOf(4);
+    try testing.expectEqual(Verbs.ReleaseResult.released, try p.verbs.releaseSlot(gpa, .{ .appender_id = 2, .slot = 4, .g = g4.granted.grants[0].g, .words = .{ .root = w4.root, .cursor = w4.cursor + 1, .extents = w4.extents, .seq_floor = w4.seq_floor + 1 } }));
+    const acc3 = try p.verbs.acquireSlot(gpa, 3, 4, .try_);
+    defer acc3.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), acc3.granted.grants.len);
+    try testing.expect(p.table.view(4).leasedBy(3));
+    // Case 2: joiner 3 offers slot 4 back to MANAGER (0); acquireSlot(0) defers
+    // until ReleaseSlot lands, then manager 0's reservation blocks joiner 2 and
+    // manager 0 acquires it cleanly.
+    try testing.expectEqual(Verbs.OfferResult.offered, try p.verbs.offerSlot(3, 4, lt.MANAGER, std.math.maxInt(u64)));
+    try testing.expectError(error.Deferred, p.verbs.acquireSlot(gpa, lt.MANAGER, 4, .try_));
+    try testing.expectEqual(@as(u32, 0), p.transfers);
+    const w4b = p.table.wordsOf(4);
+    try testing.expectEqual(Verbs.ReleaseResult.released, try p.verbs.releaseSlot(gpa, .{ .appender_id = 3, .slot = 4, .g = acc3.granted.grants[0].g, .words = .{ .root = w4b.root, .cursor = w4b.cursor + 1, .extents = w4b.extents, .seq_floor = w4b.seq_floor + 1 } }));
+    // Joiner 2 cannot steal the slot reserved for manager 0.
+    const ref2 = try p.verbs.acquireSlot(gpa, 2, 4, .try_);
+    try testing.expectEqual(lt.MANAGER, ref2.refused.holder);
+    // Manager 0 takes it.
+    const acc0 = try p.verbs.acquireSlot(gpa, lt.MANAGER, 4, .try_);
+    defer acc0.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), acc0.granted.grants.len);
+    try testing.expect(p.table.view(4).leasedBy(lt.MANAGER));
 }

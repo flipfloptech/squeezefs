@@ -137,7 +137,7 @@ comptime {
 // ---------------------------------------------------------------------------
 
 pub const Cold = struct {
-    offered_to: AppenderId = 0,
+    offered_to: ?AppenderId = null,
     /// Monotonic ns; 0 = no standing offer.
     offer_expires_ns: u64 = 0,
     /// The manager's lease seq at the last release (0 = never written).
@@ -302,6 +302,16 @@ pub const LeaseTable = struct {
         return self.cells[slot].g.load(.acquire);
     }
 
+    /// Advance a slot's generation floor before a wire grant's tree is walked
+    /// (`installWireGrant`): the grant at `g` is already durable on tree 0,
+    /// while the lease word (`state`/`holder`) stays unpublished until the
+    /// transferred tree is open and its extents accounted (0003 §X.5).
+    /// Without this, loading the prior lessee's leaves at `g - 1` trips
+    /// frame-screen rule 1 against this mount's stale mount-time `g`.
+    pub fn raiseGeneration(self: *LeaseTable, slot: u16, g: u32) void {
+        _ = self.cells[slot].g.fetchMax(g, .acq_rel);
+    }
+
     pub fn leasedCount(self: *const LeaseTable) u64 {
         return self.leased_count.load(.acquire);
     }
@@ -350,7 +360,10 @@ pub const LeaseTable = struct {
         const cold = try self.coldOf(slot);
         cold.words = .{ .root = s.root, .cursor = s.cursor, .extents = s.slot_tree_extents, .seq_floor = s.seq_floor };
         cold.last_written = s.last_written;
-        if (prev.state == .unleased and cold.offer_expires_ns != 0) self.dropStand(cold) else cold.offer_expires_ns = 0;
+        if (prev.state == .unleased and cold.offer_expires_ns != 0) self.dropStand(cold) else {
+            cold.offer_expires_ns = 0;
+            cold.offered_to = null;
+        }
         self.cells[slot].g.store(s.g, .release);
         switch (s.variant) {
             .unleased => self.storeWord(slot, .unleased, MANAGER, false, false),
@@ -495,7 +508,7 @@ pub const LeaseTable = struct {
             self.dropStand(c);
             return null;
         }
-        return if (c.offered_to != 0) c.offered_to else null;
+        return c.offered_to;
     }
 
     /// The word and, for an UNLEASED slot, the accepter it is reserved for,
@@ -548,9 +561,36 @@ pub const LeaseTable = struct {
     /// the gate open.
     fn dropStand(self: *LeaseTable, c: *Cold) void {
         c.offer_expires_ns = 0;
-        c.offered_to = 0;
+        c.offered_to = null;
         const n = self.stands.load(.monotonic);
         if (n != 0) self.stands.store(n - 1, .release);
+    }
+
+    /// Withdraw a standing local offer (e.g. a joiner whose `OfferSlot` RPC
+    /// to the manager could not land): back to `.leased` with no offer stand.
+    pub fn cancelOffer(self: *LeaseTable, slot: u16) void {
+        defer self.noteMoved();
+        self.lock.lock();
+        defer self.lock.unlock();
+        const v = self.view(slot);
+        if (v.state != .offered) return;
+        if (self.cold.getPtr(slot)) |c| {
+            c.offer_expires_ns = 0;
+            c.offered_to = null;
+        }
+        self.storeWord(slot, .leased, v.holder, v.dead, v.rotor);
+    }
+
+    /// Drop any kept offer stand on an unleased slot (a joiner's table keeps
+    /// no stands after its wire `ReleaseSlot` lands — only the manager owns
+    /// handover reservations).
+    pub fn clearStand(self: *LeaseTable, slot: u16) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.view(slot).state != .unleased) return;
+        if (self.cold.getPtr(slot)) |c| {
+            if (c.offer_expires_ns != 0) self.dropStand(c) else c.offered_to = null;
+        }
     }
 
     /// Every offer whose stand ended goes back to `leased` (T3); the
@@ -571,12 +611,14 @@ pub const LeaseTable = struct {
             const slot = e.key_ptr.*;
             const v = self.view(slot);
             if (v.state != .offered or now_ns < e.value_ptr.offer_expires_ns) continue;
+            const to = e.value_ptr.offered_to;
             e.value_ptr.offer_expires_ns = 0;
+            e.value_ptr.offered_to = null;
             self.storeWord(slot, .leased, v.holder, v.dead, v.rotor);
-            if (n < out.len) {
-                out[n] = .{ .slot = slot, .holder = v.holder, .to = e.value_ptr.offered_to };
+            if (to) |offeree| if (n < out.len) {
+                out[n] = .{ .slot = slot, .holder = v.holder, .to = offeree };
                 n += 1;
-            }
+            };
         }
         return n;
     }
@@ -607,6 +649,13 @@ pub const LeaseTable = struct {
         defer self.lock.unlock();
         const v = self.view(slot);
         if (v.state != .releasing) return;
+        // Clear any unconsumed offer stand from an aborted handover so a later
+        // cadence release does not inherit a stale reservation (the slot never
+        // entered `.unleased`, so `stands` was not incremented).
+        if (self.cold.getPtr(slot)) |c| {
+            c.offer_expires_ns = 0;
+            c.offered_to = null;
+        }
         // A recovery's abort keeps the dead mark: `Releasing{dead} →
         // Leased{dead}`, a first touch refused in either state.
         self.storeWord(slot, .leased, v.holder, v.dead, v.rotor);
@@ -636,7 +685,7 @@ pub const LeaseTable = struct {
         // latch-free reader that sees `unleased` sees the count, so a slot
         // reserved for its accepter never reads as free (`viewReserved`;
         // `stand_model.zig`, `count_after_word`).
-        if (c.offered_to != 0 and c.offer_expires_ns != 0) _ = self.stands.fetchAdd(1, .seq_cst);
+        if (c.offered_to != null and c.offer_expires_ns != 0) _ = self.stands.fetchAdd(1, .seq_cst);
         self.storeWord(slot, .unleased, MANAGER, false, false);
         return .released;
     }
@@ -664,7 +713,10 @@ pub const LeaseTable = struct {
         const v = self.view(slot);
         if (v.state != .unleased and v.state != .migrating) self.dropHeld(v.holder, slot);
         if (self.cold.getPtr(slot)) |c| {
-            if (v.state == .unleased and c.offer_expires_ns != 0) self.dropStand(c) else c.offer_expires_ns = 0;
+            if (v.state == .unleased and c.offer_expires_ns != 0) self.dropStand(c) else {
+                c.offer_expires_ns = 0;
+                c.offered_to = null;
+            }
         }
         self.storeWord(slot, .unleased, MANAGER, false, false);
     }
@@ -880,7 +932,7 @@ pub const LeaseTable = struct {
         for (candidates) |s| {
             if (self.view(s).state != .unleased) continue;
             const lw = if (self.cold.get(s)) |c| blk: {
-                if (c.offered_to != 0 and now_ns < c.offer_expires_ns) continue;
+                if (c.offered_to != null and now_ns < c.offer_expires_ns) continue;
                 if (now_ns < c.coherence_until_ns) continue;
                 break :blk c.last_written;
             } else 0;
@@ -1214,4 +1266,26 @@ test "settle: row 5 completes the release from the page's words; row 6 drops; a 
     other_live.slot = 6;
     try testing.expectEqual(@as(?u16, null), try liveOnTwoPages(gpa, &.{ .{ .owner = 1, .entries = &.{live} }, .{ .owner = 2, .entries = &.{ other_live, rel } } }));
     try testing.expectEqual(@as(?u16, 5), try liveOnTwoPages(gpa, &.{ .{ .owner = 1, .entries = &.{live} }, .{ .owner = 2, .entries = &.{live} } }));
+}
+
+test "offer stand to MANAGER (appender 0) survives release and blocks other accepters" {
+    const gpa = testing.allocator;
+    const t = try LeaseTable.init(gpa);
+    defer t.deinit();
+    const g1 = (try t.acquire(11, 2, false)).granted;
+    // Joiner 2 offers slot 11 back to manager 0, then releases it.
+    try testing.expectEqual(OfferOutcome.offered, try t.offer(11, 2, MANAGER, std.math.maxInt(u64)));
+    try testing.expectEqual(@as(?AppenderId, MANAGER), t.offeredTo(11, 100));
+    _ = t.beginRelease(11, 2, false).?;
+    const words: SlotWords = .{ .root = .{ .addr = 4096, .seq = 1 }, .cursor = 10, .extents = 1, .seq_floor = 2 };
+    try testing.expectEqual(ReleaseOutcome.released, try t.release(11, 2, g1, words, 100));
+    // Stand must reserve slot 11 for MANAGER (0) — not collapse 0 into "none".
+    try testing.expectEqual(@as(?AppenderId, MANAGER), t.reservedFor(11, 100));
+    try testing.expectEqual(@as(?AppenderId, MANAGER), t.viewReserved(11, 100).reserved);
+    // Rotor unleased picker skips a slot reserved for manager 0.
+    var picked: [4]u16 = undefined;
+    try testing.expectEqualSlices(u16, &.{12}, t.pickUnleased(&.{ 11, 12 }, &picked));
+    // Manager 0 acquires it and clears the stand.
+    _ = (try t.acquire(11, MANAGER, false)).granted;
+    try testing.expectEqual(@as(?AppenderId, null), t.reservedFor(11, 100));
 }

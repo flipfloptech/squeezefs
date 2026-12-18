@@ -84,6 +84,11 @@ pub fn dirWindowBytes(records_budget_bytes: u64) u64 {
     return @max(records_budget_bytes / 4, @as(u64, frame.CONTROL_CAP));
 }
 
+/// Cold cached tokens voluntarily released on a holder `Deferred` refusal
+/// (2 KiB `token_release` payload: frees holder slots immediately without
+/// stalling a hot grant retry).
+const PRESSURE_COLD_RELEASE_BATCH: usize = 256;
+
 comptime {
     assert(recordsBudgetBytes(16 << 30) == 64 << 20);
     assert(recordsBudgetBytes(0) == 1 << 20);
@@ -417,6 +422,19 @@ pub const Cache = struct {
     /// installer's purge (`Reader.purgeDisplaced`) — the window's keys may
     /// sit in the tiers and the new entry need not name them.
     displaced: std.ArrayListUnmanaged(*Entry) = .empty,
+    /// Entries dropped while kernel-pinned (decision 0003 §AG.2): cannot be
+    /// released until `until_ns`, after which `takeExpiredReleases` emits a
+    /// batched `token_release` so the holder's grant table never leaks them.
+    pending_releases: std.ArrayListUnmanaged(PendingRelease) = .empty,
+    /// Earliest `until_ns` in `pending_releases` (`maxInt` when empty):
+    /// lets callers skip locking when nothing is due.
+    earliest_pending_release_ns: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+
+    const PendingRelease = struct {
+        object: Object,
+        until_ns: u64,
+        revoke_gen: u64,
+    };
 
     pub fn init(gpa: Allocator, budget_bytes: u64) Cache {
         return .{ .gpa = gpa, .budget_bytes = budget_bytes };
@@ -429,6 +447,7 @@ pub const Cache = struct {
         self.revoke_gens.deinit(self.gpa);
         for (self.displaced.items) |e| e.destroy();
         self.displaced.deinit(self.gpa);
+        self.pending_releases.deinit(self.gpa);
     }
 
     pub fn revokeGen(self: *Cache, io: Io, object: Object) u64 {
@@ -596,15 +615,24 @@ pub const Cache = struct {
         }
     }
 
+    fn queueDeferredReleaseLocked(self: *Cache, e: *const Entry) void {
+        if (e.kernel_pin_until_ns == std.math.maxInt(u64)) return;
+        const gen = self.revoke_gens.get(e.object) orelse 0;
+        self.pending_releases.append(self.gpa, .{ .object = e.object, .until_ns = e.kernel_pin_until_ns, .revoke_gen = gen }) catch return;
+        _ = self.earliest_pending_release_ns.fetchMin(e.kernel_pin_until_ns, .release);
+    }
+
     /// The room law for one victim (decision 0003 §AG.2): kernel-pinned ⇒
     /// dropped WITHOUT a release — the holder keeps this reader on the
     /// object, so a change still recalls it and its names reach the kernel
-    /// — pinned into `dropped` (the caller purges its keys); else retired
-    /// to `out`/`kept` for the caller's release.
+    /// — pinned into `dropped` (the caller purges its keys) and queued for a
+    /// deferred `token_release` once `kernel_pin_until_ns` passes; else
+    /// retired to `out`/`kept` for the caller's immediate release.
     fn dropOrRetireLocked(self: *Cache, e: *Entry, now_ns: u64, out: *std.ArrayList(Object), kept: *std.ArrayList(?*Entry), dropped: *std.ArrayList(*Entry)) Allocator.Error!void {
         if (kernelPinned(e, now_ns)) {
             try dropped.ensureUnusedCapacity(self.gpa, 1);
             stats.dlm_token_kernel_pinned_drops.inc();
+            self.queueDeferredReleaseLocked(e);
             e.pins += 1;
             dropped.appendAssumeCapacity(e);
             self.drops_in_flight += 1;
@@ -638,6 +666,7 @@ pub const Cache = struct {
         var it = self.entries.valueIterator();
         while (it.next()) |ep| dropped.append(self.gpa, ep.*) catch break;
         for (dropped.items[first..]) |e| {
+            self.queueDeferredReleaseLocked(e);
             e.pins += 1;
             self.removeLocked(e);
         }
@@ -645,6 +674,60 @@ pub const Cache = struct {
         self.drops_in_flight += n;
         stats.dlm_token_sheds.add(n);
         return n;
+    }
+
+    /// Pop every deferred release whose kernel pin has elapsed (`until_ns <= now_ns`),
+    /// skipping objects that were re-installed or recalled since the drop.
+    pub fn takeExpiredReleases(self: *Cache, io: Io, now_ns: u64, out: *std.ArrayList(Object)) void {
+        if (now_ns < self.earliest_pending_release_ns.load(.acquire)) return;
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        var keep: usize = 0;
+        var min_until: u64 = std.math.maxInt(u64);
+        for (self.pending_releases.items) |r| {
+            if (r.until_ns <= now_ns) {
+                if (!self.entries.contains(r.object) and (self.revoke_gens.get(r.object) orelse 0) == r.revoke_gen) {
+                    out.append(self.gpa, r.object) catch {};
+                }
+            } else {
+                self.pending_releases.items[keep] = r;
+                keep += 1;
+                if (r.until_ns < min_until) min_until = r.until_ns;
+            }
+        }
+        self.pending_releases.shrinkRetainingCapacity(keep);
+        self.earliest_pending_release_ns.store(min_until, .release);
+    }
+
+    pub fn clearPendingReleases(self: *Cache, io: Io) void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        self.pending_releases.clearRetainingCapacity();
+        self.earliest_pending_release_ns.store(std.math.maxInt(u64), .release);
+    }
+
+    /// Evict up to `max` cold (non-kernel-pinned) cached entries for voluntary
+    /// release when the holder reports `Deferred` (`TableFull`).
+    pub fn retireColdBatch(self: *Cache, io: Io, now_ns: u64, max: usize, out: *std.ArrayList(Object), kept: *std.ArrayList(?*Entry)) void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        var victims: std.ArrayListUnmanaged(*Entry) = .empty;
+        defer victims.deinit(self.gpa);
+        var it = self.entries.valueIterator();
+        while (it.next()) |ep| {
+            const e = ep.*;
+            if (kernelPinned(e, now_ns)) continue;
+            victims.append(self.gpa, e) catch break;
+            if (victims.items.len >= max) break;
+        }
+        for (victims.items) |e| {
+            out.ensureUnusedCapacity(self.gpa, 1) catch break;
+            kept.ensureUnusedCapacity(self.gpa, 1) catch break;
+            out.appendAssumeCapacity(e.object);
+            e.pins += 1;
+            kept.appendAssumeCapacity(e);
+            self.removeLocked(e);
+        }
     }
 
     /// The entries installs displaced (moved into `out`, pinned).
@@ -691,6 +774,10 @@ pub const Error = error{
     /// projection is never served in its place.
     TokenChannelStale,
     MembershipPending,
+    /// The holder transiently deferred the grant (`TableFull` / `ParkExpired`)
+    /// over a live wire channel — retried by the move gate without fail-closing
+    /// the channel or wiping cached tokens.
+    Deferred,
     /// The holder answered `NotHolder{holder}` (the caller re-resolves once).
     StaleHolderView,
     /// The holder answered `HolderDead{holder}`.
@@ -706,6 +793,7 @@ pub fn coreError(e: Error) errors.Error {
     return switch (e) {
         error.TokenChannelStale => error.TokenChannelStale,
         error.MembershipPending => error.MembershipPending,
+        error.Deferred => error.Deferred,
         error.StaleHolderView => error.StaleHolderView,
         error.HolderUnreachable => error.HolderUnreachable,
         error.Oversize => error.ValueTooLarge,
@@ -861,6 +949,7 @@ pub const Reader = struct {
     /// empty incomplete page refused never spun on, then dentry pages by
     /// cookie until complete), the install under `gen0`.
     fn fetchOnce(self: *Reader, io: Io, object: Object, wants: Wants) Error!FetchOutcome {
+        _ = self.drainExpiredReleases(io);
         const gen0 = self.cache.revokeGen(io, object);
         const t0 = clock.monotonicNs();
         const e = self.gpa.create(Entry) catch return error.OutOfMemory;
@@ -887,11 +976,23 @@ pub const Reader = struct {
             if (wants.map) want_bits |= verbs.WANT_MAP;
             const after = if (wants.map) map_after else dir_after;
             const rep = self.link.call(self.link.ctx, .{ .token_grant = .{ .head = .{ .volume = self.volume, .wants = want_bits, .mode = 0, .xattr_after_len = @intCast(xattr_after.len), .client_id = self.client_id, .object = object, .after = after }, .bytes = xattr_after } }) catch |err| {
-                self.noteRoundFailed();
+                // Valid wire protocol refusals (`Deferred`, `StaleHolderView`)
+                // prove the holder's session is alive: never fail-close
+                // `channel_ok`, which would force `redial()` to wipe this
+                // reader's entire cache without releasing tokens at the holder.
+                switch (err) {
+                    error.StaleHolderView, error.Deferred => {},
+                    else => self.noteRoundFailed(),
+                }
+                if (err == error.Deferred) {
+                    _ = self.drainExpiredReleases(io);
+                    self.releaseColdForPressure(io, PRESSURE_COLD_RELEASE_BATCH);
+                }
                 return switch (err) {
                     error.StaleHolderView => error.StaleHolderView,
                     error.HolderUnreachable => error.HolderUnreachable,
-                    error.MembershipPending, error.Deferred => error.MembershipPending,
+                    error.Deferred => error.Deferred,
+                    error.MembershipPending => error.MembershipPending,
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.Wire,
                 };
@@ -1134,17 +1235,49 @@ pub const Reader = struct {
 
     // ---- release, stop, re-point ----
 
-    /// Voluntary: purged first, then `Release` (best effort — a lost
-    /// release costs the holder one needless recall).
-    fn releaseRetired(self: *Reader, objects: []const Object, kept: []const ?*Entry) void {
-        self.purge(objects, kept);
+    /// Send batched `token_release` RPCs (best effort — a lost release costs
+    /// the holder one needless recall).
+    fn sendReleases(self: *Reader, objects: []const Object) void {
         var off: usize = 0;
         while (off < objects.len) {
-            const n = @min(objects.len - off, std.math.maxInt(u16));
+            const n = @min(objects.len - off, verbs.RECALL_BATCH_MAX);
             _ = self.link.call(self.link.ctx, .{ .token_release = .{ .head = .{ .volume = self.volume, .n = @intCast(n), .reserved = 0, .client_id = self.client_id }, .items = objects[off .. off + n] } }) catch {};
             off += n;
         }
         stats.dlm_token_reader_releases.add(@intCast(objects.len));
+    }
+
+    /// Voluntary: purged first, then `Release` (best effort — a lost
+    /// release costs the holder one needless recall).
+    fn releaseRetired(self: *Reader, objects: []const Object, kept: []const ?*Entry) void {
+        self.purge(objects, kept);
+        self.sendReleases(objects);
+    }
+
+    /// Emit batched `token_release` for every entry previously dropped while
+    /// kernel-pinned whose pin has now expired (their block keys were already
+    /// purged at drop time).
+    pub fn drainExpiredReleases(self: *Reader, io: Io) u32 {
+        var expired: std.ArrayList(Object) = .empty;
+        defer expired.deinit(self.gpa);
+        self.cache.takeExpiredReleases(io, clock.monotonicNs(), &expired);
+        if (expired.items.len == 0) return 0;
+        if (self.channel_ok.load(.acquire)) self.sendReleases(expired.items);
+        return @intCast(expired.items.len);
+    }
+
+    /// Voluntarily release up to `max` cold (non-kernel-pinned) cached tokens
+    /// to relieve holder `TableFull` pressure.
+    fn releaseColdForPressure(self: *Reader, io: Io, max: usize) void {
+        var retired: std.ArrayList(Object) = .empty;
+        defer retired.deinit(self.gpa);
+        var kept: std.ArrayList(?*Entry) = .empty;
+        defer {
+            for (kept.items) |k| if (k) |x| self.cache.unpin(io, x);
+            kept.deinit(self.gpa);
+        }
+        self.cache.retireColdBatch(io, clock.monotonicNs(), max, &retired, &kept);
+        if (retired.items.len != 0) self.releaseRetired(retired.items, kept.items);
     }
 
     /// Evict ONE object as room-making would (a kernel-pinned entry drops
@@ -1177,6 +1310,7 @@ pub const Reader = struct {
 
     /// The clean leave: every held token released when the channel is ok.
     pub fn stop(self: *Reader, io: Io) void {
+        _ = self.drainExpiredReleases(io);
         var held: std.ArrayList(Object) = .empty;
         defer held.deinit(self.gpa);
         {
@@ -1212,6 +1346,7 @@ pub const Reader = struct {
         const kept = self.revokeKeeping(io, held.items) catch null;
         defer if (kept) |k| self.releaseKept(io, k);
         self.purge(held.items, kept);
+        self.cache.clearPendingReleases(io);
         self.channel_ok.store(false, .release);
         stats.dlm_token_holder_repoints.inc();
         if (self.link.call(self.link.ctx, .{ .ping = .{} })) |_| self.noteRound() else |_| self.noteRoundFailed();
@@ -1246,6 +1381,7 @@ pub const Reader = struct {
         const kept = self.revokeKeeping(io, held.items) catch null;
         defer if (kept) |k| self.releaseKept(io, k);
         self.purge(held.items, kept);
+        self.cache.clearPendingReleases(io);
         self.noteRound();
         return true;
     }

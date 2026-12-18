@@ -1194,6 +1194,17 @@ pub const Table = struct {
         while (it.next()) |k| out.appendAssumeCapacity(k.*);
     }
 
+    /// Zero-alloc predicate scan: true iff any parked entry's ino satisfies
+    /// `pred(ctx, ino)`. Used by handover Step 1c to check one routing slot.
+    pub fn holdsMatching(self: *Table, ctx: anytype, comptime pred: fn (@TypeOf(ctx), u64) bool) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.index.count() == 0) return false;
+        var it = self.index.keyIterator();
+        while (it.next()) |k| if (pred(ctx, k.ino)) return true;
+        return false;
+    }
+
     /// Every parked EXTENT entry's key (the D3 fold targets: the W2
     /// overlays charged as `parked_extent_bytes`), owned by `gpa`. A
     /// snapshot under the table lock: an entry that escalates or retires

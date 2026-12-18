@@ -2388,6 +2388,10 @@ pub const JoinedSet = struct {
         return self.wire.acquireSlots(self.appenderId(), want);
     }
 
+    pub fn offerSlot(self: *JoinedSet, slot: u16, to: u32) errors.Error!bool {
+        return self.wire.offerSlot(self.appenderId(), slot, to);
+    }
+
     pub fn releaseSlot(self: *JoinedSet, slot: u16, g: u32, words: slots.lease_table.SlotWords, tails: []const cr.TailEntry) errors.Error!bool {
         var wire_tails: std.ArrayList(verbs.LeafTailWire) = .empty;
         defer wire_tails.deinit(self.gpa);

@@ -57,6 +57,7 @@ const acquire = @import("../slots/acquire.zig");
 const token_table = @import("../tokens/token_table.zig");
 const intent = @import("intent.zig");
 const steps = @import("steps.zig");
+const guards = @import("guards.zig");
 const ops = @import("ops.zig");
 
 const assert = std.debug.assert;
@@ -1122,19 +1123,19 @@ pub fn Striping(comptime Store: type) type {
             var dents: [dlm.wide_requests]dlm.DentryReq = undefined;
             var ni: usize = 0;
             var nd: usize = 0;
-            inodes[ni] = .{ .ino = dir, .mode = .exclusive };
+            inodes[ni] = .{ .ino = guards.dlmKey(dir), .mode = .exclusive };
             ni += 1;
             for (own[0..n_own]) |s| {
-                inodes[ni] = .{ .ino = s, .mode = .exclusive };
+                inodes[ni] = .{ .ino = guards.dlmKey(s), .mode = .exclusive };
                 ni += 1;
             }
             for (0..k) |i| {
-                dents[nd] = .{ .parent = dir, .name = markerName(@intCast(i), &names[i]), .mode = .exclusive };
+                dents[nd] = .{ .parent = guards.dlmKey(dir), .name = markerName(@intCast(i), &names[i]), .mode = .exclusive };
                 nd += 1;
             }
-            dents[nd] = .{ .parent = dir, .name = MIGRATING, .mode = .exclusive };
+            dents[nd] = .{ .parent = guards.dlmKey(dir), .name = MIGRATING, .mode = .exclusive };
             nd += 1;
-            dents[nd] = .{ .parent = dir, .name = STRIPED, .mode = .exclusive };
+            dents[nd] = .{ .parent = guards.dlmKey(dir), .name = STRIPED, .mode = .exclusive };
             nd += 1;
             var held = self.plane.locks.lockManyWide(self.plane.io, inodes[0..ni], dents[0..nd]) catch return error.PlanTooLarge;
             defer held.release(self.plane.io);
@@ -1276,7 +1277,8 @@ pub fn Striping(comptime Store: type) type {
         /// Clear `migrating` under I{D} + D{D, migrating}, re-verified
         /// EMPTY of user names under the guard; false when a name remains.
         fn clearMigrating(self: *Self, map: *StripeMap, now: u64) Error!bool {
-            var held = self.plane.locks.lockManyUncancelable(self.plane.io, &.{.{ .ino = map.dir, .mode = .exclusive }}, &.{.{ .parent = map.dir, .name = MIGRATING, .mode = .exclusive }}) catch return error.PlanTooLarge;
+            const dk = guards.dlmKey(map.dir);
+            var held = self.plane.locks.lockManyUncancelable(self.plane.io, &.{.{ .ino = dk, .mode = .exclusive }}, &.{.{ .parent = dk, .name = MIGRATING, .mode = .exclusive }}) catch return error.PlanTooLarge;
             defer held.release(self.plane.io);
             var arena_state = std.heap.ArenaAllocator.init(self.plane.gpa);
             defer arena_state.deinit();

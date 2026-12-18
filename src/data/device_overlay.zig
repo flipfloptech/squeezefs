@@ -729,6 +729,17 @@ pub const Registry = struct {
         return false;
     }
 
+    /// Zero-alloc predicate scan: true iff any open overlay record's ino
+    /// satisfies `pred(ctx, ino)`.
+    pub fn holdsMatching(self: *Registry, ctx: anytype, comptime pred: fn (@TypeOf(ctx), u64) bool) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.index.count() == 0) return false;
+        var it = self.index.keyIterator();
+        while (it.next()) |k| if (pred(ctx, k.ino)) return true;
+        return false;
+    }
+
     /// Every live record of `ino` (for fsync / release / truncate drains).
     pub fn blocksOf(self: *Registry, ino: u64, out: []u32) []u32 {
         if (!self.mayHoldIno(ino)) return out[0..0];

@@ -1616,3 +1616,263 @@ test "linux: CONCURRENT MINTERS NEVER MINT ONE INO TWICE, across window refills 
     try testing.expect(slots_mod.mint_window.stats.mint_window_mints.load() >= wmints0 + threads * per_phase);
     std.debug.print("mint windows: {d} threads × {d} mints, {d} live claims at the pause, slot {d} handed to B; grants +{d}, window mints +{d}\n", .{ threads, 2 * per_phase, claimed.items.len, robbed, slots_mod.mint_window.stats.mint_window_grants.load() - grants0, slots_mod.mint_window.stats.mint_window_mints.load() - wmints0 });
 }
+
+test "linux: AUTOMATIC MULTI-MDT HANDOVER BOTH DIRECTIONS (manager→joiner and joiner→manager on volume 1): dominating ships fire the offer on volume 1 via volumeOfSlot, piggyback the hint on StepOutcome to wake the follower immediately (no 10 s renewal wait), and transfer the slot cleanly both ways" {
+    const gpa = testing.allocator;
+    const s = try meta_set.TestSet.create(gpa, "auto-handover-2mdt", 2);
+    defer s.destroy();
+    try s.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    // Short T_idle so cooldown does not interfere with any unrelated test state
+    // and holder ops are strictly bounded to the active phase.
+    try s.env.put("SQUEEZEFS_SYM_T_IDLE_MS", "20000");
+    const io = s.io();
+    const set = try s.open();
+    defer set.close();
+    set.setDirSpreadDepth(2);
+    var mv_a = moves.Moves.init(io);
+    set.bindMoves(&mv_a);
+    defer mv_a.close();
+    var a: Member = undefined;
+    try a.arm(gpa, io, set, &s.env);
+    defer a.disarm(gpa);
+    var gate_a: move_gate.MoveGate = .{ .inner = a.face(), .moves = &mv_a, .deadline_ns = moves.deadlineNs(a.plane.moveDeadlineMs()) };
+    const afs = gate_a.filesystem();
+
+    const b = try MetaSet.open(gpa, io, s.pathList(), .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .join = .{ .mountpoint = "/build/tmp/mnt-auto-handover-b", .endpoint = a.plane.advertised } });
+    defer b.close();
+    b.setDirSpreadDepth(2);
+    var mv_b = moves.Moves.init(io);
+    b.bindMoves(&mv_b);
+    defer mv_b.close();
+    var bm: Member = undefined;
+    try bm.arm(gpa, io, b, &s.env);
+    defer bm.disarm(gpa);
+    var gate_b: move_gate.MoveGate = .{ .inner = bm.face(), .moves = &mv_b, .deadline_ns = moves.deadlineNs(bm.plane.moveDeadlineMs()) };
+    const bfs = gate_b.filesystem();
+
+    const be1_a = set.volumes[1];
+    const be1_b = b.volumes[1];
+    const me_b = be1_b.joined.?.appenderId();
+
+    var tr = op_trace.OpTrace.begin(0, .other);
+    defer tr.finish();
+    var window: [4096]u8 = undefined;
+    var c = testCtx(io, &tr, &window);
+    var nb: [32]u8 = undefined;
+
+    // ---- Direction 1: Manager A → Joiner B on VOLUME 1 ----
+    // A creates a directory that lands on volume 1 (non-native, held by A).
+    var dir_a_v1: u64 = 0;
+    var slot_a_v1: u16 = 0;
+    for (0..128) |i| {
+        const e = try afs.vtable.mkdir(afs.impl, &c, .{ .parent = inos.ROOT_INO, .name = try std.fmt.bufPrint(&nb, "da{d}", .{i}), .mode = 0o755, .umask = 0 });
+        const sl = route_table.slotOf(e.nodeid);
+        if (set.volumeIndexOfSlot(sl) == 1 and sl != be1_a.stamp.native_slot and be1_a.slots.table.view(sl).leasedBy(lt.MANAGER)) {
+            dir_a_v1 = e.nodeid;
+            slot_a_v1 = sl;
+            break;
+        }
+    } else return error.NoVol1Directory;
+
+    // B dominates `dir_a_v1` with creates (no manual offerSlot, no renewal wait).
+    // Stop once B leases `slot_a_v1` (must happen well inside 5 s, far below the 10 s beat).
+    const t_dir1 = clock.monotonicNs();
+    var handed_to_b = false;
+    var created_by_b: usize = 0;
+    for (0..80) |i| {
+        _ = try bfs.vtable.create(bfs.impl, &c, .{ .parent = dir_a_v1, .name = try std.fmt.bufPrint(&nb, "bf{d}", .{i}), .mode = 0o644, .flags = 0, .umask = 0, .open_flags = 0 });
+        created_by_b += 1;
+        if (be1_b.slots.table.view(slot_a_v1).leasedBy(me_b)) {
+            handed_to_b = true;
+            break;
+        }
+    }
+    if (!handed_to_b) {
+        const wait_until = clock.monotonicNs() + 5 * std.time.ns_per_s;
+        while (clock.monotonicNs() < wait_until) {
+            if (be1_b.slots.table.view(slot_a_v1).leasedBy(me_b)) {
+                handed_to_b = true;
+                break;
+            }
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+    }
+    try testing.expect(handed_to_b);
+    const dir1_ms = (clock.monotonicNs() - t_dir1) / std.time.ns_per_ms;
+
+    // ---- Direction 2: Joiner B → Manager A on VOLUME 1 ----
+    // B creates a directory that lands on volume 1 (held by Joiner B).
+    var dir_b_v1: u64 = 0;
+    var slot_b_v1: u16 = 0;
+    for (0..128) |i| {
+        const e = try bfs.vtable.mkdir(bfs.impl, &c, .{ .parent = inos.ROOT_INO, .name = try std.fmt.bufPrint(&nb, "db{d}", .{i}), .mode = 0o755, .umask = 0 });
+        const sl = route_table.slotOf(e.nodeid);
+        if (set.volumeIndexOfSlot(sl) == 1 and sl != slot_a_v1 and be1_b.slots.table.view(sl).leasedBy(me_b)) {
+            dir_b_v1 = e.nodeid;
+            slot_b_v1 = sl;
+            break;
+        }
+    } else return error.NoVol1JoinerDirectory;
+
+    // Manager A dominates `dir_b_v1` with creates: B's judge must offer to
+    // MANAGER (0), run OfferSlot + transfer + ReleaseSlot, and A's subsequent
+    // create auto-acquires `slot_b_v1`.
+    const t_dir2 = clock.monotonicNs();
+    var handed_to_a = false;
+    var created_by_a: usize = 0;
+    for (0..80) |i| {
+        _ = try afs.vtable.create(afs.impl, &c, .{ .parent = dir_b_v1, .name = try std.fmt.bufPrint(&nb, "af{d}", .{i}), .mode = 0o644, .flags = 0, .umask = 0, .open_flags = 0 });
+        created_by_a += 1;
+        if (be1_a.slots.table.view(slot_b_v1).leasedBy(lt.MANAGER)) {
+            handed_to_a = true;
+            break;
+        }
+    }
+    if (!handed_to_a) {
+        const wait_until = clock.monotonicNs() + 5 * std.time.ns_per_s;
+        while (clock.monotonicNs() < wait_until) {
+            // Once B releases the slot (reserved for MANAGER), one op from A
+            // triggers first-touch acquisition.
+            if (be1_a.slots.table.view(slot_b_v1).state == .unleased) {
+                _ = try afs.vtable.create(afs.impl, &c, .{ .parent = dir_b_v1, .name = try std.fmt.bufPrint(&nb, "af{d}", .{created_by_a}), .mode = 0o644, .flags = 0, .umask = 0, .open_flags = 0 });
+                created_by_a += 1;
+            }
+            if (be1_a.slots.table.view(slot_b_v1).leasedBy(lt.MANAGER)) {
+                handed_to_a = true;
+                break;
+            }
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+    }
+    try testing.expect(handed_to_a);
+    const dir2_ms = (clock.monotonicNs() - t_dir2) / std.time.ns_per_ms;
+
+    // Verify all created files are readable from both mounts.
+    for (0..created_by_b) |i| {
+        const name = try std.fmt.bufPrint(&nb, "bf{d}", .{i});
+        try testing.expectEqual(try lookupIno(afs, &c, dir_a_v1, name), try lookupIno(bfs, &c, dir_a_v1, name));
+    }
+    for (0..created_by_a) |i| {
+        const name = try std.fmt.bufPrint(&nb, "af{d}", .{i});
+        try testing.expectEqual(try lookupIno(afs, &c, dir_b_v1, name), try lookupIno(bfs, &c, dir_b_v1, name));
+    }
+
+    // ---- Direction 3: Joiner B → Joiner C on VOLUME 1 ----
+    // A second joiner C joins and dominates `dir_a_v1` (which Joiner B now owns
+    // after Direction 1): B's judge offers to C, runs OfferSlot + transfer +
+    // ReleaseSlot, and C's follower retries past the manager's Deferred and
+    // takes `slot_a_v1` directly from B without waiting 10 s.
+    const c_set = try MetaSet.open(gpa, io, s.pathList(), .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .join = .{ .mountpoint = "/build/tmp/mnt-auto-handover-c", .endpoint = a.plane.advertised } });
+    defer c_set.close();
+    c_set.setDirSpreadDepth(2);
+    var mv_c = moves.Moves.init(io);
+    c_set.bindMoves(&mv_c);
+    defer mv_c.close();
+    var cm: Member = undefined;
+    try cm.arm(gpa, io, c_set, &s.env);
+    defer cm.disarm(gpa);
+    var gate_c: move_gate.MoveGate = .{ .inner = cm.face(), .moves = &mv_c, .deadline_ns = moves.deadlineNs(cm.plane.moveDeadlineMs()) };
+    const cfs = gate_c.filesystem();
+    const be1_c = c_set.volumes[1];
+    const me_c = be1_c.joined.?.appenderId();
+
+    // B creates a fresh directory on volume 1 so cooldown from Direction 1 does
+    // not apply; then C dominates it.
+    var dir_bc_v1: u64 = 0;
+    var slot_bc_v1: u16 = 0;
+    for (0..128) |i| {
+        const e = try bfs.vtable.mkdir(bfs.impl, &c, .{ .parent = inos.ROOT_INO, .name = try std.fmt.bufPrint(&nb, "dbc{d}", .{i}), .mode = 0o755, .umask = 0 });
+        const sl = route_table.slotOf(e.nodeid);
+        if (set.volumeIndexOfSlot(sl) == 1 and sl != slot_a_v1 and sl != slot_b_v1 and be1_b.slots.table.view(sl).leasedBy(me_b)) {
+            dir_bc_v1 = e.nodeid;
+            slot_bc_v1 = sl;
+            break;
+        }
+    } else return error.NoVol1JoinerDirForC;
+
+    const t_dir3 = clock.monotonicNs();
+    var handed_to_c = false;
+    var created_by_c: usize = 0;
+    for (0..80) |i| {
+        _ = try cfs.vtable.create(cfs.impl, &c, .{ .parent = dir_bc_v1, .name = try std.fmt.bufPrint(&nb, "cf{d}", .{i}), .mode = 0o644, .flags = 0, .umask = 0, .open_flags = 0 });
+        created_by_c += 1;
+        if (be1_c.slots.table.view(slot_bc_v1).leasedBy(me_c)) {
+            handed_to_c = true;
+            break;
+        }
+    }
+    if (!handed_to_c) {
+        const wait_until = clock.monotonicNs() + 5 * std.time.ns_per_s;
+        while (clock.monotonicNs() < wait_until) {
+            if (be1_c.slots.table.view(slot_bc_v1).leasedBy(me_c)) {
+                handed_to_c = true;
+                break;
+            }
+            io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+    }
+    try testing.expect(handed_to_c);
+    const dir3_ms = (clock.monotonicNs() - t_dir3) / std.time.ns_per_ms;
+    for (0..created_by_c) |i| {
+        const name = try std.fmt.bufPrint(&nb, "cf{d}", .{i});
+        try testing.expectEqual(try lookupIno(afs, &c, dir_bc_v1, name), try lookupIno(cfs, &c, dir_bc_v1, name));
+    }
+    std.debug.print("auto multi-MDT handover (vol 1): A→B slot {d} after {d} ops in {d} ms; B→A slot {d} after {d} ops in {d} ms; B→C slot {d} after {d} ops in {d} ms\n", .{ slot_a_v1, created_by_b, dir1_ms, slot_b_v1, created_by_a, dir2_ms, slot_bc_v1, created_by_c, dir3_ms });
+}
+
+test "linux: WIRE GRANT INSTALL RAISES TABLE GENERATION BEFORE WALKING THE TRANSFERRED TREE (found live on 3-node mdtest -N 1: node3 wrote at g=2 then handed to node2 whose mount-time table.g was 1; installWireGrant walked the leaves inside joinedImagesMoved before table.load(g=3), tripping frame-screen rule 1 and truncating node3's g=2 frame)" {
+    const gpa = testing.allocator;
+    const s = try meta_set.TestSet.create(gpa, "install-gen-screen", 1);
+    defer s.destroy();
+    try s.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    const io = s.io();
+    const set = try s.open();
+    defer set.close();
+    var a: Member = undefined;
+    try a.arm(gpa, io, set, &s.env);
+    defer a.disarm(gpa);
+    const be0 = set.volumes[0];
+
+    // A mints a record into a rotor slot at g = 1 and checkpoints so both B
+    // and C observe g = 1 in their mount-time table projections.
+    const slot = try managerRotorSlot(gpa, be0);
+    _ = try commitRecord(be0, slot, "from-A-g1");
+    try be0.checkpointNow();
+
+    // B joins FIRST while tree 0 says g = 1 (so B's table.cells[slot].g == 1).
+    const b = try MetaSet.open(gpa, io, s.pathList(), .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .join = .{ .mountpoint = "/build/tmp/mnt-install-gen-b", .endpoint = a.plane.advertised } });
+    defer b.close();
+    const bj = b.volumes[0];
+    const me_b = bj.joined.?.appenderId();
+    try testing.expectEqual(@as(u32, 1), bj.slots.table.gOf(slot));
+
+    // C joins too.
+    const c_set = try MetaSet.open(gpa, io, s.pathList(), .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .join = .{ .mountpoint = "/build/tmp/mnt-install-gen-c", .endpoint = a.plane.advertised } });
+    defer c_set.close();
+    const cj = c_set.volumes[0];
+    const me_c = cj.joined.?.appenderId();
+
+    // A hands `slot` to C at g = 2. C appends a new record into the SAME leaf
+    // (stamped (me_c, g = 2)) and checkpoints, then hands `slot` to B at g = 3!
+    try testing.expectEqual(acquire.Verbs.OfferResult.offered, try be0.slots.verbs.offerSlot(lt.MANAGER, slot, me_c, std.math.maxInt(u64)));
+    cj.slots.onCarriageOffered(slot, lt.MANAGER);
+    try testing.expect(cj.slots.table.view(slot).leasedBy(me_c));
+    try testing.expectEqual(@as(u32, 2), cj.slots.table.gOf(slot));
+    const k_c = try commitRecord(cj, slot, "from-C-g2");
+    try cj.checkpointNow();
+
+    // C offers and releases `slot` for B; B's mount-time table.g is STILL 1!
+    try testing.expectEqual(@as(u32, 1), bj.slots.table.gOf(slot));
+    const screened0 = @import("../node.zig").meta_kv_foreign_frames_screened.load();
+    _ = try cj.joined.?.offerSlot(slot, me_b);
+    _ = try slots_mod.handover.transfer(gpa, &cj.slots.door, cj.slots.table, cj.slots.steps(), io, me_c, slot);
+    // B accepts at g = 3: installWireGrant walks the leaf containing C's g = 2 frame.
+    bj.slots.onCarriageOffered(slot, me_c);
+    try testing.expect(bj.slots.table.view(slot).leasedBy(me_b));
+    try testing.expectEqual(@as(u32, 3), bj.slots.table.gOf(slot));
+    // ZERO frames falsely screened by rule 1, and C's g = 2 record is readable at B!
+    try testing.expectEqual(screened0, @import("../node.zig").meta_kv_foreign_frames_screened.load());
+    const got = (try b.lookup(gpa, key.TREE_INODES, &k_c)) orelse return error.TestRecordLost;
+    defer gpa.free(got);
+    try testing.expectEqualStrings("from-C-g2", got);
+}

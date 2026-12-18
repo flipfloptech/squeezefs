@@ -45,6 +45,23 @@ const write_admit = @import("../../data/write_admit.zig");
 
 pub const Error = errors.Error;
 
+/// Handle to a level-1 `op_guard` held by `lifecycle.zig` (or an outer
+/// `kv_fs` arm) for this request. Released before any foreign-slot wire RPC
+/// or `MoveGate` park so two nodes can never form an AB-BA deadlock across a
+/// slot move (`A` holding `A.op_guard[ino]` calling `B.servedMergeBlocks`
+/// while `B` holds `B.op_guard[ino]` calling `A.servedWrite`).
+pub const OpGuardHandle = struct {
+    ctx: *anyopaque,
+    release_fn: *const fn (ctx: *anyopaque) void,
+    held: bool = true,
+
+    pub fn release(self: *OpGuardHandle) void {
+        if (!self.held) return;
+        self.held = false;
+        self.release_fn(self.ctx);
+    }
+};
+
 /// The request's identity and the op's venue.
 pub const Ctx = struct {
     unique: u64,
@@ -60,6 +77,19 @@ pub const Ctx = struct {
     /// The op's state across the move gate's re-issues (null outside a
     /// gate: a tool, a test calling the filesystem directly).
     move: ?*MoveAttempt = null,
+    /// Level-1 `op_guard` held for this op (null when none is held).
+    op_guard: ?*OpGuardHandle = null,
+    /// True when `lifecycle.zig` omitted or released level-1 `op_guard` (because
+    /// the inode was foreign at entry or `MoveGate` parked on a slot move), so
+    /// if the op later lands on a LOCAL arm, `kv_fs` must acquire `op_guard`
+    /// locally before touching local custody/layout. False for direct callers
+    /// (tests/tools) that manage their own concurrency.
+    needs_local_op_guard: bool = false,
+    /// True inside a wire-served holder handler (`servedWrite`,
+    /// `servedTruncateAs`, `servedStaleClaim`) that holds this node's level-1
+    /// `op_guard`: if the slot moves before commit, return `SlotMoved` rather
+    /// than forwarding an RPC while holding `op_guard`.
+    served: bool = false,
     /// The request is this mount's kernel's (the lifecycle's dispatch) —
     /// or the times drain cadence's, whose stamps that kernel already
     /// holds through the fold: its caches follow the reply, so its own
@@ -80,6 +110,23 @@ pub const Ctx = struct {
     pub fn stage(self: *Ctx, s: op_trace.Stage) void {
         self.trace.stamp(s);
         if (self.wd_slot) |sl| sl.setStation(s);
+    }
+
+    pub fn holdsOpGuard(self: *const Ctx) bool {
+        return self.served or (if (self.op_guard) |h| h.held else false);
+    }
+
+    pub fn needsLocalOpGuard(self: *const Ctx) bool {
+        return self.needs_local_op_guard and !self.holdsOpGuard();
+    }
+
+    pub fn releaseOpGuard(self: *Ctx) void {
+        if (self.op_guard) |h| {
+            if (h.held) {
+                h.release();
+                self.needs_local_op_guard = true;
+            }
+        }
     }
 };
 
@@ -400,6 +447,11 @@ pub const Filesystem = struct {
     /// inner's. Default false: a filesystem that never said so is never
     /// advertised (the kernel would answer ESTALE on its own otherwise).
     export_support: bool = false,
+    /// Optional fast probe: true when `ino` belongs to a foreign slot whose
+    /// write/truncate ops ship over the wire to another holder. Lets
+    /// `lifecycle.zig` skip local `op_guard` acquisition on foreign ops so
+    /// no local `op_guard` is ever held across a blocking peer RPC.
+    is_foreign: ?*const fn (impl: *anyopaque, ino: u64) bool = null,
 
     /// Bind `T`: every vtable entry `T` declares as `pub fn <name>(self: *T,
     /// c: *Ctx, args: <Op>Args) Error!<Op>Reply` is wrapped; the rest
@@ -417,8 +469,18 @@ pub const Filesystem = struct {
                 }
                 return v;
             }
+
+            fn isForeign(p: *anyopaque, ino: u64) bool {
+                const self: *T = @ptrCast(@alignCast(p));
+                return T.isForeignIno(self, ino);
+            }
         };
-        return .{ .impl = impl, .vtable = &Holder.vt, .export_support = @hasDecl(T, "export_support") and T.export_support };
+        return .{
+            .impl = impl,
+            .vtable = &Holder.vt,
+            .export_support = @hasDecl(T, "export_support") and T.export_support,
+            .is_foreign = if (@hasDecl(T, "isForeignIno")) &Holder.isForeign else null,
+        };
     }
 
     fn Thunk(comptime T: type, comptime name: []const u8, comptime FnPtr: type) type {

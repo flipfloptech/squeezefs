@@ -210,10 +210,19 @@ pub fn Applier(comptime Store: type) type {
             }
         }
 
+        pub const CommitOpts = struct {
+            ack_at_apply: bool = false,
+            kernel_origin: bool = false,
+        };
+
         /// The rider alone: the intent written before any foreign step
         /// (step 0 is another appender's), or the retirement / the ABORTING
         /// flip as its own entry.
         pub fn commitRiderAlone(self: *Self, rider: Rider, guards: tx.GuardSet) Error!void {
+            return self.commitRiderAloneOpts(rider, guards, .{});
+        }
+
+        pub fn commitRiderAloneOpts(self: *Self, rider: Rider, guards: tx.GuardSet, opts: CommitOpts) Error!void {
             assert(rider != .none);
             const t = self.store.begin(@src()) catch return error.OutOfMemory;
             var owned = true;
@@ -221,6 +230,8 @@ pub fn Applier(comptime Store: type) type {
             try stageRider(t, rider);
             // A control record no read token carries.
             t.token_quiet = true;
+            t.ack_at_apply = opts.ack_at_apply;
+            t.kernel_origin = opts.kernel_origin;
             t.holdGuards(guards);
             owned = false;
             self.store.commit(t) catch |e| return storeErr(e);
@@ -230,6 +241,16 @@ pub fn Applier(comptime Store: type) type {
         /// participant's entry is submitted).
         pub fn barrier(self: *Self) Error!void {
             self.store.fsync() catch |e| return storeErr(e);
+        }
+
+        /// Single-MDT barrier for `slot` when `Store` exposes `fsyncSlot`
+        /// (`MetaSet.fsyncSlot`), falling back to `Store.fsync()` on test stores.
+        pub fn barrierSlot(self: *Self, slot: u16) Error!void {
+            if (@hasDecl(Store, "fsyncSlot")) {
+                self.store.fsyncSlot(slot) catch |e| return storeErr(e);
+            } else {
+                self.store.fsync() catch |e| return storeErr(e);
+            }
         }
 
         /// The intent record's stored bytes under `home`, if any (owned by
@@ -263,6 +284,10 @@ pub fn Applier(comptime Store: type) type {
         /// removed nothing). Refused at the door: `SlotBusy`, the
         /// dispatcher's re-resolve.
         pub fn apply(self: *Self, step: Step, rider: Rider, guards: tx.GuardSet, now: u64) Error!Outcome {
+            return self.applyOpts(step, rider, guards, now, .{});
+        }
+
+        pub fn applyOpts(self: *Self, step: Step, rider: Rider, guards: tx.GuardSet, now: u64, opts: CommitOpts) Error!Outcome {
             var held = guards;
             var door = self.enterDoor(route_table.slotOf(step.homeIno())) catch |e| {
                 held.release();
@@ -274,6 +299,8 @@ pub fn Applier(comptime Store: type) type {
                 return error.OutOfMemory;
             };
             t.door = door;
+            t.ack_at_apply = opts.ack_at_apply;
+            t.kernel_origin = opts.kernel_origin;
             t.holdGuards(held);
             var owned = true;
             errdefer if (owned) self.store.abandon(t);

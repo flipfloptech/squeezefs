@@ -3388,7 +3388,7 @@ pub const Conveyor = struct {
         const members = w.members[idx .. idx + 1];
         const failed = w.failed[idx .. idx + 1];
         const done = m.done;
-        const kernel_origin = m.q.kernel_origin;
+        const may_early = m.q.kernel_origin or m.q.ack_at_apply;
         const len = m.q.len;
         // §BX: the member's entry rides the journal tail AT ITS TURN, before
         // its apply (its records are stamped and final): the resident prefix
@@ -3409,7 +3409,7 @@ pub const Conveyor = struct {
                 // apply) leaves its window answered, and an answered
                 // window never rolls back — its undo keys would never be
                 // read. A failed apply removes its records in-window.
-                const answered_at_apply = kernel_origin and self.deps.ack_at_apply and p.tail_slot != null and !w.pad_unclaimed;
+                const answered_at_apply = may_early and self.deps.ack_at_apply and p.tail_slot != null and !w.pad_unclaimed;
                 self.applyUnion(a, members, p, failed, !answered_at_apply);
             }
         }
@@ -3424,7 +3424,7 @@ pub const Conveyor = struct {
         // is its outcome now whatever its origin (nothing of it will land),
         // once its PAD replaced its entry in the tail — else at the landing.
         const outcome: Outcome = if (failed[0]) |e| e else {};
-        var early = kernel_origin and (self.deps.ack_at_apply or failed[0] != null);
+        var early = may_early and (self.deps.ack_at_apply or failed[0] != null);
         if (failed[0] == null and (p.tail_slot == null or w.pad_unclaimed)) early = false;
         if (!pad_held) early = false;
         // §BX: a success answered ahead of the landing lies inside the
@@ -4001,7 +4001,7 @@ pub const Conveyor = struct {
         // reclaim, UnknownLease). A window with an apply hole waits for the
         // hole checkpoint at the landing; a slot refused at the start falls
         // back to the landing (counted).
-        var ack_now = self.deps.ack_at_apply and window.tail_slot != null and !window.applyHoles() and kernelOriginOnly(window.members);
+        var ack_now = self.deps.ack_at_apply and window.tail_slot != null and !window.applyHoles() and earlyAckOnly(window.members);
         // §BX: the answer lies inside the resident prefix; on the lane's own
         // fiber nothing parks (the landings it waits for are that fiber's
         // to reap), so an earlier hole leaves the answer to the landing.
@@ -4245,9 +4245,9 @@ pub const Conveyor = struct {
         return self.reserved_hwm.load(.acquire);
     }
 
-    /// Every member is a request this mount's kernel sent (`tx.kernel_origin`).
-    fn kernelOriginOnly(members: []const Queued) bool {
-        for (members) |m| if (!m.q.kernel_origin) return false;
+    /// Every member opts into early ack (`tx.kernel_origin` or `tx.ack_at_apply`).
+    fn earlyAckOnly(members: []const Queued) bool {
+        for (members) |m| if (!m.q.kernel_origin and !m.q.ack_at_apply) return false;
         return true;
     }
 
@@ -7081,6 +7081,63 @@ test "§BX a member whose apply fails re-claims its range as a PAD before its er
     while (h.cv.windowsInflight() != 0) _ = h.lane.landDue(0);
     try testing.expect(!try h.present(ino));
     for (tail.live[0..tail.claims]) |l| try testing.expect(!l);
+}
+
+test "ack_at_apply without kernel_origin: answers early ahead of landing while still invoking KernelView.invalidate" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const h = try Harness.create(.{}, null, false);
+    defer h.destroy();
+    const Tail = struct {
+        claims: u32 = 0,
+        fn claim(ctx: *anyopaque, _: u64, _: u64, _: []const journal.WriteOp) ?u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const i = self.claims;
+            self.claims += 1;
+            return i;
+        }
+        fn release(_: *anyopaque, _: u32) void {}
+        fn slots(_: *anyopaque) u32 {
+            return 16;
+        }
+    };
+    const KernelRec = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+        fn invalidate(ctx: *anyopaque, _: []const tx.NameNote, _: bool, _: []const u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    var tail: Tail = .{};
+    var krec: KernelRec = .{};
+    const kv: KernelView = .{ .ctx = &krec, .invalidate = &KernelRec.invalidate };
+    h.cv.deps.self_apply = true;
+    h.cv.deps.ack_at_apply = true;
+    h.cv.deps.tail = .{ .ctx = &tail, .claim = Tail.claim, .release = Tail.release, .slots = Tail.slots };
+    h.cv.armKernel(&kv);
+    defer h.cv.kernel.store(null, .release);
+    h.lane.hold = true;
+    h.threaded_pass = true;
+    const pass_thread = try std.Thread.spawn(.{}, Harness.passThreadMain, .{h});
+    defer {
+        while (h.cv.windowsInflight() != 0) _ = h.lane.landDue(0);
+        h.cv.quiesce();
+        h.pass_stop.store(true, .release);
+        h.pass_wake.notifyOne(io);
+        pass_thread.join();
+    }
+    const acks0 = h.cv.stats.acks_at_apply.load();
+    const t = try gpa.create(tx.KvTx);
+    defer gpa.destroy(t);
+    t.* = tx.KvTx.init(gpa, @src());
+    t.kernel_origin = false;
+    t.ack_at_apply = true;
+    _ = try h.stageCreate(t, "served-early");
+    // Must return BEFORE the held lane lands, AND must still invalidate kernel view.
+    try h.cv.commit(t);
+    try testing.expectEqual(@as(u64, 1), h.cv.windowsInflight());
+    try testing.expectEqual(acks0 + 1, h.cv.stats.acks_at_apply.load());
+    try testing.expectEqual(@as(u32, 1), krec.calls.load(.acquire));
 }
 
 test "a self-applied window's arenas are recycled (§BW, the idle-RSS law): 48 creates, each from its own committer thread, every window landed by another — once 16 have landed, the only block of the conveyor's allocator a window's landing frees on another thread than the one that allocated it is its `Window`: its own arena, its member's part and its image come back from the pools (smp_allocator parks a freed block on the FREEING thread's list and maps a fresh slab for a thread whose own list is empty: +127 MiB resident after 10,000 creates under a 64 MiB budget)" {

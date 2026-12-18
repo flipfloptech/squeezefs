@@ -208,6 +208,11 @@ pub const KvTx = struct {
     /// caches follow the reply. Any other origin — a peer's served step or
     /// ship, a job, a tool — is invalidated in it (§AB.2).
     kernel_origin: bool = false,
+    /// Caller allows early ack once the entry is in the journal tail and
+    /// submitted to the lane (independent of `kernel_origin`, so a wire-served
+    /// commit can pipeline apply + `barrierSlot` while still invoking
+    /// `noteKernel` to invalidate this mount's local kernel cache).
+    ack_at_apply: bool = false,
     /// The change's own channel tells this mount's kernel (a ring write's:
     /// the IPC host's KD-11 invalidator announces its size before the ack):
     /// the conveyor invalidates nothing of it unless its window fails. Its
@@ -445,6 +450,7 @@ pub const QueuedTx = struct {
     class: AdmissionClass,
     token_quiet: bool,
     kernel_origin: bool = false,
+    ack_at_apply: bool = false,
     kernel_told: bool = false,
     leafwise: bool = false,
     reclaim: bool = false,
@@ -544,6 +550,7 @@ pub fn buildQueuedTx(tx: *KvTx, node_size: usize, diag: ?*BuildRefusal) BuildErr
     const class = tx.class;
     const token_quiet = tx.token_quiet;
     const kernel_origin = tx.kernel_origin;
+    const ack_at_apply = tx.ack_at_apply;
     const kernel_told = tx.kernel_told;
     const leafwise = tx.leafwise;
     const reclaim = tx.reclaim;
@@ -587,6 +594,7 @@ pub fn buildQueuedTx(tx: *KvTx, node_size: usize, diag: ?*BuildRefusal) BuildErr
         .class = class,
         .token_quiet = token_quiet,
         .kernel_origin = kernel_origin,
+        .ack_at_apply = ack_at_apply,
         .kernel_told = kernel_told,
         .leafwise = leafwise,
         .reclaim = reclaim,

@@ -1784,3 +1784,56 @@ test "the seams read their registry rows once (default-inert); the conveyor bind
     hook.settle(hook.ctx, &objects);
     try testing.expectEqual(@as(usize, 0), f.holder.gate.inflightCount(io));
 }
+
+test "Deferred (TableFull) never fail-closes the reader's channel or wipes its cache without releasing; deferred kernel-pin drops and holder trim keep grants flowing past cap_objects" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const f = try TwoMembers.init(gpa, io, 1);
+    defer f.deinit();
+    // Seed 5 objects on holder A with a tight 2-object grant cap.
+    f.holder.cap_objects = 2;
+    for (10..15) |k| try f.records.putInode(objectOf(k), .{ .mode = 0o100644, .nlink = 1, .mtime = k });
+    const b = f.reader(0);
+    // Pin for 15 ms so kernel-pinned evictions stay registered until the pin elapses.
+    b.setKernelPin(io, 15 * std.time.ns_per_ms);
+    f.holder.setKernelPin(io, 15 * std.time.ns_per_ms);
+
+    // Fill A's 2-object table with objects 10 and 11.
+    var s10 = (try b.serve(io, objectOf(10), .{})).?;
+    s10.release(io);
+    var s11 = (try b.serve(io, objectOf(11), .{})).?;
+    s11.release(io);
+    const plane = b.planeOf(io, A_ID).?;
+    try testing.expectEqual(@as(usize, 2), plane.cache.count(io));
+
+    // Fetching object 12 meets TableFull -> Deferred.
+    // The channel MUST stay open (no noteRoundFailed -> no redial cache wipe!).
+    const reprobes0 = divert.stats.dlm_token_reader_channel_reprobes.load();
+    try testing.expectError(error.Deferred, b.serve(io, objectOf(12), .{}));
+    try testing.expect(plane.channelOk());
+    try testing.expectEqual(reprobes0, divert.stats.dlm_token_reader_channel_reprobes.load());
+    try testing.expectEqual(@as(usize, 2), plane.cache.count(io));
+
+    // A kernel-pinned eviction on B drops object 10 locally without releasing
+    // immediately (obeying §AG.2), then releases it once the pin expires.
+    plane.evict(io, objectOf(10));
+    try testing.expect(f.holder.holdsGrant(io, objectOf(10), 1));
+    io.sleep(.fromMilliseconds(20), .awake) catch {};
+    _ = b.drainExpiredReleases(io);
+    try testing.expect(!f.holder.holdsGrant(io, objectOf(10), 1));
+
+    // Now object 12 succeeds without any reprobe or cache wipe.
+    var s12 = (try b.serve(io, objectOf(12), .{})).?;
+    try testing.expectEqual(@as(u64, 12), s12.entry.?.attrs.mtime);
+    s12.release(io);
+    try testing.expectEqual(reprobes0, divert.stats.dlm_token_reader_channel_reprobes.load());
+
+    // Even when B holds everything cached (no voluntary drops), holder-side
+    // sweepAndTrim recalls idle objects past 75% fill and frees them once the
+    // recall pin expires, so object 13 succeeds.
+    _ = f.holder.sweepAndTrim(io, clock.monotonicNs(), f.pusher.pusher());
+    io.sleep(.fromMilliseconds(20), .awake) catch {};
+    var s13 = (try b.serve(io, objectOf(13), .{})).?;
+    try testing.expectEqual(@as(u64, 13), s13.entry.?.attrs.mtime);
+    s13.release(io);
+}

@@ -192,6 +192,14 @@ pub const Resolver = struct {
     /// The dialled session to appender `holder` (the striping's supply
     /// asks name a CREATOR, not a slot); null = no endpoint bound.
     linkOf: *const fn (ctx: *anyopaque, holder: AppenderId) ?Link,
+    /// This mount's own `AppenderId` on `slot`'s volume (carried in wire
+    /// step/record headers so a joiner holder can offer `slot` directly to
+    /// this requester); null = unspecified.
+    ownAppenderOf: ?*const fn (ctx: *anyopaque, slot: u16) ?AppenderId = null,
+    /// Fast handover offer hint piggybacked on a `StepOutcome` / `RecordShipReply`
+    /// so a joiner accepts within milliseconds instead of waiting for the next
+    /// membership renewal heartbeat.
+    on_offer: ?*const fn (ctx: *anyopaque, slot: u16, holder: AppenderId) void = null,
 };
 
 /// The directory striping's faces on the plane (charter §5.5 "Directory
@@ -231,11 +239,12 @@ pub const ServedInsertSink = struct {
 
 /// A served ship by a wire peer on a slot this holder leases: the
 /// handover judge's feed (charter §5.5 "the holder OFFERS slot s to
-/// requester q"; `slots/plane.zig` `noteWireShip`). The peer travels as
-/// its wire identity — the slot's volume resolves the appender id.
+/// requester q"; `slots/plane.zig` `noteWireShip`). Answers this holder's
+/// appender id when an offer stands for the requester so the reply can
+/// carry the fast offer hint immediately.
 pub const ServedShipSink = struct {
     ctx: *anyopaque,
-    note: *const fn (ctx: *anyopaque, volume: u16, slot: u16, peer: verbs.WireIdentity) void,
+    note: *const fn (ctx: *anyopaque, slot: u16, peer: verbs.WireIdentity, requester_hint: ?AppenderId) ?AppenderId,
 };
 
 /// Test seams, read ONCE at the plane's init (never process statics).
@@ -463,7 +472,7 @@ pub fn Plane(comptime Store: type) type {
         }
 
         pub fn mintScope(self: *Self) guards.Scope {
-            return guards.mintScope(self.scope_seq.fetchAdd(1, .monotonic));
+            return guards.mintScopeFor(self.own_id.load(.acquire), self.scope_seq.fetchAdd(1, .monotonic));
         }
 
         /// The op's travelling set over the plan's keys (every parent
@@ -604,7 +613,18 @@ pub fn Plane(comptime Store: type) type {
         /// the cadence's, as `execute`).
         pub fn executeHeld(self: *Self, plan: *const Plan, scope: guards.Scope, now: u64, held: ?*?HeldOpen) Error!Done {
             var reg: Registered = .{};
-            return self.executeInner(plan, scope, now, &reg) catch |e| {
+            return self.executeInner(plan, scope, null, now, &reg) catch |e| {
+                if (reg.home) |home| self.leaveOpen(home, reg.tx_id, reg.durable, reg.durable and retryableStep(e), held);
+                return e;
+            };
+        }
+
+        /// `executeHeld` that also owns the op's `Travelling` guard set so the
+        /// final remote step can piggyback `XV_STEP_FLAG_RELEASE_SCOPE`,
+        /// eliminating the synchronous `xv_release` RPC on single-remote-step ops.
+        pub fn executeWithGuards(self: *Self, plan: *const Plan, travelling: *guards.Travelling, now: u64, held: ?*?HeldOpen) Error!Done {
+            var reg: Registered = .{};
+            return self.executeInner(plan, travelling.scope, travelling, now, &reg) catch |e| {
                 if (reg.home) |home| self.leaveOpen(home, reg.tx_id, reg.durable, reg.durable and retryableStep(e), held);
                 return e;
             };
@@ -614,7 +634,7 @@ pub fn Plane(comptime Store: type) type {
         /// once registered in flight, and whether its record is durable.
         const Registered = struct { home: ?u64 = null, tx_id: u64 = 0, durable: bool = false };
 
-        fn executeInner(self: *Self, plan: *const Plan, scope: guards.Scope, now: u64, reg: *Registered) Error!Done {
+        fn executeInner(self: *Self, plan: *const Plan, scope: guards.Scope, travelling: ?*guards.Travelling, now: u64, reg: *Registered) Error!Done {
             assert(plan.len > 0);
             const t0 = clock.monotonicNs();
             stats.xv_started.inc();
@@ -632,22 +652,25 @@ pub fn Plane(comptime Store: type) type {
             const home = self.intentHomeFor(plan.steps[0]) orelse return error.Deferred;
             const t1 = clock.monotonicNs();
             stats.xv_cross_owner_phase_plan.record(t1 - t0);
-            // Step 0 + the intent, then the initiator's barrier. A full
-            // register is the cadence's backlog: nothing exists yet.
+            // Step 0 + the intent, then the initiator's single-MDT barrier.
+            // `ack_at_apply` submits the entry to the journal lane and returns
+            // immediately so `barrierSlot` enlists on the same in-flight write
+            // (collapsing landing + flush into one coalesced roundtrip).
             self.register.noteInFlight(tx_id, home, t0) catch return error.Deferred;
             reg.* = .{ .home = home, .tx_id = tx_id };
+            const home_slot = intent.slotOfHome(home);
             const rider: applier.Rider = .{ .put = .{ .home = home, .tx_id = tx_id, .image = image } };
             var first: usize = 0;
-            if (self.homeOfIno(plan.steps[0].homeIno()) == .local and route_table.slotOf(plan.steps[0].homeIno()) == intent.slotOfHome(home)) {
-                done.outcomes[0] = (try self.dispatch(tx_id, 0, plan.steps[0], rider, scope, now, .local_only)).out;
+            if (self.homeOfIno(plan.steps[0].homeIno()) == .local and route_table.slotOf(plan.steps[0].homeIno()) == home_slot) {
+                done.outcomes[0] = (try self.dispatch(tx_id, 0, plan.steps[0], rider, scope, now, .local_only, false, .{ .ack_at_apply = true })).out;
                 done.len = 1;
                 first = 1;
             } else {
-                self.apply.commitRiderAlone(rider, .none) catch |e| return mapApply(e);
+                self.apply.commitRiderAloneOpts(rider, .none, .{ .ack_at_apply = true }) catch |e| return mapApply(e);
             }
             self.register.noteDurable(tx_id);
             reg.durable = true;
-            self.apply.barrier() catch |e| return mapApply(e);
+            self.apply.barrierSlot(home_slot) catch |e| return mapApply(e);
             const t2 = clock.monotonicNs();
             stats.xv_cross_owner_phase_intent_barrier.record(t2 - t1);
             if (first == 1) {
@@ -665,8 +688,11 @@ pub fn Plane(comptime Store: type) type {
             // phases sum to the total exactly.
             var i: usize = first;
             var prev = t2;
+            var local_after_first: [intent.XV_MAX_STEPS]u16 = undefined;
+            var n_local_after_first: usize = 0;
             while (i < plan.len) : (i += 1) {
-                const d = self.dispatch(tx_id, i, plan.steps[i], .none, scope, now, .any) catch |e| {
+                const release_scope = travelling != null and scope != 0 and i == plan.len - 1;
+                const d = self.dispatch(tx_id, i, plan.steps[i], .none, scope, now, .any, release_scope, .{ .ack_at_apply = true }) catch |e| {
                     // Left open: the steps before `i` are this intent's
                     // (the op held their guards) — attested in the record
                     // for the roll-forward's compensation.
@@ -676,6 +702,14 @@ pub fn Plane(comptime Store: type) type {
                 const out = d.out;
                 done.outcomes[i] = out;
                 done.len = i + 1;
+                if (d.shipped) {
+                    if (release_scope and out.status != .foreign_skipped) {
+                        if (travelling) |tr| if (d.holder) |h| tr.markRemoteReleased(h);
+                    }
+                } else {
+                    local_after_first[n_local_after_first] = route_table.slotOf(plan.steps[i].homeIno());
+                    n_local_after_first += 1;
+                }
                 const te = clock.monotonicNs();
                 if (d.shipped) stats.xv_cross_owner_phase_ship_rtt.record(te - prev) else stats.xv_cross_owner_phase_local_steps.record(te - prev);
                 prev = te;
@@ -692,14 +726,30 @@ pub fn Plane(comptime Store: type) type {
             }
             try self.crashSeam(@intCast(plan.len));
             const t3 = prev;
-            // Every local participant barriered, then the retirement.
-            self.apply.barrier() catch |e| return mapApply(e);
+            // Barrier only local participants that mutated after Phase 1
+            // (remote participants already barriered before replying; Phase 1
+            // already barriered `home_slot`).
+            try self.barrierSlots(local_after_first[0..n_local_after_first]);
             try self.retire(home, tx_id);
             const t4 = clock.monotonicNs();
             stats.xv_cross_owner_phase_retire.record(t4 - t3);
             stats.xv_cross_owner_phase_total.record(t4 - t0);
             stats.xv_completed.inc();
             return done;
+        }
+
+        fn barrierSlots(self: *Self, slots: []const u16) Error!void {
+            if (slots.len == 0) return;
+            for (slots, 0..) |sl, idx| {
+                var dup = false;
+                for (slots[0..idx]) |prev_sl| {
+                    if (prev_sl == sl) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) self.apply.barrierSlot(sl) catch |e| return mapApply(e);
+            }
         }
 
         /// The intent left open after `applied` steps: the record
@@ -775,7 +825,7 @@ pub fn Plane(comptime Store: type) type {
         const Arm = enum { any, local_only };
 
         /// The outcome with the arm TAKEN (the classification law).
-        const Dispatched = struct { out: Outcome, shipped: bool };
+        const Dispatched = struct { out: Outcome, shipped: bool, holder: ?AppenderId = null };
 
         /// Dispatch one step: own slot ⇒ the local applier; foreign ⇒ ONE
         /// `XvStep` to the holder; a `SlotMoved` answer from either arm
@@ -785,7 +835,7 @@ pub fn Plane(comptime Store: type) type {
         /// class: the slot's home is re-resolved before the ship is given
         /// up (the roll-forward of an intent left open by a death lands at
         /// the slot's new home instead of dialling the dead one forever).
-        fn dispatch(self: *Self, tx_id: u64, idx: usize, step: Step, rider: applier.Rider, scope: guards.Scope, now: u64, arm: Arm) Error!Dispatched {
+        fn dispatch(self: *Self, tx_id: u64, idx: usize, step: Step, rider: applier.Rider, scope: guards.Scope, now: u64, arm: Arm, release_scope: bool, opts: applier.Applier(Store).CommitOpts) Error!Dispatched {
             var tries: u32 = 0;
             const slot = route_table.slotOf(step.homeIno());
             var home = self.resolver.homeOf(self.resolver.ctx, slot);
@@ -806,7 +856,7 @@ pub fn Plane(comptime Store: type) type {
                             };
                         }
                         if (!contended) {
-                            if (self.apply.apply(step, rider, late, now)) |out| {
+                            if (self.apply.applyOpts(step, rider, late, now, opts)) |out| {
                                 return .{ .out = out, .shipped = false };
                             } else |e| switch (e) {
                                 error.SlotBusy => {},
@@ -820,7 +870,7 @@ pub fn Plane(comptime Store: type) type {
                     },
                     .foreign => |f| {
                         if (arm == .local_only) return error.SlotMoved;
-                        const shipped = self.ship(f.link, tx_id, idx, step, scope) catch |e| switch (e) {
+                        const shipped = self.ship(f.link, tx_id, idx, step, scope, release_scope) catch |e| switch (e) {
                             error.ShipFailed => blk: {
                                 if (self.seam_fired.swap(false, .acq_rel)) return error.ShipFailed;
                                 if (tries == SLOT_MOVED_RETRIES) {
@@ -831,7 +881,7 @@ pub fn Plane(comptime Store: type) type {
                             },
                             else => return e,
                         };
-                        if (shipped) |out| return .{ .out = out, .shipped = true };
+                        if (shipped) |out| return .{ .out = out, .shipped = true, .holder = f.holder };
                     },
                     .unreachable_ => if (tries == SLOT_MOVED_RETRIES) {
                         stats.xv_abandoned.inc();
@@ -855,14 +905,14 @@ pub fn Plane(comptime Store: type) type {
             var nd: usize = 0;
             switch (step) {
                 .remove_dentry => |x| {
-                    pushInode(&inodes, &ni, x.parent);
-                    pushDentry(&dents, &nd, x.parent, x.name);
+                    pushInode(&inodes, &ni, guards.dlmKey(x.parent));
+                    pushDentry(&dents, &nd, guards.dlmKey(x.parent), x.name);
                 },
                 .insert_dentry => |x| {
-                    pushInode(&inodes, &ni, x.parent);
-                    pushDentry(&dents, &nd, x.parent, x.name);
+                    pushInode(&inodes, &ni, guards.dlmKey(x.parent));
+                    pushDentry(&dents, &nd, guards.dlmKey(x.parent), x.name);
                 },
-                else => pushInode(&inodes, &ni, step.homeIno()),
+                else => pushInode(&inodes, &ni, guards.dlmKey(step.homeIno())),
             }
             const set = (self.locks.tryLockMany(self.io, inodes[0..ni], dents[0..nd]) catch return null) orelse return null;
             const held = self.gpa.create(HeldSet) catch return null;
@@ -883,7 +933,7 @@ pub fn Plane(comptime Store: type) type {
 
         /// ONE `XvStep` to the holder: the outcome, or null for the
         /// slot-moved class (re-resolve). A lost connection is a failed ship.
-        fn ship(self: *Self, link: Link, tx_id: u64, idx: usize, step: Step, scope: guards.Scope) Error!?Outcome {
+        fn ship(self: *Self, link: Link, tx_id: u64, idx: usize, step: Step, scope: guards.Scope, release_scope: bool) Error!?Outcome {
             const n = self.ships.fetchAdd(1, .monotonic) + 1;
             // The seam's failure is terminal for the plan (the row pins the
             // intent left open): counted here, never re-resolved.
@@ -894,12 +944,18 @@ pub fn Plane(comptime Store: type) type {
             }
             stats.xv_cross_owner_steps_shipped.inc();
             const rec = step.toRec();
+            const step_slot = route_table.slotOf(step.homeIno());
+            const req_id_plus1: u16 = if (self.resolver.ownAppenderOf) |f| blk: {
+                const id = f(self.resolver.ctx, step_slot) orelse break :blk 0;
+                break :blk if (id < std.math.maxInt(u16)) @intCast(id + 1) else 0;
+            } else 0;
+            const flags: u16 = if (release_scope and scope != 0) verbs.XV_STEP_FLAG_RELEASE_SCOPE else 0;
             // A `Busy` answer (the holder's try-lock met a held stripe) is
             // retried from here with the guard ask's backoff and bound.
             const deadline = clock.monotonicNs() + guards.GUARD_CONTENTION_BOUND_MS * std.time.ns_per_ms;
             var backoff_ms: u64 = guards.GUARD_RETRY_BACKOFF_MIN_MS;
             const rep: verbs.Reply = blk: while (true) {
-                const r = link.call(link.ctx, .{ .xv_step = .{ .head = .{ .volume = self.volume, .step_idx = @intCast(idx), .reserved = 0, .tx_id = tx_id, .scope = scope, .step = rec.w }, .name = rec.name } }) catch |e| switch (e) {
+                const r = link.call(link.ctx, .{ .xv_step = .{ .head = .{ .volume = self.volume, .step_idx = @intCast(idx), .flags = flags, .requester_id_plus1 = req_id_plus1, .tx_id = tx_id, .scope = scope, .step = rec.w }, .name = rec.name } }) catch |e| switch (e) {
                     error.Busy => {
                         const now = clock.monotonicNs();
                         if (now >= deadline) {
@@ -915,7 +971,8 @@ pub fn Plane(comptime Store: type) type {
                     error.StaleOwnerEra => {
                         // Retried ONCE with the same ids after the lane relearned the era.
                         stats.xv_cross_owner_step_stale_era_retries.inc();
-                        const again = link.call(link.ctx, .{ .xv_step = .{ .head = .{ .volume = self.volume, .step_idx = @intCast(idx), .reserved = 0, .tx_id = tx_id, .scope = scope, .step = rec.w }, .name = rec.name } }) catch return error.ShipFailed;
+                        const again = link.call(link.ctx, .{ .xv_step = .{ .head = .{ .volume = self.volume, .step_idx = @intCast(idx), .flags = flags, .requester_id_plus1 = req_id_plus1, .tx_id = tx_id, .scope = scope, .step = rec.w }, .name = rec.name } }) catch return error.ShipFailed;
+                        self.noteOfferHint(again.xv_step);
                         return outcomeOf(again.xv_step);
                     },
                     error.OutOfMemory => return error.OutOfMemory,
@@ -925,7 +982,14 @@ pub fn Plane(comptime Store: type) type {
                 };
                 break :blk r;
             };
+            self.noteOfferHint(rep.xv_step);
             return outcomeOf(rep.xv_step);
+        }
+
+        fn noteOfferHint(self: *Self, w: verbs.StepOutcome) void {
+            if (w.offer_flags & verbs.STEP_OFFER_FLAG_OFFERED != 0) {
+                if (self.resolver.on_offer) |f| f(self.resolver.ctx, w.offered_slot, w.offered_holder);
+            }
         }
 
         fn outcomeOf(w: verbs.StepOutcome) Outcome {
@@ -982,22 +1046,26 @@ pub fn Plane(comptime Store: type) type {
                     if (self.homeOfIno(ino) == .local) {
                         self.apply.destroyUnnamed(ino, .none) catch |e| return mapApply(e);
                     } else {
-                        _ = try self.dispatch(tx_id, idx, .{ .set_nlink = .{ .ino = ino, .pre = 1, .post = 0, .ctime = now } }, .none, scope, now, .any);
+                        _ = try self.dispatch(tx_id, idx, .{ .set_nlink = .{ .ino = ino, .pre = 1, .post = 0, .ctime = now } }, .none, scope, now, .any, false, .{});
                     }
                 },
                 .remove_dentry => |x| {
                     const ft: ?u32 = if (self.readWitness(x.expect_child) catch null) |v| v.mode & economy.S.IFMT else null;
-                    _ = try self.dispatch(tx_id, idx, steps.inverse(step, ft).?, .none, scope, now, .any);
+                    _ = try self.dispatch(tx_id, idx, steps.inverse(step, ft).?, .none, scope, now, .any, false, .{});
                 },
                 else => if (steps.inverse(step, null)) |inv| {
-                    _ = try self.dispatch(tx_id, idx, inv, .none, scope, now, .any);
+                    _ = try self.dispatch(tx_id, idx, inv, .none, scope, now, .any, false, .{});
                 },
             }
         }
 
-        /// The retirement: the exact key's `Delete` (idempotent).
+        /// The retirement: the exact key's `Delete` (idempotent). Deletes an
+        /// internal `token_quiet` intent xattr (never cached by any kernel or
+        /// read token) and returns once applied in RAM + journal tail: if the
+        /// initiator crashes before the delete lands on media, roll-forward
+        /// replays every step idempotently (`already_applied`) and re-retires.
         fn retire(self: *Self, home: u64, tx_id: u64) Error!void {
-            self.apply.commitRiderAlone(.{ .delete = .{ .home = home, .tx_id = tx_id } }, .none) catch |e| return mapApply(e);
+            self.apply.commitRiderAloneOpts(.{ .delete = .{ .home = home, .tx_id = tx_id } }, .none, .{ .ack_at_apply = true, .kernel_origin = true }) catch |e| return mapApply(e);
             self.register.forget(tx_id);
         }
 
@@ -1120,7 +1188,8 @@ pub fn Plane(comptime Store: type) type {
                         done.len = i + 1;
                         continue;
                     }
-                    const d = self.dispatch(tx_id, i, s, .none, scope, now, .any) catch |e| {
+                    const release_scope = scope != 0 and i == plan.len - 1;
+                    const d = self.dispatch(tx_id, i, s, .none, scope, now, .any, release_scope, .{ .ack_at_apply = true }) catch |e| {
                         if (held) |h| if (retryableStep(e)) {
                             // The resume's own progress attested, the
                             // intent the op's again.
@@ -1131,6 +1200,9 @@ pub fn Plane(comptime Store: type) type {
                     };
                     done.outcomes[i] = d.out;
                     done.len = i + 1;
+                    if (d.shipped and release_scope and d.out.status != .foreign_skipped) {
+                        if (d.holder) |h| plan_guards.markRemoteReleased(h);
+                    }
                     if (d.out.status != .foreign_skipped) continue;
                     // A LIVE refusal re-met by the roll-forward: the op
                     // answered EAGAIN when this intent was abandoned, and
@@ -1306,7 +1378,7 @@ pub fn Plane(comptime Store: type) type {
         /// stripe is `Contended` (`Busy` on the wire, the initiator's
         /// retry) — a served step never parks the session (module doc of
         /// `guards.zig`).
-        pub fn serveStep(self: *Self, step: Step, scope: guards.Scope, requester: ?AppenderId, now: u64) ServeError!Outcome {
+        pub fn serveStep(self: *Self, step: Step, scope: guards.Scope, client: u64, requester: ?AppenderId, now: u64) ServeError!Outcome {
             const slot = route_table.slotOf(step.homeIno());
             if (self.resolver.homeOf(self.resolver.ctx, slot) != .local) return error.SlotMoved;
             if (self.serve_moved_armed.swap(false, .acq_rel)) return error.SlotMoved;
@@ -1339,11 +1411,15 @@ pub fn Plane(comptime Store: type) type {
                 else => pushInode(&inodes, &ni, step.homeIno()),
             }
             var held: tx.GuardSet = .none;
-            switch (self.parked.verdict(scope, inodes[0..ni], dents[0..nd])) {
+            switch (self.parked.verdict(client, scope, inodes[0..ni], dents[0..nd])) {
                 .covered => guards.stats.xv_cross_owner_steps_covered.inc(),
                 .take => {
                     guards.stats.xv_cross_owner_steps_took_guards.inc();
-                    const set = (self.locks.tryLockMany(self.io, inodes[0..ni], dents[0..nd]) catch return error.Rejected) orelse {
+                    var ki: [2]dlm.InodeReq = undefined;
+                    for (inodes[0..ni], 0..) |r, idx| ki[idx] = .{ .ino = guards.dlmKey(r.ino), .mode = r.mode };
+                    var kd: [1]dlm.DentryReq = undefined;
+                    for (dents[0..nd], 0..) |r, idx| kd[idx] = .{ .parent = guards.dlmKey(r.parent), .name = r.name, .mode = r.mode };
+                    const set = (self.locks.tryLockMany(self.io, ki[0..ni], kd[0..nd]) catch return error.Rejected) orelse {
                         guards.stats.xv_cross_owner_guards_contended.inc();
                         return error.Contended;
                     };
@@ -1352,7 +1428,7 @@ pub fn Plane(comptime Store: type) type {
                     held = tx.GuardSet.init(h, &HeldSet.release);
                 },
             }
-            const out = self.apply.apply(step, .none, held, now) catch |e| return switch (e) {
+            const out = self.apply.applyOpts(step, .none, held, now, .{ .ack_at_apply = true }) catch |e| return switch (e) {
                 error.SlotBusy => error.SlotMoved,
                 error.Deferred => error.Deferred,
                 error.OutOfMemory => error.OutOfMemory,
@@ -1362,7 +1438,9 @@ pub fn Plane(comptime Store: type) type {
             // initiator retires its intent on this answer, so a step
             // acked out of a window that never landed would die with this
             // holder while the intent that could replay it is gone.
-            self.apply.barrier() catch return error.Io;
+            // `ack_at_apply` returns once submitted to the lane so `barrierSlot`
+            // coalesces onto the same in-flight write on the step's single MDT.
+            self.apply.barrierSlot(slot) catch return error.Io;
             stats.xv_cross_owner_steps_served.inc();
             if (step == .insert_dentry and out.status == .applied) {
                 // The census' CREATOR is the shipped child's slot holder
@@ -1406,8 +1484,9 @@ pub fn StepService(comptime Store: type) type {
             if (r.head.volume != self.plane.volume) return service.Answer.rejected("xv_step names a volume this node does not hold");
             if (!intent.stepWordsAdmissible(r.head.step)) return service.Answer.rejected("xv_step carries a word its kind never uses");
             const step = Step.fromRec(.{ .w = r.head.step, .name = r.name });
+            const client = guards.clientOf(req.peer);
             const requester: ?AppenderId = if (self.requesterOf) |f| (if (req.peer) |p| f(p) else null) else null;
-            const out = self.plane.serveStep(step, r.head.scope, requester, @bitCast(clock.realtimeCoarseNs())) catch |e| return switch (e) {
+            const out = self.plane.serveStep(step, r.head.scope, client, requester, @bitCast(clock.realtimeCoarseNs())) catch |e| return switch (e) {
                 // The slot-moved class is the block's "not holder" word
                 // (`StaleHolderView` at the caller — a redirect, never a
                 // loud refusal).
@@ -1418,11 +1497,30 @@ pub fn StepService(comptime Store: type) type {
                 error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving the step"),
                 error.Io => service.Answer.refused(error.InputOutput, "the holder's records could not be read or written"),
             };
+            // Piggybacked guard-scope release: when the caller marks this as
+            // the plan's final step and it succeeded (no compensation needed),
+            // drop the parked scope here so the caller skips `xv_release`.
+            if (r.head.flags & verbs.XV_STEP_FLAG_RELEASE_SCOPE != 0 and r.head.scope != 0 and out.status != .foreign_skipped) {
+                _ = self.plane.parked.release(client, r.head.scope);
+            }
             // "A ship into a striping domain feeds no window" (charter
             // §5.5): a striped directory's or a stripe's ships never earn
             // a handover offer.
-            if (self.served_ship) |ss| if (req.peer) |p| if (!self.plane.inStripingDomain(step.homeIno())) ss.note(ss.ctx, r.head.volume, route_table.slotOf(step.homeIno()), p);
-            var w: verbs.StepOutcome = .{ .status = @backingInt(out.status), .has_inode = 0, .reserved = @splat(0), .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) };
+            const step_slot = route_table.slotOf(step.homeIno());
+            const req_hint: ?AppenderId = if (r.head.requester_id_plus1 != 0) @as(AppenderId, r.head.requester_id_plus1 - 1) else null;
+            const offered_holder: ?AppenderId = if (self.served_ship) |ss|
+                if (req.peer) |p|
+                    if (!self.plane.inStripingDomain(step.homeIno())) ss.note(ss.ctx, step_slot, p, req_hint) else null
+                else
+                    null
+            else
+                null;
+            var w: verbs.StepOutcome = .{ .status = @backingInt(out.status), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) };
+            if (offered_holder) |h| {
+                w.offer_flags = verbs.STEP_OFFER_FLAG_OFFERED;
+                w.offered_slot = step_slot;
+                w.offered_holder = h;
+            }
             if (out.inode) |v| {
                 w.has_inode = 1;
                 w.inode = std.mem.bytesToValue(verbs.InodeValueWire, &v.encode());

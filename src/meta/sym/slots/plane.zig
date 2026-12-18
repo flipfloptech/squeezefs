@@ -78,6 +78,14 @@ pub const MintSeam = struct {
     release: Io.Event = .unset,
 };
 
+/// Hook bound on a joiner by `WirePlane`: queues `(slot, to)` onto the
+/// follower thread so `OfferSlot` + `handover.transfer` run off the wire
+/// handler fiber.
+pub const JoinerOfferPush = struct {
+    ctx: *anyopaque,
+    push: *const fn (ctx: *anyopaque, slot: u16, to: AppenderId) void,
+};
+
 pub const Plane = struct {
     gpa: Allocator,
     io: Io,
@@ -93,6 +101,7 @@ pub const Plane = struct {
     /// The joined posture (charter §5.7): the lessee's verbs go over the
     /// wire to the manager; `set` is null.
     joined: ?*joined.JoinedSet = null,
+    joiner_offer: ?JoinerOfferPush = null,
     /// The committing appender of this volume's own ring: 0 on the
     /// manager, the joined region's id on a joiner.
     me: AppenderId = journal.FIXED_RING_APPENDER,
@@ -146,6 +155,11 @@ pub const Plane = struct {
     /// Test seam: the next mint parks between its slot decision and its
     /// `fetch_add` (one relaxed load when unarmed).
     mint_seam: MintSeam = .{},
+    /// Last monotonic timestamp a remote peer shipped an op into each slot
+    /// (relaxed hint: rotor mints and mint windows evacuate slots under
+    /// active foreign pressure so local spills never starve a dominating
+    /// peer's handover).
+    foreign_ship_ns: [route_table.W]std.atomic.Value(u64) = @splat(.init(0)),
     windows_on: bool,
     window_mints: u32,
 
@@ -327,9 +341,12 @@ pub const Plane = struct {
 
     /// A served ship over the wire by `requester` on a slot this process
     /// holds (charter §5.5 "the holder OFFERS"): the requester's op noted
-    /// on the window, the rule, the offer with the WIRE stand. Answers the
-    /// holder when an offer was made (the caller's carriage push), null
-    /// otherwise.
+    /// on the window, the rule, the offer with the WIRE stand. Works on
+    /// BOTH manager and joiner holders: on a joiner the offer is recorded
+    /// locally and queued onto the follower thread (`OfferSlot` + flush +
+    /// `ReleaseSlot`). Answers the holder when an offer stands for
+    /// `requester` (freshly made or already standing), so the wire reply
+    /// carries the fast offer hint immediately.
     pub fn noteWireShip(self: *Plane, slot: u16, requester: AppenderId) ?AppenderId {
         const holder = self.table.view(slot).holder;
         return if (self.noteShip(slot, holder, requester, true)) holder else null;
@@ -338,9 +355,26 @@ pub const Plane = struct {
     fn noteShip(self: *Plane, slot: u16, holder: AppenderId, requester: AppenderId, wire: bool) bool {
         if (!self.armed or !ownsFn(self, holder) or requester == holder) return false;
         const now = clock.monotonicNs();
+        self.foreign_ship_ns[slot].store(now, .monotonic);
         const d = self.judge.noteShip(slot, requester, now, wire) catch return false;
         if (d == .serve) return false;
-        const expires = now + self.verbs.offerStandNs(wire);
+        const expires = now + acquire.offerStandNsFor(self.t_idle_ns, wire);
+        if (self.joined != null) {
+            const r = self.table.offer(slot, holder, requester, expires) catch return false;
+            switch (r) {
+                .offered => {
+                    handover.stats.slot_offers.inc();
+                    if (d == .offer_idle) handover.stats.slot_offers_idle.inc() else handover.stats.slot_offers_dominated.inc();
+                    if (self.joiner_offer) |ho| ho.push(ho.ctx, slot, requester);
+                    return true;
+                },
+                .busy => {
+                    handover.stats.slot_offers_busy.inc();
+                    return self.table.offeredTo(slot, now) == requester;
+                },
+                .not_holder => return false,
+            }
+        }
         const r = self.verbs.offerSlot(holder, slot, requester, expires) catch return false;
         switch (r) {
             .offered => {
@@ -350,9 +384,37 @@ pub const Plane = struct {
             },
             .busy => {
                 handover.stats.slot_offers_busy.inc();
-                return false;
+                return self.table.offeredTo(slot, now) == requester;
             },
         }
+    }
+
+    /// Complete a joiner-initiated handover offer on the follower thread:
+    /// record `OfferSlot` at the manager (reserving `slot` for `to` across
+    /// our release and pushing onto `to`'s renewal carriage as the belt),
+    /// then run `handover.transfer` locally (drain door → checkpoint cover →
+    /// page Releasing → wire `ReleaseSlot` → forget tree & drop page).
+    pub fn completeJoinerOffer(self: *Plane, slot: u16, to: AppenderId) void {
+        const j = self.joined orelse return;
+        const lock = self.handoverLock();
+        lock.lockUncancelable(self.io);
+        defer lock.unlock(self.io);
+        const now = clock.monotonicNs();
+        const v = self.table.view(slot);
+        if (v.state != .offered or v.holder != self.me) return;
+        if (self.table.offeredTo(slot, now) != to) return;
+        _ = j.offerSlot(slot, to) catch {
+            self.table.cancelOffer(slot);
+            return;
+        };
+        const t0 = clock.monotonicNs();
+        _ = handover.transfer(self.gpa, &self.door, self.table, self.steps(), self.io, self.me, slot) catch {
+            self.table.cancelOffer(slot);
+            return;
+        };
+        handover.stats.slot_handovers.inc();
+        self.judge.foldHandover(clock.monotonicNs() - t0);
+        self.table.noteHandover(slot, clock.monotonicNs()) catch {};
     }
 
     /// The region ids this process holds (the set keeps it current).
@@ -787,15 +849,47 @@ pub const Plane = struct {
         return .{ .ctx = self, .offered = &carriageOffered, .released = &carriageReleased };
     }
 
-    fn carriageOffered(ctx: ?*anyopaque, slot: u16, _: u32) void {
+    fn carriageOffered(ctx: ?*anyopaque, slot: u16, holder: u32) void {
         const self: *Plane = @ptrCast(@alignCast(ctx.?));
+        self.onCarriageOffered(slot, holder);
+    }
+
+    /// Accept an offered slot (either from the fast `StepOutcome`/`RecordShipReply`
+    /// offer hint or from the membership renewal carriage). When the holder is
+    /// a peer joiner (`holder != 0`), its `OfferSlot` + `ReleaseSlot` runs
+    /// asynchronously on the peer's follower, so retry briefly on `Deferred` or
+    /// while `holder` still owns the slot before giving up until the next hint
+    /// or renewal beat.
+    pub fn onCarriageOffered(self: *Plane, slot: u16, holder: u32) void {
         const j = self.joined orelse return;
-        self.firstTouchWire(j, slot) catch return;
-        join_ladder_mod.stats.joined_wire_offers_accepted.inc();
+        if (self.table.view(slot).leasedBy(self.me)) return;
+        const backoffs_ms = [_]u64{ 5, 10, 15, 25, 45, 100 };
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            if (self.table.view(slot).leasedBy(self.me)) return;
+            if (j.left.load(.acquire) or self.be.cv.isClosing()) return;
+            if (self.firstTouchWire(j, slot)) |_| {
+                join_ladder_mod.stats.joined_wire_offers_accepted.inc();
+                return;
+            } else |e| {
+                const retry = switch (e) {
+                    error.Deferred => true,
+                    error.SlotBusy => holder != 0 and self.table.view(slot).holder == holder,
+                    else => false,
+                };
+                if (!retry or attempt >= backoffs_ms.len) return;
+                const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = @intCast(backoffs_ms[attempt] * std.time.ns_per_ms) };
+                _ = std.os.linux.nanosleep(&ts, null);
+            }
+        }
     }
 
     fn carriageReleased(ctx: ?*anyopaque, slot: u16) void {
         const self: *Plane = @ptrCast(@alignCast(ctx.?));
+        self.onCarriageReleased(slot);
+    }
+
+    pub fn onCarriageReleased(self: *Plane, slot: u16) void {
         self.cache.forget(slot);
         const v = self.table.view(slot);
         if (v.state != .unleased and v.holder != self.me) self.table.evict(slot);
@@ -853,6 +947,13 @@ pub const Plane = struct {
                 self.be.forgetTree(slot);
             }
         };
+        // Advance `table.g` to the manager-granted generation BEFORE reading
+        // any node of the transferred tree (`install` / `joinedImagesMoved`):
+        // the lease word (`state`/`holder`) still stays unpublished until
+        // `table.load` below (0003 §X.5), while frame-screen rule 1 sees the
+        // true `g_current` so the prior lessee's `g - 1` frames are never
+        // truncated against a stale mount-time `g`.
+        self.table.raiseGeneration(slot, g);
         // Whatever this mount cached of the slot before (a former lease,
         // its leaves since appended by others in place) goes before the
         // grant's root is opened.
@@ -999,6 +1100,7 @@ pub const Plane = struct {
             _ = be.reg.raiseSeqFloor(&be.core, words.seq_floor);
         }
         self.cache.learn(slot, .{ .appender_id = holder, .g = g }) catch return error.OutOfMemory;
+        self.foreign_ship_ns[slot].store(0, .monotonic);
         if (fresh) {
             try self.setPublicationE(slot, .{ .root = words.root, .cursor = words.cursor, .home = .tree0, .tree0_root = words.root });
         }
@@ -1010,6 +1112,7 @@ pub const Plane = struct {
         self.cache.forget(slot);
         self.judge.window.forget(slot);
         self.table.resetHolderOps(slot);
+        self.foreign_ship_ns[slot].store(0, .monotonic);
         self.syncLeaseGauge();
         // The manager maintains every UNLEASED tree (charter §5.5): a tree
         // a wire lessee returned opens here at the released root — its
@@ -1170,7 +1273,7 @@ pub const Plane = struct {
     // ---- the transfer's steps ----
 
     pub fn steps(self: *Plane) handover.Steps {
-        return .{ .ctx = self, .drainPendingTimes = drainPendingTimesFn, .cycleOnce = cycleOnceFn, .reusableUpto = reusableUptoFn, .rootPublished = rootPublishedFn, .treeClean = treeCleanFn, .recallTokens = recallTokensFn, .words = wordsFn, .tails = tailsFn, .pageReleasing = pageReleasingFn, .releaseDurably = releaseDurablyFn, .pageDrop = pageDropFn, .parkHoldsCommits = parkHoldsCommitsFn, .seam = &self.seam };
+        return .{ .ctx = self, .drainPendingTimes = drainPendingTimesFn, .isDataClean = isDataCleanFn, .cycleOnce = cycleOnceFn, .reusableUpto = reusableUptoFn, .rootPublished = rootPublishedFn, .treeClean = treeCleanFn, .recallTokens = recallTokensFn, .words = wordsFn, .tails = tailsFn, .pageReleasing = pageReleasingFn, .releaseDurably = releaseDurablyFn, .pageDrop = pageDropFn, .parkHoldsCommits = parkHoldsCommitsFn, .seam = &self.seam };
     }
 
     /// The member's park gate PARKED: what it saw in flight are the acks
@@ -1190,6 +1293,13 @@ pub const Plane = struct {
         const self = self_(ctx);
         const d = self.times_drain orelse return;
         handover.stats.meta_kv_times_handover_drained.add(d.drainSlot(d.ctx, slot));
+    }
+
+    fn isDataCleanFn(ctx: *anyopaque, slot: u16) bool {
+        const self = self_(ctx);
+        const d = self.times_drain orelse return true;
+        const check = d.isSlotDataClean orelse return true;
+        return check(d.ctx, slot);
     }
 
     fn cycleOnceFn(ctx: *anyopaque, slot: u16) handover.Error!u64 {
@@ -1349,6 +1459,9 @@ pub const Plane = struct {
             // that would reopen the door of a slot no longer ours.
             self.joinedImagesMoved(j, slot, .lose) catch |e| log.err("slot leases: slot {d} released, but this mount's grant could not drop the tree's images ({s}) — its closure keeps them held", .{ slot, @errorName(e) });
             _ = self.table.release(slot, holder, g, words, clock.monotonicNs()) catch return error.OutOfMemory;
+            // Joiner tables keep no handover stands (only the manager owns
+            // release->grant reservations).
+            self.table.clearStand(slot);
             releasedFn(self, slot);
             // The tree is the manager's now: its nodes leave this cache
             // (a successor rewrites them; nothing here frees an extent).
@@ -1592,40 +1705,62 @@ pub const Plane = struct {
                 return .{ .slot = parent_slot, .g = pv.g };
             }
         }
+        // A spreading directory landing on its parent's own volume passed
+        // `parent_on_this_volume = false` to opt out of parent affinity; keep
+        // it off `parent_slot` (via mint window or rotor) while any other rotor
+        // slot is available so its subtree stays an independent handover unit.
+        const skip_parent = !parent_on_this_volume and be.stamp.hosts(parent_slot);
         if (self.windows_on) if (self.windowMint(minter, now_ns)) |m| {
-            mint_window.stats.mint_window_mints.inc();
-            acquire.countChoice(.{ .rotor = m.slot }, parent_leased_non_native);
-            return m;
+            if (!(skip_parent and m.slot == parent_slot)) {
+                mint_window.stats.mint_window_mints.inc();
+                acquire.countChoice(.{ .rotor = m.slot }, parent_leased_non_native);
+                return m;
+            }
         };
         const concurrent = self.windows_on and self.decisionConcurrent(minter, now_ms);
         var rotor: [lt.LeaseTable.PICK_MAX]acquire.RotorTree = undefined;
         var n: usize = 0;
         var free: usize = 0;
+        var fallback: [lt.LeaseTable.PICK_MAX]acquire.RotorTree = undefined;
+        var n_fb: usize = 0;
+        var free_fb: usize = 0;
         var held: std.ArrayList(u16) = .empty;
         defer held.deinit(self.gpa);
         self.table.heldBy(self.me, &held) catch return null;
         for (held.items) |s| {
             const v = self.table.view(s);
-            if (!v.rotor or v.state == .releasing or n == rotor.len) continue;
+            if (!v.rotor or v.state == .releasing) continue;
+            const avoid = (skip_parent and s == parent_slot) or v.state == .offered or self.hasForeignPressure(s, now_ns);
             const claimed = self.windows_on and self.claims.heldByOther(s, minter, now_ms);
-            rotor[n] = .{ .slot = s, .bytes = self.treeBytes(s), .claimed = claimed };
-            free += @intFromBool(!claimed);
-            n += 1;
+            const entry: acquire.RotorTree = .{ .slot = s, .bytes = self.treeBytes(s), .claimed = claimed };
+            if (avoid) {
+                if (n_fb < fallback.len) {
+                    fallback[n_fb] = entry;
+                    free_fb += @intFromBool(!claimed);
+                    n_fb += 1;
+                }
+            } else if (n < rotor.len) {
+                rotor[n] = entry;
+                free += @intFromBool(!claimed);
+                n += 1;
+            }
         }
+        const active_rotor = if (n != 0) rotor[0..n] else fallback[0..n_fb];
+        const active_free = if (n != 0) free else free_fb;
         const in: acquire.MintInputs = .{
             .parent_slot = parent_slot,
             .parent_leased_non_native = parent_leased_non_native and !affinity_yields,
             .parent_tree_bytes = parent_tree_bytes,
             .a_max = a_max orelse self.affinityCeiling(),
             .node_size = be.sb.node_size,
-            .rotor = rotor[0..n],
+            .rotor = active_rotor,
             .rotor_cap = acquire.rotorCap(self.m),
             .rr = rr,
         };
         const c = acquire.mintChoice(in);
         acquire.countChoice(c, in.parent_leased_non_native);
         const slot = switch (c) {
-            .overflow => self.overflowRotor(rotor[0..n]),
+            .overflow => self.overflowRotor(active_rotor),
             .none => null,
             else => c.slot(),
         } orelse return null;
@@ -1633,10 +1768,15 @@ pub const Plane = struct {
         // landed inside it): the recheck compares the ino's slot to it.
         const g = self.table.view(slot).g;
         if (self.windows_on) {
-            if (concurrent and n > 0 and free == 0) mint_window.stats.mint_window_shared.inc();
+            if (concurrent and active_rotor.len > 0 and active_free == 0) mint_window.stats.mint_window_shared.inc();
             self.setWindow(minter, if (concurrent) slot else null, g, now_ns);
         }
         return .{ .slot = slot, .g = g };
+    }
+
+    fn hasForeignPressure(self: *const Plane, slot: u16, now_ns: u64) bool {
+        const last = self.foreign_ship_ns[slot].load(.monotonic);
+        return last != 0 and now_ns -| last < self.t_idle_ns;
     }
 
     /// The affinity ceiling in force: the static knob verbatim, else the
@@ -1694,6 +1834,11 @@ pub const Plane = struct {
         if (!self.claims.stillMine(w.slot, w.claim)) return null;
         const v = self.table.view(w.slot);
         if (!(v.leasedBy(self.me) and v.state != .releasing and (on != null or v.rotor) and v.g == w.g)) return null;
+        if (on == null and (v.state == .offered or self.hasForeignPressure(w.slot, now_ns))) {
+            self.claims.release(w.slot, w.claim);
+            w.* = .{};
+            return null;
+        }
         w.left -= 1;
         return .{ .slot = w.slot, .g = w.g };
     }

@@ -530,6 +530,44 @@ pub fn Dispatcher(comptime Transport: type) type {
             return .{ .src = l.heldSource().?, .ctx = @ptrCast(@constCast(l)), .extract = &Thunk.extract };
         }
 
+        fn isForeign(self: *const Self, ino: u64) bool {
+            return if (self.fs.is_foreign) |f| f(self.fs.impl, ino) else false;
+        }
+
+        fn ScopedGuard(comptime G: type) type {
+            return struct {
+                io: Io,
+                guard: ?G = null,
+                handle: filesystem.OpGuardHandle = undefined,
+                prev: ?*filesystem.OpGuardHandle = null,
+                ctx: ?*Ctx = null,
+
+                fn bind(self: *@This(), c: *Ctx, g: G) void {
+                    self.guard = g;
+                    self.handle = .{ .ctx = self, .release_fn = &releaseFn, .held = true };
+                    self.prev = c.op_guard;
+                    self.ctx = c;
+                    c.op_guard = &self.handle;
+                }
+
+                fn releaseFn(p: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(p));
+                    if (self.guard) |g| {
+                        self.guard = null;
+                        g.release(self.io);
+                    }
+                }
+
+                fn deinit(self: *@This()) void {
+                    if (self.ctx) |c| c.op_guard = self.prev;
+                    if (self.guard) |g| {
+                        self.guard = null;
+                        g.release(self.io);
+                    }
+                }
+            };
+        }
+
         fn run(self: *Self, req: codec.Request, meta: Meta, c: *Ctx, out: *codec.OutBuf, lease: ?Transport.PayloadLease) Error!codec.Reply {
             const fs = self.fs;
             const u = meta.unique;
@@ -545,9 +583,17 @@ pub fn Dispatcher(comptime Transport: type) type {
                     const attr = filesystem.SetAttr.fromWire(in, @bitCast(clock.realtimeCoarseNs()));
                     // A size change is the whole-truncate exclusive guard
                     // (taker list: "SETATTR iff size"); times/mode/owner
-                    // ride the 4a guards alone.
-                    const g: ?op_guard.Guard = if (attr.size != null) self.guards.acquire(self.io, ino, .exclusive) else null;
-                    defer if (g) |gg| gg.release(self.io);
+                    // ride the 4a guards alone. Skip for foreign slots so no
+                    // local `op_guard` is held across a peer RPC.
+                    var sg: ScopedGuard(op_guard.Guard) = .{ .io = self.io };
+                    defer sg.deinit();
+                    if (attr.size != null) {
+                        if (!self.isForeign(ino)) {
+                            sg.bind(c, self.guards.acquire(self.io, ino, .exclusive));
+                        } else {
+                            c.needs_local_op_guard = true;
+                        }
+                    }
                     return codec.replyAttr(out, u, try fs.vtable.setattr(fs.impl, c, .{ .ino = ino, .attr = attr }));
                 },
                 .readlink => {
@@ -599,8 +645,15 @@ pub fn Dispatcher(comptime Transport: type) type {
                     // list: "SETATTR iff size"); without it the truncate
                     // ran beside Shared-class writes admitted on `end ≤
                     // size` (`write_shared_class_violation`, fstests pass 2).
-                    const g: ?op_guard.Guard = if (a.flags & filesystem.O_TRUNC != 0) self.guards.acquire(self.io, ino, .exclusive) else null;
-                    defer if (g) |gg| gg.release(self.io);
+                    var sg: ScopedGuard(op_guard.Guard) = .{ .io = self.io };
+                    defer sg.deinit();
+                    if (a.flags & filesystem.O_TRUNC != 0) {
+                        if (!self.isForeign(ino)) {
+                            sg.bind(c, self.guards.acquire(self.io, ino, .exclusive));
+                        } else {
+                            c.needs_local_op_guard = true;
+                        }
+                    }
                     const o = try fs.vtable.open(fs.impl, c, .{ .ino = ino, .flags = a.flags, .open_flags = a.open_flags });
                     _ = try self.opens.addOpen(ino);
                     return codec.replyOpen(out, u, o.fh, o.open_flags | self.zc_open_flag);
@@ -635,18 +688,26 @@ pub fn Dispatcher(comptime Transport: type) type {
                     // R2-M2: a zero-length write has no side effects at all.
                     if (w.in.size == 0) return codec.replyWrite(out, u, 0);
                     const end = try op_guard.validateRange(w.in.offset, w.in.size, MAX_FILE_SIZE);
-                    var adm = op_guard.admitWrite(self.guards, self.io, self.probe, self.shared_enabled, ino, w.in.offset, end);
-                    defer adm.release(self.io);
-                    // The classifier's verdict over the data plane's RAM
-                    // snapshot (a resident striped write within the size
-                    // floor is Shared; everything else is exclusive).
-                    const candidate: op_guard.Class = if (adm.shared_snapshot) |snap| op_guard.classify(snap.classifyInput(end)) else .entire_op;
-                    const class = adm.finalize(candidate);
-                    // The exact snapshot travels with the Shared class: under
-                    // this SHARED guard no size set, extension or layout
-                    // transition runs (each holds it exclusive), so the size
-                    // and the kind it names stand for the whole op.
-                    const shared_size: ?u64 = if (class == .shared and adm.shared_snapshot.?.striped_passthrough) adm.shared_snapshot.?.meta_size else null;
+                    var sg: ScopedGuard(op_guard.Admission) = .{ .io = self.io };
+                    defer sg.deinit();
+                    var class: op_guard.Class = .entire_op;
+                    var shared_size: ?u64 = null;
+                    if (!self.isForeign(ino)) {
+                        var adm = op_guard.admitWrite(self.guards, self.io, self.probe, self.shared_enabled, ino, w.in.offset, end);
+                        // The classifier's verdict over the data plane's RAM
+                        // snapshot (a resident striped write within the size
+                        // floor is Shared; everything else is exclusive).
+                        const candidate: op_guard.Class = if (adm.shared_snapshot) |snap| op_guard.classify(snap.classifyInput(end)) else .entire_op;
+                        class = adm.finalize(candidate);
+                        // The exact snapshot travels with the Shared class: under
+                        // this SHARED guard no size set, extension or layout
+                        // transition runs (each holds it exclusive), so the size
+                        // and the kind it names stand for the whole op.
+                        shared_size = if (class == .shared and adm.shared_snapshot.?.striped_passthrough) adm.shared_snapshot.?.meta_size else null;
+                        sg.bind(c, adm);
+                    } else {
+                        c.needs_local_op_guard = true;
+                    }
                     c.stage(.write_locked);
                     const wr = try fs.vtable.write(fs.impl, c, .{ .ino = ino, .fh = w.in.fh, .offset = w.in.offset, .data = w.data, .held = heldPayload(&lease), .class = class, .shared_size = shared_size, .write_flags = w.in.write_flags, .flags = w.in.flags });
                     if (wr.durable) {
@@ -753,8 +814,15 @@ pub fn Dispatcher(comptime Transport: type) type {
                     // no kernel write runs beside it and the inode's direct
                     // WRITE leases are recalled before the hold (decision
                     // 0003 §AY); a GET and every other command take none.
-                    const g: ?op_guard.Guard = if (inode_flags.isSetCommand(a.in.cmd)) self.guards.acquire(self.io, ino, .exclusive) else null;
-                    defer if (g) |gg| gg.release(self.io);
+                    var sg: ScopedGuard(op_guard.Guard) = .{ .io = self.io };
+                    defer sg.deinit();
+                    if (inode_flags.isSetCommand(a.in.cmd)) {
+                        if (!self.isForeign(ino)) {
+                            sg.bind(c, self.guards.acquire(self.io, ino, .exclusive));
+                        } else {
+                            c.needs_local_op_guard = true;
+                        }
+                    }
                     const r = try fs.vtable.ioctl(fs.impl, c, .{ .ino = ino, .fh = a.in.fh, .flags = a.in.flags, .cmd = a.in.cmd, .arg = a.in.arg, .in = a.data, .out_size = a.in.out_size });
                     return codec.replyIoctl(out, u, r.out, c.window[filesystem.IOCTL_DATA_OFFSET..][0..r.data_len]);
                 },
@@ -767,8 +835,13 @@ pub fn Dispatcher(comptime Transport: type) type {
                     // punch, a shift — charter §6.6): the whole-truncate
                     // EXCLUSIVE guard, as SETATTR-size takes it (taker
                     // list: "FALLOCATE").
-                    const g = self.guards.acquire(self.io, ino, .exclusive);
-                    defer g.release(self.io);
+                    var sg: ScopedGuard(op_guard.Guard) = .{ .io = self.io };
+                    defer sg.deinit();
+                    if (!self.isForeign(ino)) {
+                        sg.bind(c, self.guards.acquire(self.io, ino, .exclusive));
+                    } else {
+                        c.needs_local_op_guard = true;
+                    }
                     try fs.vtable.fallocate(fs.impl, c, .{ .ino = ino, .fh = a.fh, .offset = a.offset, .length = a.length, .mode = a.mode });
                     return codec.replyOk(u);
                 },
@@ -780,10 +853,15 @@ pub fn Dispatcher(comptime Transport: type) type {
                     // Level (1): canonical pair exclusive guard on (src, dest)
                     // (recalls direct WRITE leases on both and collapses to one
                     // guard when both hash to the same stripe or are identical).
-                    const g = self.guards.acquirePair(self.io, ino, .exclusive, a.nodeid_out, .exclusive);
-                    defer g.release(self.io);
+                    var sg: ScopedGuard(op_guard.PairGuard) = .{ .io = self.io };
+                    defer sg.deinit();
+                    if (!self.isForeign(ino) and !self.isForeign(a.nodeid_out)) {
+                        sg.bind(c, self.guards.acquirePair(self.io, ino, .exclusive, a.nodeid_out, .exclusive));
+                    } else {
+                        c.needs_local_op_guard = true;
+                    }
                     const r = try fs.vtable.copy_file_range(fs.impl, c, .{ .ino_in = ino, .fh_in = a.fh_in, .off_in = a.off_in, .ino_out = a.nodeid_out, .fh_out = a.fh_out, .off_out = a.off_out, .len = a.len, .flags = a.flags });
-                    if (r.size != 0) {
+                    if (r.size != 0 and !r.durable) {
                         self.opens.noteWrite(a.nodeid_out, clock.monotonicNs()) catch {
                             fuse_owed_note_overflows.inc();
                             try fs.vtable.flush(fs.impl, c, .{ .ino = a.nodeid_out, .fh = a.fh_out, .lock_owner = 0, .drain = true });
@@ -1578,4 +1656,90 @@ test "heldPayload points INTO the caller's lease and its extract reaches the slo
     var plain: ?transport_slot.PayloadLease = transport_slot.PayloadLease.acquire(&state, "in hand", .{ .ctx = null, .wake = &Face.wake });
     try testing.expect(Dispatcher(HeldLoopback).heldPayload(&plain) == null);
     plain.?.release();
+}
+
+test "foreign-slot ops never hold local op_guard across peer RPCs; MoveGate releases op_guard before parking on SlotMoved" {
+    const moves_mod = @import("../../meta/sym/slots/moves.zig");
+    const move_gate = @import("move_gate.zig");
+    const ProbeFs = struct {
+        guards: *op_guard.Table,
+        foreign_ino: u64,
+        moves: *moves_mod.Moves,
+        write_attempts: u32 = 0,
+        saw_unlocked_on_foreign_write: bool = false,
+        saw_unlocked_on_foreign_setattr: bool = false,
+        saw_locked_on_local_attempt1: bool = false,
+        saw_unlocked_after_move_release: bool = false,
+
+        pub fn isForeignIno(self: *@This(), ino: u64) bool {
+            return ino == self.foreign_ino;
+        }
+
+        pub fn write(self: *@This(), c: *Ctx, a: filesystem.WriteArgs) filesystem.Error!filesystem.Written {
+            self.write_attempts += 1;
+            if (a.ino == self.foreign_ino) {
+                if (self.guards.tryAcquire(c.io, a.ino, .exclusive)) |g| {
+                    g.release(c.io);
+                    self.saw_unlocked_on_foreign_write = true;
+                }
+                return .{ .size = @intCast(a.data.len), .durable = true };
+            }
+            if (self.write_attempts == 1) {
+                // Attempt 1 (local): op_guard MUST be held; return SlotMoved so MoveGate parks.
+                self.saw_locked_on_local_attempt1 = self.guards.tryAcquire(c.io, a.ino, .exclusive) == null and c.holdsOpGuard();
+                self.moves.bump();
+                return error.SlotMoved;
+            }
+            // Attempt 2 (after MoveGate parked): op_guard MUST have been released before MoveGate parked.
+            if (self.guards.tryAcquire(c.io, a.ino, .exclusive)) |g| {
+                g.release(c.io);
+                self.saw_unlocked_after_move_release = !c.holdsOpGuard();
+            }
+            return .{ .size = @intCast(a.data.len), .durable = true };
+        }
+
+        pub fn setattr(self: *@This(), c: *Ctx, a: filesystem.SetattrArgs) filesystem.Error!filesystem.Attr {
+            if (a.ino == self.foreign_ino) {
+                if (self.guards.tryAcquire(c.io, a.ino, .exclusive)) |g| {
+                    g.release(c.io);
+                    self.saw_unlocked_on_foreign_setattr = true;
+                }
+            }
+            return .{ .attr_ttl_ns = 0, .attr = abi.zeroed(abi.fuse_attr) };
+        }
+    };
+
+    var lb = try Loopback.init(testing.allocator, 8, 4096);
+    defer lb.deinit();
+    var reg: watchdog.Registry = try .init(testing.allocator, 8);
+    defer reg.deinit();
+    var guards = try op_guard.Table.init(testing.allocator, 64);
+    defer guards.deinit();
+    var opens = try open_table.OpenTable.init(testing.allocator, 64);
+    defer opens.deinit();
+    var moves: moves_mod.Moves = .{ .io = testing.io };
+    var pfs: ProbeFs = .{ .guards = &guards, .foreign_ino = 100, .moves = &moves };
+    var gate: move_gate.MoveGate = .{ .inner = Filesystem.of(ProbeFs, &pfs), .moves = &moves, .deadline_ns = std.time.ns_per_s };
+    var d = LoopDispatcher.init(&lb, .{ .fs = gate.filesystem(), .io = testing.io, .registry = &reg, .guards = &guards, .opens = &opens });
+
+    // 1. Foreign write & setattr(size): op_guard MUST NOT be held inside fs.
+    var win = abi.zeroed(abi.fuse_write_in);
+    win.size = 4;
+    d.dispatch(.{ .write = .{ .in = win, .data = "abcd" } }, Rig.meta(10, 100), Loopback.slot(0), null);
+    try testing.expectEqual(@as(?linux.E, null), lb.captured(Loopback.slot(0)).?.errno());
+    try testing.expect(pfs.saw_unlocked_on_foreign_write);
+
+    var sin = abi.zeroed(abi.fuse_setattr_in);
+    sin.valid = abi.FATTR_SIZE;
+    sin.size = 0;
+    d.dispatch(.{ .setattr = sin }, Rig.meta(11, 100), Loopback.slot(1), null);
+    try testing.expectEqual(@as(?linux.E, null), lb.captured(Loopback.slot(1)).?.errno());
+    try testing.expect(pfs.saw_unlocked_on_foreign_setattr);
+
+    // 2. Local write meeting SlotMoved: op_guard held on attempt 1, released before MoveGate parks.
+    pfs.write_attempts = 0;
+    d.dispatch(.{ .write = .{ .in = win, .data = "abcd" } }, Rig.meta(12, 200), Loopback.slot(2), null);
+    try testing.expectEqual(@as(?linux.E, null), lb.captured(Loopback.slot(2)).?.errno());
+    try testing.expect(pfs.saw_locked_on_local_attempt1);
+    try testing.expect(pfs.saw_unlocked_after_move_release);
 }

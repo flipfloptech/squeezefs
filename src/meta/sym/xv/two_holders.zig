@@ -61,6 +61,7 @@ pub const HolderStore = struct {
     fail_commits: u32 = 0,
     /// The commits the last barrier covered (what a crash keeps).
     durable: u32 = 0,
+    fsyncs: u32 = 0,
 
     pub fn coreError(e: StoreError) errors.Error {
         return switch (e) {
@@ -127,6 +128,7 @@ pub const HolderStore = struct {
     pub fn fsync(self: *HolderStore) StoreError!void {
         try self.mem.fsync();
         self.durable = self.commits;
+        self.fsyncs += 1;
     }
 
     pub fn nameKey(self: *const HolderStore) *const key.NameKey {
@@ -640,7 +642,7 @@ test "a roll-forward waiting on a guard scope a DEAD member parked is freed by t
     const th = try std.Thread.spawn(.{}, Pass.run, .{&pass});
     var joined = false;
     defer if (!joined) {
-        _ = f.a.plane.parked.release(scope);
+        _ = f.a.plane.parked.release(0xC0, scope);
         th.join();
     };
     // While the member lives its scope stands: the sweep keeps it.
@@ -1049,13 +1051,13 @@ test "the travelling guards: an op whose parent is foreign parks ONE scope at th
     try testing.expectEqual(@as(usize, 1), held.remoteCount());
     // B's own table holds the parent's stripe for A: a local acquisition
     // at B on the same key parks (the try form refuses).
-    try testing.expectEqual(@as(?dlm.GuardSet, null), try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = DIR_B, .mode = .exclusive }}, &.{}));
+    try testing.expectEqual(@as(?dlm.GuardSet, null), try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = route_table.effectiveIno(DIR_B), .mode = .exclusive }}, &.{}));
     const done = try f.a.plane.execute(&plan, scope, 1_000);
     try testing.expect(done.refused == null);
     try testing.expectEqual(covered0 + 1, guards.stats.xv_cross_owner_steps_covered.load());
     held.release(gpa);
     try testing.expect(!f.b.plane.parked.isParked(scope));
-    var s = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = DIR_B, .mode = .exclusive }}, &.{})).?;
+    var s = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = route_table.effectiveIno(DIR_B), .mode = .exclusive }}, &.{})).?;
     s.release(testing.io);
     // A served step with NO scope takes its own guards.
     const took0 = guards.stats.xv_cross_owner_steps_took_guards.load();
@@ -1086,7 +1088,7 @@ test "the served acquisition never parks the holder's session: an ask on a strip
     defer f.deinit();
     try f.b.seedDir(DIR_B);
     // B's own op holds the directory's stripe.
-    var local = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = DIR_B, .mode = .exclusive }}, &.{})).?;
+    var local = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = route_table.effectiveIno(DIR_B), .mode = .exclusive }}, &.{})).?;
     const contended0 = guards.stats.xv_cross_owner_guards_contended.load();
     const retries0 = guards.stats.xv_cross_owner_guard_retries.load();
     const refusals0 = guards.stats.xv_cross_owner_guard_contention_refusals.load();
@@ -1113,7 +1115,7 @@ test "the served acquisition never parks the holder's session: an ask on a strip
     ask.held.?.release(gpa);
     try testing.expect(!f.b.plane.parked.isParked(ask.scope));
     // A scope-less step against a held stripe: Busy, retried, landed.
-    var local2 = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = DIR_B, .mode = .exclusive }}, &.{})).?;
+    var local2 = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = route_table.effectiveIno(DIR_B), .mode = .exclusive }}, &.{})).?;
     const Step = struct {
         f: *TwoHolders,
         plan: steps.Plan,
@@ -1569,6 +1571,63 @@ test "a served mutation's reply follows the holder's durability lane (found by t
     try testing.expectEqual(f.a.store.commits, f.a.store.durable);
 }
 
+test "xv barrier elimination: single-local-step create issues 1 initiator barrier (not 2), while remote-step0 + local-step1 unlink issues 2" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    try f.b.seedDir(DIR_B);
+    // Create (step 0 local mint_inode + PutIntent, step 1 remote insert_dentry):
+    // no local step runs after Phase 1, so initiator A needs ONLY Phase 1's barrier.
+    const fsyncs0 = f.a.store.fsyncs;
+    const child = try f.a.create(DIR_B, "f1", S.IFREG | 0o644);
+    try testing.expectEqual(fsyncs0 + 1, f.a.store.fsyncs);
+    // Unlink (step 0 remote remove_dentry on B, step 1 local set_nlink on A):
+    // Phase 1 commits PutIntent alone (barrier #1) AND step 1 runs locally on A
+    // (barrier #2 before retire).
+    const fsyncs1 = f.a.store.fsyncs;
+    const child_v = (try f.a.plane.apply.readInode(child)).?;
+    const up = steps.planUnlink(.{ .parent = DIR_B, .name = "f1", .child = child, .child_value = child_v, .is_dir = false, .now = 2_000 });
+    const scope = f.a.plane.mintScope();
+    var held = try f.a.plane.acquirePlanGuards(&up, scope, false);
+    defer held.release(gpa);
+    const done = try f.a.plane.execute(&up, scope, 2_000);
+    try testing.expect(done.refused == null);
+    try testing.expectEqual(fsyncs1 + 2, f.a.store.fsyncs);
+}
+
+test "executeWithGuards piggybacks XV_STEP_FLAG_RELEASE_SCOPE on the final remote step on success, but preserves the parked scope on live witness refusal" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    try f.b.seedDir(DIR_B);
+    // 1. Success: step 1 (insert_dentry on B) releases B's parked scope BEFORE
+    //    `held.release`, and marks B released so `held.release` skips xv_release.
+    const child1 = f.a.mint();
+    const plan1 = steps.planCreate(.{ .parent = DIR_B, .name = "piggy", .child = child1, .mode = S.IFREG | 0o644, .uid = 1, .gid = 2, .now = 1_000 });
+    const scope1 = f.a.plane.mintScope();
+    var held1 = try f.a.plane.acquirePlanGuards(&plan1, scope1, false);
+    defer held1.release(gpa);
+    try testing.expect(f.b.plane.parked.isParked(scope1));
+    const done1 = try f.a.plane.executeWithGuards(&plan1, &held1, 1_000, null);
+    try testing.expect(done1.refused == null);
+    // Already released at B before held1.release() ran!
+    try testing.expect(!f.b.plane.parked.isParked(scope1));
+    try testing.expect(held1.remotes.items[0].released);
+    // 2. Live refusal (EEXIST on "piggy"): step 1 returns foreign_skipped, so B
+    //    MUST NOT drop scope2 early — it stays parked through compensation until
+    //    held2.release() runs.
+    const child2 = f.a.mint();
+    const plan2 = steps.planCreate(.{ .parent = DIR_B, .name = "piggy", .child = child2, .mode = S.IFREG | 0o644, .uid = 1, .gid = 2, .now = 2_000 });
+    const scope2 = f.a.plane.mintScope();
+    var held2 = try f.a.plane.acquirePlanGuards(&plan2, scope2, false);
+    const done2 = try f.a.plane.executeWithGuards(&plan2, &held2, 2_000, null);
+    try testing.expectEqual(@as(?errors.Error, error.PathAlreadyExists), done2.refused);
+    try testing.expect(f.b.plane.parked.isParked(scope2));
+    try testing.expect(!held2.remotes.items[0].released);
+    held2.release(gpa);
+    try testing.expect(!f.b.plane.parked.isParked(scope2));
+}
+
 test "striping: a flip supplied by the other creator OVER THE WIRE (`SupplyStripeInos`, one batch for its share) maps K stripes under ONE intent (the commit marker last), every stripe record flagged; a create into the striped directory keys the STRIPE (shipped when the stripe is foreign); a name left in D re-homes lazily on its next mutation and reads from the stripe (LWW); readdir is the K-way merge in cookie order with a stable continuation across the flip; stat folds nlink and times; rmdir is ONE intent and leaves no map, no stripe, no name; C17 is clean" {
     const gpa = testing.allocator;
     const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
@@ -1824,6 +1883,32 @@ test "stripe migrateOne revalidates under guards: a stale scan record whose dent
     // MUST revalidate under guards and NOT resurrect `"stale_file"` into the stripe!
     try st.migrateOne(&map, target_stripe, stale_rec.?, 3_000);
     try testing.expect((try stripe.locate(src_b.src(), arena, &map, "stale_file", seed)) == null);
+}
+
+test "cross-owner travelling guards and served steps contend with local kv_fs DLM locks on effectiveIno for non-slot-0 directories" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    try f.b.seedDir(DIR_B);
+    const eff_dir_b = route_table.effectiveIno(DIR_B);
+    try testing.expect(eff_dir_b != DIR_B);
+
+    // 1. Local kv_fs op holds exclusive DLM lock on effectiveIno(DIR_B):
+    //    remote xv_guards and scope-less serveStep for global DIR_B MUST contend.
+    var local = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = eff_dir_b, .mode = .exclusive }}, &.{})).?;
+    const scope1 = f.a.plane.mintScope();
+    try testing.expectError(error.Contended, f.b.plane.parked.serve(scope1, 1, &.{.{ .ino = DIR_B, .mode = .exclusive }}, &.{}));
+    try testing.expectError(error.Contended, f.b.plane.serveStep(.{ .insert_dentry = .{ .parent = DIR_B, .name = "sub", .child = f.a.mint(), .ft_bits = S.IFDIR, .parent_update = .exclusive_times_bump } }, 0, 0, 0, 1_000));
+    local.release(testing.io);
+
+    // 2. Cross-owner acquirePlanGuards holds travelling guard on global DIR_B:
+    //    local kv_fs tryLockMany on effectiveIno(DIR_B) (both inode and dentry) MUST see contention.
+    const plan = steps.planCreate(.{ .parent = DIR_B, .name = "sub", .child = f.a.mint(), .mode = S.IFDIR | 0o755, .uid = 1, .gid = 2, .now = 1_000 });
+    const scope2 = f.a.plane.mintScope();
+    var held = try f.a.plane.acquirePlanGuards(&plan, scope2, false);
+    defer held.release(gpa);
+    try testing.expectEqual(@as(?dlm.GuardSet, null), try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = eff_dir_b, .mode = .exclusive }}, &.{}));
+    try testing.expectEqual(@as(?dlm.GuardSet, null), try f.b.locks.tryLockMany(testing.io, &.{}, &.{.{ .parent = eff_dir_b, .name = "sub", .mode = .exclusive }}));
 }
 
 test "the stats family names every instrument of the xv namespaces" {

@@ -84,6 +84,11 @@ pub const stats = struct {
 pub const TimesDrain = struct {
     ctx: *anyopaque,
     drainSlot: *const fn (ctx: *anyopaque, slot: u16) u64,
+    /// Step 1c (after the door is closed `.releasing` and drained): true iff
+    /// the departing slot has zero active local writes, zero unlanded data
+    /// custody (staged residents, parked blocks, overlays, rewrite epochs),
+    /// and zero un-journaled size claims. Null = unarmed (portable harnesses).
+    isSlotDataClean: ?*const fn (ctx: *anyopaque, slot: u16) bool = null,
 };
 
 pub const Phase = enum(u8) {
@@ -460,6 +465,11 @@ pub const Steps = struct {
     /// Step 0: drain the slot's RAM-parked pending-times refinements while
     /// the door still admits them (best effort).
     drainPendingTimes: *const fn (ctx: *anyopaque, slot: u16) void,
+    /// Step 1c: after `door.beginRelease` (`.releasing`, SeqCst) and
+    /// `door.drain`, verify no local data write is active and no unlanded
+    /// write custody or un-journaled size claim remains on `slot`. False
+    /// defers the transfer and reopens the door (`error.HandoverDeferred`).
+    isDataClean: ?*const fn (ctx: *anyopaque, slot: u16) bool = null,
     /// One barriered checkpoint cycle; answers the LESSEE's ring's
     /// `reusable_upto` (the frontier is a position in that ring).
     cycleOnce: *const fn (ctx: *anyopaque, slot: u16) Error!u64,
@@ -543,6 +553,17 @@ pub fn transfer(gpa: Allocator, door: *Door, table: *LeaseTable, steps: Steps, i
         stats.slot_handover_drains_under_park.inc();
         under_park = true;
     }
+    // Step 1c: after the door is closed (`.releasing`, SeqCst) and drained,
+    // verify no local data-plane write is active and no unlanded write custody
+    // (staged residents, parked blocks, overlays, rewrite epochs) or
+    // un-journaled size claim remains on `slot`. Any residual means a write
+    // raced Step 0 or Step 0's try-only drain deferred on a contended guard:
+    // defer and reopen the door (`defer endRelease`) rather than releasing the
+    // slot while dirty bytes still sit in this host's RAM.
+    if (steps.isDataClean) |clean| if (!clean(steps.ctx, slot)) {
+        stats.slot_handover_deferrals.inc();
+        return error.HandoverDeferred;
+    };
     // Step 2: cycle until the tail passes the slot's frontier, the root
     // is published and no node of the tree is dirty (an SMO's pointer
     // records lie past the frontier: the cycle that moved a leaf leaves
@@ -789,6 +810,9 @@ const TransferFixture = struct {
     /// `cycleOnce` answers this instead of moving the tail (the device
     /// fenced under the park: Held).
     cycle_error: ?Error = null,
+    /// Step 1c data-plane cleanliness (`Steps.isDataClean`).
+    data_clean: bool = true,
+    data_clean_checks: u32 = 0,
 
     fn init(gpa: Allocator) !*TransferFixture {
         const self = try gpa.create(TransferFixture);
@@ -807,6 +831,11 @@ const TransferFixture = struct {
     }
     fn drainPendingTimes(ctx: *anyopaque, _: u16) void {
         self_(ctx).drained_times += 1;
+    }
+    fn isDataClean(ctx: *anyopaque, _: u16) bool {
+        const s = self_(ctx);
+        s.data_clean_checks += 1;
+        return s.data_clean;
     }
     fn cycleOnce(ctx: *anyopaque, _: u16) Error!u64 {
         const s = self_(ctx);
@@ -854,7 +883,7 @@ const TransferFixture = struct {
         return self_(ctx).park_holds;
     }
     fn steps(self: *TransferFixture) Steps {
-        return .{ .ctx = self, .drainPendingTimes = drainPendingTimes, .cycleOnce = cycleOnce, .reusableUpto = reusableUpto, .rootPublished = rootPublished, .treeClean = treeClean, .recallTokens = recallTokens, .words = words, .tails = tails, .pageReleasing = pageReleasing, .releaseDurably = releaseDurably, .pageDrop = pageDrop, .parkHoldsCommits = parkHoldsCommits, .seam = &self.seam };
+        return .{ .ctx = self, .drainPendingTimes = drainPendingTimes, .isDataClean = isDataClean, .cycleOnce = cycleOnce, .reusableUpto = reusableUpto, .rootPublished = rootPublished, .treeClean = treeClean, .recallTokens = recallTokens, .words = words, .tails = tails, .pageReleasing = pageReleasing, .releaseDurably = releaseDurably, .pageDrop = pageDrop, .parkHoldsCommits = parkHoldsCommits, .seam = &self.seam };
     }
 };
 
@@ -1033,4 +1062,29 @@ test "flush-then-transfer: the steps run in order (times drained, gate, drain, c
     try testing.expectError(error.HeldAtSeam, transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 4));
     try testing.expectEqual(lt.State.unleased, f.table.view(4).state);
     try testing.expectEqual(dropped0, f.dropped);
+}
+
+test "handover defers cleanly at step 1c when the departing slot has active data writes or unlanded custody: door reopens to leased, deferrals incremented, zero cycles or page writes, and transfer lands once clean" {
+    const gpa = testing.allocator;
+    const f = try TransferFixture.init(gpa);
+    defer f.deinit();
+    _ = try f.table.acquire(5, 1, false);
+    f.table.noteFrontier(5, 5);
+    f.tail = 10;
+    f.data_clean = false;
+    const d0 = stats.slot_handover_deferrals.load();
+    try testing.expectError(error.HandoverDeferred, transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 5));
+    try testing.expectEqual(d0 + 1, stats.slot_handover_deferrals.load());
+    try testing.expectEqual(@as(u32, 1), f.data_clean_checks);
+    try testing.expectEqual(@as(u32, 0), f.cycles);
+    try testing.expectEqual(@as(u32, 0), f.paged);
+    try testing.expectEqual(@as(u32, 0), f.released);
+    // Door reopened to `.leased` (not stuck `.releasing`).
+    try testing.expect(f.table.view(5).leasedBy(1) and f.table.view(5).state == .leased);
+    // Once active writes drain and custody settles, transfer succeeds.
+    f.data_clean = true;
+    _ = try transfer(gpa, &f.door, f.table, f.steps(), testing.io, 1, 5);
+    try testing.expectEqual(@as(u32, 2), f.data_clean_checks);
+    try testing.expectEqual(@as(u32, 1), f.released);
+    try testing.expectEqual(lt.State.unleased, f.table.view(5).state);
 }

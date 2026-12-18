@@ -651,6 +651,14 @@ pub const ManagerWire = struct {
         return self.decodeAcquire(rep.acquire_slot);
     }
 
+    /// Record a handover offer for `slot` to appender `to` at the manager
+    /// (reserves `slot` for `to` across the holder's `ReleaseSlot` and pushes
+    /// the offer onto `to`'s renewal carriage when `to` is another joiner).
+    pub fn offerSlot(self: *ManagerWire, appender_id: u32, slot: u16, to: u32) errors.Error!bool {
+        const rep = try self.call(.{ .offer_slot = .{ .volume = self.volume, .slot = slot, .appender_id = appender_id, .to = to, .reserved = 0 } });
+        return rep.offer_slot.already == 1;
+    }
+
     pub fn releaseSlot(self: *ManagerWire, appender_id: u32, slot: u16, g: u32, words: slots.lease_table.SlotWords, tails: []const verbs.LeafTailWire) errors.Error!bool {
         const rep = try self.call(.{ .release_slot = .{ .head = .{ .volume = self.volume, .slot = slot, .appender_id = appender_id, .g = g, .n_tails = @intCast(tails.len), .words = .{ .root = .{ .addr = words.root.addr, .seq = words.root.seq }, .cursor = words.cursor, .seq_floor = words.seq_floor, .slot_tree_extents = words.extents, .reserved = 0 } }, .items = tails } });
         stats.joined_wire_releases.inc();

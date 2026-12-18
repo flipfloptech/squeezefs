@@ -1897,6 +1897,12 @@ pub const WritePath = struct {
         return self.table.holdsIno(ino) or self.overlay.registry.holdsIno(ino) or self.epochs.holds(ino);
     }
 
+    /// Zero-alloc predicate scan across parked accumulate blocks, open
+    /// overlays, and open/saving rewrite epochs (handover Step 1c).
+    pub fn holdsCustodyMatching(self: *WritePath, ctx: anytype, comptime pred: fn (@TypeOf(ctx), u64) bool) bool {
+        return self.table.holdsMatching(ctx, pred) or self.overlay.registry.holdsMatching(ctx, pred) or self.epochs.holdsMatching(ctx, pred);
+    }
+
     /// What the write-back timer's drain of one ino did (decision 0003
     /// §AJ): `landed` — custody born by the cutoff was held and landed;
     /// `kept_born_ns` — the birth of the oldest custody still held.

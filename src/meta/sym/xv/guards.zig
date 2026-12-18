@@ -47,6 +47,7 @@ const verbs = @import("../../../wire/verbs.zig");
 const service = @import("../../../wire/service.zig");
 const codec = @import("../../../wire/codec.zig");
 const dlm = @import("../../dlm.zig");
+const route_table = @import("../../routing/route_table.zig");
 const lock_order = @import("../../../sync/lock_order.zig");
 const token_cache = @import("../tokens/token_cache.zig");
 const token_table = @import("../tokens/token_table.zig");
@@ -56,6 +57,15 @@ const assert = std.debug.assert;
 pub const Link = token_cache.Link;
 pub const Scope = u64;
 pub const AppenderId = u32;
+
+/// Local `dlm.Manager` locks are keyed by effective (key-space) ino —
+/// matching `kv_fs` and `fsck` — while `xv` plans and wire frames carry
+/// global inos. Translating every global ino before touching `dlm.Manager`
+/// guarantees local ops and cross-owner ops on non-slot-0 directories contend
+/// on the exact same stripe.
+pub fn dlmKey(ino: u64) u64 {
+    return if (route_table.isRoutable(ino)) route_table.effectiveIno(ino) else ino;
+}
 
 pub const stats = struct {
     /// `XvGuards` asks sent (one per foreign holder table per op).
@@ -96,10 +106,27 @@ pub const GUARD_RETRY_BACKOFF_MIN_MS: u64 = 1;
 pub const GUARD_RETRY_BACKOFF_MAX_MS: u64 = 16;
 pub const GUARD_CONTENTION_BOUND_MS: u64 = @import("../../../wire/session.zig").DIAL_TIMEOUT_MS;
 
+/// Lower 40 bits hold the per-mount sequence; upper 24 bits hold the
+/// nonzero `(own_id mod (2^24 - 1)) + 1` tag so distinct appenders starting at
+/// `seq = 0` never mint colliding scopes (and 0 stays reserved for "no scope").
+pub const SCOPE_SEQ_BITS: u6 = 40;
+const SCOPE_TAG_BITS: u6 = 24;
+const SCOPE_SEQ_MASK: u64 = (@as(u64, 1) << SCOPE_SEQ_BITS) - 1;
+const SCOPE_TAG_MOD: u64 = (@as(u64, 1) << SCOPE_TAG_BITS) - 1;
+
+comptime {
+    assert(@as(usize, SCOPE_SEQ_BITS) + @as(usize, SCOPE_TAG_BITS) == @bitSizeOf(Scope));
+}
+
+pub fn mintScopeFor(own_id: AppenderId, seq: u64) Scope {
+    const high: u64 = (@as(u64, own_id) % SCOPE_TAG_MOD) + 1;
+    return (high << SCOPE_SEQ_BITS) | (seq & SCOPE_SEQ_MASK);
+}
+
 /// `mint_guard_scope = seq & 2^40−1 | 2^40`: nonzero by construction (0 on
 /// the wire = "no scope travelled").
 pub fn mintScope(seq: u64) Scope {
-    return (seq & ((1 << 40) - 1)) | (1 << 40);
+    return mintScopeFor(0, seq);
 }
 
 /// `stuck_grace = T_owner`: a client the owner does not know keeps the
@@ -155,12 +182,17 @@ pub fn clientOf(peer: ?verbs.WireIdentity) u64 {
     return checksum.hash64(&id);
 }
 
+pub const ScopeKey = struct {
+    client: u64,
+    scope: Scope,
+};
+
 pub const ParkedScopes = struct {
     gpa: Allocator,
     io: Io,
     locks: *dlm.Manager,
     lock: sync.Mutex = .init,
-    map: std.AutoHashMapUnmanaged(Scope, Parked) = .empty,
+    map: std.AutoHashMapUnmanaged(ScopeKey, Parked) = .empty,
     liveness: ?Liveness = null,
     /// The grace window an UNKNOWN client's scope keeps: the plane's
     /// `T_owner` once bound (the owner's eviction clock — a client it
@@ -198,20 +230,23 @@ pub const ParkedScopes = struct {
         var ni: usize = 0;
         var need_d: [dlm.wide_requests]dlm.DentryReq = undefined;
         var nd: usize = 0;
+        const key: ScopeKey = .{ .client = client, .scope = scope };
         {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
-            const existing = self.map.getPtr(scope);
+            const existing = self.map.getPtr(key);
             for (inodes) |r| {
-                if (existing) |p| if (self.locks.covers(dlm.wide_requests, &p.set, &.{r}, &.{})) continue;
+                const kr: dlm.InodeReq = .{ .ino = dlmKey(r.ino), .mode = r.mode };
+                if (existing) |p| if (self.locks.covers(dlm.wide_requests, &p.set, &.{kr}, &.{})) continue;
                 if (ni == need_i.len) return error.PlanTooLarge;
-                need_i[ni] = r;
+                need_i[ni] = kr;
                 ni += 1;
             }
             for (dentries) |r| {
-                if (existing) |p| if (self.locks.covers(dlm.wide_requests, &p.set, &.{}, &.{r})) continue;
+                const kr: dlm.DentryReq = .{ .parent = dlmKey(r.parent), .name = r.name, .mode = r.mode };
+                if (existing) |p| if (self.locks.covers(dlm.wide_requests, &p.set, &.{}, &.{kr})) continue;
                 if (nd == need_d.len) return error.PlanTooLarge;
-                need_d[nd] = r;
+                need_d[nd] = kr;
                 nd += 1;
             }
         }
@@ -229,7 +264,7 @@ pub const ParkedScopes = struct {
         errdefer set.release(self.io);
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        const gop = self.map.getOrPut(self.gpa, scope) catch return error.OutOfMemory;
+        const gop = self.map.getOrPut(self.gpa, key) catch return error.OutOfMemory;
         if (!gop.found_existing) {
             gop.value_ptr.* = .{ .client = client, .set = set, .since_ns = clock.monotonicNs() };
             stats.xv_cross_owner_guards_parked.inc();
@@ -245,24 +280,29 @@ pub const ParkedScopes = struct {
         }
     }
 
-    /// `XvRelease`: the scope's guards drop; false when nothing was parked.
-    pub fn release(self: *ParkedScopes, scope: Scope) bool {
+    /// `XvRelease`: the client's scope's guards drop; false when nothing was parked.
+    pub fn release(self: *ParkedScopes, client: u64, scope: Scope) bool {
         self.lock.lockUncancelable(self.io);
-        const entry = self.map.fetchRemove(scope);
+        const entry = self.map.fetchRemove(.{ .client = client, .scope = scope });
         self.lock.unlock(self.io);
         var e = entry orelse return false;
         e.value.set.release(self.io);
         return true;
     }
 
-    /// The served step's verdict: the scope covers every request ⇒ apply
-    /// with the parked guards; else take the step's own.
-    pub fn verdict(self: *ParkedScopes, scope: Scope, inodes: []const dlm.InodeReq, dentries: []const dlm.DentryReq) ServeGuards {
+    /// The served step's verdict: the client's scope covers every request ⇒
+    /// apply with the parked guards; else take the step's own.
+    pub fn verdict(self: *ParkedScopes, client: u64, scope: Scope, inodes: []const dlm.InodeReq, dentries: []const dlm.DentryReq) ServeGuards {
         if (scope == 0) return .take;
+        if (inodes.len > dlm.wide_requests or dentries.len > dlm.wide_requests) return .take;
+        var ki: [dlm.wide_requests]dlm.InodeReq = undefined;
+        for (inodes, 0..) |r, idx| ki[idx] = .{ .ino = dlmKey(r.ino), .mode = r.mode };
+        var kd: [dlm.wide_requests]dlm.DentryReq = undefined;
+        for (dentries, 0..) |r, idx| kd[idx] = .{ .parent = dlmKey(r.parent), .name = r.name, .mode = r.mode };
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        const p = self.map.getPtr(scope) orelse return .take;
-        return if (self.locks.covers(dlm.wide_requests, &p.set, inodes, dentries)) .covered else .take;
+        const p = self.map.getPtr(.{ .client = client, .scope = scope }) orelse return .take;
+        return if (self.locks.covers(dlm.wide_requests, &p.set, ki[0..inodes.len], kd[0..dentries.len])) .covered else .take;
     }
 
     /// The expiry sweep: a scope whose client the owner lists DEAD is
@@ -270,7 +310,7 @@ pub const ParkedScopes = struct {
     /// past the grace window is released loud (the backstop); a live
     /// client's scope is kept however long its plan runs.
     pub fn sweepExpired(self: *ParkedScopes, now_ns: u64) u32 {
-        const Doomed = struct { scope: Scope, dead: bool };
+        const Doomed = struct { key: ScopeKey, dead: bool };
         var doomed: [64]Doomed = undefined;
         var n: usize = 0;
         {
@@ -283,17 +323,17 @@ pub const ParkedScopes = struct {
                 switch (v) {
                     .live => {},
                     .dead => {
-                        doomed[n] = .{ .scope = e.key_ptr.*, .dead = true };
+                        doomed[n] = .{ .key = e.key_ptr.*, .dead = true };
                         n += 1;
                     },
                     .unknown => if (now_ns -| e.value_ptr.since_ns > self.grace_ns) {
-                        doomed[n] = .{ .scope = e.key_ptr.*, .dead = false };
+                        doomed[n] = .{ .key = e.key_ptr.*, .dead = false };
                         n += 1;
                     },
                 }
             }
         }
-        for (doomed[0..n]) |d| if (self.release(d.scope)) {
+        for (doomed[0..n]) |d| if (self.release(d.key.client, d.key.scope)) {
             if (d.dead) stats.xv_cross_owner_guards_swept_dead.inc() else stats.xv_cross_owner_guard_expiries.fire("a parked guard scope outlived its client");
         };
         return @intCast(n);
@@ -305,10 +345,18 @@ pub const ParkedScopes = struct {
         return self.map.count();
     }
 
+    pub fn isParkedFor(self: *ParkedScopes, client: u64, scope: Scope) bool {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        return self.map.contains(.{ .client = client, .scope = scope });
+    }
+
     pub fn isParked(self: *ParkedScopes, scope: Scope) bool {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        return self.map.contains(scope);
+        var it = self.map.keyIterator();
+        while (it.next()) |k| if (k.scope == scope) return true;
+        return false;
     }
 };
 
@@ -343,7 +391,7 @@ pub const GuardsService = struct {
     fn serveRelease(ctx: *anyopaque, req: *const service.Request, _: []u8) service.Answer {
         const self: *GuardsService = @ptrCast(@alignCast(ctx));
         const r = req.payload.xv_release;
-        const was = self.parked.release(r.scope);
+        const was = self.parked.release(clientOf(req.peer), r.scope);
         return .{ .ok = .{ .xv_release = if (was) .fresh else .replay } };
     }
 };
@@ -366,7 +414,7 @@ pub const Tables = struct {
     tableOf: *const fn (ctx: *anyopaque, global_ino: u64) Table,
 };
 
-const Remote = struct { holder: AppenderId, link: Link };
+const Remote = struct { holder: AppenderId, link: Link, released: bool = false };
 
 /// A held travelling set: the local canonical set (the WIDE shape — the
 /// one-intent striped `rmdir` holds `I{D}` + every `I{D_i}` + every
@@ -380,9 +428,16 @@ pub const Travelling = struct {
     local: dlm.WideGuardSet = .{},
     remotes: std.ArrayListUnmanaged(Remote) = .empty,
 
+    pub fn markRemoteReleased(self: *Travelling, holder: AppenderId) void {
+        for (self.remotes.items) |*r| {
+            if (r.holder == holder) r.released = true;
+        }
+    }
+
     pub fn release(self: *Travelling, gpa: Allocator) void {
         self.local.release(self.io);
         for (self.remotes.items) |r| {
+            if (r.released) continue;
             _ = r.link.call(r.link.ctx, .{ .xv_release = .{ .volume = self.volume, .reserved = 0, .reserved2 = 0, .scope = self.scope, .ino = 0 } }) catch {};
         }
         self.remotes.deinit(gpa);
@@ -472,12 +527,12 @@ fn lockLocal(locks: *dlm.Manager, io: Io, tables: Tables, a: AcquireArgs) Error!
     var nd: usize = 0;
     for (a.inodes) |r| if (tables.tableOf(tables.ctx, r.ino) == .local) {
         if (ni == inodes.len) return error.PlanTooLarge;
-        inodes[ni] = r;
+        inodes[ni] = .{ .ino = dlmKey(r.ino), .mode = r.mode };
         ni += 1;
     };
     for (a.dentries) |r| if (tables.tableOf(tables.ctx, r.parent) == .local) {
         if (nd == dents.len) return error.PlanTooLarge;
-        dents[nd] = r;
+        dents[nd] = .{ .parent = dlmKey(r.parent), .name = r.name, .mode = r.mode };
         nd += 1;
     };
     return locks.lockManyWide(io, inodes[0..ni], dents[0..nd]) catch return error.PlanTooLarge;
@@ -551,19 +606,19 @@ test "the parked scopes: a served XvGuards parks the holder's canonical set unde
     try testing.expect(scope != 0 and scope & (1 << 40) != 0);
     try parked.serve(scope, 7, &.{.{ .ino = 10, .mode = .exclusive }}, &.{.{ .parent = 10, .name = "a", .mode = .exclusive }});
     try testing.expect(parked.isParked(scope));
-    try testing.expectEqual(ServeGuards.covered, parked.verdict(scope, &.{.{ .ino = 10, .mode = .shared }}, &.{}));
-    try testing.expectEqual(ServeGuards.take, parked.verdict(scope, &.{.{ .ino = 11, .mode = .shared }}, &.{}));
-    try testing.expectEqual(ServeGuards.take, parked.verdict(0, &.{}, &.{}));
+    try testing.expectEqual(ServeGuards.covered, parked.verdict(7, scope, &.{.{ .ino = 10, .mode = .shared }}, &.{}));
+    try testing.expectEqual(ServeGuards.take, parked.verdict(7, scope, &.{.{ .ino = 11, .mode = .shared }}, &.{}));
+    try testing.expectEqual(ServeGuards.take, parked.verdict(7, 0, &.{}, &.{}));
     // A second ask under the scope: the covered stripe is not re-taken
     // (it would wait behind itself), the new one is.
     try parked.serve(scope, 7, &.{ .{ .ino = 10, .mode = .exclusive }, .{ .ino = 11, .mode = .shared } }, &.{});
-    try testing.expectEqual(ServeGuards.covered, parked.verdict(scope, &.{ .{ .ino = 10, .mode = .exclusive }, .{ .ino = 11, .mode = .shared } }, &.{}));
-    try testing.expectEqual(ServeGuards.take, parked.verdict(scope, &.{.{ .ino = 11, .mode = .exclusive }}, &.{}));
-    try testing.expect(parked.release(scope));
-    try testing.expect(!parked.release(scope));
+    try testing.expectEqual(ServeGuards.covered, parked.verdict(7, scope, &.{ .{ .ino = 10, .mode = .exclusive }, .{ .ino = 11, .mode = .shared } }, &.{}));
+    try testing.expectEqual(ServeGuards.take, parked.verdict(7, scope, &.{.{ .ino = 11, .mode = .exclusive }}, &.{}));
+    try testing.expect(parked.release(7, scope));
+    try testing.expect(!parked.release(7, scope));
     try testing.expectEqual(@as(usize, 0), parked.count());
     // The stripes are free again.
-    var s = (try locks.tryLockMany(testing.io, &.{.{ .ino = 10, .mode = .exclusive }}, &.{})).?;
+    var s = (try locks.tryLockMany(testing.io, &.{.{ .ino = dlmKey(10), .mode = .exclusive }}, &.{})).?;
     s.release(testing.io);
     // The sweep by the owner's word: client 7 live, 9 dead, 11 unknown.
     const Owner = struct {
@@ -615,14 +670,14 @@ test "a served XvGuards hands its set to the parked scope (0003 §AM; the move m
     try testing.expect(!lock_order.enabled or !lock_order.holds(.object));
     const Release = struct {
         fn run(p: *ParkedScopes, sc: Scope, was: *bool) void {
-            was.* = p.release(sc);
+            was.* = p.release(7, sc);
         }
     };
     var was = false;
     const t = try std.Thread.spawn(.{}, Release.run, .{ &parked, scope, &was });
     t.join();
     try testing.expect(was);
-    var again = (try locks.tryLockMany(testing.io, &.{.{ .ino = 20, .mode = .exclusive }}, &.{})).?;
+    var again = (try locks.tryLockMany(testing.io, &.{.{ .ino = dlmKey(20), .mode = .exclusive }}, &.{})).?;
     again.release(testing.io);
 }
 
@@ -635,4 +690,29 @@ test "clientOf: the token client id of the peer's member id — stable, distinct
     try testing.expectEqual(clientOf(a), clientOf(a2));
     try testing.expect(clientOf(a) != clientOf(b));
     try testing.expectEqual(@as(u64, 0), clientOf(null));
+}
+
+test "distinct clients sending the same scope id never share or bypass each other's parked exclusive guards (multi-node fresh-mount scope_seq=0 collision)" {
+    const gpa = testing.allocator;
+    var locks = try dlm.Manager.init(gpa, 64);
+    defer locks.deinit();
+    var parked = ParkedScopes.init(gpa, testing.io, &locks);
+    defer parked.deinit();
+    const same_scope = mintScope(0);
+    // Client 7 parks an exclusive guard on ino 10 under scope 0.
+    try parked.serve(same_scope, 7, &.{.{ .ino = 10, .mode = .exclusive }}, &.{});
+    // Client 8 sending the exact same raw scope value MUST contend on ino 10,
+    // never reuse client 7's parked scope, never claim `.covered`, and never
+    // release client 7's scope.
+    try testing.expectError(error.Contended, parked.serve(same_scope, 8, &.{.{ .ino = 10, .mode = .exclusive }}, &.{}));
+    try testing.expectEqual(ServeGuards.take, parked.verdict(8, same_scope, &.{.{ .ino = 10, .mode = .exclusive }}, &.{}));
+    try testing.expectEqual(ServeGuards.covered, parked.verdict(7, same_scope, &.{.{ .ino = 10, .mode = .exclusive }}, &.{}));
+    try testing.expect(!parked.release(8, same_scope));
+    try testing.expect(parked.isParkedFor(7, same_scope));
+    try testing.expect(parked.release(7, same_scope));
+    try testing.expect(!parked.isParkedFor(7, same_scope));
+    // Distinct appenders mint disjoint scopes from seq = 0.
+    try testing.expect(mintScopeFor(0, 0) != mintScopeFor(1, 0));
+    try testing.expect(mintScopeFor(1, 0) != mintScopeFor(2, 0));
+    try testing.expect(mintScopeFor(1, 0) != 0 and mintScopeFor(2, 0) != 0);
 }

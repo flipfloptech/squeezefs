@@ -2781,6 +2781,48 @@ pub const DataPlane = struct {
         return self.wp.holdsCustody(ino);
     }
 
+    fn inoInForestSlot(target: key.ForestSlot, ino: u64) bool {
+        return key.forestSlotOfIno(ino) == target;
+    }
+
+    /// Handover Step 1c: true iff any inode in routing slot `slot` still holds
+    /// unlanded write custody (a staged resident, a parked accumulate block,
+    /// an open overlay record, a rewrite epoch, or an in-flight pack tenant).
+    pub fn hasWriteCustodyInSlot(self: *DataPlane, slot: u16) bool {
+        const target = route_table.forestSlotOf(slot);
+        if (self.stage) |*st| if (st.seg.hasResidentMatching(target, inoInForestSlot)) return true;
+        if (self.wp.holdsCustodyMatching(target, inoInForestSlot)) return true;
+        if (self.packer) |*p| if (p.tenantsInFlight() != 0) return true;
+        return false;
+    }
+
+    /// Handover Step 0: flush every staged resident and write-side custody
+    /// holder belonging to routing slot `slot` (both size-extending and
+    /// size-neutral overwrites) and barrier their data volumes while the
+    /// slot's door still admits layout publish commits.
+    pub fn flushCustodyInSlot(self: *DataPlane, io: Io, slot: u16) void {
+        const target = route_table.forestSlotOf(slot);
+        if (self.stage) |*st| {
+            if (st.seg.hasResidentMatching(target, inoInForestSlot)) {
+                staging.promoteMatching(self.gpa, &st.seg, st.pool.hooks, target, inoInForestSlot) catch {};
+            }
+        }
+        if (!self.wp.holdsCustodyMatching(target, inoInForestSlot)) return;
+        var held: std.ArrayList(u64) = .empty;
+        defer held.deinit(self.gpa);
+        const all = self.wp.custodyInos(self.gpa, &held) catch return;
+        var n_slot: usize = 0;
+        for (all) |ino| {
+            if (key.forestSlotOfIno(ino) != target) continue;
+            all[n_slot] = ino;
+            n_slot += 1;
+        }
+        const inos_in_slot = all[0..n_slot];
+        if (inos_in_slot.len == 0) return;
+        for (inos_in_slot) |ino| self.wp.settleCustody(io, ino);
+        self.barrierData(io, inos_in_slot) catch {};
+    }
+
     /// fsync (charter §6.4) through `fsync.zig`'s legs — the staged leg
     /// over this ring (`staged_key` names the ino's resident record); the
     /// meta barrier is the backend's coalesced barrier.

@@ -349,6 +349,19 @@ pub const Epochs = struct {
         return self.table.contains(ino) or self.closing.contains(ino);
     }
 
+    /// Zero-alloc predicate scan: true iff any open or saving rewrite epoch's
+    /// ino satisfies `pred(ctx, ino)`.
+    pub fn holdsMatching(self: *Epochs, ctx: anytype, comptime pred: fn (@TypeOf(ctx), u64) bool) bool {
+        if (self.active.load(.acquire) == 0) return false;
+        self.lock.lock();
+        defer self.lock.unlock();
+        for ([_]*EpochMap{ &self.table, &self.closing }) |t| {
+            var it = t.iterator();
+            while (it.next()) |kv| if (pred(ctx, kv.key)) return true;
+        }
+        return false;
+    }
+
     /// The lowest block `ino`'s epochs shadow — open or saving (the
     /// ordered law's floor, `write_admit.custodyFloor`): a shadowed block
     /// is named by no durable map until its save lands, so the size claim

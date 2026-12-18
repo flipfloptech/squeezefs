@@ -225,11 +225,11 @@ const FamilyEcho = struct {
             .token_recall => .{ .ok = .{ .token_recall = .acked } },
             .token_release => |r| .{ .ok = .{ .token_release = .{ .count = @intCast(r.items.len), .reserved = 0 } } },
             .custody_grant => .{ .ok = .{ .custody_grant = .{ .head = .{ .kind = 1, .reserved = @splat(0), .status = 3, .grant_epoch = 0, .page_len = 0, .reserved2 = 0 }, .page_bytes = "" } } },
-            .xv_step => .{ .ok = .{ .xv_step = .{ .status = 0, .has_inode = 0, .reserved = @splat(0), .inode = attrs, .reserved2 = @splat(0) } } },
+            .xv_step => .{ .ok = .{ .xv_step = .{ .status = 0, .has_inode = 0, .inode = attrs } } },
             .lookup_exact => .{ .ok = .{ .lookup_exact = .{ .present = 0, .file_type = 0, .reserved = @splat(0), .ino = 0 } } },
             .xv_guards => .{ .ok = .{ .xv_guards = .fresh } },
             .xv_release => .{ .ok = .{ .xv_release = .fresh } },
-            .record_ship => .{ .ok = .{ .record_ship = .{ .kind = 0, .has_inode = 0, .reserved = 0, .holder = 0, .inode = attrs, .reserved2 = @splat(0) } } },
+            .record_ship => .{ .ok = .{ .record_ship = .{ .kind = 0, .has_inode = 0, .inode = attrs } } },
             .free_blocks => |r| blk: {
                 const n = r.items.len;
                 @memset(scratch[0..n], 1);
@@ -358,11 +358,11 @@ test "four in-process daemons exchange every verb family's shape over the hub: e
     try testing.expectEqual(@as(u8, 1), cg.custody_grant.head.kind);
     // Cross-owner + record ship + frees.
     const step: verbs.XvStepWire = .{ .kind = 4, .parent_update = 0, .name_len = 0, .flags = 0, .ft_bits = 0, .a = 9, .b = 0, .c = 5, .w0 = 0, .w1 = 0, .w2 = 0, .w3 = 0 };
-    _ = try c.call(.{ .xv_step = .{ .head = .{ .volume = 0, .step_idx = 0, .reserved = 0, .tx_id = 1, .scope = 0, .step = step }, .name = "" } });
+    _ = try c.call(.{ .xv_step = .{ .head = .{ .volume = 0, .step_idx = 0, .tx_id = 1, .scope = 0, .step = step }, .name = "" } });
     _ = try c.call(.{ .lookup_exact = .{ .head = .{ .volume = 0, .name_len = 1, .reserved = 0, .reserved2 = 0, .parent = 1 }, .bytes = "a" } });
     _ = try c.call(.{ .xv_guards = .{ .head = .{ .volume = 0, .n_inodes = 0, .n_dentries = 0, .reserved = 0, .scope = 5 }, .inodes = &.{}, .dentries_bytes = "" } });
     _ = try c.call(.{ .xv_release = .{ .volume = 0, .reserved = 0, .reserved2 = 0, .scope = 5, .ino = 9 } });
-    _ = try c.call(.{ .record_ship = .{ .head = .{ .volume = 0, .kind = 3, .flags = 0, .name_len = 1, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = 9, .lease_epoch = 0, .setattr = .none }, .name = "a", .value = "" } });
+    _ = try c.call(.{ .record_ship = .{ .head = .{ .volume = 0, .kind = 3, .flags = 0, .name_len = 1, .n_proofs = 0, .value_len = 0, .ino = 9, .lease_epoch = 0, .setattr = .none }, .name = "a", .value = "" } });
     const fv = try c.call(.{ .free_blocks = .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .vol_tag = 11, .lease_epoch = 0 }, .items = &objs } });
     try testing.expectEqual(@as(usize, 2), fv.free_blocks.verdicts.len);
     const ss = try c.call(.{ .supply_stripe_inos = .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .dir = 9, .mode = 0o755, .uid = 0, .gid = 0, .reserved2 = 0, .ts_ns = 1 }, .indices = &.{ 0, 1 } } });

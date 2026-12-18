@@ -56,7 +56,12 @@ pub const MoveGate = struct {
     deadline_ns: u64,
 
     pub fn filesystem(self: *MoveGate) Filesystem {
-        return .{ .impl = self, .vtable = &vt, .export_support = self.inner.export_support };
+        return .{ .impl = self, .vtable = &vt, .export_support = self.inner.export_support, .is_foreign = if (self.inner.is_foreign != null) &isForeign else null };
+    }
+
+    fn isForeign(impl: *anyopaque, ino: u64) bool {
+        const self: *MoveGate = @ptrCast(@alignCast(impl));
+        return if (self.inner.is_foreign) |f| f(self.inner.impl, ino) else false;
     }
 
     const vt: VTable = build();
@@ -108,6 +113,10 @@ pub const MoveGate = struct {
                     if (first_refusal == 0) first_refusal = now;
                     const deadline = first_refusal +| self.deadline_ns;
                     if (now >= deadline or self.moves.isClosed()) return giveUp(e, now - first_refusal);
+                    // Never park on a slot move while holding a local level-1
+                    // `op_guard`: a peer's served RPC or handover transfer may
+                    // need the same stripe.
+                    c.releaseOpGuard();
                     stats.slot_move_parks.inc();
                     switch (self.moves.park(seen, @min(now +| repoll_ns, deadline))) {
                         .moved => stats.slot_move_park_wakes.inc(),

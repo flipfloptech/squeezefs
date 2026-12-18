@@ -62,6 +62,7 @@ const clock = @import("../../core/clock.zig");
 const log = @import("../../core/log.zig");
 const thread_name = @import("../../core/thread_name.zig");
 const sync_tick = @import("../../sync/tick.zig");
+const futex = @import("../../sync/futex.zig");
 const errors = @import("../../core/errors.zig");
 const checksum = @import("../../core/checksum.zig");
 const key = @import("../key.zig");
@@ -174,12 +175,9 @@ pub var test_prove_writer: if (builtin.is_test) ?*const fn (writer_id: u64) proc
 /// The longest `host:port` text (`[v6]:port` at full width).
 pub const ENDPOINT_TEXT_MAX: usize = 64;
 
-/// The token holder's table caps: objects = one per cached foreign inode
-/// a reader may hold (the budget law caps the reader at `mem_budget/256`
-/// bytes; 64 k objects × ~200 B ≈ 12 MiB on the holder side at the
-/// fleet's 3 GiB budget — the reference's `token_table_objects`), clients
-/// = the listener's connection cap (every reader is a connection).
-pub const TOKEN_OBJECTS_CAP: u32 = 1 << 16;
+/// The token holder's table floor (`tokens.table.tokenObjectsCap` scales it
+/// up with the reader records budget so multi-reader scans never trip `TableFull`).
+pub const TOKEN_OBJECTS_CAP: u32 = tokens.table.TOKEN_OBJECTS_FLOOR;
 
 /// The manager half's state: the verb faces, the owner shard, the death
 /// ledger, the `dir_rename` lease — what a JOINED daemon has none of.
@@ -241,9 +239,17 @@ const OfferQueue = struct {
     const Offer = struct { slot: u16, holder: u32 };
 
     /// False when full (the offer is dropped, as a failed accept is).
+    /// Deduplicates by `slot` so bursts of piggybacked offer hints never
+    /// overflow the queue.
     fn push(self: *OfferQueue, io: Io, o: Offer) bool {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
+        for (self.items[0..self.len]) |*existing| {
+            if (existing.slot == o.slot) {
+                existing.holder = o.holder;
+                return true;
+            }
+        }
         if (self.len == CAP) return false;
         self.items[self.len] = o;
         self.len += 1;
@@ -305,10 +311,16 @@ const JoinedHalf = struct {
     /// count pairs with the follower's Acquire, which then reads the word.
     grants: std.atomic.Value(u64) = .init(0),
     granted_generation: std.atomic.Value(u64) = .init(0),
-    /// The slot plane's carriage: release notices land on the beat (a
-    /// local cache eviction), offers through `offers` on the follower.
-    slots_carriage: shard.CarriageSink,
+    /// Queued offers to accept on the follower (from renewal carriage or fast
+    /// `StepOutcome`/`RecordShipReply` hints) and joiner-initiated handover
+    /// offers to complete (`OfferSlot` + flush + `ReleaseSlot`), each routed
+    /// through `volumeOfSlot(slot)` so multi-MDT sets work across every volume.
     offers: OfferQueue = .{},
+    handovers: OfferQueue = .{},
+    /// Futex wake word for `follow`: incremented whenever work or stop arrives
+    /// so offer accepts and joiner handover releases run within microseconds
+    /// instead of waiting for the 80 ms periodic tick.
+    follow_wake: futex.Word = .init(0),
     /// The last tick's verdict class for `.stats` (0 idle, 1 renewed, 2
     /// parked, 3 fenced, 4 rejoined, 5 re-joined in place).
     last_verdict: std.atomic.Value(u8) = .init(0),
@@ -413,24 +425,61 @@ const JoinedHalf = struct {
         _ = linux.nanosleep(&ts, null);
     }
 
+    fn wakeFollow(self: *JoinedHalf) void {
+        // Release pairs with waitFollow's Acquire load before waitTimeout.
+        _ = self.follow_wake.fetchAdd(1, .release);
+        futex.wakeOne(&self.follow_wake);
+    }
+
+    fn waitFollow(self: *JoinedHalf, seen: u32) void {
+        _ = futex.waitTimeout(&self.follow_wake, seen, TICK_MS * std.time.ns_per_ms);
+    }
+
+    fn pushOffer(self: *JoinedHalf, slot: u16, holder: u32) void {
+        if (!self.offers.push(self.plane.io, .{ .slot = slot, .holder = holder })) {
+            log.warn("cluster wire: the offer of slot {d} is dropped — {d} offers wait on the member's follower", .{ slot, OfferQueue.CAP });
+            return;
+        }
+        self.wakeFollow();
+    }
+
+    fn pushHandoverFn(ctx: *anyopaque, slot: u16, to: u32) void {
+        const self: *JoinedHalf = @ptrCast(@alignCast(ctx));
+        if (!self.handovers.push(self.plane.io, .{ .slot = slot, .holder = to })) {
+            log.warn("cluster wire: the joiner handover of slot {d} is dropped — {d} handovers wait on the member's follower", .{ slot, OfferQueue.CAP });
+            return;
+        }
+        self.wakeFollow();
+    }
+
     /// The follower: the member's wire duties besides the renewal, in the
-    /// beat's order — a reclaim's follow-up, the carried offers, the
-    /// census, the set-config learn. Ends with the beat, or at the poison.
+    /// beat's order — a reclaim's follow-up, the carried offers, joiner
+    /// handover releases, the census, the set-config learn. Ends with the
+    /// beat, or at the poison.
     fn follow(self: *JoinedHalf) void {
         var name_buf: thread_name.CommBuf = undefined;
         _ = thread_name.nameCurrentThread(&name_buf, "sqz-member-fol");
         var rejoins_handled: u64 = 0;
         var grants_handled: u64 = 0;
         var offers: [OfferQueue.CAP]OfferQueue.Offer = undefined;
+        var handovers: [OfferQueue.CAP]OfferQueue.Offer = undefined;
         while (!self.stop.load(.acquire) and !self.follow_stop.load(.acquire)) {
             if (self.member.words.fenced.load(.acquire) or self.js.park_gate.isExpired()) return;
             self.holdFollowIfArmed();
+            // Acquire snapshot BEFORE draining queues so any concurrent push
+            // or stop flips `follow_wake` and prevents waitFollow from sleeping.
+            const wake_seen = self.follow_wake.load(.acquire);
             const rejoins = self.rejoins.load(.acquire);
             if (rejoins != rejoins_handled) {
                 rejoins_handled = rejoins;
                 self.followReclaim(self.rejoin_epoch.load(.monotonic));
             }
-            for (self.offers.take(self.plane.io, &offers)) |o| self.slots_carriage.offered(self.slots_carriage.ctx, o.slot, o.holder);
+            for (self.offers.take(self.plane.io, &offers)) |o| {
+                self.plane.set.volumeOfSlot(o.slot).slots.onCarriageOffered(o.slot, o.holder);
+            }
+            for (self.handovers.take(self.plane.io, &handovers)) |h| {
+                self.plane.set.volumeOfSlot(h.slot).slots.completeJoinerOffer(h.slot, h.holder);
+            }
             self.pullCensusIfDue();
             // The grant's set-config generation ahead of this daemon's
             // word: the manager added or removed a data volume online.
@@ -441,7 +490,7 @@ const JoinedHalf = struct {
                 if (g > lifecycle_stats.volume_config_generation.load()) self.plane.learnSetConfig(g);
             }
             self.maintainManagerLinks();
-            sleepTick();
+            if (!self.stop.load(.acquire) and !self.follow_stop.load(.acquire)) self.waitFollow(wake_seen);
         }
     }
 
@@ -485,12 +534,12 @@ const JoinedHalf = struct {
 
     fn carriageOffered(ctx: ?*anyopaque, slot: u16, holder: u32) void {
         const self: *JoinedHalf = @ptrCast(@alignCast(ctx.?));
-        if (!self.offers.push(self.plane.io, .{ .slot = slot, .holder = holder })) log.warn("cluster wire: the offer of slot {d} is dropped — {d} offers wait on the member's follower", .{ slot, OfferQueue.CAP });
+        self.pushOffer(slot, holder);
     }
 
     fn carriageReleased(ctx: ?*anyopaque, slot: u16) void {
         const self: *JoinedHalf = @ptrCast(@alignCast(ctx.?));
-        self.slots_carriage.released(self.slots_carriage.ctx, slot);
+        self.plane.set.volumeOfSlot(slot).slots.onCarriageReleased(slot);
     }
 
     /// `SQUEEZEFS_TEST_MEMBERSHIP_BEAT_HOLD`: the beat parks, once, at the
@@ -793,6 +842,12 @@ pub const WirePlane = struct {
         errdefer self.peers.deinit();
         if (be0.sym != null) try self.startManagerHalf(t_owner_ms, identity) else try self.startJoinedHalfPre();
         errdefer self.stopHalf();
+        // The holder-decided handover over the wire (charter §5.5): wired on
+        // BOTH manager and joiner holders so every served step / record verb
+        // feeds the slot's volume judge; offers travel immediately in the wire
+        // reply and ride the renewal grant as the belt.
+        self.steps.served_ship = .{ .ctx = self, .note = &servedShipFn };
+        self.record_svc.served_ship = .{ .ctx = self, .note = &servedShipFn };
         const quota_block_size: u64 = readQuotaBlockSize(gpa, be0);
         const quota_appender_id: u32 = if (be0.joined) |js| js.appenderId() else 0;
         self.quota = try quota_service.QuotaPlane.create(
@@ -843,7 +898,8 @@ pub const WirePlane = struct {
         }
         // The token holder over this daemon's trees; the pusher over the
         // peers' dialled links.
-        self.holder = tokens.table.Holder.init(gpa, io, identity.writer_id, self.oracle.oracle(), TOKEN_OBJECTS_CAP, listener.deriveMaxConnections(raw_cpus, listener.raiseNofile())) catch return error.OutOfMemory;
+        const token_cap = tokens.table.tokenObjectsCap(tokens.cache.recordsBudgetBytes(mem_budget_bytes));
+        self.holder = tokens.table.Holder.init(gpa, io, identity.writer_id, self.oracle.oracle(), token_cap, listener.deriveMaxConnections(raw_cpus, listener.raiseNofile())) catch return error.OutOfMemory;
         errdefer self.holder.deinit();
         // The owner's death sink, before the listener serves: the arm's
         // same-host proven-dead pages ship through it here, once (decision
@@ -993,11 +1049,6 @@ pub const WirePlane = struct {
         for (m.faces) |*face| face.join_retire = .{ .ctx = self, .retire = &retireJoinerFn };
         m.rename_lease = .{ .io = self.io, .store = m.rename_store.store(), .term = term, .own_id = sym0.region0().appenderId() };
         m.rename_svc = .{ .lease = &m.rename_lease };
-        // The holder-decided handover over the wire (charter §5.5): every
-        // served step / record verb feeds the slot's judge; an offer the
-        // rule makes rides the requester's next renewal grant.
-        self.steps.served_ship = .{ .ctx = self, .note = &servedShipFn };
-        self.record_svc.served_ship = .{ .ctx = self, .note = &servedShipFn };
         for (set.volumes) |be| {
             if (be.sym == null) continue;
             be.slots.verbs.offer_push = .{ .ctx = self, .push = &offerPushFn };
@@ -1023,16 +1074,31 @@ pub const WirePlane = struct {
         };
     }
 
-    /// A served ship by `peer` on `slot` of `volume`: the peer's appender
-    /// id on that volume (the directory's Live page under its identity),
-    /// the judge, the offer (the push rides `offerSlot`).
-    fn servedShipFn(ctx: *anyopaque, volume: u16, slot: u16, peer: verbs.WireIdentity) void {
+    /// A served ship by `peer` on `slot`: resolved through `volumeOfSlot(slot)`
+    /// (every volume in a multi-MDT set, never hardcoded to volume 0). On the
+    /// manager, the peer's appender id is looked up authoritatively from its
+    /// Live directory page; on a joiner, `requester_hint` carries the peer's
+    /// appender id on `slot`'s volume. Answers this holder's appender id when
+    /// an offer stands for the requester so the wire reply carries the fast
+    /// offer hint immediately.
+    fn servedShipFn(ctx: *anyopaque, slot: u16, peer: verbs.WireIdentity, requester_hint: ?u32) ?u32 {
         const self: *WirePlane = @ptrCast(@alignCast(ctx));
-        if (volume >= self.set.volumes.len) return;
-        const be = self.set.volumes[volume];
-        const s = be.sym orelse return;
-        const requester = s.manager.appenderOfIdentity(.{ .node_token = peer.node_token, .mount_slot = peer.mount_slot }) orelse return;
-        _ = be.slots.noteWireShip(slot, requester);
+        const be = self.set.volumeOfSlot(slot);
+        const requester: u32 = if (be.sym) |s|
+            (s.manager.appenderOfIdentity(.{ .node_token = peer.node_token, .mount_slot = peer.mount_slot }) orelse return null)
+        else if (be.joined != null)
+            (requester_hint orelse return null)
+        else
+            return null;
+        return be.slots.noteWireShip(slot, requester);
+    }
+
+    /// Fast offer hint piggybacked on a `StepOutcome` / `RecordShipReply`:
+    /// queue onto the joiner's follower and wake it immediately. (On the
+    /// manager, `ReleaseSlot` clears the cache and adopts the unleased tree,
+    /// so the manager's next op auto-acquires the reserved slot locally.)
+    fn onOfferHint(self: *WirePlane, slot: u16, holder: u32) void {
+        if (self.joined) |j| j.pushOffer(slot, holder);
     }
 
     /// `offerSlot`'s push: the offer to appender `to` of the volume whose
@@ -1067,10 +1133,13 @@ pub const WirePlane = struct {
             .js = js,
             .member = undefined,
             .poison = .{ .set = self.set },
-            .slots_carriage = self.set.volumes[0].slots.carriageSink(),
             .decl_buf = decl_buf,
             .census = membership.census_view.CensusView.init(gpa, self.io),
         };
+        for (self.set.volumes) |be| {
+            if (be.joined == null) continue;
+            be.slots.joiner_offer = .{ .ctx = j, .push = &JoinedHalf.pushHandoverFn };
+        }
         j.member = .{
             .gpa = gpa,
             .id = shard.writerMemberId(js.wire_identity),
@@ -1180,6 +1249,7 @@ pub const WirePlane = struct {
         const old_appender = j.js.appenderId();
         log.warn("cluster wire: the home shard answered UnknownLease — it evicted this LIVE member (appender {d}, epoch {d}); retiring the incarnation and judging what it holds un-landed (decision 0003 §BS)", .{ old_appender, j.member.epoch });
         j.follow_stop.store(true, .release);
+        j.wakeFollow();
         if (j.follower) |t| t.join();
         j.follower = null;
         var why_buf: [256]u8 = undefined;
@@ -1206,13 +1276,13 @@ pub const WirePlane = struct {
         // would have to recover.
         const pred_js = j.js;
         const js = fresh[0].joined.?;
-        pointMember(j, js, fresh[0]);
+        pointMember(j, js);
         const joined_member = if (self.rejoin_member_refused) seam: {
             log.warn("cluster wire: SQUEEZEFS_TEST_REJOIN_MEMBER_REFUSED — the successor's membership join is refused", .{});
             break :seam false;
         } else self.publishEndpointOn(fresh) and self.joinMember(j, t0);
         if (!joined_member) {
-            pointMember(j, pred_js, self.set.volumes[0]);
+            pointMember(j, pred_js);
             // The data fence back on the predecessor BEFORE the successors
             // close (§DN.9): it re-pointed at their devices and backends.
             if (readmitted) |h| h.settleData(h.ctx, false);
@@ -1236,7 +1306,10 @@ pub const WirePlane = struct {
         if (readmitted) |h| h.settleData(h.ctx, true);
         self.pusher.identity = js.appenderId();
         self.steps.plane.rebindOwner(js.appenderId());
-        for (self.set.volumes, 0..) |be, vi| if (vi < self.quota.trackers.len) be.cv.armQuotaTracker(&self.quota.trackers[vi]);
+        for (self.set.volumes, 0..) |be, vi| {
+            if (vi < self.quota.trackers.len) be.cv.armQuotaTracker(&self.quota.trackers[vi]);
+            if (be.joined != null) be.slots.joiner_offer = .{ .ctx = j, .push = &JoinedHalf.pushHandoverFn };
+        }
         self.quota.onRejoin(js.appenderId());
         const host = self.rejoin_host.load(.acquire);
         if (host) |h| h.rebound(h.ctx);
@@ -1255,16 +1328,14 @@ pub const WirePlane = struct {
         return true;
     }
 
-    /// The member's words over incarnation `js` (volume 0's backend `be0`
-    /// carries the slot plane its carriage lands on). Release on `js`
+    /// The member's words over incarnation `js`. Release on `js`
     /// pairs with `selfLive`'s Acquire load.
-    fn pointMember(j: *JoinedHalf, js: *joined.JoinedSet, be0: *KvBackend) void {
+    fn pointMember(j: *JoinedHalf, js: *joined.JoinedSet) void {
         @atomicStore(*joined.JoinedSet, &j.js, js, .release);
         j.member.link = js.link.link();
         j.member.gate = &js.park_gate;
         j.member.mount = js.mountpoint;
         j.member.epoch = 0;
-        j.slots_carriage = be0.slots.carriageSink();
     }
 
     /// The retired incarnations' node caches released once every FUSE and
@@ -1440,7 +1511,9 @@ pub const WirePlane = struct {
         // set-config learn reads it; the membership stands until the
         // leave — a few wire calls without a renewal sit far inside T_self.
         if (self.joined) |j| {
+            for (self.set.volumes) |be| be.slots.joiner_offer = null;
             j.stop.store(true, .release);
+            j.wakeFollow();
             j.beat.join();
             if (j.follower) |t| t.join();
             j.follower = null;
@@ -2087,6 +2160,11 @@ pub const WirePlane = struct {
         if (self.writer_plane) |w| w.tick();
         if (self.holder_plane.load(.acquire)) |hp| hp.tick();
         self.quota.tick();
+        // Token maintenance on every mount (manager and joiners alike):
+        // return kernel-pinned reader drops whose TTL elapsed, sweep expired
+        // recall pins / dead clients, and trim idle grants past 75% fill.
+        _ = self.divert.drainExpiredReleases(self.io);
+        _ = self.holder.sweepAndTrim(self.io, clock.monotonicNs(), self.pusher.pusher());
         const m = self.mgr orelse return;
         const now = nowMs();
         const evicted = m.owner.expireDue(now);
@@ -3045,12 +3123,17 @@ const PeerLinks = struct {
 
     /// The cross-owner plane's step sessions (`xv.set_bind.Dialer`).
     pub fn xvDialer(self: *PeerLinks) xv.set_bind.Dialer {
-        return .{ .ctx = self, .linkFor = &xvLinkFor };
+        return .{ .ctx = self, .linkFor = &xvLinkFor, .onOffer = &xvOnOffer };
     }
 
     fn xvLinkFor(ctx: *anyopaque, holder: u32) ?xv.ops.Link {
         const self: *PeerLinks = @ptrCast(@alignCast(ctx));
         return self.linkForHolder(holder);
+    }
+
+    fn xvOnOffer(ctx: *anyopaque, slot: u16, holder: u32) void {
+        const self: *PeerLinks = @ptrCast(@alignCast(ctx));
+        self.plane.onOfferHint(slot, holder);
     }
 };
 

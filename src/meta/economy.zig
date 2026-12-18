@@ -1227,6 +1227,21 @@ pub const PendingTimes = struct {
         }
     }
 
+    /// True iff any inode in `slot` still carries an un-journaled size claim
+    /// (handover Step 1c cleanliness check: a parked size claim means bytes
+    /// grew the file without a durable inode size record yet).
+    pub fn hasClaimInSlot(self: *PendingTimes, slot: key.ForestSlot) bool {
+        for (&self.stripes) |*s| {
+            s.lock.lock();
+            defer s.lock.unlock();
+            var it = s.map.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.size != 0 and key.forestSlotOfIno(kv.key_ptr.*) == slot) return true;
+            }
+        }
+        return false;
+    }
+
     /// Every parked ino, appended to `out` — the drain's snapshot, taken
     /// BEFORE any gate or guard (a drain with no work touches nothing) and
     /// ONCE per tick: what parks while the tick drains is the next tick's.

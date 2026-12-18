@@ -269,6 +269,22 @@ pub const Divert = struct {
         return readers.items.len;
     }
 
+    /// Emit deferred `token_release` batches across every bound reader plane
+    /// whose kernel-pinned drops have now aged past `kernel_pin_ns`.
+    pub fn drainExpiredReleases(self: *Divert, io: Io) u32 {
+        var readers: std.ArrayList(*cache.Reader) = .empty;
+        defer readers.deinit(self.gpa);
+        {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            var it = self.planes.valueIterator();
+            while (it.next()) |r| readers.append(self.gpa, r.*) catch break;
+        }
+        var total: u32 = 0;
+        for (readers.items) |r| total += r.drainExpiredReleases(io);
+        return total;
+    }
+
     /// A fail-closed channel re-probed inside the serve that needs a
     /// fetch: re-dialled through the resolver, the probe round deciding
     /// (`cache.Reader.redial`). Returns whether the channel re-opened.

@@ -1148,6 +1148,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         qsd: ?*quota_qsd.Qsd = null,
         /// Project-scoped `statfs`/`df` query face (`QuotaPlane.queryProjectStatfs`).
         statfs_quota: ?ProjectStatfsSeam = null,
+        /// Per-slot-stripe active local write counts (Dekker write-side gate
+        /// pairing with `LeaseTable.beginRelease` `.seq_cst` store of `.releasing`
+        /// and handover Step 1c's `isSlotDataClean` `.seq_cst` load). Each stripe
+        /// sits on its own cache line so concurrent multi-file writers never
+        /// false-share.
+        slot_active_writes: [ACTIVE_WRITE_STRIPES]OwnLine(std.atomic.Value(u32)) = @splat(.{ .v = .init(0) }),
+
+        const ACTIVE_WRITE_STRIPES: usize = 32; // 32 cache-line-padded stripes (4 KiB): bounds concurrent writer false-sharing across active slots
 
         pub const ProjectQuotaView = struct {
             bytes_hard: u64 = 0,
@@ -1447,6 +1455,101 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return !p.isLocal(global);
         }
 
+        /// True while `global`'s slot is actively closing for handover or
+        /// cutover (`.releasing` or `.migrating`). Reads `LeaseTable.view`
+        /// (`.seq_cst`), forming the load half of `SlotWriteGate`'s Dekker pair.
+        fn isSlotReleasing(self: *Self, global: u64) bool {
+            if (@hasDecl(Store, "isSlotReleasing")) {
+                return self.store.isSlotReleasing(route_table.slotOf(global));
+            }
+            return false;
+        }
+
+        fn slotReleasingOrForeign(self: *Self, global: u64) bool {
+            return self.foreignSlot(global) or self.isSlotReleasing(global);
+        }
+
+        fn activeWriteStripe(slot: u16) usize {
+            return slot % ACTIVE_WRITE_STRIPES;
+        }
+
+        /// Dekker write-side gate for slot handover safety: raises
+        /// `slot_active_writes[stripe]` (`.seq_cst`) BEFORE reading
+        /// `slotReleasingOrForeign` (`.seq_cst` load of `LeaseTable.view`),
+        /// pairing with `handover.transfer` Step 1 (`beginRelease` `.seq_cst`
+        /// store `.releasing`) and Step 1c (`isSlotDataClean` `.seq_cst` load).
+        /// Guarantees no local write enters `DataPlane` write-back custody once
+        /// the slot begins releasing, and no handover proceeds while a local
+        /// write or its custody is still in RAM.
+        const SlotWriteGate = struct {
+            fs: *Self,
+            stripe: usize = 0,
+            active: bool = false,
+
+            fn enter(fs: *Self, global: u64) Error!SlotWriteGate {
+                const stripe = activeWriteStripe(route_table.slotOf(global));
+                // SeqCst RMW pairs with `LeaseTable.beginRelease`'s SeqCst
+                // store of `.releasing` and Step 1c's SeqCst load in
+                // `isSlotDataClean`.
+                _ = fs.slot_active_writes[stripe].v.fetchAdd(1, .seq_cst);
+                if (fs.slotReleasingOrForeign(global)) {
+                    _ = fs.slot_active_writes[stripe].v.fetchSub(1, .release);
+                    return error.SlotMoved;
+                }
+                return .{ .fs = fs, .stripe = stripe, .active = true };
+            }
+
+            fn release(self: *SlotWriteGate) void {
+                if (!self.active) return;
+                self.active = false;
+                // Release pairs with Step 1c's SeqCst load in `isSlotDataClean`:
+                // every write to `DataPlane` custody and `PendingTimes`
+                // happens-before handover observes `slot_active_writes == 0`.
+                _ = self.fs.slot_active_writes[self.stripe].v.fetchSub(1, .release);
+            }
+        };
+
+        /// Public face for `filesystem.Filesystem.is_foreign`: lets
+        /// `lifecycle.zig` skip local level-1 `op_guard` acquisition on
+        /// foreign-slot ops so no `op_guard` is held across a peer RPC.
+        pub fn isForeignIno(self: *Self, global: u64) bool {
+            return self.foreignSlot(global);
+        }
+
+        fn ScopedLocalGuard(comptime G: type) type {
+            return struct {
+                io: Io,
+                guard: ?G = null,
+                handle: filesystem.OpGuardHandle = undefined,
+                prev: ?*filesystem.OpGuardHandle = null,
+                ctx: ?*Ctx = null,
+
+                fn bind(self: *@This(), c: *Ctx, g: G) void {
+                    self.guard = g;
+                    self.handle = .{ .ctx = self, .release_fn = &releaseFn, .held = true };
+                    self.prev = c.op_guard;
+                    self.ctx = c;
+                    c.op_guard = &self.handle;
+                }
+
+                fn releaseFn(p: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(p));
+                    if (self.guard) |g| {
+                        self.guard = null;
+                        g.release(self.io);
+                    }
+                }
+
+                fn deinit(self: *@This()) void {
+                    if (self.ctx) |c| c.op_guard = self.prev;
+                    if (self.guard) |g| {
+                        self.guard = null;
+                        g.release(self.io);
+                    }
+                }
+            };
+        }
+
         /// ONE shipped record verb to the file's holder.
         fn shipRecord(self: *Self, global: u64, call: sym_xv.record_ship.Call) Error!sym_xv.record_ship.Reply {
             const p = self.xv.?;
@@ -1469,7 +1572,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var held = p.acquirePlanGuards(plan, scope, false) catch |e| return xvErr(e);
             defer held.release(self.gpa);
             var left: ?sym_xv.ops.HeldOpen = null;
-            const done = p.executeHeld(plan, scope, now(), if (c.move != null) &left else null) catch |e| {
+            const done = p.executeWithGuards(plan, &held, now(), if (c.move != null) &left else null) catch |e| {
                 if (left) |l| self.holdOpen(c, l);
                 return xvErr(e);
             };
@@ -2411,11 +2514,20 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             fuse_copy_file_range_ops.inc();
             if (self.fileAccessed(src, &sv, 0)) c.atime_parked = true;
 
-            const both_local = self.data.hasVolumes() and !self.foreignSlot(a.ino_in) and !self.foreignSlot(a.ino_out);
+            var cfr_sg: ScopedLocalGuard(op_guard.PairGuard) = .{ .io = self.io };
+            defer cfr_sg.deinit();
+            var both_local = self.data.hasVolumes() and !self.foreignSlot(a.ino_in) and !self.foreignSlot(a.ino_out);
+            if (both_local and c.needsLocalOpGuard()) {
+                if (self.op_guards) |guards| {
+                    cfr_sg.bind(c, guards.acquirePair(self.io, a.ino_in, .exclusive, a.ino_out, .exclusive));
+                    both_local = !self.foreignSlot(a.ino_in) and !self.foreignSlot(a.ino_out);
+                }
+            }
             if (!both_local) {
+                c.releaseOpGuard();
                 const copied = try self.copyRangeBytes(c, a.ino_in, src, a.off_in, a.ino_out, a.off_out, want);
                 try self.stripPrivsAfterFallocate(c, a.ino_out, dest);
-                return .{ .size = @intCast(copied) };
+                return .{ .size = @intCast(copied), .durable = self.foreignSlot(a.ino_out) };
             }
 
             // Settle source write custody & promote staged source so CoW sees
@@ -3687,8 +3799,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             self.writeback_timer = a.writeback_timer;
             // The directory-parent memo feeds the handover's subtree credit.
             if (@hasDecl(Store, "bindParentMemo")) self.store.bindParentMemo(.{ .ctx = self, .parentOf = parentMemoSeam });
-            // The handover's step 0 drains the departing slot's parked stamps.
-            if (@hasDecl(Store, "bindTimesDrain")) self.store.bindTimesDrain(.{ .ctx = self, .drainSlot = timesDrainSeam });
+            // The handover's step 0 drains the departing slot's parked stamps
+            // and data custody; step 1c verifies cleanliness under `.releasing`.
+            if (@hasDecl(Store, "bindTimesDrain")) self.store.bindTimesDrain(.{ .ctx = self, .drainSlot = timesDrainSeam, .isSlotDataClean = slotDataCleanSeam });
             if (@hasDecl(Data, "bindClaims")) self.data.bindClaims(.{ .ctx = self, .claimOf = claimSeam });
             fuse_killpriv_negotiated.set(@intFromBool(self.killpriv_v2));
             const syncfs_armed = a.has(abi.FUSE_HAS_SYNCFS);
@@ -4576,7 +4689,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // reference's class for a setattr on a control file).
             if (virtual_inodes.isVirtualIno(a.ino)) return error.AccessDenied;
             const local = try localOf(a.ino);
+            var sz_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
+            defer sz_sg.deinit();
+            if (a.attr.size != null and !self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+                if (self.op_guards) |guards| sz_sg.bind(c, guards.acquire(self.io, a.ino, .exclusive));
+            }
             if (self.foreignSlot(a.ino)) {
+                if (c.served) return error.SlotMoved;
+                c.releaseOpGuard();
                 // A foreign-slot file: ONE shipped verb to its holder
                 // (charter §5.5 "Record-level mutations of a foreign-slot
                 // file"); the reply is the holder's folded record.
@@ -4790,6 +4910,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// moved; the size), never on an idempotent re-reservation.
         pub fn fallocate(self: *Self, c: *Ctx, a: filesystem.FallocateArgs) Error!void {
             if (virtual_inodes.isVirtualIno(a.ino)) return error.AccessDenied;
+            var falloc_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
+            defer falloc_sg.deinit();
+            if (!self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+                if (self.op_guards) |guards| falloc_sg.bind(c, guards.acquire(self.io, a.ino, .exclusive));
+            }
+            if (self.foreignSlot(a.ino)) c.releaseOpGuard();
             const mode = a.mode;
             // The inode-flags law first (`inode_flags.fallocateRefused`):
             // an immutable file refuses, an append-only one admits a pure
@@ -4971,6 +5097,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// striped arm. `changed` is set when anything moved.
         fn fallocateZero(self: *Self, c: *Ctx, local: u64, probe: InodeValue, off: u64, upto: u64, zeroing: bool, changed: *bool) Error!void {
             const bs = self.block_size;
+            const global = globalOf(local);
+            var write_gate: SlotWriteGate = .{ .fs = self };
+            defer write_gate.release();
+            if (!self.foreignSlot(global)) write_gate = try SlotWriteGate.enter(self, global);
             var layout_lock: ?Data.LayoutGuard = if (self.data.hasVolumes()) self.data.lockLayout(self.io, local) else null;
             defer self.dropLayoutLock(&layout_lock);
             const zero_we: u64 = if (self.foreignSlot(globalOf(local))) self.data.foreignWriteEpoch(local) else 0;
@@ -5426,8 +5556,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     if (existing.attr.mode & S.IFMT == S.IFDIR) return error.IsDir;
                     if (existing.attr.mode & S.IFMT != S.IFREG) return error.PathAlreadyExists;
                     if (a.flags & O_TRUNC != 0) {
-                        const g: ?op_guard.Guard = if (self.op_guards) |guards| guards.acquire(self.io, existing.nodeid, .exclusive) else null;
-                        defer if (g) |gg| gg.release(self.io);
+                        var cr_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
+                        defer cr_sg.deinit();
+                        if (!self.foreignSlot(existing.nodeid) and !c.holdsOpGuard()) {
+                            if (self.op_guards) |guards| cr_sg.bind(c, guards.acquire(self.io, existing.nodeid, .exclusive));
+                        }
                         _ = try self.open(c, .{ .ino = existing.nodeid, .flags = a.flags, .open_flags = a.open_flags });
                         const fresh = try self.lookup(c, .{ .parent = a.parent, .name = a.name });
                         return .{ .entry = fresh, .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
@@ -5953,11 +6086,17 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (inode_flags.openRefused(v, a.flags)) return flagRefusal();
             // ATOMIC_O_TRUNC: the truncate rides the open (no separate SETATTR).
             if (a.flags & O_TRUNC != 0 and v.mode & S.IFMT == S.IFREG) {
+                var open_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
+                defer open_sg.deinit();
+                if (!self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+                    if (self.op_guards) |guards| open_sg.bind(c, guards.acquire(self.io, a.ino, .exclusive));
+                }
                 // A foreign-slot file's size is its holder's (decision 0003
                 // §AL.6): the SETATTR path's shipped verb. The local commit
                 // below meets the holder's door, and the move gate re-issues
                 // it to its deadline (48 s, then EIO).
                 if (self.foreignSlot(a.ino)) {
+                    c.releaseOpGuard();
                     _ = try self.setattr(c, .{ .ino = a.ino, .attr = .{ .size = 0, .kill_suidgid = a.open_flags & abi.FUSE_OPEN_KILL_SUIDGID != 0 } });
                     return .{ .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
                 }
@@ -6128,9 +6267,33 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (!self.times_park or self.landing_hold != null or self.write_hold or self.write_hold_pre_guard) return false;
             if (flags & SYNC_FLAGS != 0) return false;
             if (write_flags & abi.FUSE_WRITE_KILL_SUIDGID != 0) return false;
-            if (self.foreignSlot(global_ino)) return false;
+            if (self.slotReleasingOrForeign(global_ino)) return false;
             if (self.foreign_watch) |w| if (w.may_hold(w.ctx, local)) return false;
             return true;
+        }
+
+        /// Dekker write-side entry for worker-inline FUSE W1 direct writes:
+        /// registers an active local write on `global_ino`'s slot before
+        /// re-checking `slotReleasingOrForeign`; caller MUST pair a `true`
+        /// return with `endDirectWrite(global_ino)`.
+        pub fn tryBeginDirectWrite(self: *Self, global_ino: u64, local: u64, flags: u32, write_flags: u32) bool {
+            if (!self.canDirectWrite(global_ino, local, flags, write_flags)) return false;
+            const stripe = activeWriteStripe(route_table.slotOf(global_ino));
+            // SeqCst RMW pairs with `LeaseTable.beginRelease` and Step 1c's
+            // SeqCst load in `isSlotDataClean`.
+            _ = self.slot_active_writes[stripe].v.fetchAdd(1, .seq_cst);
+            if (self.slotReleasingOrForeign(global_ino)) {
+                _ = self.slot_active_writes[stripe].v.fetchSub(1, .release);
+                return false;
+            }
+            return true;
+        }
+
+        /// Paired release for `tryBeginDirectWrite`.
+        pub fn endDirectWrite(self: *Self, global_ino: u64) void {
+            const stripe = activeWriteStripe(route_table.slotOf(global_ino));
+            // Release pairs with Step 1c's SeqCst load in `isSlotDataClean`.
+            _ = self.slot_active_writes[stripe].v.fetchSub(1, .release);
         }
 
         /// Non-blocking postlude for a completed worker-inline FUSE W1 direct
@@ -6160,17 +6323,68 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (virtual_inodes.isVirtualIno(a.ino)) return error.AccessDenied;
             if (self.landing_hold) |h| if (self.writes_seen.fetchAdd(1, .monotonic) + 1 == h.at_write) h.fire(h.at_write);
             const local = try localOf(a.ino);
-            if (c.move) |m| if (m.write_landed) |wl| return self.shipSizeClaim(c, local, wl);
+            if (c.move) |m| if (m.write_landed) |wl| {
+                if (c.served) return error.SlotMoved;
+                c.releaseOpGuard();
+                return self.shipSizeClaim(c, local, wl);
+            };
             const len: u64 = if (a.held) |h| h.src.len else a.data.len;
             const end = std.math.add(u64, a.offset, len) catch return error.FileTooBig;
+            var args = a;
+            if (self.isSlotReleasing(a.ino)) {
+                c.releaseOpGuard();
+                return error.SlotMoved;
+            }
+            var local_sg: ScopedLocalGuard(op_guard.Admission) = .{ .io = self.io };
+            defer local_sg.deinit();
+            var acquired_here = false;
+            if (!self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+                if (self.op_guards) |guards| {
+                    var adm = op_guard.admitWrite(guards, self.io, self.op_probe, self.op_shared_enabled, a.ino, a.offset, end);
+                    const candidate: op_guard.Class = if (adm.shared_snapshot) |snap| op_guard.classify(snap.classifyInput(end)) else .entire_op;
+                    args.class = adm.finalize(candidate);
+                    args.shared_size = if (args.class == .shared and adm.shared_snapshot.?.striped_passthrough) adm.shared_snapshot.?.meta_size else null;
+                    local_sg.bind(c, adm);
+                    acquired_here = true;
+                }
+            }
+            if (self.isSlotReleasing(a.ino)) {
+                c.releaseOpGuard();
+                return error.SlotMoved;
+            }
+            if (self.foreignSlot(a.ino)) {
+                if (c.served) return error.SlotMoved;
+                c.releaseOpGuard();
+                acquired_here = false;
+            }
+            var w = try self.writeArmInner(c, local, args, len, end);
+            if (acquired_here and local_sg.guard != null) {
+                if (self.opens) |opens| {
+                    if (w.durable) {
+                        opens.noteDurableWrite(a.ino);
+                    } else {
+                        opens.noteWrite(a.ino, clock.monotonicNs()) catch {
+                            self.closeDrain(c, local) catch {};
+                        };
+                        w.durable = true;
+                    }
+                }
+            }
+            return w;
+        }
+
+        fn writeArmInner(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, len: u64, end: u64) Error!filesystem.Written {
+            const is_foreign = self.foreignSlot(a.ino);
+            var write_gate: SlotWriteGate = .{ .fs = self };
+            defer write_gate.release();
+            if (!is_foreign) write_gate = try SlotWriteGate.enter(self, a.ino);
             // The Shared class on the admission's EXACT snapshot takes the
             // striped arm with no record read at all (`writeStripedShared`);
             // a foreign-slot file keeps its shipped claim, a KILLPRIV write
             // its record RMW, the strict cadence its per-write commit.
-            if (a.shared_size) |size| if (self.data.hasVolumes() and self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0 and !self.foreignSlot(a.ino)) {
+            if (a.shared_size) |size| if (self.data.hasVolumes() and self.times_park and a.write_flags & abi.FUSE_WRITE_KILL_SUIDGID == 0 and !is_foreign) {
                 return self.writeStripedShared(c, local, a, size, end);
             };
-            const is_foreign = self.foreignSlot(a.ino);
             // Foreign-slot write while quotas are enforced: route synchronously
             // to the slot holder (`ship_write`) carrying `caller_root` so hard
             // limits return `EDQUOT` immediately and accounting stays 100% on
@@ -7223,20 +7437,53 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// committer parked on the ring's admission holds its guards) stays
         /// parked for the next drain (`times_drain_lock_busy`).
         pub fn drainPendingTimesOfSlot(self: *Self, c: *Ctx, slot: u16) Error!u64 {
+            // Flush ALL write-side data custody in `slot` (staged residents,
+            // parked blocks, open overlays, rewrite epochs + data barrier)
+            // while the door still admits layout publish commits, covering
+            // size-neutral overwrites as well as size-extending claims (§AL.5).
+            // Skip the data flush when a local write is actively in flight on
+            // this slot (Step 1c defers cleanly); the try-only times drain
+            // below never blocks.
+            const write_active = self.slot_active_writes[activeWriteStripe(slot)].v.load(.acquire) != 0;
+            if (!write_active and self.data_live and self.data.hasVolumes()) {
+                if (@hasDecl(Data, "flushCustodyInSlot")) {
+                    self.data.flushCustodyInSlot(self.io, slot);
+                } else {
+                    var claim_inos: std.ArrayList(u64) = .empty;
+                    defer claim_inos.deinit(self.gpa);
+                    try self.pending.parkedOfSlot(self.gpa, route_table.forestSlotOf(slot), &claim_inos);
+                    for (claim_inos.items) |ino| {
+                        if (self.pending.claimOf(ino) != 0) self.data.flushCustody(self.io, ino);
+                    }
+                }
+            }
             var inos_of_slot: std.ArrayList(u64) = .empty;
             defer inos_of_slot.deinit(self.gpa);
             try self.pending.parkedOfSlot(self.gpa, route_table.forestSlotOf(slot), &inos_of_slot);
-            // A claim's bytes land first, so the step-0 drain journals it
-            // whole while the door still admits it (§AL.5).
-            if (self.data_live and self.data.hasVolumes()) for (inos_of_slot.items) |ino| {
-                if (self.pending.claimOf(ino) != 0) self.data.flushCustody(self.io, ino);
-            };
             var total: u64 = 0;
             var i: usize = 0;
             while (i < inos_of_slot.items.len) : (i += dlm.max_requests) {
                 total += try self.drainTimesBatch(c, inos_of_slot.items[i..@min(i + dlm.max_requests, inos_of_slot.items.len)], 0, .try_only);
             }
             return total;
+        }
+
+        /// Handover Step 1c (`sym_handover.TimesDrain.isSlotDataClean`):
+        /// called AFTER `door.beginRelease(slot)` (`.releasing`, SeqCst) and
+        /// `door.drain(slot)`. True iff no local write is active on `slot`,
+        /// no unlanded write custody sits in `DataPlane` for `slot`, and no
+        /// un-journaled size claim remains parked in `PendingTimes` for `slot`.
+        pub fn isSlotDataClean(self: *Self, slot: u16) bool {
+            // SeqCst load pairs with `SlotWriteGate.enter`'s SeqCst fetchAdd
+            // and `SlotWriteGate.release`'s release fetchSub.
+            if (self.slot_active_writes[activeWriteStripe(slot)].v.load(.seq_cst) != 0) return false;
+            if (self.data_live and self.data.hasVolumes()) {
+                if (@hasDecl(Data, "hasWriteCustodyInSlot")) {
+                    if (self.data.hasWriteCustodyInSlot(slot)) return false;
+                }
+            }
+            if (self.pending.hasClaimInSlot(route_table.forestSlotOf(slot))) return false;
+            return true;
         }
 
         /// The holder's truncate face (decision 0003 §AL.6): a non-holder's
@@ -7262,7 +7509,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         fn servedWrite(ctx: *anyopaque, global: u64, offset: u64, data: []const u8, flags: u16) sym_xv.record_ship.WriteFace.WriteResultError!sym_xv.record_ship.WriteFace.WriteResult {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const local = localOf(global) catch return error.InvalidArgument;
-            if (self.foreignSlot(global)) return error.SlotMoved;
+            if (self.slotReleasingOrForeign(global)) return error.SlotMoved;
             if (self.deletedHere(local)) return error.Gone;
             const is_append = flags & wire_verbs.SHIP_WRITE_APPEND != 0;
             if (data.len == 0) {
@@ -7294,6 +7541,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     adm = a;
                 }
             }
+            // Re-check ownership AFTER acquiring `op_guard`: if the slot moved
+            // or started releasing while waiting on `op_guard`, answer
+            // `SlotMoved` immediately rather than forwarding an RPC or entering
+            // `DataPlane` while holding `op_guard`.
+            if (self.slotReleasingOrForeign(global)) return error.SlotMoved;
             if (is_append) self.append_ship_lock.lockUncancelable(self.io);
             defer if (is_append) self.append_ship_lock.unlock(self.io);
             var eff_offset = offset;
@@ -7309,7 +7561,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
             const caller_uid: u32 = if (flags & wire_verbs.SHIP_WRITE_CALLER_ROOT != 0) 0 else 1;
-            var c: Ctx = .{ .unique = 0, .uid = caller_uid, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            var c: Ctx = .{ .unique = 0, .uid = caller_uid, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{}, .served = true };
             const w = self.write(&c, .{
                 .ino = global,
                 .fh = 0,
@@ -7348,7 +7600,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         fn servedFsync(ctx: *anyopaque, global: u64, datasync: bool) sym_xv.record_ship.WriteFace.WriteResultError!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const local = localOf(global) catch return error.InvalidArgument;
-            if (self.foreignSlot(global)) return error.SlotMoved;
+            if (self.slotReleasingOrForeign(global)) return error.SlotMoved;
             if (self.deletedHere(local)) return error.Gone;
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
@@ -7376,9 +7628,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (epoch == 0 or !self.data.hasVolumes() or !self.data.sizeSetSince(local, epoch - 1)) return false;
             const g: ?op_guard.Guard = if (self.op_guards) |guards| guards.acquire(self.io, global, .exclusive) else null;
             defer if (g) |guard| guard.release(self.io);
+            if (self.slotReleasingOrForeign(global)) return error.SlotMoved;
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
-            var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{}, .served = true };
             const v = try self.readInode(local);
             _ = try self.setattr(&c, .{ .ino = global, .attr = .{ .size = self.claimedSize(local, v) } });
             return true;
@@ -7415,9 +7668,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // shared/extending write.
             const g: ?op_guard.Guard = if (self.op_guards) |guards| guards.acquire(self.io, global, .exclusive) else null;
             defer if (g) |guard| guard.release(self.io);
+            if (self.slotReleasingOrForeign(global)) return error.SlotMoved;
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
-            var c: Ctx = .{ .unique = 0, .uid = if (caller_root) 0 else 1, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            var c: Ctx = .{ .unique = 0, .uid = if (caller_root) 0 else 1, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{}, .served = true };
             _ = try self.setattr(&c, .{ .ino = global, .attr = .{ .size = size } });
         }
 
@@ -7476,6 +7730,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 log.warn("kv_fs: the handover's step-0 times drain of slot {d} failed ({t}); the slot's remaining parked refinements meet the moved door at the next drain and are dropped counted", .{ slot, e });
                 return 0;
             };
+        }
+
+        fn slotDataCleanSeam(ctx: *anyopaque, slot: u16) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.isSlotDataClean(slot);
         }
 
         /// `fsync(ino)`'s durability covers the ino's parked stamp: ONE Δ
@@ -8238,7 +8497,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 return .{ .out = ok.out, .data_len = n };
             }
             if (a.out_size != 0) return error.InvalidArgument;
+            var ioctl_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
+            defer ioctl_sg.deinit();
+            if (!self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+                if (self.op_guards) |guards| ioctl_sg.bind(c, guards.acquire(self.io, a.ino, .exclusive));
+            }
             if (self.foreignSlot(a.ino)) {
+                c.releaseOpGuard();
                 const cur = try self.readHeld(local);
                 const want = inode_flags.resolveSet(cmd, cur.flags, cur.projid, a.in) catch |e| return setFlagsError(e);
                 if (inode_flags.projectChangeRefused(cur, want, c.uid)) return flagRefusal();
@@ -9786,6 +10051,25 @@ const SettlingData = struct {
     }
     pub fn hasWriteCustody(self: *SettlingData, ino: u64) bool {
         return self.custody_of == ino;
+    }
+    pub fn hasWriteCustodyInSlot(self: *SettlingData, slot: u16) bool {
+        const target = route_table.forestSlotOf(slot);
+        if (self.custody_of) |ino| if (key.forestSlotOfIno(ino) == target) return true;
+        if (self.merge) |m| if (key.forestSlotOfIno(m.ino) == target) return true;
+        return false;
+    }
+    pub fn flushCustodyInSlot(self: *SettlingData, io: Io, slot: u16) void {
+        const target = route_table.forestSlotOf(slot);
+        var flushed = false;
+        if (self.merge) |m| if (key.forestSlotOfIno(m.ino) == target) {
+            self.flushCustody(io, m.ino);
+            flushed = true;
+        };
+        if (self.custody_of) |ino| if (key.forestSlotOfIno(ino) == target) {
+            self.releaseIno(io, ino);
+            flushed = true;
+        };
+        if (flushed) self.barrierData(io, &.{}) catch {};
     }
     /// The armed custody covers from `custody_floor` up.
     pub fn custodyFloor(self: *SettlingData, _: Io, ino: u64) u64 {
@@ -11843,6 +12127,45 @@ test "the handover's step 0 (rung 10 item 4): drainPendingTimesOfSlot commits th
     try testing.expectEqual(@as(u64, 1), H.Fs.timesDrainSeam(&h.fs, 0));
     try testing.expectEqual(commits0 + 2, h.store.commits);
     for (files) |f| h.release(f);
+}
+
+test "handover data safety: drainPendingTimesOfSlot flushes size-neutral write custody (not only size claims) and barriers it before the slot releases, while isSlotDataClean rejects active writes, dirty custody, and parked size claims until drained" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    const f = try h.create(1, "f", 0o644);
+    const local = try H.Fs.localOf(f);
+    // Clean initially.
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 0));
+    // Active local write in flight: isSlotDataClean returns false, and Step 0
+    // skips flushing custody while the writer is active.
+    h.data.custody_of = local;
+    var gate = try H.Fs.SlotWriteGate.enter(&h.fs, f);
+    try testing.expect(!H.Fs.slotDataCleanSeam(&h.fs, 0));
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 5));
+    _ = H.Fs.timesDrainSeam(&h.fs, 0);
+    try testing.expectEqual(@as(?u64, local), h.data.custody_of);
+    gate.release();
+    // Writer exited, dirty size-neutral custody remains (`claimOf == 0`):
+    // still NOT clean until Step 0 drains and barriers it.
+    try testing.expectEqual(@as(u64, 0), h.fs.pending.claimOf(local));
+    try testing.expect(!H.Fs.slotDataCleanSeam(&h.fs, 0));
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 5));
+    const barriers0 = h.data.data_barriers;
+    _ = H.Fs.timesDrainSeam(&h.fs, 0);
+    try testing.expectEqual(@as(?u64, null), h.data.custody_of);
+    try testing.expect(h.data.data_barriers > barriers0);
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 0));
+    // Un-journaled size claim in PendingTimes: NOT clean until drained.
+    _ = try h.fs.pending.parkClaim(local, .{ .size = 4096 });
+    try testing.expect(!H.Fs.slotDataCleanSeam(&h.fs, 0));
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 5));
+    _ = H.Fs.timesDrainSeam(&h.fs, 0);
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 0));
+    h.release(f);
 }
 
 /// The coarse clock (`now`) past `stamp`: the stamps a test compares must

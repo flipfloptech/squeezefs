@@ -120,6 +120,30 @@ pub fn expiryTickNs(deadline_ns: u64) u64 {
     return @max(deadline_ns / 4, EXPIRY_TICK_FLOOR_NS);
 }
 
+/// Holder grant-table object capacity bounds: floor 64 Ki objects (~12 MiB
+/// watch + map), ceiling 1 Mi objects (4 MiB watch array; caps holder RAM).
+pub const TOKEN_OBJECTS_FLOOR: u32 = 1 << 16;
+pub const TOKEN_OBJECTS_CEIL: u32 = 1 << 20;
+/// Proactive holder trim high-water fraction (`3 / 4` of `cap_objects`):
+/// starts reclaiming idle grants with 25% headroom so read-only scans across
+/// > `cap_objects` files never hit `TableFull`.
+const TRIM_HIGH_WATER_NUM: usize = 3;
+const TRIM_HIGH_WATER_DEN: usize = 4;
+/// Objects recalled per `sweepAndTrim` tick: capped at `RECALL_BATCH_MAX / 4`
+/// (4096 objects = 32 KiB frame, ~2 ms RTT) and `cap_objects / 4` for small caps.
+const TRIM_BATCH_MAX: usize = verbs.RECALL_BATCH_MAX / 4;
+const TRIM_BATCH_DIV: usize = 4;
+
+/// Derived holder grant-table object cap from one reader's records budget:
+/// `4 × (records_budget_bytes / TOKEN_ENTRY_BYTES)`, clamped to
+/// `[TOKEN_OBJECTS_FLOOR, TOKEN_OBJECTS_CEIL]`, so even a single reader's
+/// full cache (e.g. 89k entries at 2.78 GiB budget) or 4 concurrent readers'
+/// disjoint working sets fit without tripping `TableFull`.
+pub fn tokenObjectsCap(records_budget_bytes: u64) u32 {
+    const per_reader = records_budget_bytes / TOKEN_ENTRY_BYTES;
+    return @intCast(std.math.clamp(per_reader *| 4, @as(u64, TOKEN_OBJECTS_FLOOR), @as(u64, TOKEN_OBJECTS_CEIL)));
+}
+
 comptime {
     assert(GRANT_PAGE_BUDGET == 512 * 1024);
     // A page's record charges are the encoder's heads (`buildPage`).
@@ -127,6 +151,9 @@ comptime {
     assert(MAP_RECORD_BYTES == codec.wireSize(verbs.MapRecordHead));
     assert(verbs.RECALL_BATCH_MAX == 16_384);
     assert(expiryTickNs(RECALL_DEADLINE_NS) == 11_250 * ns_per_ms);
+    assert(tokenObjectsCap(1 << 20) == TOKEN_OBJECTS_FLOOR);
+    assert(tokenObjectsCap(11_403_264) == 356_352);
+    assert(tokenObjectsCap(64 << 20) == TOKEN_OBJECTS_CEIL);
 }
 
 // ---------------------------------------------------------------------------
@@ -811,7 +838,10 @@ pub const Holder = struct {
         };
         c.contact_ns = @max(c.contact_ns, now_ns);
         const h = self.objects.getPtr(object) orelse blk: {
-            if (self.objects.count() >= self.cap_objects) return error.TableFull;
+            if (self.objects.count() >= self.cap_objects) {
+                self.sweepExpiredLocked(now_ns, null);
+                if (self.objects.count() >= self.cap_objects) return error.TableFull;
+            }
             self.objects.putAssumeCapacity(object, .{});
             // SeqCst: the grant's half of the cross-member delete's Dekker
             // pair — the grant reads the delete registry's filter after it
@@ -1255,6 +1285,7 @@ pub const Holder = struct {
         {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
+            self.sweepPinsLocked(now_ns);
             var expired: std.ArrayListUnmanaged(ClientId) = .empty;
             defer expired.deinit(self.gpa);
             var it = self.clients.iterator();
@@ -1267,6 +1298,43 @@ pub const Holder = struct {
         }
         if (n != 0) self.ack_wake.notifyWaiters(io);
         return n;
+    }
+
+    /// Periodic holder maintenance: sweep expired recall pins and dead clients,
+    /// and if live table fill reaches 75% of `cap_objects`, proactively recall
+    /// a bounded batch of idle grants so read-only scans across > `cap_objects`
+    /// objects never brick the table on `TableFull`. Returns trimmed count.
+    pub fn sweepAndTrim(self: *Holder, io: Io, now_ns: u64, pusher: Pusher) u32 {
+        _ = self.sweepExpired(io, now_ns);
+        var victims: std.ArrayListUnmanaged(Object) = .empty;
+        defer victims.deinit(self.gpa);
+        {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            const high_water: usize = (@as(usize, self.cap_objects) * TRIM_HIGH_WATER_NUM) / TRIM_HIGH_WATER_DEN;
+            if (self.objects.count() < high_water) return 0;
+            const trim_batch: usize = @min(TRIM_BATCH_MAX, @max(@as(usize, self.cap_objects) / TRIM_BATCH_DIV, 1));
+            var it = self.objects.iterator();
+            while (it.next()) |e| {
+                const obj = e.key_ptr.*;
+                if (obj == 1 and self.objects.count() > 1) continue;
+                var has_live = false;
+                for (e.value_ptr.list.items) |g| {
+                    if (!g.under_recall and g.recalled_until_ns == 0) {
+                        has_live = true;
+                        break;
+                    }
+                }
+                if (!has_live) continue;
+                victims.append(self.gpa, obj) catch break;
+                if (victims.items.len >= trim_batch) break;
+            }
+        }
+        if (victims.items.len == 0) return 0;
+        std.mem.sort(Object, victims.items, {}, std.sort.asc(Object));
+        _ = self.recallAndWait(io, victims.items, .{}, pusher) catch return 0;
+        self.settle(io, victims.items);
+        return @intCast(victims.items.len);
     }
 
     /// `Grant` (spec §1.3 G3): membership first, register-then-check, a

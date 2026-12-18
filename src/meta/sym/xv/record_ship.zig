@@ -370,7 +370,12 @@ pub fn ship(resolver: ops.Resolver, volume: u16, global: u64, call: Call, lease_
             .foreign => |f| {
                 const ts = clock.monotonicNs();
                 defer stats.record_ship_phase_rtt.record(clock.monotonicNs() - ts);
-                const rep = f.link.call(f.link.ctx, .{ .record_ship = request(volume, global, call, lease_epoch) }) catch |e| switch (e) {
+                const slot = route_table.slotOf(global);
+                const req_id_plus1: u32 = if (resolver.ownAppenderOf) |of| blk: {
+                    const id = of(resolver.ctx, slot) orelse break :blk 0;
+                    break :blk if (id < std.math.maxInt(u32)) id + 1 else 0;
+                } else 0;
+                const rep = f.link.call(f.link.ctx, .{ .record_ship = request(volume, global, call, lease_epoch, req_id_plus1) }) catch |e| switch (e) {
                     error.SlotMoved, error.StaleHolderView => {
                         if (redirected) return error.SlotMoved;
                         redirected = true;
@@ -422,6 +427,9 @@ pub fn ship(resolver: ops.Resolver, volume: u16, global: u64, call: Call, lease_
                 // The LOGICAL verb landed: counted once at the terminal
                 // reply (a redirect re-dispatches the same verb; a
                 // rejection lands nothing) — `ships ≡ served` at rest.
+                if (r.offer_flags & verbs.STEP_OFFER_FLAG_OFFERED != 0) {
+                    if (resolver.on_offer) |on_off| on_off(resolver.ctx, r.offered_slot, r.holder);
+                }
                 stats.record_ships.inc();
                 if (call.isPublish()) stats.foreign_publish_ships.inc();
                 return .{ .inode = if (r.has_inode != 0) (InodeValue.decode(&std.mem.toBytes(r.inode)) catch return error.Io) else null };
@@ -430,8 +438,8 @@ pub fn ship(resolver: ops.Resolver, volume: u16, global: u64, call: Call, lease_
     }
 }
 
-fn request(volume: u16, global: u64, call: Call, lease_epoch: u64) verbs.RecordShipReq {
-    var head: verbs.RecordShipHead = .{ .volume = volume, .kind = @backingInt(@as(verbs.RecordShipKind, call)), .flags = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .reserved3 = 0, .ino = global, .lease_epoch = lease_epoch, .setattr = .none };
+fn request(volume: u16, global: u64, call: Call, lease_epoch: u64, requester_id_plus1: u32) verbs.RecordShipReq {
+    var head: verbs.RecordShipHead = .{ .volume = volume, .kind = @backingInt(@as(verbs.RecordShipKind, call)), .flags = 0, .name_len = 0, .n_proofs = 0, .value_len = 0, .requester_id_plus1 = requester_id_plus1, .ino = global, .lease_epoch = lease_epoch, .setattr = .none };
     var name: []const u8 = "";
     var value: []const u8 = "";
     var proofs: []align(1) const verbs.DmaProofWire = &.{};
@@ -785,7 +793,14 @@ pub fn RecordShipService(comptime Store: type) type {
                 error.Io => service.Answer.refused(error.InputOutput, "ship_write I/O error at holder"),
             };
             stats.foreign_write_served.inc();
-            if (self.served_ship) |ss| if (req.peer) |p| ss.note(ss.ctx, r.head.volume, route_table.slotOf(r.head.ino), p);
+            // Do NOT feed `ship_write` into `Judge.noteShip(..., wire=true)`:
+            // `ship_write` writes into the holder's RAM write-back cache
+            // without entering `door.enter` (`holderOps`), just like local
+            // writes on the same file. Calling `noteShip(..., wire=true)`
+            // subtracted 1 from `ops_h = holderOps -| served_total` while
+            // neither local nor remote writes incremented `holderOps`,
+            // driving `ops_h` to 0 and triggering spurious mid-write
+            // handovers on actively shared files (e.g. `ior-hard`).
             self.sink.noteServedData(r.head.ino);
             var w: verbs.ShipWriteReply = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .has_inode = 0, .reserved = 0, .written = res.written, .new_size = res.new_size, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) };
             if (res.inode) |v| {
@@ -826,10 +841,12 @@ pub fn RecordShipService(comptime Store: type) type {
                 },
                 .served => |s| {
                     // Durability barrier on holder's ring before replying (same law as record_ship).
-                    self.plane.apply.barrier() catch return service.Answer.refused(error.InputOutput, "merge_blocks barrier failed");
+                    self.plane.apply.barrierSlot(route_table.slotOf(r.head.ino)) catch return service.Answer.refused(error.InputOutput, "merge_blocks barrier failed");
                     stats.record_served.inc();
                     stats.foreign_publish_served.inc();
-                    if (self.served_ship) |ss| if (req.peer) |p| ss.note(ss.ctx, r.head.volume, route_table.slotOf(r.head.ino), p);
+                    if (self.served_ship) |ss| if (req.peer) |p| {
+                        _ = ss.note(ss.ctx, route_table.slotOf(r.head.ino), p, null);
+                    };
                     self.sink.noteServedData(r.head.ino);
                     return .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.served), .clipped = s.clipped, .reserved = @splat(0), .new_size = s.new_size } } };
                 },
@@ -872,15 +889,15 @@ pub fn RecordShipService(comptime Store: type) type {
                 },
             };
             const rep = self.apply(r.head.ino, call) catch |e| return switch (e) {
-                error.SlotMoved => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.slot_moved), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } },
-                error.Gone => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.gone), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } },
-                error.Conflict => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.conflict), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } },
+                error.SlotMoved => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.slot_moved), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) } } },
+                error.Gone => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.gone), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) } } },
+                error.Conflict => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.conflict), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) } } },
                 error.Deferred => service.Answer.deferred("the holder's door deferred the verb"),
                 error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving the record verb"),
                 error.ValueTooLarge => service.Answer.refused(error.ValueTooLarge, "the record value is past the cap"),
                 error.NoAttribute => blk: {
                     // An absent name is the caller's ENODATA, not a refusal.
-                    break :blk .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) } } };
+                    break :blk .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) } } };
                 },
                 // The screen's class: a publish without a face or a proof,
                 // a command on a plane without the striping face — typed
@@ -893,8 +910,18 @@ pub fn RecordShipService(comptime Store: type) type {
                     break :blk service.Answer.refused(error.InputOutput, "the holder could not apply the record verb");
                 },
             };
-            if (self.served_ship) |ss| if (req.peer) |p| ss.note(ss.ctx, r.head.volume, route_table.slotOf(r.head.ino), p);
-            var w: verbs.RecordShipReply = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .has_inode = 0, .reserved = 0, .holder = 0, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) };
+            const obj_slot = route_table.slotOf(r.head.ino);
+            const req_hint: ?ops.AppenderId = if (r.head.requester_id_plus1 != 0) r.head.requester_id_plus1 - 1 else null;
+            const offered_holder: ?ops.AppenderId = if (self.served_ship) |ss|
+                if (req.peer) |p| ss.note(ss.ctx, obj_slot, p, req_hint) else null
+            else
+                null;
+            var w: verbs.RecordShipReply = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) };
+            if (offered_holder) |h| {
+                w.offer_flags = verbs.STEP_OFFER_FLAG_OFFERED;
+                w.offered_slot = obj_slot;
+                w.holder = h;
+            }
             if (rep.inode) |v| {
                 w.has_inode = 1;
                 w.inode = std.mem.bytesToValue(verbs.InodeValueWire, &v.encode());
@@ -1172,6 +1199,7 @@ pub fn RecordShipService(comptime Store: type) type {
                     },
                 }
                 owned = false;
+                t.ack_at_apply = true;
                 a.store.commit(t) catch |e| return switch (Store.coreError(e)) {
                     error.SlotMoved => error.SlotMoved,
                     error.Deferred => error.Deferred,
@@ -1194,7 +1222,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 // The reply follows the holder's durability lane: the writer
                 // acks its application on this answer (a publish's bytes, a
                 // size claim) and cannot barrier this holder's ring itself.
-                a.barrier() catch return error.Io;
+                a.barrierSlot(route_table.slotOf(global)) catch return error.Io;
                 stats.record_served.inc();
                 if (call.isPublish()) stats.foreign_publish_served.inc();
                 self.sink.noteServed(global, call.isPublish());

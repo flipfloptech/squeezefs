@@ -222,7 +222,9 @@ pub const ring = struct {
             const end = std.math.add(u64, req.offset, req.len) catch return null;
             if (end > lifecycle.MAX_FILE_SIZE) return null;
             const local = keyIno(req.ino) orelse return null;
-            if (!fs.canDirectWrite(req.ino, local, req.flags, req.write_flags)) return null;
+            if (!fs.tryBeginDirectWrite(req.ino, local, req.flags, req.write_flags)) return null;
+            var direct_armed = true;
+            defer if (direct_armed) fs.endDirectWrite(req.ino);
             const lease_epoch = @import("../data/lease_epoch.zig");
             if (lease_epoch.inoWriteLeased(local)) return null;
             const guard = b.d.guards.tryAcquire(b.d.io, req.ino, .shared) orelse return null;
@@ -252,8 +254,11 @@ pub const ring = struct {
             };
             const lock_order = @import("../sync/lock_order.zig");
             // Both `(3)` (handed off inside `beginDirectWrite`) and `(1)` now
-            // belong to the in-flight bridge SQE until `fsDirectWriteFinish`.
+            // belong to the in-flight bridge SQE until `fsDirectWriteFinish`;
+            // `SlotWriteGate` transfers with them (`fsDirectWriteFinish` calls
+            // `endDirectWrite`).
             lock_order.handedOff(.op_guard);
+            direct_armed = false;
             const HALF_WORD_BITS = @bitSizeOf(u32);
             return .{
                 .fd = fd,
@@ -292,6 +297,7 @@ pub const ring = struct {
             const errors = @import("../core/errors.zig");
 
             const nodeid = token[0];
+            defer fs.endDirectWrite(nodeid);
             const local = token[1];
             const vol_tag = token[2];
             const map_off = token[3];

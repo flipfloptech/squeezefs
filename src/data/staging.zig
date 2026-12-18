@@ -1449,6 +1449,20 @@ pub const Segment = struct {
         return out;
     }
 
+    /// Zero-alloc predicate scan: true iff any resident staged file's ino
+    /// satisfies `pred(ctx, ino)`.
+    pub fn hasResidentMatching(self: *Segment, ctx: anytype, comptime pred: fn (@TypeOf(ctx), u64) bool) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.index.count() == 0) return false;
+        var it = self.index.valueIterator();
+        while (it.next()) |c| {
+            const sk = std.mem.bytesToValue(StagingKey, &c.*.key);
+            if (pred(ctx, sk.ino())) return true;
+        }
+        return false;
+    }
+
     /// The highest generation any resident carries (the pool's seed after a
     /// recovery: a fresh generation must beat every one still on the
     /// segment, or a superseded copy a cut left would win the next scan).
@@ -2110,6 +2124,23 @@ pub fn promoteAllAtSyncfs(gpa: Allocator, io: Io, seg: *Segment, hooks: Promotio
     var pass: SyncfsPass = .{ .residents = out, .seg = seg, .hooks = hooks };
     runPass(io, &pass, hooks.width);
     return .{ .declined = pass.declined.load(.monotonic), .no_space = pass.no_space.load(.monotonic) };
+}
+
+/// Promote every staged resident whose ino matches `pred(ctx, ino)` (used by
+/// handover Step 0 to land a departing slot's staged files while its door
+/// still admits their layout publishes).
+pub fn promoteMatching(gpa: Allocator, seg: *Segment, hooks: PromotionHooks, ctx: anytype, comptime pred: fn (@TypeOf(ctx), u64) bool) Allocator.Error!void {
+    const out = try seg.residentsAlloc(gpa);
+    defer gpa.free(out);
+    var began = false;
+    for (out) |r| {
+        if (!pred(ctx, r.key.ino())) continue;
+        if (!began) {
+            hooks.beginBatch();
+            began = true;
+        }
+        if (seg.residentGeneration(r.key) != null) _ = promoteOne(seg, hooks, r.key);
+    }
 }
 
 const SyncfsPass = struct {

@@ -1857,6 +1857,20 @@ pub const Manager = struct {
         return .{ .endpoint = null };
     }
 
+    /// Snapshot the live appender IDs with published endpoints into `out`.
+    pub fn liveAppenders(self: *Manager, out: []u32) []u32 {
+        self.verbs_lock.lockUncancelable(self.io);
+        defer self.verbs_lock.unlock(self.io);
+        var n: usize = 0;
+        for (self.endpoints.items) |row| {
+            if (n == out.len) break;
+            if (std.mem.indexOfScalar(u32, out[0..n], row.appender_id) != null) continue;
+            out[n] = row.appender_id;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
     /// The eviction's retirement (the home shard owner's death fan-out):
     /// every row published under the dead member's identity goes — the
     /// listener it names belongs to a corpse, and the port may be any

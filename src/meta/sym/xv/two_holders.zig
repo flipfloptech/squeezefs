@@ -1911,6 +1911,76 @@ test "cross-owner travelling guards and served steps contend with local kv_fs DL
     try testing.expectEqual(@as(?dlm.GuardSet, null), try f.b.locks.tryLockMany(testing.io, &.{}, &.{.{ .parent = eff_dir_b, .name = "sub", .mode = .exclusive }}));
 }
 
+test "regular-file cross-owner insert_dentry and remove_dentry take shared parent inode guard; lookupExactForeign returns child + file_type without installing tokens" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    try f.b.seedDir(DIR_B);
+    const eff_dir_b = route_table.effectiveIno(DIR_B);
+
+    // 1. Local shared hold on DIR_B MUST NOT block a regular-file cross-owner
+    //    `insert_dentry` (shared parent inode guard + exclusive dentry guard),
+    //    and a parked regular-file travelling guard MUST still exclude `.exclusive`.
+    var local_sh = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = eff_dir_b, .mode = .shared }}, &.{})).?;
+    const child = f.a.mint();
+    const reg_plan = steps.planCreate(.{ .parent = DIR_B, .name = "reg1", .child = child, .mode = S.IFREG | 0o644, .uid = 1, .gid = 2, .now = 1_000 });
+    const scope = f.a.plane.mintScope();
+    var held = try f.a.plane.acquirePlanGuards(&reg_plan, scope, false);
+    // Exclusive acquisition on DIR_B still contends while shared travelling guard is parked.
+    try testing.expectEqual(@as(?dlm.GuardSet, null), try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = eff_dir_b, .mode = .exclusive }}, &.{}));
+    const done = try f.a.plane.execute(&reg_plan, scope, 1_000);
+    try testing.expect(done.refused == null);
+    held.release(gpa);
+    local_sh.release(testing.io);
+
+    // 2. Scope-less `serveStep` for regular-file `insert_dentry` also runs cleanly
+    //    beside a local `.shared` hold on DIR_B.
+    var local_sh2 = (try f.b.locks.tryLockMany(testing.io, &.{.{ .ino = eff_dir_b, .mode = .shared }}, &.{})).?;
+    const child2 = f.a.mint();
+    const reg_plan2 = steps.planCreate(.{ .parent = DIR_B, .name = "reg2", .child = child2, .mode = S.IFREG | 0o644, .uid = 1, .gid = 2, .now = 1_000 });
+    const done2 = try f.a.plane.execute(&reg_plan2, 0, 1_000);
+    try testing.expect(done2.refused == null);
+    local_sh2.release(testing.io);
+
+    // 3. `lookupExactForeign` returns `{child, file_type}` for present entries,
+    //    null for absent entries, and `error.SlotMoved` on a local directory.
+    const found = (try f.a.plane.lookupExactForeign(DIR_B, "reg1")).?;
+    try testing.expectEqual(child, found.child);
+    try testing.expectEqual(@as(u8, @intCast(S.IFREG >> 12)), found.file_type);
+    try testing.expect((try f.a.plane.lookupExactForeign(DIR_B, "absent")) == null);
+    try testing.expectError(error.SlotMoved, f.b.plane.lookupExactForeign(DIR_B, "reg1"));
+}
+
+test "striping livePeers: flip distributes stripes to live cluster peers even when the census suppliers list omitted them" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    const PeerFn = struct {
+        fn live(ctx: *anyopaque, out: []ops.AppenderId) []ops.AppenderId {
+            const h: *Holder = @ptrCast(@alignCast(ctx));
+            out[0] = h.id;
+            out[1] = h.other().id;
+            return out[0..2];
+        }
+    };
+    f.b.plane.resolver.livePeers = &PeerFn.live;
+    var src_b: StripeSource = .{ .h = &f.b };
+    var st = try Striping.init(&f.b.plane, src_b.src(), src_b.minter(), 4, .{ .fixed = 2 });
+    defer st.deinit();
+    var src_a: StripeSource = .{ .h = &f.a };
+    f.a.plane.striping = src_a.face();
+    var supply_a: stripe.SupplyService(HolderStore) = .{ .plane = &f.a.plane };
+    supply_a.register(&f.a.svc);
+    try f.b.seedDir(DIR_B);
+    // Empty `suppliers`: `livePeers` discovers peer A (id 1) and supplies half.
+    const map = try st.flip(DIR_B, 4, &.{});
+    try testing.expectEqual(@as(u8, 4), map.k);
+    try testing.expectEqual(@as(u16, 1), route_table.slotOf(map.stripes[0]));
+    try testing.expectEqual(@as(u16, 1), route_table.slotOf(map.stripes[1]));
+    try testing.expectEqual(@as(u16, 3), route_table.slotOf(map.stripes[2]));
+    try testing.expectEqual(@as(u16, 3), route_table.slotOf(map.stripes[3]));
+}
+
 test "the stats family names every instrument of the xv namespaces" {
     var buf: [65536]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);

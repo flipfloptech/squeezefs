@@ -3153,7 +3153,7 @@ const PeerLinks = struct {
 
     /// The cross-owner plane's step sessions (`xv.set_bind.Dialer`).
     pub fn xvDialer(self: *PeerLinks) xv.set_bind.Dialer {
-        return .{ .ctx = self, .linkFor = &xvLinkFor, .onOffer = &xvOnOffer };
+        return .{ .ctx = self, .linkFor = &xvLinkFor, .onOffer = &xvOnOffer, .livePeers = &xvLivePeers };
     }
 
     fn xvLinkFor(ctx: *anyopaque, holder: u32) ?xv.ops.Link {
@@ -3164,6 +3164,29 @@ const PeerLinks = struct {
     fn xvOnOffer(ctx: *anyopaque, slot: u16, holder: u32) void {
         const self: *PeerLinks = @ptrCast(@alignCast(ctx));
         self.plane.onOfferHint(slot, holder);
+    }
+
+    fn xvLivePeers(ctx: *anyopaque, out: []u32) []u32 {
+        const self: *PeerLinks = @ptrCast(@alignCast(ctx));
+        const be0 = self.plane.set.volumes[0];
+        if (be0.sym) |s| return s.manager.liveAppenders(out);
+        var n: usize = 0;
+        const me: ?u32 = if (be0.joined) |js| js.appenderId() else null;
+        if (me != null and me.? != 0 and n < out.len) {
+            out[n] = 0;
+            n += 1;
+        }
+        self.lock.lockUncancelable(self.plane.io);
+        defer self.lock.unlock(self.plane.io);
+        var it = self.by_holder.keyIterator();
+        while (it.next()) |k| {
+            if (n == out.len) break;
+            if (me != null and k.* == me.?) continue;
+            if (std.mem.indexOfScalar(u32, out[0..n], k.*) != null) continue;
+            out[n] = k.*;
+            n += 1;
+        }
+        return out[0..n];
     }
 };
 

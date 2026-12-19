@@ -1186,23 +1186,37 @@ pub fn Striping(comptime Store: type) type {
             const dv = (self.plane.apply.readInode(dir) catch return error.Io) orelse return error.Corrupt;
             if (!economy.isDirMode(dv.mode)) return error.NotADirectory;
             if (isStripeRecord(dv)) return error.IsAStripe;
-            if ((readMap(self.src, arena, dir) catch return error.Io) != null) return error.AlreadyStriped;
+            if ((findName(self.src, arena, dir, STRIPED) catch return error.Io) != null) return error.AlreadyStriped;
             const attrs = attrsOf(dv);
             // Phase A: the supplied stripes — one BATCH per creator
-            // (heaviest first), each its share of the indices; a creator
-            // that declines or is unreachable leaves its batch to the
-            // holder.
+            // (heaviest census creators first, followed by any other known live
+            // cluster peers so no live node is left with 0 stripes if the flip
+            // fires before its first insert lands), each its share of the
+            // indices; a creator that declines or is unreachable leaves its
+            // batch to the holder.
             var stripes: [K_MAX]u64 = @splat(0);
             var supplied: [K_MAX]bool = @splat(false);
-            var creators: usize = 0;
+            var all_suppliers: [K_MAX]u32 = undefined;
+            var n_sup: usize = 0;
             const own_id = self.plane.own_id.load(.acquire);
             for (suppliers) |c| {
-                if (c != own_id) creators += 1;
+                if (c == own_id or n_sup == K_MAX) continue;
+                if (std.mem.indexOfScalar(u32, all_suppliers[0..n_sup], c) != null) continue;
+                all_suppliers[n_sup] = c;
+                n_sup += 1;
             }
-            const share = supplyShare(k, creators);
+            if (self.plane.resolver.livePeers) |lp| {
+                var peer_buf: [K_MAX]u32 = undefined;
+                for (lp(self.plane.resolver.ctx, &peer_buf)) |c| {
+                    if (c == own_id or n_sup == K_MAX) continue;
+                    if (std.mem.indexOfScalar(u32, all_suppliers[0..n_sup], c) != null) continue;
+                    all_suppliers[n_sup] = c;
+                    n_sup += 1;
+                }
+            }
+            const share = supplyShare(k, n_sup);
             var next: u8 = 0;
-            if (share > 0) for (suppliers) |c| {
-                if (c == own_id) continue;
+            if (share > 0) for (all_suppliers[0..n_sup]) |c| {
                 if (next + share > k) break;
                 var indices: [K_MAX]u8 = undefined;
                 for (0..share) |i| indices[i] = next + @as(u8, @intCast(i));

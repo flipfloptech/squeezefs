@@ -35,6 +35,7 @@ pub const Dialer = struct {
     ctx: *anyopaque,
     linkFor: *const fn (ctx: *anyopaque, holder: u32) ?ops.Link,
     onOffer: ?*const fn (ctx: *anyopaque, slot: u16, holder: u32) void = null,
+    livePeers: ?*const fn (ctx: *anyopaque, out: []u32) []u32 = null,
 };
 
 /// The plane over a set: owns the resolver's state.
@@ -54,7 +55,7 @@ pub const Bound = struct {
         const be0 = set.volumes[0];
         const own_id: u32 = if (be0.sym) |s| s.identity.mount_slot else if (be0.joined) |j| j.appenderId() else 0;
         const term: u64 = if (be0.sym) |s| s.manager.term else if (be0.joined) |j| j.core().page.term else set.setEpoch();
-        self.plane = try SetPlane.init(gpa, io, set, locks, own_id, 0, term, .{ .ctx = self, .homeOf = &homeOf, .refresh = &refresh, .localSlots = &localSlots, .ownHome = &ownHome, .linkOf = &linkOf, .ownAppenderOf = &ownAppenderOf, .on_offer = &onOffer }, ops.Seams.fromEnv(env), record.xattrValueCap(set.nodeSize()));
+        self.plane = try SetPlane.init(gpa, io, set, locks, own_id, 0, term, .{ .ctx = self, .homeOf = &homeOf, .refresh = &refresh, .localSlots = &localSlots, .ownHome = &ownHome, .linkOf = &linkOf, .ownAppenderOf = &ownAppenderOf, .on_offer = &onOffer, .livePeers = &livePeers }, ops.Seams.fromEnv(env), record.xattrValueCap(set.nodeSize()));
         self.plane.stripe_k = stripe.resolveK(env);
         return self;
     }
@@ -132,6 +133,13 @@ pub const Bound = struct {
         const self: *Bound = @ptrCast(@alignCast(ctx));
         const d = self.dialer orelse return;
         if (d.onOffer) |f| f(d.ctx, slot, holder);
+    }
+
+    fn livePeers(ctx: *anyopaque, out: []ops.AppenderId) []ops.AppenderId {
+        const self: *Bound = @ptrCast(@alignCast(ctx));
+        const d = self.dialer orelse return out[0..0];
+        const f = d.livePeers orelse return out[0..0];
+        return f(d.ctx, out);
     }
 
     /// After a `SlotMoved`: a joiner asks the manager (`ResolveSlot`), the

@@ -914,7 +914,7 @@ const echo_if_offered: u64 = abi.FUSE_ASYNC_READ | abi.FUSE_FILE_OPS | abi.FUSE_
 pub const never_advertised: u64 = abi.FUSE_POSIX_LOCKS | abi.FUSE_FLOCK_LOCKS | abi.FUSE_SPLICE_WRITE | abi.FUSE_SPLICE_MOVE |
     abi.FUSE_SPLICE_READ | abi.FUSE_POSIX_ACL | abi.FUSE_ABORT_ERROR | abi.FUSE_EXPLICIT_INVAL_DATA | abi.FUSE_AUTO_INVAL_DATA | abi.FUSE_MAP_ALIGNMENT |
     abi.FUSE_SETXATTR_EXT | abi.FUSE_INIT_RESERVED | abi.FUSE_SECURITY_CTX | abi.FUSE_HAS_INODE_DAX | abi.FUSE_CREATE_SUPP_GROUP |
-    abi.FUSE_HAS_EXPIRE_ONLY | abi.FUSE_DIRECT_IO_ALLOW_MMAP | abi.FUSE_PASSTHROUGH | abi.FUSE_NO_EXPORT_SUPPORT |
+    abi.FUSE_HAS_EXPIRE_ONLY | abi.FUSE_PASSTHROUGH | abi.FUSE_NO_EXPORT_SUPPORT |
     abi.FUSE_HAS_RESEND | abi.FUSE_ALLOW_IDMAP;
 
 pub const InitReply = struct {
@@ -983,6 +983,7 @@ pub fn buildInitReply(in: abi.fuse_init_in, p: geometry.Plan, wants: InitWants) 
     // the timeout keeps a frozen daemon from holding them all forever
     // (decision 0003 §Z).
     var flags2: u64 = abi.FUSE_OVER_IO_URING;
+    if (offered & abi.FUSE_DIRECT_IO_ALLOW_MMAP != 0) flags2 |= abi.FUSE_DIRECT_IO_ALLOW_MMAP;
     const request_timeout = offered & abi.FUSE_REQUEST_TIMEOUT != 0 and wants.request_timeout_s != 0;
     if (request_timeout) flags2 |= abi.FUSE_REQUEST_TIMEOUT;
     if (offered & abi.FUSE_HAS_SYNCFS != 0 and request_timeout) flags2 |= abi.FUSE_HAS_SYNCFS;
@@ -1698,10 +1699,11 @@ test "INIT reply never advertises POSIX_LOCKS, FLOCK_LOCKS, SPLICE_*, POSIX_ACL 
         try testing.expectEqual(@as(u64, 0), r.out.folded() & never_advertised);
         // Every classical reply bit except INIT_EXT was offered.
         try testing.expectEqual(@as(u64, 0), (@as(u64, r.out.flags) & ~abi.FUSE_INIT_EXT) & ~offered);
-        // flags2 carries only the ring bit, the request timeout (iff asked)
-        // and syncfs (only beside the timeout).
+        // flags2 carries only the ring bit, direct-IO mmap (iff offered),
+        // the request timeout (iff asked) and syncfs (only beside the timeout).
         const f2 = @as(u64, r.out.flags2) << 32;
-        try testing.expectEqual(@as(u64, 0), f2 & ~(abi.FUSE_OVER_IO_URING | abi.FUSE_REQUEST_TIMEOUT | abi.FUSE_HAS_SYNCFS));
+        try testing.expectEqual(@as(u64, 0), f2 & ~(abi.FUSE_OVER_IO_URING | abi.FUSE_DIRECT_IO_ALLOW_MMAP | abi.FUSE_REQUEST_TIMEOUT | abi.FUSE_HAS_SYNCFS));
+        try testing.expectEqual(offered & abi.FUSE_DIRECT_IO_ALLOW_MMAP != 0, f2 & abi.FUSE_DIRECT_IO_ALLOW_MMAP != 0);
         const timed = offered & abi.FUSE_REQUEST_TIMEOUT != 0 and timeout_s != 0;
         try testing.expectEqual(timed, f2 & abi.FUSE_REQUEST_TIMEOUT != 0);
         try testing.expectEqual(if (timed) timeout_s else 0, r.out.request_timeout);
@@ -1725,7 +1727,7 @@ test "INIT reply never advertises POSIX_LOCKS, FLOCK_LOCKS, SPLICE_*, POSIX_ACL 
 
 test "INIT reply never echoes bit 62 (the retired sqz FUSE_TIME_LIMITS, a bit upstream may assign to anything) nor any flags2 bit it does not implement, and leaves init_out's reserved tail (bytes 42..64) zero — over offers with every unimplemented flags2 bit set" {
     const bit62: u64 = 1 << 62;
-    const unimplemented2 = ~(abi.FUSE_OVER_IO_URING | abi.FUSE_REQUEST_TIMEOUT | abi.FUSE_HAS_SYNCFS) & ~@as(u64, std.math.maxInt(u32));
+    const unimplemented2 = ~(abi.FUSE_OVER_IO_URING | abi.FUSE_DIRECT_IO_ALLOW_MMAP | abi.FUSE_REQUEST_TIMEOUT | abi.FUSE_HAS_SYNCFS) & ~@as(u64, std.math.maxInt(u32));
     for ([_]u16{ 0, 135 }) |timeout_s| {
         const r = try buildInitReply(initIn(46, kernel_6_14_offer | bit62 | unimplemented2 | abi.FUSE_REQUEST_TIMEOUT), test_plan, .{ .request_timeout_s = timeout_s });
         try testing.expect(!r.has(bit62));

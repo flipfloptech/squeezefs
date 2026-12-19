@@ -1294,9 +1294,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// (its pages and attributes, queued on the sideband).
         const CONTENDED_SLOTS: usize = 1024;
         const CONTENDED_TTL_NS: u64 = 2 * std.time.ns_per_s;
+        /// Window after a foreign directory recall or cross-owner mutation during
+        /// which point lookups route via token-free `LookupExact` (with 0 kernel
+        /// entry TTL) instead of installing a directory token that the next
+        /// commit immediately recalls.
+        const HOT_DIR_TTL_NS: u64 = 500 * std.time.ns_per_ms; // 500 ms: bridges active mutation storms while reverting to cached tokens once read-only phases start
         const ContendedEntry = struct {
             ino: std.atomic.Value(u64) = .init(0),
             until_ns: std.atomic.Value(u64) = .init(0),
+            hot_dir_until_ns: std.atomic.Value(u64) = .init(0),
         };
 
         pub const ForeignWatch = struct {
@@ -1419,14 +1425,27 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return clock.monotonicNs() < e.until_ns.load(.monotonic);
         }
 
-        /// Called on incoming token recalls: if `global` is a foreign inode
-        /// and this mount is NOT currently executing its own direct foreign
-        /// publish / size claim on it (`foreign_direct_inflight == 0`),
-        /// another node is actively mutating it — mark it contended at once
-        /// so sub-block writes route straight to `ship_write` from write #1.
+        fn markHotForeignDir(self: *Self, local: u64) void {
+            const e = self.contendedSlot(local);
+            e.hot_dir_until_ns.store(clock.monotonicNs() + HOT_DIR_TTL_NS, .monotonic);
+            e.ino.store(local, .release);
+        }
+
+        pub fn isHotForeignDir(self: *Self, local: u64) bool {
+            const e = self.contendedSlot(local);
+            if (e.ino.load(.acquire) != local) return false;
+            return clock.monotonicNs() < e.hot_dir_until_ns.load(.monotonic);
+        }
+
+        /// Called on incoming token recalls: marks foreign directories hot so
+        /// subsequent point lookups avoid grant/recall ping-pong, and if this
+        /// mount is NOT currently executing its own direct foreign publish /
+        /// size claim on `global` (`foreign_direct_inflight == 0`), marks it
+        /// contended so sub-block writes route straight to `ship_write`.
         pub fn noteForeignRecalled(self: *Self, global: u64) void {
             if (!self.foreignSlot(global)) return;
             const local = localOf(global) catch return;
+            self.markHotForeignDir(local);
             if (self.foreign_direct_inflight[contendedSlotIdx(local)].load(.acquire) != 0) return;
             self.markContendedForeign(local);
         }
@@ -1704,6 +1723,27 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const p = self.xv.?;
             c.stage(.meta_backend_start);
             defer c.stage(.meta_backend_done);
+            // Fast path for a 2-step fresh-mint create (`[create_inode (local),
+            // insert_dentry (foreign)]`): the child inode is freshly minted and
+            // unreachable by any other op until step 1 lands, so holding ONLY the
+            // local `I{child}` guard and letting `serveStep` acquire `I{parent}`
+            // (shared for regular files) + `D{parent, name}` inline eliminates
+            // the synchronous `XvGuards` round trip with zero deadlock/livelock risk.
+            if (plan.op == .create and plan.len == 2 and plan.steps[0] == .create_inode and plan.steps[1] == .insert_dentry) {
+                const child_global = plan.steps[0].create_inode.ino;
+                const parent_global = plan.steps[1].insert_dentry.parent;
+                if (!self.foreignSlot(child_global) and self.foreignSlot(parent_global)) {
+                    var local_g = self.locks.lockManyUncancelable(self.io, &.{.{ .ino = try localOf(child_global), .mode = .exclusive }}, &.{}) catch unreachable;
+                    defer local_g.release(self.io);
+                    var left: ?sym_xv.ops.HeldOpen = null;
+                    const done = p.executeFreshCreate(plan, now(), if (c.move != null) &left else null) catch |e| {
+                        if (left) |l| self.holdOpen(c, l);
+                        return xvErr(e);
+                    };
+                    if (done.refused) |e| return e;
+                    return done;
+                }
+            }
             const scope = p.mintScope();
             var held = p.acquirePlanGuards(plan, scope, false) catch |e| return xvErr(e);
             defer held.release(self.gpa);
@@ -3272,11 +3312,35 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         }
 
         pub fn findDentry(self: *Self, parent: u64, name: []const u8) Error!?Found {
+            return self.findDentryMode(parent, name, null);
+        }
+
+        pub fn findDentryMode(self: *Self, parent: u64, name: []const u8, exact_used: ?*bool) Error!?Found {
+            const hash54 = key.dentryNameHash54(name, self.store.nameKey());
+            const parent_global = globalOf(parent);
+            // Hot mutated foreign directory: issue one token-free `LookupExact`
+            // directly at the holder instead of installing a directory token
+            // that the next commit immediately recalls.
+            if (self.xv) |p| if (!node_cache.try_only and self.isHotForeignDir(parent) and self.foreignSlot(parent_global)) {
+                if (p.lookupExactForeign(parent_global, name)) |maybe| {
+                    if (exact_used) |u| u.* = true;
+                    const ef = maybe orelse return null;
+                    const dpos: economy.DentryPos = .{
+                        .key = key.dentryKey(parent, hash54, 0),
+                        .child_ino = ef.child,
+                        .file_type = ef.file_type,
+                    };
+                    return .{ .pos = dpos, .local = try localOf(ef.child), .global = ef.child };
+                } else |e| switch (e) {
+                    // Slot moved local here: fall through to local scan.
+                    error.SlotMoved => {},
+                    else => return xvErr(e),
+                }
+            };
             // A foreign directory: the token's resident WINDOW around the
             // name's cookies (its hash orders them); a window cut inside the
             // name's run is re-served from its end until the absence is
             // definitive — bounded by the set.
-            const hash54 = key.dentryNameHash54(name, self.store.nameKey());
             var wants = read_divert.cache.Wants.forName(hash54);
             while (try self.tokenServe(parent, wants)) |served| {
                 defer served.release(self.io);
@@ -3561,6 +3625,30 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // is the drain. FOPEN_PARALLEL_DIRECT_WRITES: ≥ 7.38.
             if (self.minor >= 35 and (!self.no_open or self.writeback_timer)) f |= abi.FOPEN_NOFLUSH;
             if (self.minor >= 38) f |= abi.FOPEN_PARALLEL_DIRECT_WRITES;
+            return f;
+        }
+
+        fn openFlagsFor(self: *Self, ino: u64, flags: u32) u32 {
+            var f = self.regularOpenFlags();
+            const write_intent = flags & @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY })) != 0 or
+                flags & @as(u32, @bitCast(linux.O{ .ACCMODE = .RDWR })) != 0;
+            // Write-intent open on a foreign regular file: return `FOPEN_DIRECT_IO`
+            // (with `FOPEN_PARALLEL_DIRECT_WRITES` already set and
+            // `FUSE_DIRECT_IO_ALLOW_MMAP` negotiated at INIT so `mmap` keeps
+            // working) so unaligned writes (e.g. 47,008 B IOR-hard) ship as ONE
+            // `FUSE_WRITE` instead of splitting partial pages into two serial RTTs,
+            // and concurrent local writers bypass exclusive `inode->i_rwsem`.
+            if (write_intent and self.foreignSlot(ino)) {
+                f = (f & ~abi.FOPEN_KEEP_CACHE) | abi.FOPEN_DIRECT_IO;
+                // Multiple concurrent write-intent opens on the same foreign
+                // file on this node (e.g. multi-rank shared-file IOR-hard) are
+                // contended by definition: pre-mark contended so write #1
+                // ships straight to the holder instead of holding `(3.7)`
+                // `layout_lock` across a `token_grant` / `landForGrant` stall.
+                if (self.opens) |opens| if (opens.isOpen(ino)) {
+                    if (localOf(ino)) |local| self.markContendedForeign(local) else |_| {}
+                };
+            }
             return f;
         }
 
@@ -4055,8 +4143,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (std.mem.eql(u8, a.name, ".")) return self.lookupSelf(c, a.parent);
             if (std.mem.eql(u8, a.name, "..")) return self.lookupParent(c, a.parent);
             c.stage(.meta_backend_start);
-            const found = (try self.findChild(a.parent, a.name)) orelse {
+            var exact_used = false;
+            const found = (try self.findChildMode(a.parent, a.name, &exact_used)) orelse {
                 c.stage(.meta_backend_done);
+                if (exact_used) return error.FileNotFound;
                 const t = self.ttlsNow();
                 if (!t.negativeEnabled()) return error.FileNotFound;
                 return filesystem.Entry.negative(t.negative_ns);
@@ -4068,7 +4158,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (economy.isDirMode(v.mode)) v = try self.foldIfStriped(found.global, v);
             c.stage(.meta_backend_done);
             if (economy.isDirMode(v.mode)) self.rememberParent(found.global, a.parent);
-            return self.entryOf(found.global, v);
+            var entry = self.entryOf(found.global, v);
+            // Answered via token-free `LookupExact`: never let the kernel cache
+            // the dentry past this lookup since no directory token watches it.
+            if (exact_used) entry.entry_ttl_ns = 0;
+            return entry;
         }
 
         /// `LOOKUP(nodeid, ".")` — the kernel's handle decode
@@ -4174,12 +4268,16 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// striped parent routes the name to its stripe (the stripe first,
         /// `D`'s own tree second — LWW).
         pub fn findChild(self: *Self, parent_global: u64, name: []const u8) Error!?Found {
+            return self.findChildMode(parent_global, name, null);
+        }
+
+        fn findChildMode(self: *Self, parent_global: u64, name: []const u8, exact_used: ?*bool) Error!?Found {
             if (self.stripes) |st| if (try st.mapOf(parent_global)) |map| {
                 // A striped parent's name may live at another holder's stripe.
                 if (node_cache.try_only) return error.WouldBlock;
-                return st.locate(&map, name);
+                return st.locateMode(&map, name, exact_used);
             };
-            return self.findDentry(try localOf(parent_global), name);
+            return self.findDentryMode(try localOf(parent_global), name, exact_used);
         }
 
         /// `stat D` of a striped directory is the FOLD over its stripes
@@ -5585,7 +5683,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const local = if (reused) |g| try localOf(g) else self.store.allocateIno(parent, false, try self.gatherOptIn(parent), c.pid, kind) catch |e| return storeErr(e);
             const global = globalOf(local);
             noteSubjects(c, global, null);
-            if (self.needsIntent(&.{ parent_global, global })) return self.xvCreate(c, parent_global, logical_parent, name, child, local, global, depth);
+            if (self.needsIntent(&.{ parent_global, global })) return self.xvCreate(c, parent_global, logical_parent, name, child, local, global, depth, reused != null);
             var attempts: u32 = 0;
             while (true) : (attempts += 1) {
                 // Reserve `(0, 1)` inode quota strictly BEFORE taking `(4a)` guards.
@@ -5656,7 +5754,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 self.commit(c, t) catch |e| {
                     if (self.redispatches(e)) {
                         qres.release();
-                        return self.xvCreate(c, parent_global, logical_parent, name, child, local, global, depth);
+                        return self.xvCreate(c, parent_global, logical_parent, name, child, local, global, depth, true);
                     }
                     return e;
                 };
@@ -5714,15 +5812,30 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// own entry on the child's slot BEFORE the intent (a crash between
         /// leaves an xattr no inode owns: fsck's orphan-xattr class, never a
         /// symlink without its target).
-        fn xvCreate(self: *Self, c: *Ctx, parent_global: u64, logical_parent: u64, name: []const u8, child: NewChild, local: u64, global: u64, depth: u8) Error!filesystem.Entry {
+        fn xvCreate(self: *Self, c: *Ctx, parent_global: u64, logical_parent: u64, name: []const u8, child: NewChild, local: u64, global: u64, depth: u8, is_reissue: bool) Error!filesystem.Entry {
             const parent = try localOf(parent_global);
-            const pv = try self.readDir(parent);
+            const foreign_parent = self.foreignSlot(parent_global);
+            const striped_foreign = parent_global != logical_parent and foreign_parent;
+            if (foreign_parent) self.markHotForeignDir(parent);
+            // For a foreign stripe `S_k` of striped dir `D`, read `D`'s cached
+            // inode (which is read-mostly once `!map.migrating` and carries the
+            // true `ISGID`/`gid`/`IMMUTABLE`/`APPEND`/`projid`) rather than
+            // `readDir(S_k)`, which would install a live token on `S_k` right
+            // before `XvStep` recalls it. Dying-stripe refusal is enforced
+            // atomically by `applier.zig` and mapped to `ENOENT` on failure.
+            const pv = if (striped_foreign) try self.readDir(try localOf(logical_parent)) else try self.readDir(parent);
             if (pv.nlink == 0) return error.FileNotFound;
             try refuseCreateIn(pv);
-            try self.refuseLogicalParent(parent_global, logical_parent, false);
-            if (try self.findDentry(parent, name)) |f| {
-                if (isOwnChild(c, f.global)) return self.ownCreate(f.global, logical_parent);
-                return error.PathAlreadyExists;
+            if (!striped_foreign) try self.refuseLogicalParent(parent_global, logical_parent, false);
+            // On a first-attempt foreign create, let `XvStep(insert_dentry)`
+            // enforce EEXIST atomically at the holder without installing a
+            // throwaway directory token here; keep the check on re-issues so
+            // `isOwnChild` recovers our own child.
+            if (is_reissue or !foreign_parent) {
+                if (try self.findDentry(parent, name)) |f| {
+                    if (isOwnChild(c, f.global)) return self.ownCreate(f.global, logical_parent);
+                    return error.PathAlreadyExists;
+                }
             }
             var mode = child.mode;
             var gid = c.gid;
@@ -5756,7 +5869,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 try self.commit(c, t);
             }
             const rec_depth: u8 = if (economy.isDirMode(mode)) try self.recordDepth(depth, parent_global, logical_parent, pv) else 0;
-            const log_pv = try self.logicalParentOf(parent_global, logical_parent, pv);
+            const log_pv = if (striped_foreign) pv else try self.logicalParentOf(parent_global, logical_parent, pv);
             const proj = inheritedProject(log_pv, economy.isDirMode(mode));
             // Reserve `(0, 1)` inode quota on this creator (the child's holder)
             // before running the cross-owner intent; `xv/applier.zig` stages kind-10
@@ -5764,7 +5877,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var qres = try self.reserveQuota(.{ .uid = c.uid, .gid = gid, .projid = proj.projid }, c.uid, 0, 1);
             errdefer qres.release();
             const plan = sym_xv.steps.planCreate(.{ .parent = parent_global, .name = name, .child = global, .mode = mode, .uid = c.uid, .gid = gid, .rdev = child.rdev, .size = size, .now = now(), .flags2 = InodeValue.flags2ForDepth(rec_depth), .projid = proj.projid, .projinherit = proj.projinherit });
-            const done = try self.runPlan(c, &plan);
+            const done = self.runPlan(c, &plan) catch |e| {
+                if (e == error.PathAlreadyExists and striped_foreign) {
+                    if (self.stripes) |st| try st.refuseDying(parent_global);
+                }
+                return e;
+            };
             qres.finishActual(0, 1);
             if (economy.isDirMode(mode)) {
                 self.rememberParent(global, logical_parent);
@@ -5810,9 +5928,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         }
                         _ = try self.open(c, .{ .ino = existing.nodeid, .flags = a.flags, .open_flags = a.open_flags });
                         const fresh = try self.lookup(c, .{ .parent = a.parent, .name = a.name });
-                        return .{ .entry = fresh, .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
+                        return .{ .entry = fresh, .fh = self.mintFh(), .open_flags = self.openFlagsFor(existing.nodeid, a.flags) };
                     }
-                    return .{ .entry = existing, .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
+                    return .{ .entry = existing, .fh = self.mintFh(), .open_flags = self.openFlagsFor(existing.nodeid, a.flags) };
                 },
                 else => return err,
             };
@@ -5886,6 +6004,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// (its witness at the child's holder); a child with NO record is
         /// the dangling arm (the name goes alone, loud).
         fn xvRemove(self: *Self, c: *Ctx, parent_global: u64, logical_parent: u64, name: []const u8, found: Found, want_dir: bool) Error!void {
+            if (self.foreignSlot(parent_global)) self.markHotForeignDir(try localOf(parent_global));
             const cv = try self.readInodeOpt(found.local);
             if (cv == null) sym_xv.ops.stats.xv_cross_owner_dangling_names.fire("a name whose child has no record at its holder");
             if (cv) |v| try refuseRestricted(v);
@@ -6345,7 +6464,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 if (self.foreignSlot(a.ino)) {
                     c.releaseOpGuard();
                     _ = try self.setattr(c, .{ .ino = a.ino, .attr = .{ .size = 0, .kill_suidgid = a.open_flags & abi.FUSE_OPEN_KILL_SUIDGID != 0 } });
-                    return .{ .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
+                    return .{ .fh = self.mintFh(), .open_flags = self.openFlagsFor(a.ino, a.flags) };
                 }
                 const rec = try self.readLayout(local);
                 const kind = kindOf(rec);
@@ -6400,7 +6519,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 if (clip) |cl| _ = self.pending.retireIfStill(local, cl.after);
                 self.afterCommit(&after);
             }
-            return .{ .fh = self.mintFh(), .open_flags = self.regularOpenFlags() };
+            return .{ .fh = self.mintFh(), .open_flags = self.openFlagsFor(a.ino, a.flags) };
         }
 
         pub fn read(self: *Self, c: *Ctx, a: filesystem.ReadArgs) Error!filesystem.Data {
@@ -7906,6 +8025,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             }
             if (shared_size) |ss| {
                 return .{ .written = w.size, .written_offset = eff_offset, .new_size = ss, .inode = null };
+            }
+            if (!is_append) {
+                const sz = @max(self.pending.claimOf(local), eff_offset + w.size);
+                return .{ .written = w.size, .written_offset = eff_offset, .new_size = sz, .inode = null };
             }
             const after = self.readInodeOpt(local) catch null;
             const sz: u64 = if (after) |v| self.claimedSize(local, v) else eff_offset + w.size;
@@ -15928,18 +16051,39 @@ test "contended foreign sub-block write shortcuts to shipForeignWrite before lay
     try testing.expectEqual(@as(u32, 512), wr.size);
     try testing.expectEqual(@as(u32, 1), fw.calls);
     try testing.expectEqual(@as(u32, 0), res.grants);
-    // External recall marks an idle foreign file contended; a recall arriving
-    // while `foreign_direct_inflight` is non-zero (self-initiated publish) is ignored.
+    // External recall marks an idle foreign file contended AND marks foreign
+    // directories hot (even when `foreign_direct_inflight` is non-zero).
     const f2: u64 = 9999;
     const local2 = try H.Fs.localOf(f2);
     try testing.expect(!h.fs.isContendedForeign(local2));
+    try testing.expect(!h.fs.isHotForeignDir(local2));
     const slot2 = H.Fs.contendedSlotIdx(local2);
     _ = h.fs.foreign_direct_inflight[slot2].fetchAdd(1, .acq_rel);
     h.fs.noteForeignRecalled(f2);
     _ = h.fs.foreign_direct_inflight[slot2].fetchSub(1, .release);
     try testing.expect(!h.fs.isContendedForeign(local2));
+    try testing.expect(h.fs.isHotForeignDir(local2));
     h.fs.noteForeignRecalled(f2);
     try testing.expect(h.fs.isContendedForeign(local2));
+    // Foreign write-intent opens set FOPEN_DIRECT_IO (clearing FOPEN_KEEP_CACHE)
+    // while preserving FOPEN_PARALLEL_DIRECT_WRITES; O_RDONLY and local opens stay cached.
+    // A second concurrent write-intent open of the same foreign inode pre-marks it contended.
+    const rdonly: u32 = @bitCast(linux.O{ .ACCMODE = .RDONLY });
+    const wronly: u32 = @bitCast(linux.O{ .ACCMODE = .WRONLY });
+    const rdwr: u32 = @bitCast(linux.O{ .ACCMODE = .RDWR });
+    try testing.expect((h.fs.openFlagsFor(f2, wronly) & abi.FOPEN_DIRECT_IO) != 0);
+    try testing.expect((h.fs.openFlagsFor(f2, rdwr) & abi.FOPEN_DIRECT_IO) != 0);
+    try testing.expect((h.fs.openFlagsFor(f2, rdwr) & abi.FOPEN_KEEP_CACHE) == 0);
+    try testing.expect((h.fs.openFlagsFor(f2, rdonly) & abi.FOPEN_DIRECT_IO) == 0);
+    const f3: u64 = 10001;
+    const local3 = try H.Fs.localOf(f3);
+    try testing.expect(!h.fs.isContendedForeign(local3));
+    _ = h.fs.openFlagsFor(f3, rdwr);
+    try testing.expect(!h.fs.isContendedForeign(local3)); // 1st open: solo foreign writer stays uncontended
+    _ = try h.opens.addOpen(f3);
+    defer _ = h.opens.removeOpen(f3);
+    _ = h.fs.openFlagsFor(f3, rdwr);
+    try testing.expect(h.fs.isContendedForeign(local3)); // 2nd concurrent write-intent open pre-marks contended
     h.release(f);
 }
 

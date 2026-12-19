@@ -423,6 +423,9 @@ const Sideband = struct {
     read_armed: bool = false,
     stop: std.atomic.Value(bool) = .init(false),
     disconnected: bool = false,
+    /// In-flight direct `/dev/fuse` notify writes (`writeDirectAwaited`);
+    /// Dekker-paired with `stop` and drained in `join()` before `fuse_fd` closes.
+    direct_inflight: std.atomic.Value(u32) = .init(0),
     /// Set by `finish` after draining every deferred, ready, and in-flight
     /// cell; pairs with `awaitCell` / `takeCellUntilStop` / `takeNbCell`.
     exited: std.atomic.Value(bool) = .init(false),
@@ -844,8 +847,43 @@ const Sideband = struct {
         self.thread = std.Thread.spawn(.{}, threadMain, .{self}) catch return error.ThreadSpawnFailed;
     }
 
+    /// Direct synchronous `/dev/fuse` notify write on the calling thread
+    /// (for non-FUSE wire service threads holding no FUSE or inode locks):
+    /// avoids 4 thread hops (Sideband wake + io-wq dispatch + futex wakeup)
+    /// per served peer write while keeping exact synchronous invalidation.
+    /// Dekker-paired with `requestStop`/`join` so `fuse_fd` never closes
+    /// while a direct write is in flight.
+    fn writeDirectAwaited(self: *Sideband, comptime build: anytype, args: anytype) error{QueueFull}!void {
+        _ = self.direct_inflight.fetchAdd(1, .seq_cst);
+        defer _ = self.direct_inflight.fetchSub(1, .release);
+        if (self.stop.load(.seq_cst) or self.exited.load(.acquire)) return error.QueueFull;
+        var buf: [128]u8 = undefined;
+        const frame: codec.NotifyFrame = @call(.auto, build, .{@as([]u8, &buf)} ++ args) catch {
+            notify_dropped.inc();
+            return error.QueueFull;
+        };
+        assert(frame.body.len == 0);
+        while (true) {
+            const rc = linux.write(self.fuse_fd, frame.head.ptr, frame.head.len);
+            const e = linux.errno(rc);
+            if (e == .INTR) continue;
+            if (e == .SUCCESS) {
+                notify_sent.inc();
+                return;
+            }
+            if (e == .NOENT) {
+                notify_enoent.inc();
+                return;
+            }
+            if (e == .NOTCONN or e == .BADF) return error.QueueFull;
+            notify_failed.inc();
+            log.warn("transport: a direct awaited notify failed ({t})", .{e});
+            return;
+        }
+    }
+
     fn requestStop(self: *Sideband) void {
-        self.stop.store(true, .release);
+        self.stop.store(true, .seq_cst);
         self.ring.forceWake();
     }
 
@@ -853,6 +891,9 @@ const Sideband = struct {
         const t = self.thread orelse return;
         t.join();
         self.thread = null;
+        // Drain any wire-thread direct `/dev/fuse` writes that passed the
+        // `stop` check before `requestStop()` stored `stop = true`.
+        while (self.direct_inflight.load(.seq_cst) != 0) std.Thread.yield() catch {};
     }
 
     fn threadMain(self: *Sideband) void {
@@ -1464,6 +1505,9 @@ pub const Session = struct {
     /// inode/layout locks held; local FUSE reads never depend on it) so a peer's
     /// served write is immediately visible to buffered reads on the holder.
     pub fn notifyInvalInodeAwaited(self: *Session, ino: u64, off: i64, len: i64) error{QueueFull}!void {
+        if (self.have_sideband and self.fuse_fd >= 0) {
+            return self.sideband.writeDirectAwaited(codec.notifyInvalInode, .{ ino, off, len });
+        }
         if (off < 0) {
             return switch (self.sideband.notifyNbAwaitedOutcome(codec.notifyInvalInode, .{ ino, off, len })) {
                 .disconnected => error.QueueFull,

@@ -111,7 +111,7 @@ const HOT_DIR_RETRY_SHIFT_MAX: u5 = 9; // log2(GRANT_PAGE_BUDGET / HOT_DIR_GRANT
 /// finish between commits (~10-100 µs) while strictly bounded so `passBegin`
 /// can never AB-BA deadlock against `conveyor.resident_waiters`.
 const FAIR_BUILD_YIELD_NS: u64 = 500 * std.time.ns_per_us; // 500 µs bounded yield: breaks livelock, deadlock-free by construction
-const FAIR_BUILD_ATTEMPT: u32 = 2; // 2 retries confirm continuous commit contention before requesting a fair build yield
+const FAIR_BUILD_ATTEMPT: u32 = 1; // 1 retry confirms active commit contention before requesting a bounded fair build yield
 /// Stack-bounded wave size for concurrent recall pushes in `recallAndWait`.
 const PARALLEL_PUSH_CHUNK: usize = 16;
 /// The reader charges 128 B per cached entry (entry + bucket + index

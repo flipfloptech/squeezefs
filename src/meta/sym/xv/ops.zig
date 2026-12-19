@@ -200,6 +200,10 @@ pub const Resolver = struct {
     /// so a joiner accepts within milliseconds instead of waiting for the next
     /// membership renewal heartbeat.
     on_offer: ?*const fn (ctx: *anyopaque, slot: u16, holder: AppenderId) void = null,
+    /// Snapshot of currently known live cluster appender IDs (optional); used by
+    /// `stripe.flip` so every live node gets a share of stripes even if it had
+    /// not yet landed a foreign insert before the census flip threshold fired.
+    livePeers: ?*const fn (ctx: *anyopaque, out: []AppenderId) []AppenderId = null,
 };
 
 /// The directory striping's faces on the plane (charter §5.5 "Directory
@@ -475,8 +479,16 @@ pub fn Plane(comptime Store: type) type {
             return guards.mintScopeFor(self.own_id.load(.acquire), self.scope_seq.fetchAdd(1, .monotonic));
         }
 
+        fn parentGuardMode(pu: steps.ParentUpdate) dlm.Mode {
+            return switch (pu) {
+                .none, .shared_times => .shared,
+                .exclusive_times, .exclusive_times_bump => .exclusive,
+            };
+        }
+
         /// The op's travelling set over the plan's keys (every parent
-        /// exclusive + every name; every inode exclusive).
+        /// shared on regular-file time-only updates or exclusive on nlink/RMW
+        /// updates + every name exclusive; every non-parent inode exclusive).
         pub fn acquirePlanGuards(self: *Self, plan: *const Plan, scope: guards.Scope, discovery: bool) Error!guards.Travelling {
             var inodes: [dlm.wide_requests]dlm.InodeReq = undefined;
             var dents: [dlm.wide_requests]dlm.DentryReq = undefined;
@@ -485,14 +497,14 @@ pub fn Plane(comptime Store: type) type {
             for (plan.slice()) |s| {
                 switch (s) {
                     .remove_dentry => |x| {
-                        pushInode(&inodes, &ni, x.parent);
+                        pushInodeMode(&inodes, &ni, x.parent, parentGuardMode(x.parent_update));
                         pushDentry(&dents, &nd, x.parent, x.name);
                     },
                     .insert_dentry => |x| {
-                        pushInode(&inodes, &ni, x.parent);
+                        pushInodeMode(&inodes, &ni, x.parent, parentGuardMode(x.parent_update));
                         pushDentry(&dents, &nd, x.parent, x.name);
                     },
-                    else => pushInode(&inodes, &ni, s.homeIno()),
+                    else => pushInodeMode(&inodes, &ni, s.homeIno(), .exclusive),
                 }
             }
             // A DEAD or stale view of a key's holder re-resolves the plan's
@@ -538,10 +550,13 @@ pub fn Plane(comptime Store: type) type {
             return !sameHome(before, self.resolver.refresh(self.resolver.ctx, slot));
         }
 
-        fn pushInode(buf: []dlm.InodeReq, n: *usize, ino: u64) void {
-            for (buf[0..n.*]) |r| if (r.ino == ino) return;
+        fn pushInodeMode(buf: []dlm.InodeReq, n: *usize, ino: u64, mode: dlm.Mode) void {
+            for (buf[0..n.*]) |*r| if (r.ino == ino) {
+                if (mode == .exclusive) r.mode = .exclusive;
+                return;
+            };
             if (n.* == buf.len) return;
-            buf[n.*] = .{ .ino = ino, .mode = .exclusive };
+            buf[n.*] = .{ .ino = ino, .mode = mode };
             n.* += 1;
         }
 
@@ -613,7 +628,19 @@ pub fn Plane(comptime Store: type) type {
         /// the cadence's, as `execute`).
         pub fn executeHeld(self: *Self, plan: *const Plan, scope: guards.Scope, now: u64, held: ?*?HeldOpen) Error!Done {
             var reg: Registered = .{};
-            return self.executeInner(plan, scope, null, now, &reg) catch |e| {
+            return self.executeInner(plan, scope, null, false, now, &reg) catch |e| {
+                if (reg.home) |home| self.leaveOpen(home, reg.tx_id, reg.durable, reg.durable and retryableStep(e), held);
+                return e;
+            };
+        }
+
+        /// Fast-path `executeHeld` for a 2-step fresh-mint create where only
+        /// step 0's local child guard is held and step 1 (`insert_dentry`)
+        /// acquires its own guards inline (at the remote holder or via
+        /// `lateGuards` if the parent moved local before step 1 dispatched).
+        pub fn executeFreshCreate(self: *Self, plan: *const Plan, now: u64, held: ?*?HeldOpen) Error!Done {
+            var reg: Registered = .{};
+            return self.executeInner(plan, 0, null, true, now, &reg) catch |e| {
                 if (reg.home) |home| self.leaveOpen(home, reg.tx_id, reg.durable, reg.durable and retryableStep(e), held);
                 return e;
             };
@@ -624,7 +651,7 @@ pub fn Plane(comptime Store: type) type {
         /// eliminating the synchronous `xv_release` RPC on single-remote-step ops.
         pub fn executeWithGuards(self: *Self, plan: *const Plan, travelling: *guards.Travelling, now: u64, held: ?*?HeldOpen) Error!Done {
             var reg: Registered = .{};
-            return self.executeInner(plan, travelling.scope, travelling, now, &reg) catch |e| {
+            return self.executeInner(plan, travelling.scope, travelling, false, now, &reg) catch |e| {
                 if (reg.home) |home| self.leaveOpen(home, reg.tx_id, reg.durable, reg.durable and retryableStep(e), held);
                 return e;
             };
@@ -634,7 +661,7 @@ pub fn Plane(comptime Store: type) type {
         /// once registered in flight, and whether its record is durable.
         const Registered = struct { home: ?u64 = null, tx_id: u64 = 0, durable: bool = false };
 
-        fn executeInner(self: *Self, plan: *const Plan, scope: guards.Scope, travelling: ?*guards.Travelling, now: u64, reg: *Registered) Error!Done {
+        fn executeInner(self: *Self, plan: *const Plan, scope: guards.Scope, travelling: ?*guards.Travelling, unguarded_tail: bool, now: u64, reg: *Registered) Error!Done {
             assert(plan.len > 0);
             const t0 = clock.monotonicNs();
             stats.xv_started.inc();
@@ -662,7 +689,7 @@ pub fn Plane(comptime Store: type) type {
             const rider: applier.Rider = .{ .put = .{ .home = home, .tx_id = tx_id, .image = image } };
             var first: usize = 0;
             if (self.homeOfIno(plan.steps[0].homeIno()) == .local and route_table.slotOf(plan.steps[0].homeIno()) == home_slot) {
-                done.outcomes[0] = (try self.dispatch(tx_id, 0, plan.steps[0], rider, scope, now, .local_only, false, .{ .ack_at_apply = true })).out;
+                done.outcomes[0] = (try self.dispatch(tx_id, 0, plan.steps[0], rider, scope, now, .local_only, false, false, .{ .ack_at_apply = true })).out;
                 done.len = 1;
                 first = 1;
             } else {
@@ -692,7 +719,7 @@ pub fn Plane(comptime Store: type) type {
             var n_local_after_first: usize = 0;
             while (i < plan.len) : (i += 1) {
                 const release_scope = travelling != null and scope != 0 and i == plan.len - 1;
-                const d = self.dispatch(tx_id, i, plan.steps[i], .none, scope, now, .any, release_scope, .{ .ack_at_apply = true }) catch |e| {
+                const d = self.dispatch(tx_id, i, plan.steps[i], .none, scope, now, .any, release_scope, unguarded_tail and i > 0, .{ .ack_at_apply = true }) catch |e| {
                     // Left open: the steps before `i` are this intent's
                     // (the op held their guards) — attested in the record
                     // for the roll-forward's compensation.
@@ -835,7 +862,7 @@ pub fn Plane(comptime Store: type) type {
         /// class: the slot's home is re-resolved before the ship is given
         /// up (the roll-forward of an intent left open by a death lands at
         /// the slot's new home instead of dialling the dead one forever).
-        fn dispatch(self: *Self, tx_id: u64, idx: usize, step: Step, rider: applier.Rider, scope: guards.Scope, now: u64, arm: Arm, release_scope: bool, opts: applier.Applier(Store).CommitOpts) Error!Dispatched {
+        fn dispatch(self: *Self, tx_id: u64, idx: usize, step: Step, rider: applier.Rider, scope: guards.Scope, now: u64, arm: Arm, release_scope: bool, take_local_guard: bool, opts: applier.Applier(Store).CommitOpts) Error!Dispatched {
             var tries: u32 = 0;
             const slot = route_table.slotOf(step.homeIno());
             var home = self.resolver.homeOf(self.resolver.ctx, slot);
@@ -843,11 +870,11 @@ pub fn Plane(comptime Store: type) type {
                 switch (home) {
                     .local => {
                         // A step whose slot moved TO us mid-plan (its guards
-                        // travelled to the old holder) takes its own in the
-                        // non-parking form; a fresh mint is exempt.
+                        // travelled to the old holder) or an unguarded tail step
+                        // takes its own in the non-parking form; a fresh mint is exempt.
                         var late: tx.GuardSet = .none;
                         var contended = false;
-                        if (tries > 0 and !step.isFreshMint()) {
+                        if ((tries > 0 or take_local_guard) and !step.isFreshMint()) {
                             stats.xv_cross_owner_step_late_guards.inc();
                             late = self.lateGuards(step) orelse blk: {
                                 stats.xv_cross_owner_step_late_guard_refusals.inc();
@@ -905,14 +932,14 @@ pub fn Plane(comptime Store: type) type {
             var nd: usize = 0;
             switch (step) {
                 .remove_dentry => |x| {
-                    pushInode(&inodes, &ni, guards.dlmKey(x.parent));
+                    pushInodeMode(&inodes, &ni, guards.dlmKey(x.parent), parentGuardMode(x.parent_update));
                     pushDentry(&dents, &nd, guards.dlmKey(x.parent), x.name);
                 },
                 .insert_dentry => |x| {
-                    pushInode(&inodes, &ni, guards.dlmKey(x.parent));
+                    pushInodeMode(&inodes, &ni, guards.dlmKey(x.parent), parentGuardMode(x.parent_update));
                     pushDentry(&dents, &nd, guards.dlmKey(x.parent), x.name);
                 },
-                else => pushInode(&inodes, &ni, guards.dlmKey(step.homeIno())),
+                else => pushInodeMode(&inodes, &ni, guards.dlmKey(step.homeIno()), .exclusive),
             }
             const set = (self.locks.tryLockMany(self.io, inodes[0..ni], dents[0..nd]) catch return null) orelse return null;
             const held = self.gpa.create(HeldSet) catch return null;
@@ -1046,15 +1073,15 @@ pub fn Plane(comptime Store: type) type {
                     if (self.homeOfIno(ino) == .local) {
                         self.apply.destroyUnnamed(ino, .none) catch |e| return mapApply(e);
                     } else {
-                        _ = try self.dispatch(tx_id, idx, .{ .set_nlink = .{ .ino = ino, .pre = 1, .post = 0, .ctime = now } }, .none, scope, now, .any, false, .{});
+                        _ = try self.dispatch(tx_id, idx, .{ .set_nlink = .{ .ino = ino, .pre = 1, .post = 0, .ctime = now } }, .none, scope, now, .any, false, false, .{});
                     }
                 },
                 .remove_dentry => |x| {
                     const ft: ?u32 = if (self.readWitness(x.expect_child) catch null) |v| v.mode & economy.S.IFMT else null;
-                    _ = try self.dispatch(tx_id, idx, steps.inverse(step, ft).?, .none, scope, now, .any, false, .{});
+                    _ = try self.dispatch(tx_id, idx, steps.inverse(step, ft).?, .none, scope, now, .any, false, false, .{});
                 },
                 else => if (steps.inverse(step, null)) |inv| {
-                    _ = try self.dispatch(tx_id, idx, inv, .none, scope, now, .any, false, .{});
+                    _ = try self.dispatch(tx_id, idx, inv, .none, scope, now, .any, false, false, .{});
                 },
             }
         }
@@ -1189,7 +1216,7 @@ pub fn Plane(comptime Store: type) type {
                         continue;
                     }
                     const release_scope = scope != 0 and i == plan.len - 1;
-                    const d = self.dispatch(tx_id, i, s, .none, scope, now, .any, release_scope, .{ .ack_at_apply = true }) catch |e| {
+                    const d = self.dispatch(tx_id, i, s, .none, scope, now, .any, release_scope, false, .{ .ack_at_apply = true }) catch |e| {
                         if (held) |h| if (retryableStep(e)) {
                             // The resume's own progress attested, the
                             // intent the op's again.
@@ -1401,14 +1428,14 @@ pub fn Plane(comptime Store: type) type {
             var nd: usize = 0;
             switch (step) {
                 .remove_dentry => |x| {
-                    pushInode(&inodes, &ni, x.parent);
+                    pushInodeMode(&inodes, &ni, x.parent, parentGuardMode(x.parent_update));
                     pushDentry(&dents, &nd, x.parent, x.name);
                 },
                 .insert_dentry => |x| {
-                    pushInode(&inodes, &ni, x.parent);
+                    pushInodeMode(&inodes, &ni, x.parent, parentGuardMode(x.parent_update));
                     pushDentry(&dents, &nd, x.parent, x.name);
                 },
-                else => pushInode(&inodes, &ni, step.homeIno()),
+                else => pushInodeMode(&inodes, &ni, step.homeIno(), .exclusive),
             }
             var held: tx.GuardSet = .none;
             switch (self.parked.verdict(client, scope, inodes[0..ni], dents[0..nd])) {
@@ -1459,8 +1486,46 @@ pub fn Plane(comptime Store: type) type {
             if (self.homeOfIno(parent) != .local) return error.SlotMoved;
             return self.apply.findDentry(parent, name) catch error.Io;
         }
+
+        /// Client-side point lookup at a foreign directory's holder (`LookupExact`):
+        /// returns `{child, file_type}` or null without installing a directory token
+        /// (eliminating grant/recall ping-pong on hot mutated directories). Returns
+        /// `error.SlotMoved` if `parent` is local here so the caller reads locally.
+        pub fn lookupExactForeign(self: *Self, parent: u64, name: []const u8) Error!?ExactFound {
+            const slot = route_table.slotOf(parent);
+            var home = self.resolver.homeOf(self.resolver.ctx, slot);
+            var tries: u32 = 0;
+            while (true) {
+                switch (home) {
+                    .local => return error.SlotMoved,
+                    .foreign => |f| {
+                        return lookupExactRemoteFull(f.link, self.volume, parent, name) catch |e| switch (e) {
+                            error.SlotMoved, error.StaleHolderView => {
+                                if (tries == SLOT_MOVED_RETRIES) return error.SlotMoved;
+                                tries += 1;
+                                home = self.resolver.refresh(self.resolver.ctx, slot);
+                                continue;
+                            },
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.Deferred => return error.Deferred,
+                            else => return error.ShipFailed,
+                        };
+                    },
+                    .unreachable_ => {
+                        if (tries == SLOT_MOVED_RETRIES) return error.ShipFailed;
+                        tries += 1;
+                        home = self.resolver.refresh(self.resolver.ctx, slot);
+                    },
+                }
+            }
+        }
     };
 }
+
+pub const ExactFound = struct {
+    child: u64,
+    file_type: u8,
+};
 
 /// The holder's wire face for `XvStep` and `LookupExact`.
 pub fn StepService(comptime Store: type) type {
@@ -1542,9 +1607,14 @@ pub fn StepService(comptime Store: type) type {
     };
 }
 
-/// The caller side of `LookupExact` over a link: the child ino, or null.
-pub fn lookupExactRemote(link: Link, volume: u16, parent: u64, name: []const u8) errors.Error!?u64 {
+/// The caller side of `LookupExact` over a link: `{child, file_type}`, or null.
+pub fn lookupExactRemoteFull(link: Link, volume: u16, parent: u64, name: []const u8) errors.Error!?ExactFound {
     const rep = try link.call(link.ctx, .{ .lookup_exact = .{ .head = .{ .volume = volume, .name_len = @intCast(name.len), .reserved = 0, .reserved2 = 0, .parent = parent }, .bytes = name } });
     const d = rep.lookup_exact;
-    return if (d.present != 0) d.ino else null;
+    return if (d.present != 0) .{ .child = d.ino, .file_type = d.file_type } else null;
+}
+
+/// The caller side of `LookupExact` over a link: the child ino, or null.
+pub fn lookupExactRemote(link: Link, volume: u16, parent: u64, name: []const u8) errors.Error!?u64 {
+    return if (try lookupExactRemoteFull(link, volume, parent, name)) |f| f.child else null;
 }

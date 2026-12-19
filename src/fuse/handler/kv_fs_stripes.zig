@@ -366,28 +366,35 @@ pub fn Stripes(comptime Fs: type) type {
             }
             stats.dir_stripe_verdict_reads.inc();
             const local = try Fs.localOf(global);
-            const v = known orelse (try self.fs.readInodeOpt(local)) orelse return .plain;
-            if (!economy.isDirMode(v.mode)) return .plain;
-            if (stripe.isStripeRecord(v)) {
-                try self.lockCache();
-                defer self.lock.unlock(self.io);
-                self.stripe_of.put(self.gpa, global, 0) catch stats.dir_stripe_cache_drops.inc();
-                return .{ .stripe = 0 };
-            }
             // The commit marker first (one targeted probe); present ⇒ the
-            // whole map by name.
-            const commit = (try self.fs.findDentry(local, stripe.STRIPED)) orelse {
-                if (plain_miss == .forget) return .plain;
-                if (g) |gen| {
+            // whole map by name. On a hot recalled foreign directory (`known == null`),
+            // probe the commit marker via `LookupExact` BEFORE `readInodeOpt` so
+            // foreign creates/lookups never park on a full `Grant(D)` while the
+            // holder hammers `D` prior to flipping.
+            const commit = if (known == null and self.fs.isHotForeignDir(local))
+                (try self.fs.findDentry(local, stripe.STRIPED)) orelse return .plain
+            else blk: {
+                const v = known orelse (try self.fs.readInodeOpt(local)) orelse return .plain;
+                if (!economy.isDirMode(v.mode)) return .plain;
+                if (stripe.isStripeRecord(v)) {
                     try self.lockCache();
                     defer self.lock.unlock(self.io);
-                    if (self.plain.count() >= PLAIN_CACHE_MAX) {
-                        self.plain.clearRetainingCapacity();
-                        stats.dir_stripe_cache_flushes.inc();
-                    }
-                    self.plain.put(self.gpa, global, gen) catch stats.dir_stripe_cache_drops.inc();
+                    self.stripe_of.put(self.gpa, global, 0) catch stats.dir_stripe_cache_drops.inc();
+                    return .{ .stripe = 0 };
                 }
-                return .plain;
+                break :blk (try self.fs.findDentry(local, stripe.STRIPED)) orelse {
+                    if (plain_miss == .forget) return .plain;
+                    if (g) |gen| {
+                        try self.lockCache();
+                        defer self.lock.unlock(self.io);
+                        if (self.plain.count() >= PLAIN_CACHE_MAX) {
+                            self.plain.clearRetainingCapacity();
+                            stats.dir_stripe_cache_flushes.inc();
+                        }
+                        self.plain.put(self.gpa, global, gen) catch stats.dir_stripe_cache_drops.inc();
+                    }
+                    return .plain;
+                };
             };
             var markers: [stripe.K_MAX + 2]stripe.Marker = undefined;
             var names: [stripe.K_MAX][stripe.MARKER_NAME_LEN]u8 = undefined;
@@ -452,9 +459,13 @@ pub fn Stripes(comptime Fs: type) type {
         /// then the stripe again (a name moved between the two reads,
         /// `stripe.locateName`).
         pub fn locate(self: *Self, map: *const StripeMap, name: []const u8) Error!?Fs.Found {
+            return self.locateMode(map, name, null);
+        }
+
+        pub fn locateMode(self: *Self, map: *const StripeMap, name: []const u8, exact_used: ?*bool) Error!?Fs.Found {
             stats.dir_stripe_routed_lookups.inc();
             const r = map.routeName(name, self.fs.store.nameKey());
-            const reader: DentryReader = .{ .fs = self.fs };
+            const reader: DentryReader = .{ .fs = self.fs, .exact_used = exact_used };
             if (!map.migrating) return reader.find(r.stripe, name);
             return stripe.locateName(Fs.Found, reader, r.stripe, map.dir, name);
         }
@@ -462,21 +473,27 @@ pub fn Stripes(comptime Fs: type) type {
         /// One directory's dentries by name, global inos in.
         const DentryReader = struct {
             fs: *Fs,
+            exact_used: ?*bool = null,
             pub fn find(self: DentryReader, dir: u64, name: []const u8) Error!?Fs.Found {
-                return self.fs.findDentry(try Fs.localOf(dir), name);
+                return self.fs.findDentryMode(try Fs.localOf(dir), name, self.exact_used);
             }
         };
 
         /// A NEW name's key parent: EEXIST over `D`'s own tree, the
         /// insert keys the stripe; a dying stripe (no record / nlink 0)
-        /// refuses ENOENT; a foreign stripe is a ship.
+        /// refuses ENOENT; a foreign stripe is a ship (dying check deferred
+        /// to the atomic holder check on `XvStep` so creates never install a
+        /// throwaway token on a foreign stripe).
         pub fn insertParent(self: *Self, map: *const StripeMap, name: []const u8) Error!u64 {
             if (map.migrating) {
                 if (try self.fs.findDentry(try Fs.localOf(map.dir), name) != null) return error.PathAlreadyExists;
             }
             const r = map.routeName(name, self.fs.store.nameKey());
-            try self.refuseDying(r.stripe);
-            if (!self.plane.isLocal(r.stripe)) stripe.stats.dir_stripe_ships.inc();
+            if (self.plane.isLocal(r.stripe)) {
+                try self.refuseDying(r.stripe);
+            } else {
+                stripe.stats.dir_stripe_ships.inc();
+            }
             stats.dir_stripe_routed_mutations.inc();
             return r.stripe;
         }
@@ -488,7 +505,7 @@ pub fn Stripes(comptime Fs: type) type {
             return self.core.mutationParent(map, name, Fs.nowNs()) catch |e| return coreError(e);
         }
 
-        fn refuseDying(self: *Self, stripe_ino: u64) Error!void {
+        pub fn refuseDying(self: *Self, stripe_ino: u64) Error!void {
             const v = try self.fs.readInodeOpt(try Fs.localOf(stripe_ino));
             if (v == null or v.?.nlink == 0) {
                 stripe.stats.dir_stripe_dying_refusals.inc();

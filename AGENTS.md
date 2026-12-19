@@ -1,5 +1,7 @@
 # AGENTS.md — SqueezeFS-Zig working conventions
 
+- Always use worktrees by default
+
 **`docs/charter.md` is the specification.** Read it before touching core logic. This file
 is only the how-we-work layer on top of it.
 

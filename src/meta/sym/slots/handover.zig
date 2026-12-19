@@ -89,6 +89,11 @@ pub const TimesDrain = struct {
     /// custody (staged residents, parked blocks, overlays, rewrite epochs),
     /// and zero un-journaled size claims. Null = unarmed (portable harnesses).
     isSlotDataClean: ?*const fn (ctx: *anyopaque, slot: u16) bool = null,
+    /// Slot departure (invoked immediately before `forgetTree(slot)` on both
+    /// joiner release and manager foreign grant): seals any open packs for the
+    /// slot and clears local RAM refcounts for non-SHARED blocks owned by the
+    /// departing slot tree so round-trip handovers never leave stale RAM counts.
+    onSlotDeparted: ?*const fn (ctx: *anyopaque, slot: u16) void = null,
 };
 
 pub const Phase = enum(u8) {

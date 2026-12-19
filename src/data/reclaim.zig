@@ -114,6 +114,7 @@ const derive = @import("../core/derive.zig");
 const jc = @import("../meta/journal_core.zig");
 const mpmc = @import("../sync/mpmc.zig");
 const sync_notify = @import("../sync/notify.zig");
+const explorer = @import("../model/explorer.zig");
 const block_alloc = @import("block_alloc.zig");
 const nvme_dev = if (builtin.os.tag == .linux) @import("../io/nvme_dev.zig") else struct {};
 
@@ -599,6 +600,30 @@ const VolRow = struct {
     unsupported: Atomic(bool) = .init(false),
 };
 
+/// Durable local refcount probe over this mount's leased slot trees
+/// (charter §5.5 / §5.6: `refcount(block)` is one range probe). Used when
+/// freeing an untracked non-SHARED block from a handed-over slot so a
+/// nonterminal tenant delete NEVER ships a premature `FreeBlocks` to the
+/// holder (or fires `pack_release_untracked_noops` on the holder).
+pub const LocalRefcountProbe = struct {
+    ctx: *anyopaque,
+    refcount: *const fn (ctx: *anyopaque, vol_tag: u64, idx: u64) u32,
+};
+
+/// 64 block-indexed stripes bounding contention on the untracked release arbiter
+/// (power of 2 for bitmask indexing; active count keeps the tracked path zero-cost).
+const UNTRACKED_STRIPES: usize = 64;
+const UntrackedKey = struct { vol: u16, idx: u64 };
+const UntrackedEntry = struct {
+    count: u32 = 0,
+    saw_zero: bool = false,
+};
+const UntrackedStripe = struct {
+    lock: jc.SpinLock = .{},
+    active: Atomic(u32) = .init(0),
+    unfreed: std.AutoHashMapUnmanaged(UntrackedKey, UntrackedEntry) = .empty,
+};
+
 pub const FreeOutcome = enum {
     /// Refcount hit 0; the block's discard was elided into debt or queued.
     terminal,
@@ -672,6 +697,18 @@ pub const Reclaimer = struct {
     held: Atomic(u64) = .init(0),
     /// Frees gathered upstream of the hold (`Upstream`); null = none bound.
     upstream: Atomic(?*const Upstream) = .init(null),
+    /// Durable local refcount probe for untracked handed-over blocks.
+    local_refs: ?LocalRefcountProbe = null,
+    /// Striped in-flight release arbiter for untracked handed-over blocks:
+    /// serializes `dur == 0 ∧ count == 0` (without holding a SpinLock across
+    /// `local_refs.refcount`) so concurrent deletes of the final tenants of a
+    /// handed-over pack block emit exactly ONE terminal free (never 0 = leak,
+    /// never 2 = double-free / `block_untracked_free_refusals`).
+    untracked_stripes: [UNTRACKED_STRIPES]UntrackedStripe = @splat(.{}),
+    /// Global count of active pre-commit-to-post-free release holds (paired
+    /// with `DataPlane.hasWriteCustodyInSlot`: 0 skips the handover Step 1c
+    /// in-flight-block scan in one atomic load).
+    inflight_releases: Atomic(u64) = .init(0),
 
     pub fn init(gpa: Allocator, cfg: Config) Allocator.Error!*Reclaimer {
         const self = try gpa.create(Reclaimer);
@@ -700,6 +737,7 @@ pub const Reclaimer = struct {
     pub fn deinit(self: *Reclaimer) void {
         assert(self.worker == null and self.drainer == null);
         assert(self.held.load(.acquire) == 0);
+        for (&self.untracked_stripes) |*s| s.unfreed.deinit(self.gpa);
         self.hold_open.deinit(self.gpa);
         self.hold_sealed.deinit(self.gpa);
         self.overflow.deinit(self.gpa);
@@ -729,6 +767,95 @@ pub const Reclaimer = struct {
     pub fn setDurableGate(self: *Reclaimer, g: DurableGate) void {
         assert(self.worker == null);
         self.durable_gate = g;
+    }
+
+    pub fn setLocalRefs(self: *Reclaimer, p: LocalRefcountProbe) void {
+        self.local_refs = p;
+    }
+
+    pub fn noteInflightRelease(self: *Reclaimer) void {
+        _ = self.inflight_releases.fetchAdd(1, .acq_rel);
+    }
+
+    pub fn dropInflightRelease(self: *Reclaimer) void {
+        _ = self.inflight_releases.fetchSub(1, .acq_rel);
+    }
+
+    pub fn hasInflightReleases(self: *const Reclaimer) bool {
+        return self.inflight_releases.load(.acquire) != 0;
+    }
+
+    fn untrackedStripe(self: *Reclaimer, idx: u64) *UntrackedStripe {
+        return &self.untracked_stripes[@intCast(idx & (UNTRACKED_STRIPES - 1))];
+    }
+
+    /// Record a pre-commit release hold for `(vol, idx)` when the block is
+    /// untracked in local RAM (a handed-over slot's block). Zero cost on the
+    /// tracked fast path (`refcount != null` or `isShared`).
+    pub fn noteReleaseHold(self: *Reclaimer, vol: u16, idx: u64) void {
+        if (self.local_refs == null) return;
+        const row = if (self.vols[vol]) |*r| r else return;
+        const alloc = row.alloc;
+        if (alloc.isShared(idx) or alloc.refcount(idx) != null) return;
+        const s = self.untrackedStripe(idx);
+        s.lock.lock();
+        defer s.lock.unlock();
+        const gop = s.unfreed.getOrPut(self.gpa, .{ .vol = vol, .idx = idx }) catch return;
+        if (gop.found_existing) {
+            gop.value_ptr.count += 1;
+        } else {
+            gop.value_ptr.* = .{ .count = 1, .saw_zero = false };
+        }
+        _ = s.active.fetchAdd(1, .acq_rel);
+    }
+
+    /// Undo `noteReleaseHold` when a releasing transaction ABANDONS without
+    /// calling `freeBlock`. Single acquire zero-check on the fast path.
+    /// Returns `true` iff a committed sibling already observed `durable == 0`
+    /// and deferred to the last remaining hold — the caller MUST complete the
+    /// ONE terminal free via `freeUntrackedWinner` so the block never leaks.
+    pub fn dropAbandonedHold(self: *Reclaimer, vol: u16, idx: u64) bool {
+        const s = self.untrackedStripe(idx);
+        if (s.active.load(.acquire) == 0) return false;
+        s.lock.lock();
+        defer s.lock.unlock();
+        if (s.unfreed.getPtr(.{ .vol = vol, .idx = idx })) |ent| {
+            _ = s.active.fetchSub(1, .acq_rel);
+            if (ent.count <= 1) {
+                const win = ent.saw_zero;
+                _ = s.unfreed.remove(.{ .vol = vol, .idx = idx });
+                return win;
+            }
+            ent.count -= 1;
+        }
+        return false;
+    }
+
+    /// Arbitrate a post-commit release of an untracked non-SHARED block:
+    /// probes `local_refs.refcount` OUTSIDE the stripe spinlock (never spinning
+    /// across B+tree / NVMe I/O), then records `saw_zero` and decrements
+    /// `count` under `s.lock`. Returns `true` iff this release is the ONE AND
+    /// ONLY true terminal free (`count == 0 and saw_zero`); `false` means
+    /// either live tenants remain in this mount's slot tree or a sibling
+    /// concurrent releaser has not yet reached `freeBlock` / `dropAbandonedHold`.
+    fn adjudicateUntrackedRelease(self: *Reclaimer, vol: u16, vol_tag: u64, idx: u64) bool {
+        const probe = self.local_refs orelse return true;
+        const dur = probe.refcount(probe.ctx, vol_tag, idx);
+        const s = self.untrackedStripe(idx);
+        s.lock.lock();
+        defer s.lock.unlock();
+        if (s.unfreed.getPtr(.{ .vol = vol, .idx = idx })) |ent| {
+            if (dur == 0) ent.saw_zero = true;
+            _ = s.active.fetchSub(1, .acq_rel);
+            if (ent.count <= 1) {
+                const win = ent.saw_zero;
+                _ = s.unfreed.remove(.{ .vol = vol, .idx = idx });
+                return win;
+            }
+            ent.count -= 1;
+            return false;
+        }
+        return dur == 0;
     }
 
     pub fn setTierPurge(self: *Reclaimer, p: TierPurge) void {
@@ -767,6 +894,35 @@ pub const Reclaimer = struct {
             stats.block_key_incarnation_refusals.fire("terminal free of a block under a stale lifetime stamp");
             return .refused;
         }
+        // Step 0½ (handed-over untracked blocks): when a slot containing a
+        // multi-tenant block (packed or same-slot cloned) was handed over to
+        // this mount, `alloc.refcount(idx)` is null (untracked in local RAM)
+        // while all remaining durable refs live in THIS mount's leased slot
+        // tree. Probe `local_refs` under the untracked arbiter before shipping
+        // or entering the holder's untracked ladder: nonterminal releases stay
+        // local (never shipping premature `FreeBlocks` that punch live tenants),
+        // and concurrent deletes of the last two tenants emit exactly ONE
+        // terminal free.
+        if (self.local_refs != null and !self.cfg.test_ship_every_free and !alloc.isShared(idx) and alloc.refcount(idx) == null) {
+            if (!self.adjudicateUntrackedRelease(vol, alloc.volTag(), idx)) return .nonterminal;
+        }
+        return self.freeBlockPastUntracked(io, vol, row, idx);
+    }
+
+    /// Complete the ONE terminal free when `dropAbandonedHold` won adjudication
+    /// (a sibling committed and observed `durable == 0` while this abandoned
+    /// hold was still active). Skips Step 0½ since adjudication already ran.
+    pub fn freeUntrackedWinner(self: *Reclaimer, io: Io, vol: u16, idx: u64, stamp: u64) FreeOutcome {
+        const row = if (self.vols[vol]) |*r| r else return .refused;
+        if (!row.alloc.liveIncarnation(idx, stamp)) {
+            stats.block_key_incarnation_refusals.fire("terminal free of a block under a stale lifetime stamp");
+            return .refused;
+        }
+        return self.freeBlockPastUntracked(io, vol, row, idx);
+    }
+
+    fn freeBlockPastUntracked(self: *Reclaimer, io: Io, vol: u16, row: *VolRow, idx: u64) FreeOutcome {
+        const alloc = row.alloc;
         // Step 1 (rung 6): a non-holder SHIPS its TERMINAL frees to the
         // holder (charter §5.5) — "the pre-branch shape was a silent local
         // leak". A reference its own RAM count still covers past this one
@@ -2634,6 +2790,223 @@ test "a device that answers NotSupported is asked once: later frees count skippe
     try testing.expectEqual(@as(u64, 1), f.rec.refused.load(.monotonic));
     try testing.expectEqual(skipped0 + 3, stats.block_free_reclaim_skipped.load());
     for ([_]u64{ 1, 3, 5 }) |b| try testing.expectEqual(block_alloc.State.free, f.alloc.stateOf(b));
+}
+
+/// Exhaustive 3-thread model of `Reclaimer`'s untracked handed-over release
+/// arbiter: concurrent deleters of a handed-over pack block where `local_refs`
+/// is probed OUTSIDE the stripe spinlock (`pc = 2`), then folded with `saw_zero`
+/// under `s.lock` (`pc = 3`). Also models a concurrent abandoning thread whose
+/// `dropAbandonedHold` completes the terminal free if a committed sibling
+/// already saw `durable == 0`.
+///
+/// Weakenings proven to fail:
+/// - `.ignore_unfreed_rem`: firing on `my_dur == 0` without waiting for
+///   `count == 0` double-frees when two threads commit before either frees.
+/// - `.no_saw_zero`: checking only `count == 0 and my_dur == 0` leaks when
+///   `T2` sees `dur == 0` and decrements first while `T0` holds a stale
+///   `my_dur > 0` (or when an abandoning thread is the last hold).
+const UntrackedReleaseModel = struct {
+    const Weakening = enum { none, ignore_unfreed_rem, no_saw_zero };
+    const Scenario = enum { three_commit, two_dur2_abandon, two_dur1_abandon };
+    var weakening: Weakening = .none;
+    var scenario: Scenario = .three_commit;
+
+    pub const thread_count: usize = 3;
+
+    pc: [3]u8 = .{ 0, 0, 0 },
+    my_dur: [3]u8 = .{ 0, 0, 0 },
+    durable: u8 = 3,
+    unfreed: u8 = 0,
+    saw_zero: bool = false,
+    freed: u8 = 0,
+    premature: bool = false,
+
+    pub fn init() UntrackedReleaseModel {
+        return switch (scenario) {
+            .three_commit => .{ .pc = .{ 0, 0, 0 }, .durable = 3 },
+            .two_dur2_abandon => .{ .pc = .{ 0, 0, 4 }, .durable = 2 },
+            .two_dur1_abandon => .{ .pc = .{ 0, 0, 4 }, .durable = 1 },
+        };
+    }
+
+    pub fn done(self: *const UntrackedReleaseModel, t: usize) bool {
+        return self.pc[t] >= 4;
+    }
+
+    pub fn step(self: *UntrackedReleaseModel, t: usize) void {
+        switch (self.pc[t]) {
+            0 => {
+                // `noteReleaseHold` (before commit).
+                self.unfreed += 1;
+                self.pc[t] = 1;
+            },
+            1 => {
+                if (t == 1 and (scenario == .two_dur2_abandon or scenario == .two_dur1_abandon)) {
+                    // Abandon path: durable ref stays; `dropAbandonedHold` runs.
+                    self.unfreed -= 1;
+                    if (weakening != .no_saw_zero and self.unfreed == 0 and self.saw_zero) {
+                        if (self.durable > 0) self.premature = true;
+                        self.freed += 1;
+                        self.saw_zero = false;
+                    } else if (self.unfreed == 0) {
+                        self.saw_zero = false;
+                    }
+                    self.pc[t] = 4;
+                } else {
+                    // Commit path: durable kind-6 delete lands.
+                    self.durable -= 1;
+                    self.pc[t] = 2;
+                }
+            },
+            2 => {
+                // Unserialized `probe.refcount` OUTSIDE the stripe spinlock.
+                self.my_dur[t] = self.durable;
+                self.pc[t] = 3;
+            },
+            3 => {
+                // `adjudicateUntrackedRelease` Step B (under stripe spinlock).
+                if (self.my_dur[t] == 0) self.saw_zero = true;
+                self.unfreed -= 1;
+                const rem = self.unfreed;
+                const fire = switch (weakening) {
+                    .ignore_unfreed_rem => self.my_dur[t] == 0,
+                    .no_saw_zero => rem == 0 and self.my_dur[t] == 0,
+                    .none => rem == 0 and self.saw_zero,
+                };
+                if (rem == 0) self.saw_zero = false;
+                if (fire) {
+                    if (self.durable > 0) self.premature = true;
+                    self.freed += 1;
+                }
+                self.pc[t] = 4;
+            },
+            else => unreachable,
+        }
+    }
+
+    pub fn invariant(self: *const UntrackedReleaseModel) !void {
+        if (self.premature) return error.PrematureFree;
+        if (self.freed > 1) return error.DoubleFree;
+    }
+
+    pub fn final(self: *const UntrackedReleaseModel) !void {
+        const expect_freed: u8 = switch (scenario) {
+            .three_commit, .two_dur1_abandon => 1,
+            .two_dur2_abandon => 0,
+        };
+        if (self.freed != expect_freed) return error.WrongFreeCount;
+        if (self.unfreed != 0) return error.UnfreedLeak;
+        if (self.saw_zero) return error.SawZeroLeak;
+    }
+};
+
+test "handed-over untracked multi-tenant pack block: non-holder suppresses nonterminal ships while local durable refs > 0, concurrent deletes of the last two tenants ship exactly ONE FreeBlocks, abandoned holds never leak or block the terminal free, and clearHandedOutRefcount clears non-SHARED while preserving SHARED" {
+    // 1. Exhaustive 3-thread model check (+ both weakening proofs).
+    UntrackedReleaseModel.weakening = .none;
+    UntrackedReleaseModel.scenario = .three_commit;
+    try explorer.expectHolds(UntrackedReleaseModel, .{});
+    UntrackedReleaseModel.scenario = .two_dur2_abandon;
+    try explorer.expectHolds(UntrackedReleaseModel, .{});
+    UntrackedReleaseModel.scenario = .two_dur1_abandon;
+    try explorer.expectHolds(UntrackedReleaseModel, .{});
+    UntrackedReleaseModel.scenario = .three_commit;
+    UntrackedReleaseModel.weakening = .ignore_unfreed_rem;
+    try explorer.expectFails(UntrackedReleaseModel, .{}, error.InvariantViolated);
+    UntrackedReleaseModel.weakening = .no_saw_zero;
+    try explorer.expectFails(UntrackedReleaseModel, .{}, error.FinalViolated);
+    UntrackedReleaseModel.scenario = .two_dur1_abandon;
+    try explorer.expectFails(UntrackedReleaseModel, .{}, error.FinalViolated);
+    UntrackedReleaseModel.weakening = .none;
+    UntrackedReleaseModel.scenario = .three_commit;
+
+    // 2. Direct Reclaimer test: non-holder freeing a 250-tenant handed-over
+    //    pack block (`alloc.refcount(idx) == null`).
+    const io = testing.io;
+    var f = try Fixture.init(.{ .budget_bytes = test_budget, .batch_ms = 0 }, .bdev_discard, 16);
+    defer f.deinit();
+    const Holder = struct {
+        shipped: u32 = 0,
+        last_idx: u64 = 0,
+        fn ship(ctx: *anyopaque, _: u64, idx: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.shipped += 1;
+            self.last_idx = idx;
+            return true;
+        }
+        fn active(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    const LocalRefs = struct {
+        count: u32 = 250,
+        fn probe(ctx: *anyopaque, _: u64, _: u64) u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.count;
+        }
+    };
+    var holder: Holder = .{};
+    var refs: LocalRefs = .{ .count = 250 };
+    f.r.setFreeTarget(0, .{ .ctx = &holder, .ship = &Holder.ship, .authorityActive = &Holder.active });
+    f.r.setLocalRefs(.{ .ctx = &refs, .refcount = &LocalRefs.probe });
+
+    // Block 5 is untracked on this non-holder (`alloc.refcount(5) == null`).
+    const blk_idx: u64 = 5;
+    try testing.expectEqual(@as(?u32, null), f.alloc.refcount(blk_idx));
+
+    // Delete tenants #1..#248 serially: durable refs stay > 0, ZERO ships!
+    var i: u32 = 0;
+    while (i < 248) : (i += 1) {
+        f.r.noteReleaseHold(0, blk_idx);
+        refs.count -= 1;
+        try testing.expectEqual(FreeOutcome.nonterminal, f.r.freeBlock(io, 0, blk_idx, block_alloc.STAMP_NONE));
+    }
+    try testing.expectEqual(@as(u32, 0), holder.shipped);
+    try testing.expectEqual(@as(u32, 2), refs.count);
+
+    // An abandoned release hold while 2 tenants remain must not interfere.
+    f.r.noteReleaseHold(0, blk_idx);
+    try testing.expect(!f.r.dropAbandonedHold(0, blk_idx));
+
+    // Concurrent deletes of the LAST TWO tenants (#249 and #250): both take
+    // `noteReleaseHold` and both commit (`refs.count: 2 -> 1 -> 0`) BEFORE
+    // either calls `freeBlock`. Exactly ONE `FreeBlocks` must ship!
+    f.r.noteReleaseHold(0, blk_idx);
+    f.r.noteReleaseHold(0, blk_idx);
+    refs.count = 0;
+    try testing.expectEqual(FreeOutcome.nonterminal, f.r.freeBlock(io, 0, blk_idx, block_alloc.STAMP_NONE));
+    try testing.expectEqual(@as(u32, 0), holder.shipped); // sibling still unfreed
+    try testing.expectEqual(FreeOutcome.nonterminal, f.r.freeBlock(io, 0, blk_idx, block_alloc.STAMP_NONE));
+    try testing.expectEqual(@as(u32, 1), holder.shipped); // exactly ONE terminal ship!
+    try testing.expectEqual(blk_idx, holder.last_idx);
+
+    // Concurrent abandon racing the sole final tenant: committed T0 observes
+    // `dur == 0` while abandoned T1 still holds `count == 2`; T1's
+    // `dropAbandonedHold` returns `true` and hands off the ONE terminal free!
+    const blk_idx2: u64 = 6;
+    refs.count = 1;
+    f.r.noteReleaseHold(0, blk_idx2); // T0
+    f.r.noteReleaseHold(0, blk_idx2); // T1 (will abandon)
+    refs.count = 0; // T0 commits
+    try testing.expectEqual(FreeOutcome.nonterminal, f.r.freeBlock(io, 0, blk_idx2, block_alloc.STAMP_NONE));
+    try testing.expectEqual(@as(u32, 1), holder.shipped); // deferred while T1 holds
+    try testing.expect(f.r.dropAbandonedHold(0, blk_idx2));
+    try testing.expectEqual(FreeOutcome.nonterminal, f.r.freeUntrackedWinner(io, 0, blk_idx2, block_alloc.STAMP_NONE));
+    try testing.expectEqual(@as(u32, 2), holder.shipped);
+    try testing.expectEqual(blk_idx2, holder.last_idx);
+
+    // 3. `clearHandedOutRefcount`: clears non-SHARED blocks while keeping bit SET
+    //    and state `.allocated`, and refuses to clear SHARED blocks.
+    try f.mintPublished(4);
+    try testing.expect(f.alloc.incrementRefcount(1));
+    try testing.expectEqual(@as(?u32, 2), f.alloc.refcount(1));
+    try testing.expect(f.alloc.clearHandedOutRefcount(1));
+    try testing.expectEqual(@as(?u32, null), f.alloc.refcount(1));
+    try testing.expect(f.alloc.bitIsSet(1));
+    try testing.expectEqual(block_alloc.State.allocated, f.alloc.stateOf(1));
+    // SHARED block is untouched.
+    f.alloc.markShared(2);
+    try testing.expect(!f.alloc.clearHandedOutRefcount(2));
+    try testing.expectEqual(@as(?u32, 1), f.alloc.refcount(2));
 }
 
 test "stats JSON names every family; config from env reads the registry rows" {

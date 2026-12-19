@@ -749,6 +749,9 @@ pub const AfterCommit = struct {
     /// `bindings` are held in flight (decision 0003 §AH.1): set by
     /// `holdAfter` before the commit, cleared by `dropAfter` after the frees.
     held: bool = false,
+    /// True once `afterCommit` ran `freeBindings` (so `dropAfter` drops the
+    /// committed hold rather than treating the release as abandoned).
+    freed: bool = false,
     /// A re-stage under the record the committed layout names (a truncate's
     /// clip, a punch's zeros) ran BEFORE the commit: a commit that does not
     /// land puts the pre-op state back (`restoreStaged`) — never the ring's
@@ -3880,7 +3883,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
 
         /// After the transaction landed: the ring release, the frees, the
         /// tree-mapped sweep's drain.
-        fn afterCommit(self: *Self, after: *const AfterCommit) void {
+        fn afterCommit(self: *Self, after: *AfterCommit) void {
             if (after.staged) |s| self.data.releaseStaged(s.key, s.generation);
             if (after.kvmap_sweep) |sw| {
                 fuse_kvmap_sweeps_kicked.inc();
@@ -3890,6 +3893,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var maps: [MAX_BINDINGS_PER_INO]Mapping = undefined;
             for (after.slice(), 0..) |e, i| maps[i] = e.mapping;
             self.data.freeBindings(self.io, maps[0..after.n]);
+            after.freed = true;
         }
 
         /// The bindings `after` frees are releases: live owners from before
@@ -3909,8 +3913,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (after.restore) |r| if (r.alloc) |a| self.gpa.free(a);
             after.restore = null;
             if (!after.held) return;
-            self.data.dropReleases(after.slice());
+            if (after.freed and @hasDecl(Data, "dropFreedReleases")) {
+                self.data.dropFreedReleases(after.slice());
+            } else {
+                self.data.dropReleases(after.slice());
+            }
             after.held = false;
+            after.freed = false;
         }
 
         /// A commit that did not land after a re-stage (`AfterCommit.restore`),
@@ -4116,8 +4125,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // The directory-parent memo feeds the handover's subtree credit.
             if (@hasDecl(Store, "bindParentMemo")) self.store.bindParentMemo(.{ .ctx = self, .parentOf = parentMemoSeam });
             // The handover's step 0 drains the departing slot's parked stamps
-            // and data custody; step 1c verifies cleanliness under `.releasing`.
-            if (@hasDecl(Store, "bindTimesDrain")) self.store.bindTimesDrain(.{ .ctx = self, .drainSlot = timesDrainSeam, .isSlotDataClean = slotDataCleanSeam });
+            // and data custody; step 1c verifies cleanliness under `.releasing`;
+            // departure seals any open packs and drops local RAM refcounts.
+            if (@hasDecl(Store, "bindTimesDrain")) self.store.bindTimesDrain(.{ .ctx = self, .drainSlot = timesDrainSeam, .isSlotDataClean = slotDataCleanSeam, .onSlotDeparted = slotDepartedSeam });
             if (@hasDecl(Data, "bindClaims")) self.data.bindClaims(.{ .ctx = self, .claimOf = claimSeam });
             fuse_killpriv_negotiated.set(@intFromBool(self.killpriv_v2));
             const syncfs_armed = a.has(abi.FUSE_HAS_SYNCFS);
@@ -8173,6 +8183,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         fn slotDataCleanSeam(ctx: *anyopaque, slot: u16) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
             return self.isSlotDataClean(slot);
+        }
+
+        fn slotDepartedSeam(ctx: *anyopaque, slot: u16) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.data_live and self.data.hasVolumes() and @hasDecl(Data, "onSlotDeparted")) {
+                self.data.onSlotDeparted(slot);
+            }
         }
 
         /// `fsync(ino)`'s durability covers the ino's parked stamp: ONE Δ

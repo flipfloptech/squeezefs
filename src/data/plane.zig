@@ -1362,8 +1362,9 @@ pub const DataPlane = struct {
         errdefer gpa.free(self.durable_marks);
         @memset(self.durable_marks, 0);
         self.reclaimer.setDurableGate(.{ .ctx = self, .vtable = &durable_gate_vtable });
+        self.reclaimer.setLocalRefs(.{ .ctx = self, .refcount = &localDurableRefcount });
         for (self.vols.rows[0..self.vols.n()]) |r| r.?.alloc.space_pending = self.reclaimer.spacePending();
-        self.reclaim_free = .{ .r = self.reclaimer, .vols = &self.vols };
+        self.reclaim_free = .{ .io = io, .r = self.reclaimer, .vols = &self.vols };
         self.reclaimer.start(io) catch return error.ReclaimRefused;
         errdefer self.reclaimer.stopAndJoin(io);
 
@@ -2688,11 +2689,38 @@ pub const DataPlane = struct {
         for (entries) |e| h.drop_fn(h.ctx, e.mapping);
     }
 
+    pub fn dropFreedReleases(self: *DataPlane, entries: []const layout.MapEntry) void {
+        const h = self.releaseHolds();
+        const f = h.drop_freed_fn orelse h.drop_fn;
+        for (entries) |e| f(h.ctx, e.mapping);
+    }
+
     /// The bindings a release frees after its commit, freed then their
     /// holds dropped (the holds were taken before the commit).
     fn freeReleased(self: *DataPlane, io: Io, bindings: []const Mapping) void {
         self.freeBindings(io, bindings);
-        self.releaseHolds().drop(bindings);
+        self.releaseHolds().dropFreed(bindings);
+    }
+
+    fn localDurableRefcount(ctx: *anyopaque, vol_tag: u64, idx: u64) u32 {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        return block_refs.refcount(self.refs_store, self.gpa, vol_tag, idx) catch 0;
+    }
+
+    /// Pack scope key for routing `slot` (charter §5.5 KD-SYM-8):
+    /// `(meta_volume << 32) | forest_slot` on an armed symmetric set so every
+    /// tenant of a pack block lives in ONE slot tree; scope 0 on an unarmed
+    /// solo mount to preserve single-pack-per-volume efficiency.
+    pub fn packScopeForSlot(self: *const DataPlane, slot: u16) u64 {
+        if (!self.backend.volumes[0].slots.armed) return self.scope;
+        const meta_vol: u32 = self.backend.volumeIndexOfSlot(slot);
+        const fs: u32 = route_table.forestSlotOf(slot);
+        return pack.packScopeKey(meta_vol, fs);
+    }
+
+    /// Pack scope key for effective key inode `ino`.
+    pub fn packScopeForIno(self: *const DataPlane, ino: u64) u64 {
+        return self.packScopeForSlot(route_table.slotOfEffective(ino));
     }
 
     /// A truncate begins: every write-side custody of `ino` lands or drops
@@ -2792,14 +2820,22 @@ pub const DataPlane = struct {
         const target = route_table.forestSlotOf(slot);
         if (self.stage) |*st| if (st.seg.hasResidentMatching(target, inoInForestSlot)) return true;
         if (self.wp.holdsCustodyMatching(target, inoInForestSlot)) return true;
-        if (self.packer) |*p| if (p.tenantsInFlight() != 0) return true;
+        if (self.packer) |*p| {
+            if (p.tenantsInFlight() != 0) return true;
+            if (p.hasOpenPackForScope(self.packScopeForSlot(slot))) return true;
+        }
+        // Defer handover while any post-commit release on a block still live in
+        // `slot` is between `hold` and `freeBindings -> dropFreed`, so
+        // `onSlotDeparted` / `forgetTree` never races an in-flight `freeBlock`.
+        if (self.reclaimer.hasInflightReleases() and self.slotHasInflightBlock(slot)) return true;
         return false;
     }
 
     /// Handover Step 0: flush every staged resident and write-side custody
     /// holder belonging to routing slot `slot` (both size-extending and
-    /// size-neutral overwrites) and barrier their data volumes while the
-    /// slot's door still admits layout publish commits.
+    /// size-neutral overwrites), seal any open packs for `slot`'s scope, and
+    /// barrier their data volumes while the slot's door still admits layout
+    /// publish commits.
     pub fn flushCustodyInSlot(self: *DataPlane, io: Io, slot: u16) void {
         const target = route_table.forestSlotOf(slot);
         if (self.stage) |*st| {
@@ -2807,6 +2843,7 @@ pub const DataPlane = struct {
                 staging.promoteMatching(self.gpa, &st.seg, st.pool.hooks, target, inoInForestSlot) catch {};
             }
         }
+        if (self.packer) |*p| _ = p.sealScope(self.packScopeForSlot(slot), .drain);
         if (!self.wp.holdsCustodyMatching(target, inoInForestSlot)) return;
         var held: std.ArrayList(u64) = .empty;
         defer held.deinit(self.gpa);
@@ -2821,6 +2858,77 @@ pub const DataPlane = struct {
         if (inos_in_slot.len == 0) return;
         for (inos_in_slot) |ino| self.wp.settleCustody(io, ino);
         self.barrierData(io, inos_in_slot) catch {};
+    }
+
+    /// Slot departure hook (invoked right before `forgetTree(slot)` on both
+    /// joiner slot release and manager foreign grant): seals any open pack for
+    /// `slot` and clears this mount's local RAM refcount for every non-SHARED
+    /// block referenced by `slot`'s `TREE_BLOCK_REFS` so another node mutating
+    /// the slot never leaves stale RAM counts here.
+    pub fn onSlotDeparted(self: *DataPlane, slot: u16) void {
+        if (self.packer) |*p| _ = p.sealScope(self.packScopeForSlot(slot), .drain);
+        _ = self.walkSlotRefBlocks(slot, .clear_handed_out);
+    }
+
+    fn slotHasInflightBlock(self: *DataPlane, slot: u16) bool {
+        return self.walkSlotRefBlocks(slot, .check_inflight);
+    }
+
+    const SlotRefWalkAction = enum { clear_handed_out, check_inflight };
+
+    fn walkSlotRefBlocks(self: *DataPlane, slot: u16, action: SlotRefWalkAction) bool {
+        const be = self.backend.volumeOfSlot(slot);
+        const t = be.slotTree(slot) orelse return false;
+        return self.walkTreeRefBlocks(t, action);
+    }
+
+    fn walkTreeRefBlocks(self: *DataPlane, t: *tree.KvTree, action: SlotRefWalkAction) bool {
+        var start = key.blockRefKey(0, 0, 0, 0);
+        const end = key.blockRefKey(std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u32));
+        var kvs: std.ArrayList(tree.KeyValue) = .empty;
+        defer tree.deinitKeyValues(self.gpa, &kvs);
+        var cost: tree.WalkCost = .{};
+        var prev_vol: u64 = 0;
+        var prev_idx: u64 = std.math.maxInt(u64);
+        var has_prev = false;
+        while (true) {
+            for (kvs.items) |*kv| kv.deinit(self.gpa);
+            kvs.clearRetainingCapacity();
+            t.rangeCounted(self.gpa, &start, &end, block_refs.SCAN_PAGE, &kvs, &cost) catch return false;
+            if (kvs.items.len == 0) break;
+            for (kvs.items) |kv| {
+                const rk = key.BlockRefKey.decode(kv.key) catch continue;
+                const vt = rk.volTag();
+                const bi = rk.blockIdx();
+                if (!has_prev or vt != prev_vol or bi != prev_idx) {
+                    if (self.vols.byTag(vt)) |v| switch (action) {
+                        .clear_handed_out => _ = v.alloc.clearHandedOutRefcount(bi),
+                        .check_inflight => if (!v.alloc.isShared(bi) and v.alloc.inflightContains(bi)) return true,
+                    };
+                    prev_vol = vt;
+                    prev_idx = bi;
+                    has_prev = true;
+                }
+            }
+            if (kvs.items.len < block_refs.SCAN_PAGE) break;
+            const last = kvs.items[kvs.items.len - 1].key;
+            if (last.len != start.len) break;
+            @memcpy(&start, last);
+            // Increment big-endian key by 1 for strict continuation.
+            var i: usize = start.len;
+            var carry = true;
+            while (i > 0 and carry) {
+                i -= 1;
+                if (start[i] == std.math.maxInt(u8)) {
+                    start[i] = 0;
+                } else {
+                    start[i] += 1;
+                    carry = false;
+                }
+            }
+            if (carry) break;
+        }
+        return false;
     }
 
     /// fsync (charter §6.4) through `fsync.zig`'s legs — the staged leg
@@ -3296,7 +3404,7 @@ pub const DataPlane = struct {
         locks.release(io);
         if (out.displaced) |d| {
             if (self.packer) |*p| p.releaseTenantRef(d);
-            self.releaseHolds().drop(&.{d});
+            self.releaseHolds().dropFreed(&.{d});
         }
         // The full-store episode (`enospc.FullStoreEpisode`): one line when
         // the store first refuses a promotion its block, one with the tally
@@ -3505,7 +3613,7 @@ pub const DataPlane = struct {
     fn promotePacked(self: *DataPlane, io: Io, ino: u64, cur: layout.Layout, coll_seq: u8, tag: u64, stored: []const u8, k: staging.StagingKey, generation: u64) Promoted {
         const p = &(self.packer orelse return .{ .ok = false });
         const st = &self.stage.?;
-        const prepared = (p.prepare(io, .{ .vol_tag = tag, .scope = self.scope }, stored, clock.monotonicCoarseNs()) catch |e| {
+        const prepared = (p.prepare(io, .{ .vol_tag = tag, .scope = self.packScopeForIno(ino) }, stored, clock.monotonicCoarseNs()) catch |e| {
             log.debug("promotion ino {d}: pack prepare refused ({t})", .{ ino, e });
             return .{ .ok = false, .no_space = e == error.StorageFull };
         }) orelse {
@@ -6563,6 +6671,65 @@ test "servedMergeBlocks maps SlotBusy and Deferred commits to SlotMoved/Deferred
     try testing.expectError(error.OutOfMemory, DataPlane.mapServedMergeError(error.OutOfMemory));
     try testing.expectError(error.Io, DataPlane.mapServedMergeError(error.Transient));
     try testing.expectEqual(record_ship.MergeFace.MergeResult.conflict, try DataPlane.mapServedMergeError(error.BlockConflict));
+}
+
+test "walkTreeRefBlocks: multi-page TREE_BLOCK_REFS walk past SCAN_PAGE detects in-flight blocks and clears non-SHARED local RAM refcounts without touching SHARED blocks" {
+    const smo = @import("../meta/smo.zig");
+    const gpa = testing.allocator;
+    const chunk: u64 = 4 * derive.MiB;
+    const tag: u64 = 0xCAFE_1234;
+
+    var vol = try smo.TestVolume.init(gpa, .{});
+    defer vol.deinit();
+    const t = try vol.createTree(.native);
+
+    const pl = try gpa.create(DataPlane);
+    defer gpa.destroy(pl);
+    pl.gpa = gpa;
+    pl.vols = .{};
+    const alloc = try block_alloc.BlockAllocator.init(gpa, .{ .vol_tag = tag, .vol = 0, .block_size = chunk, .capacity_bytes = 16 * chunk });
+    defer alloc.deinit();
+    pl.vols.add(.{ .vol_tag = tag, .ordinal = 0, .alloc = alloc, .passthrough = true, .write_cache_volatile = false });
+
+    // Mint & publish blocks 0..5: block 1 has 520 packed tenants (spanning > SCAN_PAGE=512),
+    // block 2 is SHARED, block 5 sits on page 2 with 40 tenants.
+    for (0..6) |_| {
+        const m = try alloc.allocateBlock();
+        alloc.publishBlock(m.idx);
+    }
+    try testing.expect(alloc.incrementRefcount(1));
+    alloc.markShared(2);
+    try testing.expect(alloc.incrementRefcount(5));
+
+    const ref_val = (record.BlockRefValue{ .map_blob = false, .shared = false }).encode();
+    const shared_val = (record.BlockRefValue{ .map_blob = false, .shared = true }).encode();
+    for (0..520) |i| {
+        const k = key.blockRefKey(tag, 1, 1000 + i, 0);
+        try t.insert(&k, &ref_val);
+    }
+    try t.insert(&key.blockRefKey(tag, 2, 2000, 0), &shared_val);
+    for (0..40) |i| {
+        const k = key.blockRefKey(tag, 5, 3000 + i, 0);
+        try t.insert(&k, &ref_val);
+    }
+
+    // In-flight check sees block 5 on page 2 only while held, ignoring SHARED block 2.
+    try testing.expect(!pl.walkTreeRefBlocks(t, .check_inflight));
+    alloc.holdInflight(2);
+    try testing.expect(!pl.walkTreeRefBlocks(t, .check_inflight));
+    alloc.dropInflight(2);
+    alloc.holdInflight(5);
+    try testing.expect(pl.walkTreeRefBlocks(t, .check_inflight));
+    alloc.dropInflight(5);
+    try testing.expect(!pl.walkTreeRefBlocks(t, .check_inflight));
+
+    // Departure walk clears non-SHARED blocks across BOTH pages (1 and 5) and spares SHARED block 2.
+    _ = pl.walkTreeRefBlocks(t, .clear_handed_out);
+    try testing.expectEqual(@as(?u32, null), alloc.refcount(1));
+    try testing.expect(alloc.bitIsSet(1));
+    try testing.expectEqual(@as(?u32, 1), alloc.refcount(2));
+    try testing.expectEqual(@as(?u32, null), alloc.refcount(5));
+    try testing.expect(alloc.bitIsSet(5));
 }
 
 test "stats JSON names every plane instrument" {

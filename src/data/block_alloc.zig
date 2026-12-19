@@ -1159,6 +1159,19 @@ pub const BlockAllocator = struct {
         return Refcount.releaseUnlessLast(&self.cell(idx).refcount);
     }
 
+    /// Handover / slot departure: drop this mount's local RAM refcount for a
+    /// non-SHARED block whose owning slot tree is leaving this mount. Keeps
+    /// the bitmap bit SET, state `.allocated`, and incarnation intact so the
+    /// block moves cleanly into the untracked / lessee-owned posture (preventing
+    /// stale RAM refcounts across round-trip handovers or online C3 drift while
+    /// another node mutates the slot). Returns true iff a nonzero RAM count was
+    /// cleared.
+    pub fn clearHandedOutRefcount(self: *BlockAllocator, idx: u64) bool {
+        if (idx >= self.capacity_blocks) return false;
+        if (self.isShared(idx)) return false;
+        return self.cell(idx).refcount.swap(0, .acq_rel) != 0;
+    }
+
     /// The clone side of W1: pin (SeqCst CAS) → snapshot (SeqCst load).
     /// Both are the cross-word pair's accesses; the snapshot sits AFTER the
     /// pin so the absent/unstable arm is fenced too (BA:L2047-2063).

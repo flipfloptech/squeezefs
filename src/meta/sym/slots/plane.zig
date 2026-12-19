@@ -1196,6 +1196,7 @@ pub const Plane = struct {
     /// grantee's tokens; its writes refuse at the door).
     fn foreignGrantedFn(ctx: *anyopaque, slot: u16) void {
         const self = self_(ctx);
+        if (self.times_drain) |d| if (d.onSlotDeparted) |f| f(d.ctx, slot);
         self.be.forgetTree(slot);
         self.discardMovedNodes(slot);
     }
@@ -1467,6 +1468,9 @@ pub const Plane = struct {
             // release->grant reservations).
             self.table.clearStand(slot);
             releasedFn(self, slot);
+            // Seal any open pack and drop local RAM refcounts for the
+            // departing slot tree BEFORE `forgetTree(slot)` detaches it.
+            if (self.times_drain) |d| if (d.onSlotDeparted) |f| f(d.ctx, slot);
             // The tree is the manager's now: its nodes leave this cache
             // (a successor rewrites them; nothing here frees an extent).
             self.be.forgetTree(slot);

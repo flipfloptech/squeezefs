@@ -415,7 +415,7 @@ pub const MergeOutcome = struct {
     /// The displaced releases are over: every binding freed.
     pub fn dropHolds(self: *MergeOutcome) void {
         const h = self.holds orelse return;
-        h.drop(self.slice());
+        h.dropFreed(self.slice());
         self.holds = null;
     }
 };
@@ -424,12 +424,14 @@ pub const MergeOutcome = struct {
 /// until its free (decision 0003 §AH.1): between the two the allocator
 /// still tracks a block no durable reference names and no record names the
 /// departed owner, so an online census reads it as leaked unless the
-/// in-flight registry holds it. `hold` before the commit, `drop` after the
-/// free (or on the path that abandons the release), one pairing per binding.
+/// in-flight registry holds it. `hold` before the commit, `dropFreed` after
+/// the free (or `drop` on the path that abandons the release), one pairing
+/// per binding.
 pub const ReleaseHolds = struct {
     ctx: *anyopaque,
     hold_fn: *const fn (ctx: *anyopaque, binding: Binding) void,
     drop_fn: *const fn (ctx: *anyopaque, binding: Binding) void,
+    drop_freed_fn: ?*const fn (ctx: *anyopaque, binding: Binding) void = null,
 
     pub fn hold(self: ReleaseHolds, bindings: []const Binding) void {
         for (bindings) |b| self.hold_fn(self.ctx, b);
@@ -437,6 +439,11 @@ pub const ReleaseHolds = struct {
 
     pub fn drop(self: ReleaseHolds, bindings: []const Binding) void {
         for (bindings) |b| self.drop_fn(self.ctx, b);
+    }
+
+    pub fn dropFreed(self: ReleaseHolds, bindings: []const Binding) void {
+        const f = self.drop_freed_fn orelse self.drop_fn;
+        for (bindings) |b| f(self.ctx, b);
     }
 };
 
@@ -609,6 +616,7 @@ pub const FreeSeam = struct {
 
 /// The product binding: the mount owns one and hands out `seam()`.
 pub const ReclaimFree = struct {
+    io: Io,
     r: *reclaim.Reclaimer,
     vols: *const Volumes,
 
@@ -619,19 +627,34 @@ pub const ReclaimFree = struct {
     /// The in-flight registrations of releases on these volumes (decision
     /// 0003 §AH.1); a binding on no mounted volume holds nothing.
     pub fn holds(self: *ReclaimFree) ReleaseHolds {
-        return .{ .ctx = self, .hold_fn = &holdOne, .drop_fn = &dropOne };
+        return .{ .ctx = self, .hold_fn = &holdOne, .drop_fn = &dropOne, .drop_freed_fn = &dropFreedOne };
     }
 
     fn holdOne(ctx: *anyopaque, b: Binding) void {
         const self: *ReclaimFree = @ptrCast(@alignCast(ctx));
         const v = self.vols.byTag(b.vol_tag) orelse return;
-        v.alloc.holdInflight(v.alloc.idxOf(b.offset));
+        const idx = v.alloc.idxOf(b.offset);
+        v.alloc.holdInflight(idx);
+        self.r.noteInflightRelease();
+        self.r.noteReleaseHold(@intCast(v.ordinal), idx);
     }
 
     fn dropOne(ctx: *anyopaque, b: Binding) void {
         const self: *ReclaimFree = @ptrCast(@alignCast(ctx));
         const v = self.vols.byTag(b.vol_tag) orelse return;
+        const idx = v.alloc.idxOf(b.offset);
+        if (self.r.dropAbandonedHold(@intCast(v.ordinal), idx)) {
+            _ = self.r.freeUntrackedWinner(self.io, @intCast(v.ordinal), idx, b.incarnation);
+        }
+        v.alloc.dropInflight(idx);
+        self.r.dropInflightRelease();
+    }
+
+    fn dropFreedOne(ctx: *anyopaque, b: Binding) void {
+        const self: *ReclaimFree = @ptrCast(@alignCast(ctx));
+        const v = self.vols.byTag(b.vol_tag) orelse return;
         v.alloc.dropInflight(v.alloc.idxOf(b.offset));
+        self.r.dropInflightRelease();
     }
 
     fn free(ctx: *anyopaque, io: Io, b: Binding) FreeVerdict {

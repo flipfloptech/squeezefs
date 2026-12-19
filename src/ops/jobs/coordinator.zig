@@ -438,7 +438,7 @@ pub const PlaneMover = struct {
     fn freeBinding(ctx: *anyopaque, old: layout.Mapping) void {
         const self = self_(ctx);
         self.plane.freeBindings(self.io, &.{old});
-        self.plane.releaseHolds().drop(&.{old});
+        self.plane.releaseHolds().dropFreed(&.{old});
     }
     /// The plane never crashes on cue; the pre-publish HOLD seam parks here.
     fn kill(ctx: *anyopaque, at: mover.KillPoint) mover.SeamError!void {

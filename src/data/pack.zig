@@ -454,6 +454,8 @@ const Row = struct {
 pub const max_refills: usize = 64;
 const Flight = sync.SingleFlight(PackKey, *OpenPack, max_refills);
 
+const BlockKey = struct { vol_tag: u64, base: u64 };
+
 pub const Packer = struct {
     gpa: Allocator,
     chunk: u64,
@@ -461,7 +463,9 @@ pub const Packer = struct {
     alloc: AllocSeam,
     dma: DmaSeam,
     read: ReadSeam,
-    rows: []Row,
+    rows: std.ArrayList(*Row) = .empty,
+    by_key: std.AutoHashMapUnmanaged(PackKey, *Row) = .empty,
+    by_block: std.AutoHashMapUnmanaged(BlockKey, *OpenPack) = .empty,
     rows_lock: jc.SpinLock = .{},
     /// Every pack ever opened lives until `deinit`: a vacated row's pointer
     /// may still be in a reserver's hand (the Arc the reference carried;
@@ -470,24 +474,31 @@ pub const Packer = struct {
     refill: Flight = .init,
     seq: std.atomic.Value(u64) = .init(0),
 
-    /// `capacity` rows: the data-volume count × the leased-slot bound.
+    /// `capacity` initial row reservation: the table grows dynamically as new
+    /// `(data volume, pack scope)` keys appear across slot handovers.
     pub fn init(gpa: Allocator, chunk: u64, policy: Policy, alloc: AllocSeam, dma: DmaSeam, read: ReadSeam, capacity: usize) Allocator.Error!Packer {
-        const rows = try gpa.alloc(Row, capacity);
-        @memset(rows, .{});
-        return .{ .gpa = gpa, .chunk = chunk, .policy = policy, .alloc = alloc, .dma = dma, .read = read, .rows = rows };
+        var rows: std.ArrayList(*Row) = .empty;
+        errdefer rows.deinit(gpa);
+        try rows.ensureTotalCapacity(gpa, capacity);
+        var by_key: std.AutoHashMapUnmanaged(PackKey, *Row) = .empty;
+        errdefer by_key.deinit(gpa);
+        try by_key.ensureTotalCapacity(gpa, @intCast(@min(capacity, std.math.maxInt(u32))));
+        return .{ .gpa = gpa, .chunk = chunk, .policy = policy, .alloc = alloc, .dma = dma, .read = read, .rows = rows, .by_key = by_key };
     }
 
     /// A packer torn down without a dismount pass (tests) returns its open
     /// blocks' share of the gauge.
     pub fn deinit(self: *Packer) void {
-        for (self.rows) |*r| {
-            if (!r.used) continue;
+        for (self.rows.items) |r| {
             if (r.pack.load(.acquire)) |p| if (!p.isSealed()) stats.pack_open_blocks.sub(1);
+            self.gpa.destroy(r);
         }
         stats.pack_open_scopes.set(0);
         for (self.opened.items) |p| self.gpa.destroy(p);
         self.opened.deinit(self.gpa);
-        self.gpa.free(self.rows);
+        self.by_block.deinit(self.gpa);
+        self.by_key.deinit(self.gpa);
+        self.rows.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -499,12 +510,12 @@ pub const Packer = struct {
     pub fn beginPromotionBatch(self: *Packer) void {
         self.rows_lock.lock();
         defer self.rows_lock.unlock();
-        for (self.rows) |*r| if (r.used) r.stopped.store(false, .release);
+        for (self.rows.items) |r| r.stopped.store(false, .release);
     }
 
     /// The arm of `k`'s volume is stopped for this batch.
     pub fn isStopped(self: *Packer, k: PackKey) bool {
-        const row = self.rowFor(k) catch return false;
+        const row = self.lookupRow(k) orelse return false;
         return row.stopped.load(.acquire);
     }
 
@@ -514,30 +525,35 @@ pub const Packer = struct {
         self.rows_lock.lock();
         defer self.rows_lock.unlock();
         var first = false;
-        for (self.rows) |*r| {
-            if (!r.used or r.key.vol_tag != vol_tag) continue;
+        for (self.rows.items) |r| {
+            if (r.key.vol_tag != vol_tag) continue;
             if (!r.stopped.swap(true, .acq_rel)) first = true;
         }
         return first;
     }
 
-    fn rowFor(self: *Packer, k: PackKey) error{PackTableFull}!*Row {
+    fn lookupRow(self: *Packer, k: PackKey) ?*Row {
         self.rows_lock.lock();
         defer self.rows_lock.unlock();
-        var free: ?*Row = null;
-        for (self.rows) |*r| {
-            if (r.used) {
-                if (r.key.vol_tag == k.vol_tag and r.key.scope == k.scope) return r;
-            } else if (free == null) free = r;
-        }
-        const r = free orelse return error.PackTableFull;
+        return self.by_key.get(k);
+    }
+
+    fn rowFor(self: *Packer, k: PackKey) Allocator.Error!*Row {
+        self.rows_lock.lock();
+        defer self.rows_lock.unlock();
+        if (self.by_key.get(k)) |r| return r;
+        const r = try self.gpa.create(Row);
+        errdefer self.gpa.destroy(r);
         r.* = .{ .key = k, .used = true };
+        try self.rows.append(self.gpa, r);
+        errdefer _ = self.rows.pop();
+        try self.by_key.put(self.gpa, k, r);
         return r;
     }
 
     /// The open pack of `k`, if any (gauges, tests).
     pub fn openPack(self: *Packer, k: PackKey) ?*OpenPack {
-        const r = self.rowFor(k) catch return null;
+        const r = self.lookupRow(k) orelse return null;
         const p = r.pack.load(.acquire) orelse return null;
         return if (p.isSealed()) null else p;
     }
@@ -630,6 +646,13 @@ pub const Packer = struct {
                 self.alloc.abandon(self.alloc.ctx, c.key.vol_tag, minted.offset);
                 return e;
             };
+            self.by_block.put(self.gpa, .{ .vol_tag = c.key.vol_tag, .base = minted.offset }, p) catch |e| {
+                _ = self.opened.pop();
+                self.rows_lock.unlock();
+                self.gpa.destroy(p);
+                self.alloc.abandon(self.alloc.ctx, c.key.vol_tag, minted.offset);
+                return e;
+            };
             self.rows_lock.unlock();
             stats.pack_reservation_refills.inc();
             // Install: a sealed or empty row takes it.
@@ -638,6 +661,9 @@ pub const Packer = struct {
                 if (cur) |existing| if (!existing.isSealed()) {
                     // Lost to a concurrent install: abandon the unpublished mint.
                     p.sealed.store(true, .release);
+                    self.rows_lock.lock();
+                    _ = self.by_block.remove(.{ .vol_tag = c.key.vol_tag, .base = minted.offset });
+                    self.rows_lock.unlock();
                     self.alloc.abandon(self.alloc.ctx, c.key.vol_tag, minted.offset);
                     return existing;
                 };
@@ -684,6 +710,9 @@ pub const Packer = struct {
     fn runSeal(self: *Packer, row: *Row, pack: *OpenPack, c: Census, kind: SealKind) void {
         assert(pack.isSealed());
         _ = row.pack.cmpxchgStrong(pack, null, .acq_rel, .acquire);
+        self.rows_lock.lock();
+        _ = self.by_block.remove(.{ .vol_tag = pack.vol_tag, .base = pack.base });
+        self.rows_lock.unlock();
         if (c.refcount + c.released != c.committed + c.inflight + 1) {
             stats.pack_pin_refcount_drift.fire("pack seal: refcount + released ≠ committed + inflight + 1");
         }
@@ -703,9 +732,10 @@ pub const Packer = struct {
     }
 
     fn refreshScopeGauge(self: *Packer) void {
+        self.rows_lock.lock();
+        defer self.rows_lock.unlock();
         var n: u64 = 0;
-        for (self.rows) |*r| {
-            if (!r.used) continue;
+        for (self.rows.items) |r| {
             if (r.pack.load(.acquire)) |p| if (!p.isSealed()) {
                 n += 1;
             };
@@ -719,14 +749,79 @@ pub const Packer = struct {
         self.sealAllAs(.dismount);
     }
 
+    const SealCandidate = struct { row: *Row, pack: *OpenPack };
+
     /// Every open pack sealed under `kind` (the rotation sweep's confirming
     /// census: `.rekey`).
     pub fn sealAllAs(self: *Packer, kind: SealKind) void {
-        for (self.rows) |*r| {
-            if (!r.used) continue;
-            const p = r.pack.load(.acquire) orelse continue;
-            if (self.seal(p)) |c| self.runSeal(r, p, c, kind);
+        while (true) {
+            var batch: [64]SealCandidate = undefined;
+            var n: usize = 0;
+            self.rows_lock.lock();
+            for (self.rows.items) |r| {
+                const p = r.pack.load(.acquire) orelse continue;
+                if (p.isSealed()) continue;
+                batch[n] = .{ .row = r, .pack = p };
+                n += 1;
+                if (n == batch.len) break;
+            }
+            self.rows_lock.unlock();
+            if (n == 0) return;
+            var sealed_any = false;
+            for (batch[0..n]) |item| {
+                if (self.seal(item.pack)) |c| {
+                    self.runSeal(item.row, item.pack, c, kind);
+                    sealed_any = true;
+                }
+            }
+            if (!sealed_any) return;
         }
+    }
+
+    /// Seal every open pack belonging to `scope` across all data volumes
+    /// (handover Step 0 / slot departure: no open pack pin lingers on a
+    /// departing slot). Returns the number of packs sealed.
+    pub fn sealScope(self: *Packer, scope: u64, kind: SealKind) u32 {
+        var total: u32 = 0;
+        while (true) {
+            var batch: [64]SealCandidate = undefined;
+            var n: usize = 0;
+            self.rows_lock.lock();
+            for (self.rows.items) |r| {
+                if (r.key.scope != scope) continue;
+                const p = r.pack.load(.acquire) orelse continue;
+                if (p.isSealed()) continue;
+                batch[n] = .{ .row = r, .pack = p };
+                n += 1;
+                if (n == batch.len) break;
+            }
+            self.rows_lock.unlock();
+            if (n == 0) return total;
+            var sealed_any = false;
+            for (batch[0..n]) |item| {
+                if (self.seal(item.pack)) |c| {
+                    self.runSeal(item.row, item.pack, c, kind);
+                    total += 1;
+                    sealed_any = true;
+                }
+            }
+            if (!sealed_any) return total;
+        }
+    }
+
+    /// True iff `scope` still has an unsealed open pack or any tenant in flight
+    /// (handover Step 1c cleanliness check).
+    pub fn hasOpenPackForScope(self: *Packer, scope: u64) bool {
+        self.rows_lock.lock();
+        defer self.rows_lock.unlock();
+        for (self.rows.items) |r| {
+            if (r.key.scope != scope) continue;
+            if (r.pack.load(.acquire)) |p| if (!p.isSealed()) return true;
+        }
+        for (self.opened.items) |p| {
+            if (p.scope == scope and p.inflight.load(.acquire) != 0) return true;
+        }
+        return false;
     }
 
     /// Tenants between reserve and commit/abandon over EVERY pack this
@@ -742,16 +837,20 @@ pub const Packer = struct {
 
     /// DRAIN: the mover found the open pack on its victim block.
     pub fn sealBlock(self: *Packer, vol_tag: u64, base: u64) bool {
-        for (self.rows) |*r| {
-            if (!r.used) continue;
+        self.rows_lock.lock();
+        var found: ?SealCandidate = null;
+        for (self.rows.items) |r| {
             const p = r.pack.load(.acquire) orelse continue;
             if (p.vol_tag == vol_tag and p.base == base) {
-                if (self.seal(p)) |c| {
-                    self.runSeal(r, p, c, .drain);
-                    return true;
-                }
-                return false;
+                found = .{ .row = r, .pack = p };
+                break;
             }
+        }
+        self.rows_lock.unlock();
+        const item = found orelse return false;
+        if (self.seal(item.pack)) |c| {
+            self.runSeal(item.row, item.pack, c, .drain);
+            return true;
         }
         return false;
     }
@@ -878,11 +977,10 @@ pub const Packer = struct {
 
     /// The open pack whose block is `(vol_tag, base)`, if any.
     fn openPackAt(self: *Packer, vol_tag: u64, base: u64) ?*OpenPack {
-        for (self.rows) |*r| {
-            if (!r.used) continue;
-            const p = r.pack.load(.acquire) orelse continue;
-            if (p.vol_tag == vol_tag and p.base == base) return if (p.isSealed()) null else p;
-        }
+        self.rows_lock.lock();
+        const p = self.by_block.get(.{ .vol_tag = vol_tag, .base = base });
+        self.rows_lock.unlock();
+        if (p) |pk| return if (pk.isSealed()) null else pk;
         return null;
     }
 
@@ -1010,8 +1108,9 @@ pub const Packer = struct {
     /// plan excludes the open packs and budgets the open room).
     pub fn openBlocks(self: *Packer, gpa: Allocator, out: *std.ArrayList(Placed)) Allocator.Error!u64 {
         var room: u64 = 0;
-        for (self.rows) |*r| {
-            if (!r.used) continue;
+        self.rows_lock.lock();
+        defer self.rows_lock.unlock();
+        for (self.rows.items) |r| {
             const p = r.pack.load(.acquire) orelse continue;
             if (p.isSealed()) continue;
             try out.append(gpa, .{ .vol_tag = p.vol_tag, .offset = p.base, .incarnation = p.incarnation });
@@ -1027,8 +1126,9 @@ pub const Packer = struct {
     /// The idle-tail instrument: open blocks, the oldest's age, Σ occupancy.
     pub fn census(self: *Packer, now_ns: u64) OpenCensus {
         var c: OpenCensus = .{ .blocks = 0, .max_age_ms = 0, .occupancy_permille_sum = 0 };
-        for (self.rows) |*r| {
-            if (!r.used) continue;
+        self.rows_lock.lock();
+        defer self.rows_lock.unlock();
+        for (self.rows.items) |r| {
             const p = r.pack.load(.acquire) orelse continue;
             if (p.isSealed()) continue;
             c.blocks += 1;
@@ -1835,11 +1935,16 @@ test "a refill whose OpenPack allocation fails mints nothing: OutOfMemory reache
     const gpa = testing.allocator;
     var world: World = .{ .gpa = gpa };
     defer world.deinit();
-    // Allocation 0 is the row table; 1 is the refill's OpenPack.
-    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
     var packer = try Packer.init(failing.allocator(), CHUNK, Policy.resolve(true, null, CHUNK), world.allocSeam(), world.dmaSeam(), world.readSeam(), 8);
     defer packer.deinit();
     const k: PackKey = .{ .vol_tag = 0x11, .scope = 0 };
+    // Fail the row allocation first, then the refill's OpenPack allocation:
+    // neither may mint a block in the allocator.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, packer.reserve(testing.io, k, layout.GRAIN));
+    try testing.expectEqual(@as(u32, 0), world.refcounts.count());
+    failing.fail_index = failing.alloc_index + 1;
     try testing.expectError(error.OutOfMemory, packer.reserve(testing.io, k, layout.GRAIN));
     try testing.expectEqual(@as(u32, 0), world.refcounts.count());
     failing.fail_index = std.math.maxInt(usize);
@@ -2070,6 +2175,46 @@ test "models: the pin arithmetic holds and fails without the nonzero check; the 
     SealModel.weakening = .seal_load_then_store;
     try explorer.expectFails(SealModel, .{}, error.InvariantViolated);
     SealModel.weakening = .none;
+}
+
+test "pack table grows dynamically past initial capacity and sealScope seals only the target slot's open packs across volumes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var world: World = .{ .gpa = gpa };
+    defer world.deinit();
+    // Initial capacity 2: opening 10 distinct (vol_tag, scope) keys must grow cleanly.
+    var packer = try Packer.init(gpa, CHUNK, Policy.resolve(true, null, CHUNK), world.allocSeam(), world.dmaSeam(), world.readSeam(), 2);
+    defer packer.deinit();
+    const s1 = packScopeKey(0, 11);
+    const s2 = packScopeKey(0, 12);
+    const k1_a: PackKey = .{ .vol_tag = 0x11, .scope = s1 };
+    const k1_b: PackKey = .{ .vol_tag = 0x22, .scope = s1 };
+    const k2_a: PackKey = .{ .vol_tag = 0x11, .scope = s2 };
+    const p1a = (try packer.prepare(io, k1_a, &fill(4096, 'a'), 100)).?;
+    const p1b = (try packer.prepare(io, k1_b, &fill(4096, 'b'), 100)).?;
+    const p2a = (try packer.prepare(io, k2_a, &fill(4096, 'c'), 100)).?;
+    // Open 8 more distinct scopes past initial capacity=2.
+    var extra: [8]Prepared = undefined;
+    for (0..8) |i| {
+        const ki: PackKey = .{ .vol_tag = 0x11, .scope = packScopeKey(1, @intCast(20 + i)) };
+        extra[i] = (try packer.prepare(io, ki, &fill(4096, 'x'), 100)).?;
+    }
+    try testing.expect(packer.hasOpenPackForScope(s1));
+    try testing.expect(packer.hasOpenPackForScope(s2));
+    // Land all prepared tenants before sealing s1.
+    p1a.tenant.pack.landed();
+    p1b.tenant.pack.landed();
+    p2a.tenant.pack.landed();
+    for (extra) |e| e.tenant.pack.landed();
+    // `sealScope(s1)` seals s1 on BOTH 0x11 and 0x22 while leaving s2 open.
+    try testing.expectEqual(@as(u32, 2), packer.sealScope(s1, .drain));
+    try testing.expect(!packer.hasOpenPackForScope(s1));
+    try testing.expect(packer.openPack(k1_a) == null);
+    try testing.expect(packer.openPack(k1_b) == null);
+    try testing.expect(packer.hasOpenPackForScope(s2));
+    try testing.expect(packer.openPack(k2_a) != null);
+    packer.sealAll();
+    try testing.expect(!packer.hasOpenPackForScope(s2));
 }
 
 test "stats JSON names every instrument" {

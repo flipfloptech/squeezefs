@@ -173,6 +173,47 @@ pub const STATFS_BSIZE: u32 = 4096;
 /// `f_ffree`: inos are a monotone 64-bit watermark, never reused; the
 /// report is the remaining watermark space (an over-report, never under).
 pub const INO_SPACE: u64 = 1 << 56;
+
+/// 64 per-thread cache-line-aligned lanes (8 KiB per mount): eliminates
+/// cross-core atomic RMW bouncing across concurrent writers even when all
+/// writers target a single routing slot.
+const ACTIVE_WRITE_LANES: usize = 64;
+/// 32 u32 slot buckets per 128 B lane: matches `std.atomic.cache_line` with
+/// zero padding while preserving slot selectivity for `isSlotDataClean`.
+const ACTIVE_WRITE_BUCKETS: usize = 32;
+
+const ActiveWriteLane = struct {
+    buckets: [ACTIVE_WRITE_BUCKETS]std.atomic.Value(u32) align(std.atomic.cache_line) = @splat(.init(0)),
+};
+
+const UNASSIGNED_WRITE_LANE: u8 = std.math.maxInt(u8);
+var next_active_write_lane: std.atomic.Value(u32) = .init(0);
+threadlocal var tls_active_write_lane: u8 = UNASSIGNED_WRITE_LANE;
+
+fn currentWriteLane() u8 {
+    var idx = tls_active_write_lane;
+    if (idx == UNASSIGNED_WRITE_LANE) {
+        idx = @intCast(next_active_write_lane.fetchAdd(1, .monotonic) % ACTIVE_WRITE_LANES);
+        tls_active_write_lane = idx;
+    }
+    return idx;
+}
+
+/// Identifies the `(lane, bucket)` counter raised by `SlotWriteGate` /
+/// `tryBeginDirectWrite` so `release` / `endDirectWrite` decrements the exact
+/// same cell even after fiber migration across OS threads.
+pub const SlotWriteToken = struct {
+    lane: u8 = 0,
+    bucket: u8 = 0,
+
+    pub fn packedU16(self: SlotWriteToken) u16 {
+        return (@as(u16, self.lane) << @bitSizeOf(u8)) | self.bucket;
+    }
+
+    pub fn fromPackedU16(v: u16) SlotWriteToken {
+        return .{ .lane = @intCast(v >> @bitSizeOf(u8)), .bucket = @truncate(v) };
+    }
+};
 /// A truncate's map clip and a corpse's binding gather bound the on-stack
 /// work: the inline map's deepest cap at the 256 KiB node (`(64 KiB −
 /// framing) / 48`) is 1,364 entries.
@@ -1148,14 +1189,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         qsd: ?*quota_qsd.Qsd = null,
         /// Project-scoped `statfs`/`df` query face (`QuotaPlane.queryProjectStatfs`).
         statfs_quota: ?ProjectStatfsSeam = null,
-        /// Per-slot-stripe active local write counts (Dekker write-side gate
-        /// pairing with `LeaseTable.beginRelease` `.seq_cst` store of `.releasing`
-        /// and handover Step 1c's `isSlotDataClean` `.seq_cst` load). Each stripe
-        /// sits on its own cache line so concurrent multi-file writers never
-        /// false-share.
-        slot_active_writes: [ACTIVE_WRITE_STRIPES]OwnLine(std.atomic.Value(u32)) = @splat(.{ .v = .init(0) }),
-
-        const ACTIVE_WRITE_STRIPES: usize = 32; // 32 cache-line-padded stripes (4 KiB): bounds concurrent writer false-sharing across active slots
+        /// Per-thread-lane × slot-bucket active local write counts (Dekker
+        /// write-side gate pairing with `LeaseTable.beginRelease` `.seq_cst`
+        /// store of `.releasing` and handover Step 1c's `isSlotDataClean`
+        /// `.seq_cst` load). Each thread owns a cache-line-aligned lane so
+        /// concurrent writers never bounce cache lines even on the same slot.
+        active_write_lanes: [ACTIVE_WRITE_LANES]ActiveWriteLane = @splat(.{}),
 
         pub const ProjectQuotaView = struct {
             bytes_hard: u64 = 0,
@@ -1452,6 +1491,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// resolver: a flat mount never says yes)?
         fn foreignSlot(self: *Self, global: u64) bool {
             const p = self.xv orelse return false;
+            if (@hasDecl(Store, "fastSlotWriteState")) {
+                if (self.store.fastSlotWriteState(route_table.slotOf(global)) == .local) return false;
+            }
             return !p.isLocal(global);
         }
 
@@ -1465,17 +1507,44 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return false;
         }
 
-        fn slotReleasingOrForeign(self: *Self, global: u64) bool {
-            return self.foreignSlot(global) or self.isSlotReleasing(global);
+        const SlotWriteState = enum { local, releasing, foreign };
+
+        /// Single-probe write-admission state for `global`: checks `MetaSet`'s
+        /// lock-free `fastSlotWriteState` (`.seq_cst` word load + `.acquire`
+        /// `learnt_n` load) on the hot path, falling back to full resolution
+        /// only for foreign/unsettled states or test stores.
+        fn slotWriteState(self: *Self, global: u64) SlotWriteState {
+            if (@hasDecl(Store, "fastSlotWriteState")) {
+                switch (self.store.fastSlotWriteState(route_table.slotOf(global))) {
+                    .local => return .local,
+                    .releasing => return .releasing,
+                    .slow => {},
+                }
+            }
+            if (self.isSlotReleasing(global)) return .releasing;
+            if (self.foreignSlot(global)) return .foreign;
+            return .local;
         }
 
-        fn activeWriteStripe(slot: u16) usize {
-            return slot % ACTIVE_WRITE_STRIPES;
+        fn slotReleasingOrForeign(self: *Self, global: u64) bool {
+            return self.slotWriteState(global) != .local;
+        }
+
+        fn activeWriteBucket(slot: u16) u8 {
+            return @intCast(slot % ACTIVE_WRITE_BUCKETS);
+        }
+
+        fn hasActiveSlotWrites(self: *const Self, slot: u16, comptime order: std.builtin.AtomicOrder) bool {
+            const b = activeWriteBucket(slot);
+            for (&self.active_write_lanes) |*lane| {
+                if (lane.buckets[b].load(order) != 0) return true;
+            }
+            return false;
         }
 
         /// Dekker write-side gate for slot handover safety: raises
-        /// `slot_active_writes[stripe]` (`.seq_cst`) BEFORE reading
-        /// `slotReleasingOrForeign` (`.seq_cst` load of `LeaseTable.view`),
+        /// `active_write_lanes[lane].buckets[bucket]` (`.seq_cst`) BEFORE
+        /// reading `slotWriteState` (`.seq_cst` load of `LeaseTable.view`),
         /// pairing with `handover.transfer` Step 1 (`beginRelease` `.seq_cst`
         /// store `.releasing`) and Step 1c (`isSlotDataClean` `.seq_cst` load).
         /// Guarantees no local write enters `DataPlane` write-back custody once
@@ -1483,20 +1552,54 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// write or its custody is still in RAM.
         const SlotWriteGate = struct {
             fs: *Self,
-            stripe: usize = 0,
+            token: SlotWriteToken = .{},
             active: bool = false,
 
             fn enter(fs: *Self, global: u64) Error!SlotWriteGate {
-                const stripe = activeWriteStripe(route_table.slotOf(global));
+                const tok: SlotWriteToken = .{
+                    .lane = currentWriteLane(),
+                    .bucket = activeWriteBucket(route_table.slotOf(global)),
+                };
                 // SeqCst RMW pairs with `LeaseTable.beginRelease`'s SeqCst
                 // store of `.releasing` and Step 1c's SeqCst load in
                 // `isSlotDataClean`.
-                _ = fs.slot_active_writes[stripe].v.fetchAdd(1, .seq_cst);
-                if (fs.slotReleasingOrForeign(global)) {
-                    _ = fs.slot_active_writes[stripe].v.fetchSub(1, .release);
+                _ = fs.active_write_lanes[tok.lane].buckets[tok.bucket].fetchAdd(1, .seq_cst);
+                if (fs.slotWriteState(global) != .local) {
+                    _ = fs.active_write_lanes[tok.lane].buckets[tok.bucket].fetchSub(1, .release);
                     return error.SlotMoved;
                 }
-                return .{ .fs = fs, .stripe = stripe, .active = true };
+                return .{ .fs = fs, .token = tok, .active = true };
+            }
+
+            const ClassifyResult = union(enum) {
+                local: SlotWriteGate,
+                releasing,
+                foreign,
+            };
+
+            /// Combined Dekker entry + foreign/releasing classification for
+            /// `writeArm`: one L1-local atomic increment + one `slotWriteState`
+            /// load replaces repeated `foreignSlot`/`isSlotReleasing` probes.
+            fn enterOrClassify(fs: *Self, global: u64) ClassifyResult {
+                const tok: SlotWriteToken = .{
+                    .lane = currentWriteLane(),
+                    .bucket = activeWriteBucket(route_table.slotOf(global)),
+                };
+                // SeqCst RMW pairs with `LeaseTable.beginRelease`'s SeqCst
+                // store of `.releasing` and Step 1c's SeqCst load in
+                // `isSlotDataClean`.
+                _ = fs.active_write_lanes[tok.lane].buckets[tok.bucket].fetchAdd(1, .seq_cst);
+                return switch (fs.slotWriteState(global)) {
+                    .local => .{ .local = .{ .fs = fs, .token = tok, .active = true } },
+                    .releasing => blk: {
+                        _ = fs.active_write_lanes[tok.lane].buckets[tok.bucket].fetchSub(1, .release);
+                        break :blk .releasing;
+                    },
+                    .foreign => blk: {
+                        _ = fs.active_write_lanes[tok.lane].buckets[tok.bucket].fetchSub(1, .release);
+                        break :blk .foreign;
+                    },
+                };
             }
 
             fn release(self: *SlotWriteGate) void {
@@ -1504,8 +1607,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 self.active = false;
                 // Release pairs with Step 1c's SeqCst load in `isSlotDataClean`:
                 // every write to `DataPlane` custody and `PendingTimes`
-                // happens-before handover observes `slot_active_writes == 0`.
-                _ = self.fs.slot_active_writes[self.stripe].v.fetchSub(1, .release);
+                // happens-before handover observes `active_write_lanes == 0`.
+                _ = self.fs.active_write_lanes[self.token.lane].buckets[self.token.bucket].fetchSub(1, .release);
             }
         };
 
@@ -1513,7 +1616,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// `lifecycle.zig` skip local level-1 `op_guard` acquisition on
         /// foreign-slot ops so no `op_guard` is held across a peer RPC.
         pub fn isForeignIno(self: *Self, global: u64) bool {
-            return self.foreignSlot(global);
+            return self.slotWriteState(global) == .foreign;
         }
 
         fn ScopedLocalGuard(comptime G: type) type {
@@ -3485,6 +3588,87 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return (layout.resolvePoint(xv.value, geo, null) catch return null).kind;
         }
 
+        const WriteLayoutProbe = union(enum) {
+            none,
+            striped,
+            rec: LayoutRec,
+        };
+
+        /// Single-descent layout probe for the write path: returns `.striped`
+        /// with zero allocations when striped, `.none` with zero allocations
+        /// when absent, or `.rec` (decoded once) when inline/staged/packed —
+        /// replacing the prior double `TREE_XATTRS` walk (`layoutKindView` +
+        /// `readLayout`'s `range` scan) on every non-striped write.
+        fn lookupLayoutForWrite(self: *Self, ino: u64, cached_kind: ?layout.Kind) Error!WriteLayoutProbe {
+            const skip_striped = self.data.hasVolumes();
+            if (skip_striped and cached_kind == .striped) return .striped;
+            if (try self.tokenServe(ino, .{})) |served| {
+                defer served.release(self.io);
+                const e = served.entry orelse return self.staleBy(ino, &fuse_estale_record_gone);
+                const v = e.xattr(LAYOUT_XATTR) orelse return .none;
+                if (skip_striped) {
+                    const pt = layout.resolvePoint(v, self.geo, null) catch {
+                        layout_record_corrupt.fire("a carried layout record failed the total codec");
+                        return error.InputOutput;
+                    };
+                    if (pt.kind == .striped) return .striped;
+                }
+                const value = try self.gpa.dupe(u8, v);
+                errdefer self.gpa.free(value);
+                const l = Layout.decode(value, self.geo) catch {
+                    layout_record_corrupt.fire("a carried layout record failed the total codec");
+                    return error.InputOutput;
+                };
+                return .{ .rec = .{ .value = value, .coll_seq = 0, .layout = l } };
+            }
+            if (@hasDecl(Store, "firstLiveView")) {
+                const h = key.xattrNameHash56(LAYOUT_XATTR, self.store.nameKey());
+                const start = key.xattrKey(ino, h, 0);
+                const end = key.xattrKey(ino, h, std.math.maxInt(u8));
+                const VisitOut = union(enum) { striped, rec: LayoutRec, collision, corrupt, oom };
+                const VisitCtx = struct {
+                    gpa: Allocator,
+                    geo: layout.Geometry,
+                    skip_striped: bool,
+                    fn visit(vc: @This(), k: []const u8, v: []const u8) VisitOut {
+                        const xv = record.XattrValue.decode(v) catch return .corrupt;
+                        if (!std.mem.eql(u8, xv.name, LAYOUT_XATTR)) return .collision;
+                        if (vc.skip_striped) {
+                            const pt = layout.resolvePoint(xv.value, vc.geo, null) catch return .corrupt;
+                            if (pt.kind == .striped) return .striped;
+                        }
+                        const dup = vc.gpa.dupe(u8, xv.value) catch return .oom;
+                        const l = Layout.decode(dup, vc.geo) catch {
+                            vc.gpa.free(dup);
+                            return .corrupt;
+                        };
+                        return .{ .rec = .{ .value = dup, .coll_seq = k[k.len - 1], .layout = l } };
+                    }
+                };
+                const hit = (self.store.firstLiveView(self.gpa, key.TREE_XATTRS, &start, &end, VisitOut, VisitCtx{ .gpa = self.gpa, .geo = self.geo, .skip_striped = skip_striped }, VisitCtx.visit) catch |e| return storeErr(e)) orelse return .none;
+                switch (hit) {
+                    .striped => return .striped,
+                    .rec => |r| return .{ .rec = r },
+                    .oom => return error.OutOfMemory,
+                    .corrupt => {
+                        layout_record_corrupt.fire("a stored layout record failed the total codec");
+                        return error.InputOutput;
+                    },
+                    .collision => {
+                        const r = (try self.readLayout(ino)) orelse return .none;
+                        if (skip_striped and r.layout.kind == .striped) {
+                            self.freeLayout(r);
+                            return .striped;
+                        }
+                        return .{ .rec = r };
+                    },
+                }
+            }
+            const striped = skip_striped and ((cached_kind orelse try self.layoutKindView(ino)) orelse .inline_) == .striped;
+            if (striped) return .striped;
+            return if (try self.readLayout(ino)) |r| .{ .rec = r } else .none;
+        }
+
         fn freeLayout(self: *Self, r: ?LayoutRec) void {
             if (r) |rec| self.gpa.free(rec.value);
         }
@@ -3521,12 +3705,15 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// packed tenant window. `out.len ≥ size` (and ≥ the tenant's
         /// grain window). Bytes past the image are zero.
         fn residentImage(self: *Self, ino: u64, r: ?LayoutRec, out: []u8) Error!usize {
-            @memset(out, 0);
-            const rec = r orelse return 0;
+            const rec = r orelse {
+                @memset(out, 0);
+                return 0;
+            };
             switch (rec.layout.kind) {
                 .inline_ => {
                     const n = @min(out.len, rec.layout.data.len);
                     @memcpy(out[0..n], rec.layout.data[0..n]);
+                    if (n < out.len) @memset(out[n..], 0);
                     return n;
                 },
                 .staged => {
@@ -3535,14 +3722,22 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         const b = lease.bytes();
                         const n = @min(out.len, b.len);
                         @memcpy(out[0..n], b[0..n]);
+                        if (n < out.len) @memset(out[n..], 0);
                         return n;
                     }
-                    if (rec.layout.durableCopy()) |m| return (try self.data.readMappingImage(m, out)).len;
+                    if (rec.layout.durableCopy()) |m| {
+                        const got = (try self.data.readMappingImage(m, out)).len;
+                        if (got < out.len) @memset(out[got..], 0);
+                        return got;
+                    }
+                    @memset(out, 0);
                     return 0;
                 },
                 .packed_ => {
                     const m = rec.layout.durableCopy() orelse return error.InputOutput;
-                    return (try self.data.readMappingImage(m, out)).len;
+                    const got = (try self.data.readMappingImage(m, out)).len;
+                    if (got < out.len) @memset(out[got..], 0);
+                    return got;
                 },
                 .striped => return error.InvalidArgument,
             }
@@ -4691,7 +4886,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const local = try localOf(a.ino);
             var sz_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
             defer sz_sg.deinit();
-            if (a.attr.size != null and !self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+            if (a.attr.size != null and c.needsLocalOpGuard() and !self.foreignSlot(a.ino)) {
                 if (self.op_guards) |guards| sz_sg.bind(c, guards.acquire(self.io, a.ino, .exclusive));
             }
             if (self.foreignSlot(a.ino)) {
@@ -4912,7 +5107,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (virtual_inodes.isVirtualIno(a.ino)) return error.AccessDenied;
             var falloc_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
             defer falloc_sg.deinit();
-            if (!self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+            if (c.needsLocalOpGuard() and !self.foreignSlot(a.ino)) {
                 if (self.op_guards) |guards| falloc_sg.bind(c, guards.acquire(self.io, a.ino, .exclusive));
             }
             if (self.foreignSlot(a.ino)) c.releaseOpGuard();
@@ -6088,7 +6283,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (a.flags & O_TRUNC != 0 and v.mode & S.IFMT == S.IFREG) {
                 var open_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
                 defer open_sg.deinit();
-                if (!self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+                if (c.needsLocalOpGuard() and !self.foreignSlot(a.ino)) {
                     if (self.op_guards) |guards| open_sg.bind(c, guards.acquire(self.io, a.ino, .exclusive));
                 }
                 // A foreign-slot file's size is its holder's (decision 0003
@@ -6261,39 +6456,42 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         const O_SYNC_BIT: u32 = @bitCast(linux.O{ .SYNC = true });
 
         /// Non-blocking pre-screen for worker-inline FUSE W1 direct writes
-        /// (mirrors `write` + `writeArm`'s `writeStripedShared` guards).
-        pub fn canDirectWrite(self: *Self, global_ino: u64, local: u64, flags: u32, write_flags: u32) bool {
+        /// (mirrors `write` + `writeArm`'s `writeStripedShared` guards),
+        /// excluding the slot check which `tryBeginDirectWrite` performs once
+        /// inside the Dekker gate.
+        fn directWriteEligible(self: *Self, local: u64, flags: u32, write_flags: u32) bool {
             if (self.atime_law.current().read_only) return false;
             if (!self.times_park or self.landing_hold != null or self.write_hold or self.write_hold_pre_guard) return false;
             if (flags & SYNC_FLAGS != 0) return false;
             if (write_flags & abi.FUSE_WRITE_KILL_SUIDGID != 0) return false;
-            if (self.slotReleasingOrForeign(global_ino)) return false;
             if (self.foreign_watch) |w| if (w.may_hold(w.ctx, local)) return false;
             return true;
         }
 
         /// Dekker write-side entry for worker-inline FUSE W1 direct writes:
         /// registers an active local write on `global_ino`'s slot before
-        /// re-checking `slotReleasingOrForeign`; caller MUST pair a `true`
-        /// return with `endDirectWrite(global_ino)`.
-        pub fn tryBeginDirectWrite(self: *Self, global_ino: u64, local: u64, flags: u32, write_flags: u32) bool {
-            if (!self.canDirectWrite(global_ino, local, flags, write_flags)) return false;
-            const stripe = activeWriteStripe(route_table.slotOf(global_ino));
+        /// checking `slotWriteState`; caller MUST pair a non-null token return
+        /// with `endDirectWrite(token)`.
+        pub fn tryBeginDirectWrite(self: *Self, global_ino: u64, local: u64, flags: u32, write_flags: u32) ?SlotWriteToken {
+            if (!self.directWriteEligible(local, flags, write_flags)) return null;
+            const tok: SlotWriteToken = .{
+                .lane = currentWriteLane(),
+                .bucket = activeWriteBucket(route_table.slotOf(global_ino)),
+            };
             // SeqCst RMW pairs with `LeaseTable.beginRelease` and Step 1c's
             // SeqCst load in `isSlotDataClean`.
-            _ = self.slot_active_writes[stripe].v.fetchAdd(1, .seq_cst);
-            if (self.slotReleasingOrForeign(global_ino)) {
-                _ = self.slot_active_writes[stripe].v.fetchSub(1, .release);
-                return false;
+            _ = self.active_write_lanes[tok.lane].buckets[tok.bucket].fetchAdd(1, .seq_cst);
+            if (self.slotWriteState(global_ino) != .local) {
+                _ = self.active_write_lanes[tok.lane].buckets[tok.bucket].fetchSub(1, .release);
+                return null;
             }
-            return true;
+            return tok;
         }
 
         /// Paired release for `tryBeginDirectWrite`.
-        pub fn endDirectWrite(self: *Self, global_ino: u64) void {
-            const stripe = activeWriteStripe(route_table.slotOf(global_ino));
+        pub fn endDirectWrite(self: *Self, token: SlotWriteToken) void {
             // Release pairs with Step 1c's SeqCst load in `isSlotDataClean`.
-            _ = self.slot_active_writes[stripe].v.fetchSub(1, .release);
+            _ = self.active_write_lanes[token.lane].buckets[token.bucket].fetchSub(1, .release);
         }
 
         /// Non-blocking postlude for a completed worker-inline FUSE W1 direct
@@ -6331,33 +6529,62 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const len: u64 = if (a.held) |h| h.src.len else a.data.len;
             const end = std.math.add(u64, a.offset, len) catch return error.FileTooBig;
             var args = a;
-            if (self.isSlotReleasing(a.ino)) {
-                c.releaseOpGuard();
-                return error.SlotMoved;
-            }
             var local_sg: ScopedLocalGuard(op_guard.Admission) = .{ .io = self.io };
             defer local_sg.deinit();
             var acquired_here = false;
-            if (!self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
-                if (self.op_guards) |guards| {
-                    var adm = op_guard.admitWrite(guards, self.io, self.op_probe, self.op_shared_enabled, a.ino, a.offset, end);
-                    const candidate: op_guard.Class = if (adm.shared_snapshot) |snap| op_guard.classify(snap.classifyInput(end)) else .entire_op;
-                    args.class = adm.finalize(candidate);
-                    args.shared_size = if (args.class == .shared and adm.shared_snapshot.?.striped_passthrough) adm.shared_snapshot.?.meta_size else null;
-                    local_sg.bind(c, adm);
-                    acquired_here = true;
+            var write_gate: SlotWriteGate = .{ .fs = self };
+            defer write_gate.release();
+            var is_foreign = false;
+            if (c.needsLocalOpGuard()) {
+                switch (self.slotWriteState(a.ino)) {
+                    .releasing => {
+                        c.releaseOpGuard();
+                        return error.SlotMoved;
+                    },
+                    .foreign => {
+                        if (c.served) return error.SlotMoved;
+                        c.releaseOpGuard();
+                        is_foreign = true;
+                    },
+                    .local => {
+                        if (self.op_guards) |guards| {
+                            var adm = op_guard.admitWrite(guards, self.io, self.op_probe, self.op_shared_enabled, a.ino, a.offset, end);
+                            const candidate: op_guard.Class = if (adm.shared_snapshot) |snap| op_guard.classify(snap.classifyInput(end)) else .entire_op;
+                            args.class = adm.finalize(candidate);
+                            args.shared_size = if (args.class == .shared and adm.shared_snapshot.?.striped_passthrough) adm.shared_snapshot.?.meta_size else null;
+                            local_sg.bind(c, adm);
+                            acquired_here = true;
+                        }
+                        switch (SlotWriteGate.enterOrClassify(self, a.ino)) {
+                            .local => |g| write_gate = g,
+                            .releasing => {
+                                c.releaseOpGuard();
+                                return error.SlotMoved;
+                            },
+                            .foreign => {
+                                if (c.served) return error.SlotMoved;
+                                c.releaseOpGuard();
+                                acquired_here = false;
+                                is_foreign = true;
+                            },
+                        }
+                    },
+                }
+            } else {
+                switch (SlotWriteGate.enterOrClassify(self, a.ino)) {
+                    .local => |g| write_gate = g,
+                    .releasing => {
+                        c.releaseOpGuard();
+                        return error.SlotMoved;
+                    },
+                    .foreign => {
+                        if (c.served) return error.SlotMoved;
+                        c.releaseOpGuard();
+                        is_foreign = true;
+                    },
                 }
             }
-            if (self.isSlotReleasing(a.ino)) {
-                c.releaseOpGuard();
-                return error.SlotMoved;
-            }
-            if (self.foreignSlot(a.ino)) {
-                if (c.served) return error.SlotMoved;
-                c.releaseOpGuard();
-                acquired_here = false;
-            }
-            var w = try self.writeArmInner(c, local, args, len, end);
+            var w = try self.writeArmInner(c, local, args, len, end, is_foreign);
             if (acquired_here and local_sg.guard != null) {
                 if (self.opens) |opens| {
                     if (w.durable) {
@@ -6373,11 +6600,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return w;
         }
 
-        fn writeArmInner(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, len: u64, end: u64) Error!filesystem.Written {
-            const is_foreign = self.foreignSlot(a.ino);
-            var write_gate: SlotWriteGate = .{ .fs = self };
-            defer write_gate.release();
-            if (!is_foreign) write_gate = try SlotWriteGate.enter(self, a.ino);
+        fn writeArmInner(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, len: u64, end: u64, is_foreign: bool) Error!filesystem.Written {
             // The Shared class on the admission's EXACT snapshot takes the
             // striped arm with no record read at all (`writeStripedShared`);
             // a foreign-slot file keeps its shipped claim, a KILLPRIV write
@@ -6520,8 +6743,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // `write_epoch` and makes `RECORD_SHIP_PUBLISH_PROMOTE` conflict).
             const promote_write_epoch: u64 = if (is_foreign) self.data.foreignWriteEpoch(local) else 0;
             const cached_kind: ?layout.Kind = if (cached_head) |h| h.kind else if (self.data.hasVolumes()) self.data.cachedLayoutKind(local) else null;
-            const striped = self.data.hasVolumes() and ((cached_kind orelse try self.layoutKindView(local)) orelse .inline_) == .striped;
-            const rec = if (striped) null else try self.readLayout(local);
+            const layout_probe = try self.lookupLayoutForWrite(local, cached_kind);
+            const striped = layout_probe == .striped;
+            const rec: ?LayoutRec = switch (layout_probe) {
+                .rec => |r| r,
+                .none, .striped => null,
+            };
             defer self.freeLayout(rec);
             const kind: layout.Kind = if (striped) .striped else kindOf(rec);
             if (!self.data.hasVolumes()) {
@@ -6556,10 +6783,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // promotion could place: fstests generic/030, fsstress). A
             // striped file never takes the arm: its reach is not read.
             const fits_inline = kind == .inline_ and end <= self.inline_max;
-            const reach: ?u64 = if (self.data.stagingOn() and kind != .striped) @max(end, (try self.readHeld(local)).size) else null;
+            const probe_v: ?InodeValue = if (self.data.stagingOn() and kind != .striped) try self.readHeld(local) else null;
+            const reach: ?u64 = if (probe_v) |pv| @max(end, pv.size) else null;
             if (fits_inline and (reach == null or reach.? <= layout.inlineRecordMax())) return self.writeInline(c, local, a, rec, end, &layout_lock, &pre_qres);
             if (reach != null and reach.? <= self.block_size) {
-                if (try self.writeStaged(c, local, a, rec, end, &layout_lock, &pre_qres)) |w| return w;
+                if (try self.writeStaged(c, local, a, rec, probe_v.?, end, &layout_lock, &pre_qres)) |w| return w;
                 // The ring refused a write that fits the record: the
                 // cache-less mount's arm for it, never a whole block.
                 if (fits_inline) {
@@ -6665,9 +6893,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// inode's Δ(size, mtime, ctime). A displaced tenant freed after.
         /// Null ⇔ the ring refused the image (nothing recorded, nothing
         /// published): the caller's own-block arm.
-        fn writeStaged(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, end: u64, layout_lock: *?Data.LayoutGuard, qres: *quota_qsd.QuotaReservation) Error!?filesystem.Written {
+        fn writeStaged(self: *Self, c: *Ctx, local: u64, a: filesystem.WriteArgs, rec: ?LayoutRec, probe: InodeValue, end: u64, layout_lock: *?Data.LayoutGuard, qres: *quota_qsd.QuotaReservation) Error!?filesystem.Written {
             const data = try self.payloadBytes(a);
-            const probe = try self.readHeld(local);
             try self.refuseWriteOn(probe, local, a);
             if (probe.mode & S.IFMT != S.IFREG) return error.InvalidArgument;
             const size = @max(probe.size, end);
@@ -6706,14 +6933,24 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 }
             }
             if (!in_place) {
-                const buf = try self.gpa.alloc(u8, @intCast(layout.ceilGrain(size)));
-                defer self.gpa.free(buf);
-                const got = try self.residentImage(local, rec, buf);
-                const image = rebuiltImage(buf, got, @intCast(a.offset), data, @intCast(size));
-                generation = self.data.stageImage(k, image, if (extending) .append else .none) catch |e| switch (e) {
-                    error.NoSpaceLeft => return null,
-                    else => |x| return x,
-                };
+                if (rec == null and a.offset == 0 and size == data.len) {
+                    // Whole-image first write into a fresh file: pass `data`
+                    // straight to the staging ring with zero heap allocation,
+                    // zero zero-fill, and zero intermediate memcpy.
+                    generation = self.data.stageImage(k, data, if (extending) .append else .none) catch |e| switch (e) {
+                        error.NoSpaceLeft => return null,
+                        else => |x| return x,
+                    };
+                } else {
+                    const buf = try self.gpa.alloc(u8, @intCast(layout.ceilGrain(size)));
+                    defer self.gpa.free(buf);
+                    const got = try self.residentImage(local, rec, buf);
+                    const image = rebuiltImage(buf, got, @intCast(a.offset), data, @intCast(size));
+                    generation = self.data.stageImage(k, image, if (extending) .append else .none) catch |e| switch (e) {
+                        error.NoSpaceLeft => return null,
+                        else => |x| return x,
+                    };
+                }
             }
             // §L.6 for the staged arm: a size-neutral overwrite INSIDE the
             // image under the resident identity changes nothing the stored
@@ -6813,8 +7050,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// next in-image write rebuilt the tail from garbage (generic/127:
         /// copy_file_range read it out of the hole).
         fn rebuiltImage(buf: []u8, got: usize, offset: usize, data: []const u8, size: usize) []u8 {
-            if (got < size) @memset(buf[got..size], 0);
-            @memcpy(buf[offset .. offset + data.len], data);
+            if (got < offset) @memset(buf[got..offset], 0);
+            const write_end = offset + data.len;
+            const tail_start = @max(got, write_end);
+            if (tail_start < size) @memset(buf[tail_start..size], 0);
+            @memcpy(buf[offset..write_end], data);
             return buf[0..size];
         }
 
@@ -7444,7 +7684,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // Skip the data flush when a local write is actively in flight on
             // this slot (Step 1c defers cleanly); the try-only times drain
             // below never blocks.
-            const write_active = self.slot_active_writes[activeWriteStripe(slot)].v.load(.acquire) != 0;
+            const write_active = self.hasActiveSlotWrites(slot, .acquire);
             if (!write_active and self.data_live and self.data.hasVolumes()) {
                 if (@hasDecl(Data, "flushCustodyInSlot")) {
                     self.data.flushCustodyInSlot(self.io, slot);
@@ -7474,9 +7714,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// no unlanded write custody sits in `DataPlane` for `slot`, and no
         /// un-journaled size claim remains parked in `PendingTimes` for `slot`.
         pub fn isSlotDataClean(self: *Self, slot: u16) bool {
-            // SeqCst load pairs with `SlotWriteGate.enter`'s SeqCst fetchAdd
-            // and `SlotWriteGate.release`'s release fetchSub.
-            if (self.slot_active_writes[activeWriteStripe(slot)].v.load(.seq_cst) != 0) return false;
+            // SeqCst loads pair with `SlotWriteGate.enter`'s SeqCst fetchAdd
+            // and `SlotWriteGate.release`'s release fetchSub across every lane.
+            if (self.hasActiveSlotWrites(slot, .seq_cst)) return false;
             if (self.data_live and self.data.hasVolumes()) {
                 if (@hasDecl(Data, "hasWriteCustodyInSlot")) {
                     if (self.data.hasWriteCustodyInSlot(slot)) return false;
@@ -8499,7 +8739,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (a.out_size != 0) return error.InvalidArgument;
             var ioctl_sg: ScopedLocalGuard(op_guard.Guard) = .{ .io = self.io };
             defer ioctl_sg.deinit();
-            if (!self.foreignSlot(a.ino) and c.needsLocalOpGuard()) {
+            if (c.needsLocalOpGuard() and !self.foreignSlot(a.ino)) {
                 if (self.op_guards) |guards| ioctl_sg.bind(c, guards.acquire(self.io, a.ino, .exclusive));
             }
             if (self.foreignSlot(a.ino)) {
@@ -9107,6 +9347,18 @@ pub const MemStore = struct {
         const f = self.find(kind, k);
         if (!f.hit) return null;
         return visit(ctx, self.entries.items[f.idx].v);
+    }
+
+    pub fn firstLiveView(self: *MemStore, _: Allocator, kind: u8, start: []const u8, end: []const u8, comptime T: type, ctx: anytype, comptime visit: fn (@TypeOf(ctx), []const u8, []const u8) T) StoreError!?T {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (key.lessThan(end, start)) return null;
+        self.reads += 1;
+        const i = self.find(kind, start).idx;
+        if (i >= self.entries.items.len) return null;
+        const r = self.entries.items[i];
+        if (r.kind != kind or key.lessThan(end, r.k)) return null;
+        return visit(ctx, r.k, r.v);
     }
 
     pub fn range(self: *MemStore, gpa: Allocator, kind: u8, start: []const u8, end: []const u8, max: usize, out: *std.ArrayList(tree.KeyValue)) StoreError!void {
@@ -15602,4 +15854,110 @@ test "contended foreign sub-block write shortcuts to shipForeignWrite before lay
     try testing.expectEqual(@as(u32, 1), fw.calls);
     try testing.expectEqual(@as(u32, 0), res.grants);
     h.release(f);
+}
+
+test "SlotWriteGate multi-lane handover safety: active write on a worker thread's lane blocks isSlotDataClean for its slot bucket and releases cleanly across thread boundaries" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    const f = try h.create(1, "f", 0o644);
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 0));
+
+    // Spawn a second OS thread so it claims a distinct per-thread write lane,
+    // enter SlotWriteGate there, and hand the gate back to the main thread to
+    // verify both cross-lane detection in `isSlotDataClean` and fiber-migrated
+    // release on a different OS thread.
+    const State = struct {
+        fs: *H.Fs,
+        ino: u64,
+        gate: ?H.Fs.SlotWriteGate = null,
+        fn run(s: *@This()) void {
+            s.gate = H.Fs.SlotWriteGate.enter(s.fs, s.ino) catch unreachable;
+        }
+    };
+    var st: State = .{ .fs = &h.fs, .ino = f };
+    const th = try std.Thread.spawn(.{}, State.run, .{&st});
+    th.join();
+    var gate = st.gate.?;
+    try testing.expect(!H.Fs.slotDataCleanSeam(&h.fs, 0));
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 5));
+    // Release on THIS (different) thread: must decrement the worker's lane.
+    gate.release();
+    try testing.expect(H.Fs.slotDataCleanSeam(&h.fs, 0));
+    h.release(f);
+}
+
+test "writeStaged zero-copy fast path and sparse truncate-up: fresh 4 KiB write stages directly without intermediate copy, sparse truncate-up still zero-pads tail, and lookupLayoutForWrite handles coll_seq > 0 fallback" {
+    const H = HarnessOf(SettlingData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    defer h.data.deinit();
+    h.data.store = &h.store;
+    h.data.staging = true;
+    const ring = try SettlingData.RamRing.init(1 << 20);
+    defer ring.deinit();
+    h.data.ring = ring;
+
+    // 1. Fresh 4 KiB file: zero-copy fast path (rec == null, offset == 0, size == data.len).
+    const f1 = try h.create(1, "fresh4k", 0o644);
+    const local1 = try H.Fs.localOf(f1);
+    const payload: [4096]u8 = @splat(0x5A);
+    const reads0 = h.store.reads;
+    const w1 = h.write(f1, 0, &payload, 0);
+    try testing.expectEqual(@as(?linux.E, null), w1.errno());
+    try testing.expectEqual(@as(u32, 4096), abi.decodePrefix(abi.fuse_write_out, w1.outBytes()).?.size);
+    // Single xattr firstLiveView (1) + probe readHeld (1) + beginExclusive readHeld (1) + op_guard probe (1) = 4 reads total (down from 6).
+    try testing.expectEqual(@as(u64, 4), h.store.reads - reads0);
+    const rec1 = (try h.fs.readLayout(local1)).?;
+    defer h.fs.freeLayout(rec1);
+    try testing.expectEqual(layout.Kind.staged, rec1.layout.kind);
+    const lease1 = h.data.stagedLease(staging.StagingKey.init(rec1.layout.file_id, local1)).?;
+    defer lease1.release();
+    try testing.expectEqualSlices(u8, &payload, lease1.bytes());
+
+    // 2. Sparse truncate-up to 8192 B (rec == null, probe.size == 8192), then write 4096 B at 0:
+    // MUST NOT take zero-copy shortcut because size (8192) != data.len (4096); tail [4096..8192] must be zeros.
+    const f2 = try h.create(1, "sparse8k", 0o644);
+    const local2 = try H.Fs.localOf(f2);
+    var sin = abi.zeroed(abi.fuse_setattr_in);
+    sin.valid = abi.FATTR_SIZE;
+    sin.size = 8192;
+    try testing.expectEqual(@as(?linux.E, null), h.setattr(f2, sin).errno());
+    const w2 = h.write(f2, 0, &payload, 0);
+    try testing.expectEqual(@as(?linux.E, null), w2.errno());
+    try testing.expectEqual(@as(u32, 4096), abi.decodePrefix(abi.fuse_write_out, w2.outBytes()).?.size);
+    const rec2 = (try h.fs.readLayout(local2)).?;
+    defer h.fs.freeLayout(rec2);
+    const lease2 = h.data.stagedLease(staging.StagingKey.init(rec2.layout.file_id, local2)).?;
+    defer lease2.release();
+    try testing.expectEqual(@as(usize, 8192), lease2.bytes().len);
+    try testing.expectEqualSlices(u8, &payload, lease2.bytes()[0..4096]);
+    for (lease2.bytes()[4096..8192]) |b| try testing.expectEqual(@as(u8, 0), b);
+
+    // 3. Simulated hash56 collision at coll_seq = 0 with real layout at coll_seq = 1:
+    // lookupLayoutForWrite must fall back to full chain scan and recover coll_seq = 1.
+    const f3 = try h.create(1, "coll", 0o644);
+    const local3 = try H.Fs.localOf(f3);
+    const h56 = key.xattrNameHash56(LAYOUT_XATTR, h.store.nameKey());
+    var dummy_buf: [32]u8 = undefined;
+    const dummy_enc = (record.XattrValue{ .name = "user.colliding", .value = "x" }).encodeInto(&dummy_buf) catch unreachable;
+    try h.store.upsert(key.TREE_XATTRS, &key.xattrKey(local3, h56, 0), dummy_enc);
+    const inl_l = Layout.inlineData(4, "abcd");
+    const xl = layout.XattrLayout{ .layout = inl_l };
+    const lbuf = try testing.allocator.alloc(u8, xl.encodedLen());
+    defer testing.allocator.free(lbuf);
+    try h.store.upsert(key.TREE_XATTRS, &key.xattrKey(local3, h56, 1), xl.encodeInto(lbuf));
+    const probed = try h.fs.lookupLayoutForWrite(local3, null);
+    try testing.expect(probed == .rec);
+    defer h.fs.freeLayout(probed.rec);
+    try testing.expectEqual(@as(u8, 1), probed.rec.coll_seq);
+    try testing.expectEqualSlices(u8, "abcd", probed.rec.layout.data);
+
+    h.release(f1);
+    h.release(f2);
+    h.release(f3);
 }

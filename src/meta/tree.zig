@@ -868,6 +868,34 @@ pub const KvTree = struct {
         return visit(ctx, l.liveValue() orelse return null);
     }
 
+    /// Borrow the first live `(key, value)` in `[start, end]` without copying
+    /// into an `ArrayList`; null when no live key exists in the range.
+    pub fn firstLiveView(
+        self: *KvTree,
+        gpa: Allocator,
+        start: []const u8,
+        end: []const u8,
+        comptime T: type,
+        ctx: anytype,
+        comptime visit: fn (@TypeOf(ctx), []const u8, []const u8) T,
+    ) Error!?T {
+        if (key.lessThan(end, start)) return null;
+        var cursor = key.KeyBuf.fromSlice(start);
+        while (true) {
+            const leaf = try self.descend(cursor.slice(), 0);
+            defer leaf.release();
+            const snap = leaf.snapshotLoad();
+            defer snap.release();
+            if (try snap.value.nextLive(gpa, cursor.slice(), end)) |live_val| {
+                var live = live_val;
+                defer live.deinit();
+                return visit(ctx, live.key, live.value);
+            }
+            if (!key.lessThan(leaf.max_key, end)) return null;
+            cursor = key.keySuccessor(leaf.max_key);
+        }
+    }
+
     // ---- the commit path: resolve → lock → revalidate → apply ----
 
     /// THE lock-window primitive (module doc). Never performs I/O and
@@ -2212,4 +2240,41 @@ test "descend evicts a stale clean cached child node from a recycled extent and 
     const got2 = (try t.lookup(gpa, &target_key)).?;
     defer gpa.free(got2);
     try testing.expectEqualSlices(u8, &payload, got2);
+}
+
+test "firstLiveView borrows the first live entry in range, skips tombstones, and returns null when empty" {
+    const gpa = testing.allocator;
+    var vol = try smo.TestVolume.init(gpa, .{});
+    defer vol.deinit();
+    const t = try vol.createTree(.{ .slot = key.NATIVE_FOREST_SLOT });
+
+    const k0 = key.xattrKey(42, 0x123456789abc, 0);
+    const k1 = key.xattrKey(42, 0x123456789abc, 1);
+    const kend = key.xattrKey(42, 0x123456789abc, 255);
+    const Hit = struct { seq: u8, len: usize };
+    const V = struct {
+        fn visit(_: void, k: []const u8, v: []const u8) Hit {
+            return .{ .seq = k[k.len - 1], .len = v.len };
+        }
+    };
+
+    // Empty range returns null.
+    try testing.expectEqual(@as(?Hit, null), try t.firstLiveView(gpa, &k0, &kend, Hit, {}, V.visit));
+
+    // Insert at coll_seq 0 and 1: sees 0 first.
+    try t.insert(&k0, "first");
+    try t.insert(&k1, "second!");
+    const h0 = (try t.firstLiveView(gpa, &k0, &kend, Hit, {}, V.visit)).?;
+    try testing.expectEqual(@as(u8, 0), h0.seq);
+    try testing.expectEqual(@as(usize, 5), h0.len);
+
+    // Delete coll_seq 0: skips tombstone and sees coll_seq 1.
+    try t.delete(&k0);
+    const h1 = (try t.firstLiveView(gpa, &k0, &kend, Hit, {}, V.visit)).?;
+    try testing.expectEqual(@as(u8, 1), h1.seq);
+    try testing.expectEqual(@as(usize, 7), h1.len);
+
+    // Delete coll_seq 1: range is empty again.
+    try t.delete(&k1);
+    try testing.expectEqual(@as(?Hit, null), try t.firstLiveView(gpa, &k0, &kend, Hit, {}, V.visit));
 }

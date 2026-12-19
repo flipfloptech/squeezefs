@@ -413,6 +413,36 @@ pub const MetaSet = struct {
         return self.route.volumeOf(slot);
     }
 
+    /// Fast single-word write-admission state for a routing slot:
+    /// - `.local`: provably local to this mount (unarmed, held/offered by `me`
+    ///   with no learnt higher-gen view, or unleased on manager with no live
+    ///   handover stand);
+    /// - `.releasing`: slot is closing for handover or cutover (`.releasing` /
+    ///   `.migrating`);
+    /// - `.slow`: foreign holder, joiner unleased, active handover stand, or
+    ///   non-empty learnt holder cache — caller falls back to full resolution.
+    pub const SlotWriteProbe = enum { local, releasing, slow };
+
+    /// Latch-free fast path for write/foreign checks (`.seq_cst` load of
+    /// `LeaseTable.view` pairs with `LeaseTable.beginRelease` `.seq_cst` store).
+    pub fn fastSlotWriteState(self: *MetaSet, slot: u16) SlotWriteProbe {
+        const be = self.volumeOfSlot(slot);
+        if (!be.slots.armed) return .local;
+        const v = be.slots.table.view(slot);
+        if (v.state == .releasing or v.state == .migrating) return .releasing;
+        if ((v.state == .leased or v.state == .offered) and v.holder == be.slots.me) {
+            if (be.slots.cache.learnt_n.load(.acquire) == 0) return .local;
+            return .slow;
+        }
+        if (v.state == .unleased and be.joined == null) {
+            if (be.slots.table.stands.load(.acquire) == 0 and be.slots.cache.learnt_n.load(.acquire) == 0) {
+                const again = be.slots.table.view(slot);
+                if (again.state == .unleased and again.g == v.g) return .local;
+            }
+        }
+        return .slow;
+    }
+
     /// True while `slot`'s lease is actively releasing or migrating: writers
     /// check this under `SlotWriteGate`'s Dekker handshake (`.seq_cst` load of
     /// `LeaseTable.view`) and back out with `error.SlotMoved` so no local
@@ -484,6 +514,30 @@ pub const MetaSet = struct {
     pub fn lookupView(self: *MetaSet, gpa: Allocator, kind: u8, k: []const u8, comptime T: type, ctx: anytype, comptime visit: fn (@TypeOf(ctx), []const u8) T) Error!?T {
         const t = (try self.treeOfKey(kind, k)) orelse return null;
         return t.lookupView(gpa, k, T, ctx, visit);
+    }
+
+    /// Borrow the first live `(key, value)` in a single-slot `[start, end]`
+    /// range (`KvTree.firstLiveView`) without allocating an `ArrayList`.
+    pub fn firstLiveView(
+        self: *MetaSet,
+        gpa: Allocator,
+        kind: u8,
+        start: []const u8,
+        end: []const u8,
+        comptime T: type,
+        ctx: anytype,
+        comptime visit: fn (@TypeOf(ctx), []const u8, []const u8) T,
+    ) Error!?T {
+        if (key.lessThan(end, start)) return null;
+        if (kind == key.TREE_CONTROL) {
+            const t = self.volumes[0].treeOf(.control) orelse return error.Corrupt;
+            return t.firstLiveView(gpa, start, end, T, ctx, visit);
+        }
+        const s0 = route_table.slotOfKey(start) catch return error.Corrupt;
+        const s1 = route_table.slotOfKey(end) catch return error.Corrupt;
+        std.debug.assert(s0 == s1);
+        const t = self.volumeOfSlot(s0).slotTree(s0) orelse return null;
+        return t.firstLiveView(gpa, start, end, T, ctx, visit);
     }
 
     /// Range scan over `[start, end]` of one kind. Bounds of an ino-major
@@ -2160,4 +2214,43 @@ test "fsyncSlot barriers only the member hosting the slot, skipping dirty siblin
     try testing.expectEqual(req0_before, set.fsync_counts[0].requests.load());
     try testing.expectEqual(req1_before + 1, set.fsync_counts[1].requests.load());
     try testing.expect(set.volumes[1].durableFloor() >= set.volumes[1].cv.reservedHwm());
+}
+
+test "fastSlotWriteState classifies local, releasing, foreign, and stand states accurately" {
+    const gpa = testing.allocator;
+    const s = try TestSet.create(gpa, "fast-slot-write-state", 1);
+    defer s.destroy();
+    const set = try s.open();
+    defer set.close();
+    const be = set.volumes[0];
+    try testing.expect(be.slots.armed);
+    // Manager's own table holds all leases directly; `learnt_n` must stay 0.
+    try testing.expectEqual(@as(u32, 0), be.slots.cache.learnt_n.load(.acquire));
+    // Pick an unleased slot on the manager (past the initial rotor seed).
+    var slot: u16 = 0;
+    for (1..route_table.W) |i| {
+        const s_i: u16 = @intCast(i);
+        if (be.slots.table.view(s_i).state == .unleased) {
+            slot = s_i;
+            break;
+        }
+    }
+    try testing.expect(slot != 0);
+    // Unleased slot on manager with no stands: .local.
+    try testing.expectEqual(MetaSet.SlotWriteProbe.local, set.fastSlotWriteState(slot));
+    // Acquire by manager (me = 0): .local.
+    const g1 = (try be.slots.table.acquire(slot, be.slots.me, false)).granted;
+    try testing.expectEqual(MetaSet.SlotWriteProbe.local, set.fastSlotWriteState(slot));
+    // Offered by manager to peer 2 (still held by manager until beginRelease): .local.
+    _ = try be.slots.table.offer(slot, be.slots.me, 2, std.math.maxInt(u64));
+    try testing.expectEqual(MetaSet.SlotWriteProbe.local, set.fastSlotWriteState(slot));
+    // Releasing: .releasing.
+    _ = be.slots.table.beginRelease(slot, be.slots.me, false).?;
+    try testing.expectEqual(MetaSet.SlotWriteProbe.releasing, set.fastSlotWriteState(slot));
+    // Released with stand reserved for peer 2: .slow (must consult full resolver).
+    _ = try be.slots.table.release(slot, be.slots.me, g1, .{ .root = .{ .addr = 0, .seq = 0 }, .cursor = inos.LOCAL_INO_BASE, .extents = 0, .seq_floor = 1 }, 100);
+    try testing.expectEqual(MetaSet.SlotWriteProbe.slow, set.fastSlotWriteState(slot));
+    // Acquired by foreign peer 2: .slow.
+    _ = (try be.slots.table.acquire(slot, 2, false)).granted;
+    try testing.expectEqual(MetaSet.SlotWriteProbe.slow, set.fastSlotWriteState(slot));
 }

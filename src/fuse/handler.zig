@@ -222,9 +222,9 @@ pub const ring = struct {
             const end = std.math.add(u64, req.offset, req.len) catch return null;
             if (end > lifecycle.MAX_FILE_SIZE) return null;
             const local = keyIno(req.ino) orelse return null;
-            if (!fs.tryBeginDirectWrite(req.ino, local, req.flags, req.write_flags)) return null;
+            const write_tok = fs.tryBeginDirectWrite(req.ino, local, req.flags, req.write_flags) orelse return null;
             var direct_armed = true;
-            defer if (direct_armed) fs.endDirectWrite(req.ino);
+            defer if (direct_armed) fs.endDirectWrite(write_tok);
             const lease_epoch = @import("../data/lease_epoch.zig");
             if (lease_epoch.inoWriteLeased(local)) return null;
             const guard = b.d.guards.tryAcquire(b.d.io, req.ino, .shared) orelse return null;
@@ -276,7 +276,7 @@ pub const ring = struct {
                         (@as(u64, d.begun.block) << HALF_WORD_BITS) | d.begun.rel,
                         (@as(u64, d.begun.ordinal) << HALF_WORD_BITS) | req.len,
                         @intFromPtr(d.guard.lock),
-                        guard.stripe,
+                        (@as(u64, write_tok.packedU16()) << HALF_WORD_BITS) | @as(u32, @intCast(guard.stripe)),
                     },
                     .call = fsDirectWriteFinish,
                 },
@@ -297,19 +297,20 @@ pub const ring = struct {
             const errors = @import("../core/errors.zig");
 
             const nodeid = token[0];
-            defer fs.endDirectWrite(nodeid);
             const local = token[1];
             const vol_tag = token[2];
             const map_off = token[3];
             const map_inc = token[4];
             const idx = token[5];
             const HALF_WORD_BITS = @bitSizeOf(u32);
+            const write_tok = kv_fs.SlotWriteToken.fromPackedU16(@intCast(token[9] >> HALF_WORD_BITS));
+            defer fs.endDirectWrite(write_tok);
             const block: u32 = @intCast(token[6] >> HALF_WORD_BITS);
             const rel: u32 = @truncate(token[6]);
             const ordinal: u32 = @intCast(token[7] >> HALF_WORD_BITS);
             const len: u32 = @truncate(token[7]);
             const block_lock: *sync_mutex.Mutex = @ptrFromInt(token[8]);
-            const guard: op_guard.Guard = .{ .table = b.d.guards, .stripe = @intCast(token[9]), .mode = .shared, .since_ns = 0, .scope = null };
+            const guard: op_guard.Guard = .{ .table = b.d.guards, .stripe = @as(u32, @truncate(token[9])), .mode = .shared, .since_ns = 0, .scope = null };
             defer guard.release(io);
 
             const d: write_admit.WritePath.DirectBegun = .{

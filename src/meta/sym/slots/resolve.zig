@@ -14,7 +14,6 @@
 //! whose view is warm never issues a `ResolveSlot`.
 
 const std = @import("std");
-const clock = @import("../../../core/clock.zig");
 const Allocator = std.mem.Allocator;
 const counters = @import("../../../core/counters.zig");
 const errors = @import("../../../core/errors.zig");
@@ -126,7 +125,7 @@ pub const SlotHolderCache = struct {
         // holds (only the manager's table keeps stands): every touch goes
         // where the accepter's first touch takes it. The word and the
         // stand are read as one pair (0003 §CQ.3).
-        const rv = self.table.viewReserved(slot, clock.monotonicNs());
+        const rv = self.table.viewReservedNow(slot);
         const v = rv.view;
         var out: ?SlotHolder = if (v.state == .unleased or v.state == .migrating) null else .{ .appender_id = v.holder, .g = v.g };
         if (rv.reserved) |to| out = .{ .appender_id = to, .g = v.g };
@@ -140,14 +139,23 @@ pub const SlotHolderCache = struct {
     }
 
     /// A grant observed (a reply, a redirect, tree 0's refresh): kept iff
-    /// not below the known `g`.
+    /// not below the known `g` and strictly ahead of `self.table` (when the
+    /// table already holds the exact `(holder, g)`, `holderOf` reads it
+    /// latch-free without touching `learnt` or `self.lock`, so `learnt_n`
+    /// stays 0 on the manager and on settled slots).
     pub fn learn(self: *SlotHolderCache, slot: u16, h: SlotHolder) Allocator.Error!void {
         defer self.table.noteMoved();
         self.lock.lock();
         defer self.lock.unlock();
         if (self.learnt.get(slot)) |l| if (l.g > h.g) return;
-        if (self.table.gOf(slot) > h.g) return;
+        const v = self.table.view(slot);
+        if (v.g > h.g) return;
         _ = self.known_unleased.remove(slot);
+        if (v.state != .unleased and v.state != .migrating and v.holder == h.appender_id and v.g == h.g) {
+            _ = self.learnt.remove(slot);
+            self.learnt_n.store(self.learnt.count(), .release);
+            return;
+        }
         try self.learnt.put(self.gpa, slot, h);
         self.learnt_n.store(self.learnt.count(), .release);
     }
@@ -370,6 +378,29 @@ test "a joiner's knowledge of a slot beyond its table (found by the shared hot d
     try testing.expect(!c.knows(8));
     try testing.expectEqual(@as(u32, 3), (try c.resolveViaManager(.{ .ctx = &dummy, .call = Mgr.call }, 0, 8)).?.appender_id);
     try testing.expect(c.knows(8));
+}
+
+test "learn keeps learnt_n == 0 when LeaseTable already holds the same (holder, g) and prunes learnt once table catches up" {
+    const gpa = testing.allocator;
+    const t = try lt.LeaseTable.init(gpa);
+    defer t.deinit();
+    var dummy: u8 = 0;
+    var c = SlotHolderCache.init(gpa, t, &dummy, ownsOne);
+    defer c.deinit();
+    const g1 = (try t.acquire(5, 1, false)).granted;
+    // Table already holds (1, g1): learn must not populate `learnt` (keeps lock-free fast path active).
+    try c.learn(5, .{ .appender_id = 1, .g = g1 });
+    try testing.expectEqual(@as(u32, 0), c.learnt_n.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), c.holderOf(5).?.appender_id);
+    // Ahead-of-table grant (g1 + 1): populates `learnt`.
+    try c.learn(5, .{ .appender_id = 2, .g = g1 + 1 });
+    try testing.expectEqual(@as(u32, 1), c.learnt_n.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), c.holderOf(5).?.appender_id);
+    // Table catches up to (2, g1 + 1): redundant `learn` prunes `learnt` back to 0.
+    try t.load(5, .{ .variant = .leased, .appender_id = 2, .g = g1 + 1, .root = .{ .addr = 0, .seq = 0 }, .cursor = 2 });
+    try c.learn(5, .{ .appender_id = 2, .g = g1 + 1 });
+    try testing.expectEqual(@as(u32, 0), c.learnt_n.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), c.holderOf(5).?.appender_id);
 }
 
 test "a known-unleased hint refused for memory drops only the hint (slot_resolve_hint_drops): the learnt holder is forgotten, the slot routes local, and it reads as unknown so the manager is asked once more" {

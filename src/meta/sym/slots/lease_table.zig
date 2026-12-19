@@ -534,6 +534,25 @@ pub const LeaseTable = struct {
         }
     }
 
+    /// `viewReserved` reading `clock.monotonicNs()` lazily only when at least
+    /// one handover stand is live (`stands != 0`), avoiding a vDSO clock call
+    /// on the hot slot-resolution path while keeping the exact `stand_model`
+    /// read-stand-reread ordering.
+    pub fn viewReservedNow(self: *LeaseTable, slot: u16) ReservedView {
+        var v = self.view(slot);
+        while (true) {
+            if (v.state != .unleased) return .{ .view = v };
+            // Acquire pairs with `release`'s increment (under the lock after
+            // publishing the stand): 0 means no stand exists to read.
+            if (self.stands.load(.acquire) != 0) {
+                if (self.reservedFor(slot, clock.monotonicNs())) |to| return .{ .view = v, .reserved = to };
+            }
+            const again = self.view(slot);
+            if (again.state == v.state and again.holder == v.holder and again.g == v.g) return .{ .view = v };
+            v = again;
+        }
+    }
+
     pub const ReservedView = struct { view: View, reserved: ?AppenderId = null };
 
     /// A recovered slot is held from writes until `until_ns` (monotonic):
@@ -1288,4 +1307,34 @@ test "offer stand to MANAGER (appender 0) survives release and blocks other acce
     // Manager 0 acquires it and clears the stand.
     _ = (try t.acquire(11, MANAGER, false)).granted;
     try testing.expectEqual(@as(?AppenderId, null), t.reservedFor(11, 100));
+}
+
+test "viewReservedNow matches viewReserved without a stand and while a stand is live" {
+    const gpa = testing.allocator;
+    const t = try LeaseTable.init(gpa);
+    defer t.deinit();
+    // Unleased with zero stands: unleased, no reservation.
+    const rv0 = t.viewReservedNow(19);
+    try testing.expectEqual(State.unleased, rv0.view.state);
+    try testing.expectEqual(@as(?AppenderId, null), rv0.reserved);
+    // Leased slot: returns holder directly without touching stands.
+    const g1 = (try t.acquire(19, 3, false)).granted;
+    const rv1 = t.viewReservedNow(19);
+    try testing.expectEqual(State.leased, rv1.view.state);
+    try testing.expectEqual(@as(AppenderId, 3), rv1.view.holder);
+    try testing.expectEqual(@as(?AppenderId, null), rv1.reserved);
+    // Live stand after release: viewReservedNow observes the reserved accepter.
+    try testing.expectEqual(OfferOutcome.offered, try t.offer(19, 3, 7, clock.monotonicNs() + 60 * std.time.ns_per_s));
+    _ = t.beginRelease(19, 3, false).?;
+    const words: SlotWords = .{ .root = .{ .addr = 4096, .seq = 1 }, .cursor = 10, .extents = 1, .seq_floor = 2 };
+    try testing.expectEqual(ReleaseOutcome.released, try t.release(19, 3, g1, words, 100));
+    const rv2 = t.viewReservedNow(19);
+    try testing.expectEqual(State.unleased, rv2.view.state);
+    try testing.expectEqual(@as(?AppenderId, 7), rv2.reserved);
+    // Accepter claims it: stand clears and viewReservedNow returns leased by 7.
+    _ = (try t.acquire(19, 7, false)).granted;
+    const rv3 = t.viewReservedNow(19);
+    try testing.expectEqual(State.leased, rv3.view.state);
+    try testing.expectEqual(@as(AppenderId, 7), rv3.view.holder);
+    try testing.expectEqual(@as(?AppenderId, null), rv3.reserved);
 }

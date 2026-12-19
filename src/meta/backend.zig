@@ -3591,23 +3591,19 @@ pub const KvBackend = struct {
     /// retired incarnation and a second close answer true — they owe no
     /// durability point).
     pub fn closeJudged(be: *KvBackend) bool {
-        const gpa = be.gpa;
+        const clean = be.shutdownJudged();
+        be.destroy();
+        return clean;
+    }
+
+    /// Phase 1 of two-phase dismount: stop and join every background thread,
+    /// lane, guard heartbeat, slot cadence, and joined leave while keeping
+    /// `be` (and `be.dev` / `be.sb` / `be.joined`) allocated so sibling
+    /// volumes in a multi-volume `MetaSet` finish their own shutdown without
+    /// dereferencing a freed peer in `JoinedSet.peers`.
+    pub fn shutdownJudged(be: *KvBackend) bool {
         var clean = true;
-        if (be.posture == .reader) {
-            // A reader wrote nothing: the projection goes.
-            for (be.trees.load()) |t| t.destroy();
-            be.trees.deinit();
-            be.stamp.deinit();
-            be.guest_published.deinit(gpa);
-            be.guest_cursor_floors.deinit(gpa);
-            be.cache.deinit();
-            be.mounted.deinit(gpa);
-            if (be.pool_owned) be.pool.deinit();
-            _ = linux.close(be.guard_fd);
-            gpa.free(be.path);
-            gpa.destroy(be);
-            return true;
-        }
+        if (be.posture == .reader) return true;
         if (!be.closed and be.lane.latch.isRetired()) {
             be.closed = true;
             // A RETIRED incarnation (a re-join in place, decision 0003 §BS):
@@ -3701,6 +3697,29 @@ pub const KvBackend = struct {
                 });
             }
         }
+        return clean;
+    }
+
+    /// Phase 2 of two-phase dismount: free all resources and destroy `be`
+    /// after `shutdownJudged` has stopped every background thread across all
+    /// sibling volumes.
+    pub fn destroy(be: *KvBackend) void {
+        const gpa = be.gpa;
+        if (be.posture == .reader) {
+            // A reader wrote nothing: the projection goes.
+            for (be.trees.load()) |t| t.destroy();
+            be.trees.deinit();
+            be.stamp.deinit();
+            be.guest_published.deinit(gpa);
+            be.guest_cursor_floors.deinit(gpa);
+            be.cache.deinit();
+            be.mounted.deinit(gpa);
+            if (be.pool_owned) be.pool.deinit();
+            _ = linux.close(be.guard_fd);
+            gpa.free(be.path);
+            gpa.destroy(be);
+            return;
+        }
         if (be.guard) |g| {
             g.deinit();
             be.guard = null;
@@ -3735,7 +3754,6 @@ pub const KvBackend = struct {
         _ = linux.close(be.guard_fd);
         gpa.free(be.path);
         gpa.destroy(be);
-        return clean;
     }
 };
 

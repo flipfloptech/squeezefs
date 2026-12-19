@@ -251,7 +251,7 @@ pub const MetaSet = struct {
         const volumes = try gpa.alloc(*KvBackend, paths.len);
         errdefer gpa.free(volumes);
         var opened: usize = 0;
-        errdefer for (volumes[0..opened]) |be| be.close();
+        errdefer _ = closeBackends(volumes[0..opened]);
         // The posture (charter §5.7): volume 0's D0 ladder decides. Its
         // winner is the manager of every volume it opens; a loser whose
         // volume carries the symmetric plane JOINS the live manager — of
@@ -357,6 +357,17 @@ pub const MetaSet = struct {
         _ = self.closeJudged();
     }
 
+    /// Two-phase close over a slice of sibling backends: mark every joined
+    /// member dismounting, shut down (stop + join threads) every backend while
+    /// all peer pointers stay valid, then destroy every backend.
+    fn closeBackends(volumes: []*backend.KvBackend) bool {
+        for (volumes) |be| if (be.joined) |js| js.dismounting.store(true, .release);
+        var clean = true;
+        for (volumes) |be| clean = be.shutdownJudged() and clean;
+        for (volumes) |be| be.destroy();
+        return clean;
+    }
+
     /// `close`, answering whether every member's dismount was clean
     /// (`KvBackend.closeJudged`).
     pub fn closeJudged(self: *MetaSet) bool {
@@ -364,8 +375,16 @@ pub const MetaSet = struct {
         var clean = true;
         if (!self.closed) {
             self.closed = true;
-            for (self.volumes) |be| clean = be.closeJudged() and clean;
-            for (self.retired.items) |be| be.close();
+            // Two-phase teardown across both live and retired volumes:
+            // JoinedSet.peers points across sibling volumes, so every volume's
+            // checkpoint/renewal thread MUST stop and join before ANY volume's
+            // KvBackend memory is freed.
+            for (self.volumes) |be| if (be.joined) |js| js.dismounting.store(true, .release);
+            for (self.retired.items) |be| if (be.joined) |js| js.dismounting.store(true, .release);
+            for (self.volumes) |be| clean = be.shutdownJudged() and clean;
+            for (self.retired.items) |be| _ = be.shutdownJudged();
+            for (self.volumes) |be| be.destroy();
+            for (self.retired.items) |be| be.destroy();
         }
         self.retired.deinit(gpa);
         for (self.rejoin_paths) |p| gpa.free(p);
@@ -1183,8 +1202,11 @@ pub const MetaSet = struct {
                 if (!a.announce(a.ctx, be.index, t.fd)) log.warn("meta volume {s}: the successor incarnation's journal tail could not be handed to the supervisor — a crash of this process has the flush-window exposure on it", .{be.path});
             };
             // The token recall leaves the predecessor's pass (its batches
-            // refuse at the latch before they recall anything).
+            // refuse at the latch before they recall anything). Mark the
+            // retired incarnation dismounting before overwriting `volumes[i]`
+            // so its `afterTick` stops walking `peers`.
             old.cv.disarmTokens();
+            if (old.joined) |js| js.dismounting.store(true, .release);
             @atomicStore(*KvBackend, &self.volumes[i], be, .release);
             self.retired.appendAssumeCapacity(old);
         }

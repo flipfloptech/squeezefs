@@ -496,6 +496,11 @@ pub const JoinedSet = struct {
     tail_written: u64 = 0,
     entries: u64 = 0,
     left: std.atomic.Value(bool) = .init(false),
+    /// Set across every volume of a `MetaSet` before two-phase dismount (or
+    /// when an incarnation is retired by `publishSuccessors`): stops `afterTick`
+    /// from starting new `censusBeat`s over sibling `peers` while another volume
+    /// is leaving or being shut down.
+    dismounting: std.atomic.Value(bool) = .init(false),
     /// The park-and-reclaim gate (charter §5.5 "A manager's death is its
     /// home shard's outage"): the conveyor's pre-admission gate; the
     /// member's `T_self` action parks it, the reclaim releases it,
@@ -1603,7 +1608,7 @@ pub const JoinedSet = struct {
     pub fn afterTick(ctx: *anyopaque) void {
         const self: *JoinedSet = @ptrCast(@alignCast(ctx));
         const seq = self.be.cp.checkpointSeq();
-        if (self.left.load(.acquire)) return;
+        if (self.left.load(.acquire) or self.dismounting.load(.acquire)) return;
         const cycle_landed = seq != self.grow_judged_at_seq;
         const succession_pending = self.park_gate.isParked() or self.resolution.snapshot().state == .pending;
         if (cycle_landed or succession_pending) {

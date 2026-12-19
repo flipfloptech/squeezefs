@@ -657,6 +657,12 @@ pub const Verbs = struct {
         // another appender a refusal naming it.
         for (req.explicit) |s| {
             const v = self.table.view(s);
+            // The volume's native slot belongs exclusively to the manager
+            // while it holds the role (`docs/porting/sym_slot_leases.md` §4.6).
+            if (self.seams.nativeSlot(self.seams.ctx) == s and req.appender_id != journal.FIXED_RING_APPENDER) {
+                stats.slot_acquire_refusals.inc();
+                return .{ .refused = .{ .slot = s, .holder = lt.MANAGER, .g = v.g } };
+            }
             if (v.state == .unleased) {
                 // A slot released by a handover stays RESERVED for its
                 // accepter while the offer's stand holds: another first
@@ -815,6 +821,9 @@ pub const Verbs = struct {
     pub fn offerSlot(self: *Verbs, holder: AppenderId, slot: u16, to: AppenderId, expires_ns: u64) Error!OfferResult {
         try self.requireLease();
         if (!screen.slot(slot).isOk() or to == holder) return error.Rejected;
+        // The manager's native slot is non-transferable while it holds the role
+        // (`docs/porting/sym_slot_leases.md` §4.6).
+        if (self.seams.nativeSlot(self.seams.ctx) == slot) return error.Refused;
         return switch (try self.table.offer(slot, holder, to, expires_ns)) {
             .offered => blk: {
                 if (self.offer_push) |op| if (!self.seams.ownsRegion(self.seams.ctx, to)) op.push(op.ctx, to, slot, holder);
@@ -1807,4 +1816,20 @@ test "foreign wire holder offer: acquireSlot defers instead of local transfer, a
     defer acc0.deinit(gpa);
     try testing.expectEqual(@as(usize, 1), acc0.granted.grants.len);
     try testing.expect(p.table.view(4).leasedBy(lt.MANAGER));
+}
+
+test "native slot is non-transferable: offerSlot and non-manager explicit acquireSlot refuse native slot 0" {
+    const gpa = testing.allocator;
+    const p = try TestPlane.init(gpa);
+    defer p.deinit();
+    // Manager (0) acquires its own native slot 0 cleanly.
+    const g0 = try p.verbs.acquireSlots(gpa, .{ .appender_id = lt.MANAGER, .explicit = &.{0} });
+    defer g0.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), g0.granted.grants.len);
+    try testing.expect(p.table.view(0).leasedBy(lt.MANAGER));
+    // Offering native slot 0 to any peer is refused.
+    try testing.expectError(error.Refused, p.verbs.offerSlot(lt.MANAGER, 0, 1, std.math.maxInt(u64)));
+    // Non-manager explicit acquire of native slot 0 is refused naming manager 0.
+    const ref1 = try p.verbs.acquireSlot(gpa, 1, 0, .try_);
+    try testing.expectEqual(lt.MANAGER, ref1.refused.holder);
 }

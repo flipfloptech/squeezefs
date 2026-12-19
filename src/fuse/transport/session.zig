@@ -1440,6 +1440,15 @@ pub const Session = struct {
         return at.g.storeFromForeign(at.gent, fd, off, src.len, io);
     }
 
+    /// Extract a held zero-copy slot into its page-aligned bounce buffer (used
+    /// as the fallback when `storeHeld` hits `-EINVAL` on an unaligned
+    /// `FOPEN_DIRECT_IO` user buffer).
+    pub fn extractHeld(self: *Session, src: slot.HeldSource, io: Io) slot.ExtractError![]const u8 {
+        const at = self.locate(src.qid, src.buf_index) orelse return error.SlotNotHeld;
+        if (!self.shared.isActive()) return error.SessionClosed;
+        return at.g.extractHeldFromForeign(at.gent, io);
+    }
+
     /// Whether `storeHeld` can land anything: a zero-copy session (a held
     /// slot payload exists only there; a pooled hold carries its bytes).
     pub fn heldStoreArmed(self: *const Session) bool {

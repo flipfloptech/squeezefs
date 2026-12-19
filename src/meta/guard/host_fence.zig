@@ -1749,7 +1749,7 @@ pub const Early = struct {
 
     /// The hold under the early registration (WEAR preempt-all, decision 0004
     /// §4.4) — the caller read the claim right before it (review 5 major 1).
-    pub fn takeHold(self: *Early, env: *const std.process.Environ.Map, path: []const u8) error{Refused}!void {
+    pub fn takeHold(self: *Early, env: *const std.process.Environ.Map, path: []const u8) SuccessionError!void {
         const c = self.posture.active;
         c.rtype = nvme.RTYPE_WEAR;
         self.hold = try takeSuccession(c, path, env);
@@ -1941,12 +1941,21 @@ fn holdPreemptIfArmed(env: *const std.process.Environ.Map, path: []const u8) voi
     log.warn("{s}: SQUEEZEFS_TEST_PREEMPT_ALL_HOLD released", .{path});
 }
 
+pub const SuccessionError = error{
+    /// A racing successor won the WEAR reservation and unregistered this host
+    /// before (or during) this open's hold (decision 0004 §4.4). Under volume
+    /// 0's `join_door`, this enters `openJoined` instead of refusing the mount.
+    LostRace,
+    /// Reservation protocol, device I/O, or non-WEAR reservation type refused.
+    Refused,
+};
+
 /// A symmetric volume's hold (decision 0004 §4.4 step 6). Report, acquire
 /// only while the namespace is unreserved, then one preempt-all. The
 /// namespace stays WEAR. `acquired` only when the report before the
 /// preempt-all listed no other host and the generation moved by exactly
 /// that command; anything else keeps the hold.
-pub fn takeSuccession(c: *pr.Client, path: []const u8, env: *const std.process.Environ.Map) error{Refused}!HoldOutcome {
+pub fn takeSuccession(c: *pr.Client, path: []const u8, env: *const std.process.Environ.Map) SuccessionError!HoldOutcome {
     const me = c.wireHostId() catch {
         log.err("{s}: the host identifier could not be read before the preempt-all — refusing the mount", .{path});
         return error.Refused;
@@ -1976,7 +1985,7 @@ pub fn takeSuccession(c: *pr.Client, path: []const u8, env: *const std.process.E
         },
         nvme.RTYPE_WEAR => if (!registrantHost(r0, c.key, me)) {
             log.err("{s}: this host is not registered under the standing WEAR reservation — a racing successor's preempt-all already removed it; refusing the mount (decision 0004 §4.4)", .{path});
-            return error.Refused;
+            return error.LostRace;
         },
         else => {
             log.err("{s}: metadata reservation type {d} is not WEAR — refusing the mount (decision 0004 §6.4)", .{ path, r0.rtype });
@@ -1993,7 +2002,7 @@ pub fn takeSuccession(c: *pr.Client, path: []const u8, env: *const std.process.E
     preempted catch |e| switch (e) {
         error.ReservationConflict => {
             log.err("{s}: the preempt-all conflicted — a racing successor unregistered this host; refusing the mount (decision 0004 §4.4)", .{path});
-            return error.Refused;
+            return error.LostRace;
         },
         else => {
             log.err("{s}: the preempt-all failed — refusing the mount", .{path});
@@ -2007,7 +2016,7 @@ pub fn takeSuccession(c: *pr.Client, path: []const u8, env: *const std.process.E
     defer r1.deinit(c.gpa);
     if (r1.rtype != nvme.RTYPE_WEAR or !registrantHost(r1, c.key, me)) {
         log.err("{s}: the preempt-all did not leave this host registered under WEAR — refusing the mount", .{path});
-        return error.Refused;
+        return if (r1.rtype == nvme.RTYPE_WEAR) error.LostRace else error.Refused;
     }
     const gap = r1.generation -% gen0;
     const unseen: u64 = if (gap > 1) gap - 1 else 0;
@@ -2938,6 +2947,16 @@ test "decision 0004 §4.4 step 6: a symmetric takeover is one preempt-all — th
     try testing.expect(!ns.isRegistered(0x1111));
     try testing.expect(!ns.isRegistered(0x2222));
     try testing.expectEqual(nvme.RTYPE_WEAR, ns.rtype);
+    // A preempted host calling takeSuccession returns LostRace (so volume 0's
+    // join door enters openJoined rather than failing HostAdmissionRefused),
+    // while a non-WEAR reservation returns Refused.
+    log.testing.expectErrorLogs(1);
+    try testing.expectError(error.LostRace, takeSuccession(&a, "fake-meta", &env));
+    try log.testing.expectAllFired();
+    ns.rtype = nvme.RTYPE_WRITE_EXCLUSIVE;
+    log.testing.expectErrorLogs(1);
+    try testing.expectError(error.Refused, takeSuccession(&c, "fake-meta", &env));
+    try log.testing.expectAllFired();
 }
 
 // ---------------------------------------------------------------------------

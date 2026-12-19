@@ -2387,6 +2387,22 @@ pub const Group = struct {
                 cell.event.set(self.shared.io);
             },
             .direct_write => {
+                // Unaligned user buffer under `FOPEN_DIRECT_IO` rejected by
+                // `O_DIRECT` `WRITE_FIXED` (`-EINVAL`): abort the in-place
+                // lock cleanly and fall back through the aligned bounce path.
+                if (!ok and res == -@as(i32, @intCast(@backingInt(linux.E.INVAL)))) {
+                    if (pend.write_finish) |wf| _ = wf.run(.aborted);
+                    const was_pooled = self.held_pool[gent];
+                    m.slots.ent(e).held = false;
+                    self.held_pool[gent] = false;
+                    if (m.slots.ent(e).owing() == null) return;
+                    if (was_pooled or !self.shared.zeroCopy()) {
+                        self.redeliver(gent);
+                    } else if (!self.pushBridge(gent, .{ .kind = .write_extract, .len = pend.len }, self.bounceFd(gent), self.bounceOffset(gent), false)) {
+                        self.failEnt(gent, .IO);
+                    }
+                    return;
+                }
                 const outcome: fsv.DirectWriteOutcome = if (ok) .ok else .io_error;
                 const err = if (pend.write_finish) |wf| wf.run(outcome) else .IO;
                 const owing = m.slots.ent(e).owing() orelse return;
@@ -2456,6 +2472,10 @@ pub const Group = struct {
         return .{ .ctx = self, .extract = extractFromForeign };
     }
 
+    pub fn extractHeldFromForeign(self: *Group, gent: u32, io: Io) slot.ExtractError![]const u8 {
+        return extractFromForeign(self, gent, io);
+    }
+
     /// The direct store of a HELD WRITE payload (`WRITE_FIXED(slot → fd @
     /// off)`, the sole-owner patch class): any thread. Posts the gent,
     /// wakes the worker, parks on the store cell's event; the verdict is
@@ -2473,6 +2493,7 @@ pub const Group = struct {
         if (self.wakeSelf()) slot.wake_writes.inc() else slot.wakes_elided.inc();
         cell.event.wait(io) catch return error.SessionClosed;
         if (cell.res >= 0 and @as(u32, @intCast(cell.res)) == len) return;
+        if (cell.res == -@as(i32, @intCast(@backingInt(linux.E.INVAL)))) return error.Unaligned;
         return error.BridgeFailed;
     }
 

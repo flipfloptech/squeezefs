@@ -302,7 +302,7 @@ pub const HeldFace = struct {
     extract: *const fn (ctx: ?*anyopaque, gent: u32, io: Io) ExtractError![]const u8,
 };
 
-pub const ExtractError = error{ BridgeFailed, SlotNotHeld, SessionClosed };
+pub const ExtractError = error{ BridgeFailed, SlotNotHeld, SessionClosed, Unaligned };
 
 /// The slot-source coordinates a rung-4 `WRITE_FIXED(device fd ← slot)`
 /// names: the fixed-buffer index on the registering queue's ring, the

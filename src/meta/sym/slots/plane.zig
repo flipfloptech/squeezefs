@@ -354,6 +354,9 @@ pub const Plane = struct {
 
     fn noteShip(self: *Plane, slot: u16, holder: AppenderId, requester: AppenderId, wire: bool) bool {
         if (!self.armed or !ownsFn(self, holder) or requester == holder) return false;
+        // The manager's native slot is non-transferable while it holds the role
+        // (`docs/porting/sym_slot_leases.md` §4.6): never offer it to a peer.
+        if (self.be.stamp.native_slot == slot) return false;
         const now = clock.monotonicNs();
         self.foreign_ship_ns[slot].store(now, .monotonic);
         const d = self.judge.noteShip(slot, requester, now, wire) catch return false;
@@ -1090,6 +1093,9 @@ pub const Plane = struct {
                 };
                 be.adoptTree(opened) catch return error.OutOfMemory;
                 opened.seedNodeCount(words.extents);
+                if (self.joined == null and fresh and g > 1) {
+                    if (self.times_drain) |d| if (d.onSlotArrived) |f| f(d.ctx, slot);
+                }
             }
             be.stamp.installFloor(slot, words.cursor) catch return error.OutOfMemory;
         }
@@ -1216,6 +1222,7 @@ pub const Plane = struct {
 
     fn transferFn(ctx: *anyopaque, slot: u16, holder: AppenderId, _: AppenderId) acquire.Error!void {
         const self = self_(ctx);
+        if (self.be.stamp.native_slot == slot) return error.Refused;
         const t0 = clock.monotonicNs();
         _ = handover.transfer(self.gpa, &self.door, self.table, self.steps(), self.io, holder, slot) catch |e| return switch (e) {
             error.Busy => error.Busy,

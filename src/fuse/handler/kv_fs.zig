@@ -3635,22 +3635,22 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var f = self.regularOpenFlags();
             const write_intent = flags & @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY })) != 0 or
                 flags & @as(u32, @bitCast(linux.O{ .ACCMODE = .RDWR })) != 0;
-            // Write-intent open on a foreign regular file: return `FOPEN_DIRECT_IO`
-            // (with `FOPEN_PARALLEL_DIRECT_WRITES` already set and
-            // `FUSE_DIRECT_IO_ALLOW_MMAP` negotiated at INIT so `mmap` keeps
-            // working) so unaligned writes (e.g. 47,008 B IOR-hard) ship as ONE
-            // `FUSE_WRITE` instead of splitting partial pages into two serial RTTs,
-            // and concurrent local writers bypass exclusive `inode->i_rwsem`.
+            // Contended or multi-opener write-intent open on a foreign regular
+            // file (e.g. multi-rank shared-file IOR-hard): pre-mark contended
+            // and return `FOPEN_DIRECT_IO` (with `FOPEN_PARALLEL_DIRECT_WRITES`
+            // and `FUSE_DIRECT_IO_ALLOW_MMAP`) so unaligned writes ship in ONE
+            // `FUSE_WRITE` and bypass exclusive `inode->i_rwsem`. Solo
+            // uncontended foreign opens keep buffered page-cache semantics.
             if (write_intent and self.foreignSlot(ino)) {
-                f = (f & ~abi.FOPEN_KEEP_CACHE) | abi.FOPEN_DIRECT_IO;
-                // Multiple concurrent write-intent opens on the same foreign
-                // file on this node (e.g. multi-rank shared-file IOR-hard) are
-                // contended by definition: pre-mark contended so write #1
-                // ships straight to the holder instead of holding `(3.7)`
-                // `layout_lock` across a `token_grant` / `landForGrant` stall.
-                if (self.opens) |opens| if (opens.isOpen(ino)) {
-                    if (localOf(ino)) |local| self.markContendedForeign(local) else |_| {}
-                };
+                const already_open = if (self.opens) |opens| opens.isOpen(ino) else false;
+                const local_opt: ?u64 = localOf(ino) catch null;
+                const contended = if (local_opt) |local| self.isContendedForeign(local) else false;
+                if (already_open) {
+                    if (local_opt) |local| self.markContendedForeign(local);
+                }
+                if (already_open or contended) {
+                    f = (f & ~abi.FOPEN_KEEP_CACHE) | abi.FOPEN_DIRECT_IO;
+                }
             }
             return f;
         }
@@ -4127,7 +4127,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // The handover's step 0 drains the departing slot's parked stamps
             // and data custody; step 1c verifies cleanliness under `.releasing`;
             // departure seals any open packs and drops local RAM refcounts.
-            if (@hasDecl(Store, "bindTimesDrain")) self.store.bindTimesDrain(.{ .ctx = self, .drainSlot = timesDrainSeam, .isSlotDataClean = slotDataCleanSeam, .onSlotDeparted = slotDepartedSeam });
+            if (@hasDecl(Store, "bindTimesDrain")) self.store.bindTimesDrain(.{ .ctx = self, .drainSlot = timesDrainSeam, .isSlotDataClean = slotDataCleanSeam, .onSlotDeparted = slotDepartedSeam, .onSlotArrived = slotArrivedSeam });
             if (@hasDecl(Data, "bindClaims")) self.data.bindClaims(.{ .ctx = self, .claimOf = claimSeam });
             fuse_killpriv_negotiated.set(@intFromBool(self.killpriv_v2));
             const syncfs_armed = a.has(abi.FUSE_HAS_SYNCFS);
@@ -8189,6 +8189,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (self.data_live and self.data.hasVolumes() and @hasDecl(Data, "onSlotDeparted")) {
                 self.data.onSlotDeparted(slot);
+            }
+        }
+
+        fn slotArrivedSeam(ctx: *anyopaque, slot: u16) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.data_live and self.data.hasVolumes() and @hasDecl(Data, "onSlotArrived")) {
+                self.data.onSlotArrived(slot);
             }
         }
 
@@ -16082,12 +16089,13 @@ test "contended foreign sub-block write shortcuts to shipForeignWrite before lay
     try testing.expect(h.fs.isHotForeignDir(local2));
     h.fs.noteForeignRecalled(f2);
     try testing.expect(h.fs.isContendedForeign(local2));
-    // Foreign write-intent opens set FOPEN_DIRECT_IO (clearing FOPEN_KEEP_CACHE)
-    // while preserving FOPEN_PARALLEL_DIRECT_WRITES; O_RDONLY and local opens stay cached.
-    // A second concurrent write-intent open of the same foreign inode pre-marks it contended.
+    // Contended or multi-opener foreign write-intent opens set FOPEN_DIRECT_IO
+    // (clearing FOPEN_KEEP_CACHE) while preserving FOPEN_PARALLEL_DIRECT_WRITES;
+    // solo uncontended foreign opens, O_RDONLY, and local opens stay cached.
     const rdonly: u32 = @bitCast(linux.O{ .ACCMODE = .RDONLY });
     const wronly: u32 = @bitCast(linux.O{ .ACCMODE = .WRONLY });
     const rdwr: u32 = @bitCast(linux.O{ .ACCMODE = .RDWR });
+    // `f2` was just recalled -> contended -> FOPEN_DIRECT_IO on write-intent opens, cached on O_RDONLY.
     try testing.expect((h.fs.openFlagsFor(f2, wronly) & abi.FOPEN_DIRECT_IO) != 0);
     try testing.expect((h.fs.openFlagsFor(f2, rdwr) & abi.FOPEN_DIRECT_IO) != 0);
     try testing.expect((h.fs.openFlagsFor(f2, rdwr) & abi.FOPEN_KEEP_CACHE) == 0);
@@ -16095,12 +16103,14 @@ test "contended foreign sub-block write shortcuts to shipForeignWrite before lay
     const f3: u64 = 10001;
     const local3 = try H.Fs.localOf(f3);
     try testing.expect(!h.fs.isContendedForeign(local3));
-    _ = h.fs.openFlagsFor(f3, rdwr);
-    try testing.expect(!h.fs.isContendedForeign(local3)); // 1st open: solo foreign writer stays uncontended
+    // 1st open of uncontended foreign file: stays buffered (no FOPEN_DIRECT_IO) and uncontended.
+    try testing.expect((h.fs.openFlagsFor(f3, rdwr) & abi.FOPEN_DIRECT_IO) == 0);
+    try testing.expect(!h.fs.isContendedForeign(local3));
     _ = try h.opens.addOpen(f3);
     defer _ = h.opens.removeOpen(f3);
-    _ = h.fs.openFlagsFor(f3, rdwr);
-    try testing.expect(h.fs.isContendedForeign(local3)); // 2nd concurrent write-intent open pre-marks contended
+    // 2nd concurrent write-intent open pre-marks contended AND sets FOPEN_DIRECT_IO.
+    try testing.expect((h.fs.openFlagsFor(f3, rdwr) & abi.FOPEN_DIRECT_IO) != 0);
+    try testing.expect(h.fs.isContendedForeign(local3));
     h.release(f);
 }
 

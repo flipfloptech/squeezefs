@@ -1159,17 +1159,51 @@ pub const BlockAllocator = struct {
         return Refcount.releaseUnlessLast(&self.cell(idx).refcount);
     }
 
-    /// Handover / slot departure: drop this mount's local RAM refcount for a
-    /// non-SHARED block whose owning slot tree is leaving this mount. Keeps
-    /// the bitmap bit SET, state `.allocated`, and incarnation intact so the
-    /// block moves cleanly into the untracked / lessee-owned posture (preventing
-    /// stale RAM refcounts across round-trip handovers or online C3 drift while
-    /// another node mutates the slot). Returns true iff a nonzero RAM count was
-    /// cleared.
-    pub fn clearHandedOutRefcount(self: *BlockAllocator, idx: u64) bool {
-        if (idx >= self.capacity_blocks) return false;
+    /// Handover / slot departure for a block with `in_slot_refs` durable
+    /// references in the departing slot tree:
+    /// - Single-slot block (`cur <= in_slot_refs`, all KD-SYM-8 per-slot packs
+    ///   and striped blocks): clears local RAM refcount to 0 (untracked) while
+    ///   preserving bitmap bit, `.allocated` state, and incarnation.
+    /// - Pre-peer solo cross-slot pack (`cur > in_slot_refs`): collapses the
+    ///   departing slot's `in_slot_refs` tenants into 1 remote-slot token
+    ///   (`cur -= in_slot_refs - 1`), so the departing slot's final shipped
+    ///   `FreeBlock` consumes that 1 token while surviving local/remote slots
+    ///   keep the block allocated.
+    pub fn releaseHandedOutRefcount(self: *BlockAllocator, idx: u64, in_slot_refs: u32) bool {
+        if (idx >= self.capacity_blocks or in_slot_refs == 0) return false;
         if (self.isShared(idx)) return false;
-        return self.cell(idx).refcount.swap(0, .acq_rel) != 0;
+        const ref = &self.cell(idx).refcount;
+        var cur = ref.load(.acquire);
+        while (cur != 0) {
+            const next: u32 = if (cur <= in_slot_refs) 0 else cur - (in_slot_refs - 1);
+            if (ref.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Round-trip handover arrival on the holder: when a slot tree carrying
+    /// `in_slot_refs` durable refs to a non-SHARED block returns to the mount
+    /// that still tracks a folded remote-slot token (`cur > 0`), expand that
+    /// 1 token back to `in_slot_refs` (`cur += in_slot_refs - 1`). Untracked
+    /// blocks (`cur == 0`) stay untracked for `Reclaimer` Step 0½.
+    pub fn restoreHandedOutRefcount(self: *BlockAllocator, idx: u64, in_slot_refs: u32) bool {
+        if (idx >= self.capacity_blocks or in_slot_refs <= 1) return false;
+        if (self.isShared(idx)) return false;
+        const ref = &self.cell(idx).refcount;
+        var cur = ref.load(.acquire);
+        while (cur != 0) {
+            const next = cur +| (in_slot_refs - 1);
+            if (ref.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+                continue;
+            }
+            return true;
+        }
+        return false;
     }
 
     /// The clone side of W1: pin (SeqCst CAS) → snapshot (SeqCst load).
@@ -2878,6 +2912,38 @@ test "a quarantine admitted between a finish's quarantine gate and its publicati
     try testing.expect(!a.bitIsSet(2) and !a.isQuarantined(2));
     try testing.expectEqual(free0 + 1, a.freeBlocksCount());
     try testing.expectEqual(@as(u64, 0), a.quarantine_count.load(.acquire));
+}
+
+test "releaseHandedOutRefcount and restoreHandedOutRefcount: single-slot clears to untracked; cross-slot folds to 1 remote token and restores cleanly; SHARED stays SHARED" {
+    const a = try BlockAllocator.init(testing.allocator, .{ .vol_tag = 1, .vol = 0, .block_size = 4096, .capacity_bytes = 32 * 4096 });
+    defer a.deinit();
+    const b0 = try a.allocateBlock();
+    const b1 = try a.allocateBlock();
+    const b2 = try a.allocateBlock();
+    // Single-slot pack: total refcount == in_slot_refs (3) -> clears to untracked (null).
+    a.fsckSetRefcount(b0.idx, 3);
+    try testing.expect(a.releaseHandedOutRefcount(b0.idx, 3));
+    try testing.expectEqual(@as(?u32, null), a.refcount(b0.idx));
+    // Cross-slot pack (solo->peered): total 5, departing slot owns 3 -> folds to 5 - 3 + 1 = 3.
+    a.fsckSetRefcount(b1.idx, 5);
+    try testing.expect(a.releaseHandedOutRefcount(b1.idx, 3));
+    try testing.expectEqual(@as(?u32, 3), a.refcount(b1.idx));
+    // Local remaining 2 refs release -> block drops to 1 (still pinned by remote token!).
+    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(b1.idx));
+    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(b1.idx));
+    try testing.expectEqual(@as(?u32, 1), a.refcount(b1.idx));
+    // Slot returns with 3 refs -> expands back from 1 to 1 - 1 + 3 = 3; freeing all 3 frees the block.
+    try testing.expect(a.restoreHandedOutRefcount(b1.idx, 3));
+    try testing.expectEqual(@as(?u32, 3), a.refcount(b1.idx));
+    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(b1.idx));
+    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(b1.idx));
+    try testing.expectEqual(BeginFree.terminal, try a.freeBlock(b1.idx));
+    // SHARED sentinel stays SHARED across both release and restore.
+    a.markShared(b2.idx);
+    try testing.expect(!a.releaseHandedOutRefcount(b2.idx, 2));
+    try testing.expect(a.isShared(b2.idx));
+    try testing.expect(!a.restoreHandedOutRefcount(b2.idx, 2));
+    try testing.expect(a.isShared(b2.idx));
 }
 
 test "stats JSON names every family" {

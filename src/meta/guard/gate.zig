@@ -474,7 +474,7 @@ pub const Guard = struct {
 
         // B1 arbitration: register ladder, acquire, preempt a stale holder.
         if (g.prClient()) |c| {
-            try g.arbitrate(c, g.evidence);
+            try g.arbitrate(c, g.evidence, opts.join_door);
             g.pr_active = true;
             g.holdArbitratedIfArmed();
         }
@@ -723,13 +723,13 @@ pub const Guard = struct {
 
     /// §2.4's B1 half, on the blocking pool (a passthru command parks the
     /// issuing thread in its ring).
-    fn arbitrate(g: *Guard, c: *pr.Client, _: claim.Evidence) backend.OpenError!void {
+    fn arbitrate(g: *Guard, c: *pr.Client, _: claim.Evidence, join_door: bool) backend.OpenError!void {
         const sqz = exec.SqzIo.fromIo(g.io);
-        const r = sqz.runBlocking(arbitrateBlocking, .{ g, c }) catch return error.ThreadSpawnFailed;
+        const r = sqz.runBlocking(arbitrateBlocking, .{ g, c, join_door }) catch return error.ThreadSpawnFailed;
         return r;
     }
 
-    fn arbitrateBlocking(g: *Guard, c: *pr.Client) backend.OpenError!void {
+    fn arbitrateBlocking(g: *Guard, c: *pr.Client, join_door: bool) backend.OpenError!void {
         // The manager holds WEAR. Single-manager exclusion is the successor's
         // preempt-all (decision 0004 §4.4): it unregisters every other host.
         c.rtype = nvme.RTYPE_WEAR;
@@ -747,7 +747,7 @@ pub const Guard = struct {
             // Enrolled under the register's lock: a co-located departure
             // sees this process (B3).
             if (g.fence_reg) |*reg| try g.enrolLocked(reg, .pending);
-            try g.hold(c);
+            try g.hold(c, join_door);
             if (locked) {
                 if (fresh) guard.stats.pr_host_registrations.inc() else guard.stats.pr_host_adoptions.inc();
             }
@@ -757,8 +757,11 @@ pub const Guard = struct {
     }
 
     /// The hold: WEAR preempt-all (decision 0004 §4.4).
-    fn hold(g: *Guard, c: *pr.Client) backend.OpenError!void {
-        const outcome = host_fence.takeSuccession(c, g.be.path, g.be.env) catch return error.HostAdmissionRefused;
+    fn hold(g: *Guard, c: *pr.Client, join_door: bool) backend.OpenError!void {
+        const outcome = host_fence.takeSuccession(c, g.be.path, g.be.env) catch |err| return switch (err) {
+            error.LostRace => if (join_door) error.Busy else error.HostAdmissionRefused,
+            error.Refused => error.HostAdmissionRefused,
+        };
         g.keep_hold = outcome.kept();
         // A first manager acquires an unreserved namespace. A successor's
         // preempt-all is what opens the window (decision 0004 §4.6).

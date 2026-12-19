@@ -375,6 +375,7 @@ pub fn writeStatsJson(w: *Io.Writer) Io.Writer.Error!void {
 pub const HeldStoreFace = struct {
     ctx: *anyopaque,
     store: *const fn (ctx: *anyopaque, src: transport_slot.HeldSource, fd: linux.fd_t, off: u64, io: Io) transport_slot.ExtractError!void,
+    extract: ?*const fn (ctx: *anyopaque, src: transport_slot.HeldSource, io: Io) transport_slot.ExtractError![]const u8 = null,
 };
 
 const Staging = struct {
@@ -526,6 +527,10 @@ pub const DataPlane = struct {
     stage: ?Staging = null,
     xform: ?Xform = null,
     packer: ?pack.Packer = null,
+    /// True once another member is present on this set (joiner from mount,
+    /// manager once the first peer joins): switches packed promotions from
+    /// solo single-scope packing (`scope = 0`) to KD-SYM-8 per-slot scoping.
+    peered: Atomic(bool) = .init(false),
     wp: *write_admit.WritePath,
     rp: *read_path.ReadPath,
     ladder: warm_ladder.WarmLadder,
@@ -1292,6 +1297,7 @@ pub const DataPlane = struct {
             .geo = .{ .chunk = cfg.chunk_size, .block_size = cfg.block_size, .inline_ceiling = layout.inlineMaxCeiling(node_size) },
             .name_key = be.nameKey(),
             .passthrough = tcfg.isPassthrough(),
+            .peered = Atomic(bool).init(be.volumes[0].joined != null),
             .rt = undefined,
             .reclaimer = undefined,
             .reclaim_free = undefined,
@@ -2707,12 +2713,20 @@ pub const DataPlane = struct {
         return block_refs.refcount(self.refs_store, self.gpa, vol_tag, idx) catch 0;
     }
 
+    /// Switch this mount from solo single-scope packing (`scope = 0`) to
+    /// KD-SYM-8 per-slot scoping once a peer joins, sealing any open solo packs.
+    pub fn notePeered(self: *DataPlane) void {
+        if (!self.peered.swap(true, .acq_rel)) {
+            if (self.packer) |*p| _ = p.sealScope(self.scope, .drain);
+        }
+    }
+
     /// Pack scope key for routing `slot` (charter §5.5 KD-SYM-8):
-    /// `(meta_volume << 32) | forest_slot` on an armed symmetric set so every
-    /// tenant of a pack block lives in ONE slot tree; scope 0 on an unarmed
-    /// solo mount to preserve single-pack-per-volume efficiency.
+    /// `(meta_volume << 32) | forest_slot` on a peered armed symmetric set so
+    /// every tenant of a pack block lives in ONE slot tree; scope 0 while solo
+    /// (or unarmed) so a single-node mount avoids opening 64×D half-empty packs.
     pub fn packScopeForSlot(self: *const DataPlane, slot: u16) u64 {
-        if (!self.backend.volumes[0].slots.armed) return self.scope;
+        if (!self.backend.volumes[0].slots.armed or !self.peered.load(.acquire)) return self.scope;
         const meta_vol: u32 = self.backend.volumeIndexOfSlot(slot);
         const fs: u32 = route_table.forestSlotOf(slot);
         return pack.packScopeKey(meta_vol, fs);
@@ -2862,24 +2876,40 @@ pub const DataPlane = struct {
 
     /// Slot departure hook (invoked right before `forgetTree(slot)` on both
     /// joiner slot release and manager foreign grant): seals any open pack for
-    /// `slot` and clears this mount's local RAM refcount for every non-SHARED
-    /// block referenced by `slot`'s `TREE_BLOCK_REFS` so another node mutating
-    /// the slot never leaves stale RAM counts here.
+    /// `slot` and updates this mount's local RAM refcount for every non-SHARED
+    /// block referenced by `slot`'s `TREE_BLOCK_REFS` (clearing single-slot
+    /// blocks to untracked and folding solo cross-slot blocks to one remote
+    /// token).
     pub fn onSlotDeparted(self: *DataPlane, slot: u16) void {
         if (self.packer) |*p| _ = p.sealScope(self.packScopeForSlot(slot), .drain);
         _ = self.walkSlotRefBlocks(slot, .clear_handed_out);
+    }
+
+    /// Round-trip slot arrival hook on the manager: expands any folded remote
+    /// slot token back to the returned tree's live durable reference count.
+    pub fn onSlotArrived(self: *DataPlane, slot: u16) void {
+        _ = self.walkSlotRefBlocks(slot, .restore_handed_in);
     }
 
     fn slotHasInflightBlock(self: *DataPlane, slot: u16) bool {
         return self.walkSlotRefBlocks(slot, .check_inflight);
     }
 
-    const SlotRefWalkAction = enum { clear_handed_out, check_inflight };
+    const SlotRefWalkAction = enum { clear_handed_out, restore_handed_in, check_inflight };
 
     fn walkSlotRefBlocks(self: *DataPlane, slot: u16, action: SlotRefWalkAction) bool {
         const be = self.backend.volumeOfSlot(slot);
         const t = be.slotTree(slot) orelse return false;
         return self.walkTreeRefBlocks(t, action);
+    }
+
+    fn applySlotRefBlock(self: *DataPlane, action: SlotRefWalkAction, vol_tag: u64, idx: u64, count: u32) void {
+        const v = self.vols.byTag(vol_tag) orelse return;
+        switch (action) {
+            .clear_handed_out => _ = v.alloc.releaseHandedOutRefcount(idx, count),
+            .restore_handed_in => _ = v.alloc.restoreHandedOutRefcount(idx, count),
+            .check_inflight => {},
+        }
     }
 
     fn walkTreeRefBlocks(self: *DataPlane, t: *tree.KvTree, action: SlotRefWalkAction) bool {
@@ -2890,6 +2920,7 @@ pub const DataPlane = struct {
         var cost: tree.WalkCost = .{};
         var prev_vol: u64 = 0;
         var prev_idx: u64 = std.math.maxInt(u64);
+        var prev_count: u32 = 0;
         var has_prev = false;
         while (true) {
             for (kvs.items) |*kv| kv.deinit(self.gpa);
@@ -2901,13 +2932,18 @@ pub const DataPlane = struct {
                 const vt = rk.volTag();
                 const bi = rk.blockIdx();
                 if (!has_prev or vt != prev_vol or bi != prev_idx) {
-                    if (self.vols.byTag(vt)) |v| switch (action) {
-                        .clear_handed_out => _ = v.alloc.clearHandedOutRefcount(bi),
-                        .check_inflight => if (!v.alloc.isShared(bi) and v.alloc.inflightContains(bi)) return true,
-                    };
+                    if (has_prev and action != .check_inflight) {
+                        self.applySlotRefBlock(action, prev_vol, prev_idx, prev_count);
+                    }
+                    if (action == .check_inflight) {
+                        if (self.vols.byTag(vt)) |v| if (!v.alloc.isShared(bi) and v.alloc.inflightContains(bi)) return true;
+                    }
                     prev_vol = vt;
                     prev_idx = bi;
+                    prev_count = 1;
                     has_prev = true;
+                } else {
+                    prev_count +|= 1;
                 }
             }
             if (kvs.items.len < block_refs.SCAN_PAGE) break;
@@ -2927,6 +2963,9 @@ pub const DataPlane = struct {
                 }
             }
             if (carry) break;
+        }
+        if (has_prev and action != .check_inflight) {
+            self.applySlotRefBlock(action, prev_vol, prev_idx, prev_count);
         }
         return false;
     }
@@ -3480,7 +3519,7 @@ pub const DataPlane = struct {
             log.debug("promotion ino {d}: stale — resident generation {?d} vs leased {d}", .{ ino, st.seg.residentGeneration(k), generation });
             return .{ .ok = false };
         }
-        const tag = (self.pickPromotionVolume() catch return .{ .ok = false }) orelse {
+        const tag = (self.pickPromotionVolumeForIno(ino) catch return .{ .ok = false }) orelse {
             log.debug("promotion ino {d}: no data volume to promote onto", .{ino});
             return .{ .ok = false };
         };
@@ -3514,6 +3553,31 @@ pub const DataPlane = struct {
     /// that just filled keeps its band until then: a promotion placed on it
     /// answered ENOSPC with the other volume half empty (generic/750:
     /// "no free block … 520 MB free in sight").
+    /// Under per-slot pack scoping (`scope != 0`), keep one slot's packed
+    /// promotions on a single data volume (reusing any already-open pack for
+    /// `scope`, else hashing `scope` across active non-latched volumes) so a
+    /// slot does not open `D` half-empty pack blocks at once while distinct
+    /// slots still balance evenly across all data volumes.
+    fn pickPromotionVolumeForIno(self: *DataPlane, ino: u64) Allocator.Error!?u64 {
+        const scope = self.packScopeForIno(ino);
+        if (scope != 0) {
+            if (self.packer) |*p| if (p.openVolumeForScope(scope)) |open_tag| {
+                if (self.vols.byTag(open_tag)) |v| if (v.isActive()) return open_tag;
+            };
+            var active: [router.MAX_VOLUMES]u64 = undefined;
+            var n_act: usize = 0;
+            for (self.vols.rows[0..self.vols.n()]) |*r| {
+                const v = &r.*.?;
+                if (v.isActive() and !v.alloc.freshSupplyLatched()) {
+                    active[n_act] = v.vol_tag;
+                    n_act += 1;
+                }
+            }
+            if (n_act > 0) return active[@intCast(scope % n_act)];
+        }
+        return self.pickPromotionVolume();
+    }
+
     fn pickPromotionVolume(self: *DataPlane) Allocator.Error!?u64 {
         const tag = (try self.rt.pickVolume()) orelse return null;
         const picked = self.vols.byTag(tag) orelse return tag;
@@ -3798,18 +3862,36 @@ pub const DataPlane = struct {
     }
 
     /// `WRITE_FIXED(device ← slot)` through the session's face: the held
-    /// payload lands from the app's pages with zero daemon passes.
+    /// payload lands from the app's pages with zero daemon passes. If `O_DIRECT`
+    /// rejects an unaligned `FOPEN_DIRECT_IO` user buffer (`error.Unaligned`),
+    /// extract into the page-aligned bounce buffer and write via `deviceWrite`.
     fn devWriteFixed(ctx: *anyopaque, vol_tag: u64, offset: u64, src: seams.HeldSource, held_gen: *u62) seams.DmaError!void {
-        _ = held_gen;
         const self: *DataPlane = @ptrCast(@alignCast(ctx));
         const face = self.held_store orelse return error.WorkerShutdown;
         const dev = self.deviceOf(vol_tag) orelse return error.VolumeFailed;
-        face.store(face.ctx, src, dev.directFd(), offset, self.io) catch |e| {
-            stats.held_store_failures.inc();
-            return switch (e) {
-                error.SessionClosed => error.WorkerShutdown,
-                error.SlotNotHeld, error.BridgeFailed => error.InputOutput,
-            };
+        face.store(face.ctx, src, dev.directFd(), offset, self.io) catch |e| switch (e) {
+            error.Unaligned => {
+                const extract_fn = face.extract orelse {
+                    stats.held_store_failures.inc();
+                    return error.InputOutput;
+                };
+                const bytes = extract_fn(face.ctx, src, self.io) catch |ee| {
+                    stats.held_store_failures.inc();
+                    return switch (ee) {
+                        error.SessionClosed => error.WorkerShutdown,
+                        error.SlotNotHeld, error.BridgeFailed, error.Unaligned => error.InputOutput,
+                    };
+                };
+                return self.deviceWrite(vol_tag, offset, bytes[0..src.len], held_gen) catch |we| mapDma(we);
+            },
+            error.SessionClosed => {
+                stats.held_store_failures.inc();
+                return error.WorkerShutdown;
+            },
+            error.SlotNotHeld, error.BridgeFailed => {
+                stats.held_store_failures.inc();
+                return error.InputOutput;
+            },
         };
         stats.held_stores.inc();
         stats.held_store_bytes.add(src.len);
@@ -6692,13 +6774,15 @@ test "walkTreeRefBlocks: multi-page TREE_BLOCK_REFS walk past SCAN_PAGE detects 
     pl.vols.add(.{ .vol_tag = tag, .ordinal = 0, .alloc = alloc, .passthrough = true, .write_cache_volatile = false });
 
     // Mint & publish blocks 0..5: block 1 has 520 packed tenants (spanning > SCAN_PAGE=512),
-    // block 2 is SHARED, block 5 sits on page 2 with 40 tenants.
+    // block 2 is SHARED, block 4 is a solo cross-slot block (5 refs in RAM: 3 in this tree + 2 in another slot),
+    // block 5 sits on page 2 with 40 tenants.
     for (0..6) |_| {
         const m = try alloc.allocateBlock();
         alloc.publishBlock(m.idx);
     }
     try testing.expect(alloc.incrementRefcount(1));
     alloc.markShared(2);
+    for (0..4) |_| try testing.expect(alloc.incrementRefcount(4)); // total RAM refcount = 5
     try testing.expect(alloc.incrementRefcount(5));
 
     const ref_val = (record.BlockRefValue{ .map_blob = false, .shared = false }).encode();
@@ -6708,6 +6792,10 @@ test "walkTreeRefBlocks: multi-page TREE_BLOCK_REFS walk past SCAN_PAGE detects 
         try t.insert(&k, &ref_val);
     }
     try t.insert(&key.blockRefKey(tag, 2, 2000, 0), &shared_val);
+    for (0..3) |i| {
+        const k = key.blockRefKey(tag, 4, 2500 + i, 0);
+        try t.insert(&k, &ref_val);
+    }
     for (0..40) |i| {
         const k = key.blockRefKey(tag, 5, 3000 + i, 0);
         try t.insert(&k, &ref_val);
@@ -6723,13 +6811,23 @@ test "walkTreeRefBlocks: multi-page TREE_BLOCK_REFS walk past SCAN_PAGE detects 
     alloc.dropInflight(5);
     try testing.expect(!pl.walkTreeRefBlocks(t, .check_inflight));
 
-    // Departure walk clears non-SHARED blocks across BOTH pages (1 and 5) and spares SHARED block 2.
+    // Departure walk clears single-slot non-SHARED blocks across BOTH pages (1 and 5),
+    // spares SHARED block 2, and folds cross-slot block 4 (5 -> 5 - (3 - 1) = 3: 2 local + 1 remote token).
     _ = pl.walkTreeRefBlocks(t, .clear_handed_out);
     try testing.expectEqual(@as(?u32, null), alloc.refcount(1));
     try testing.expect(alloc.bitIsSet(1));
     try testing.expectEqual(@as(?u32, 1), alloc.refcount(2));
+    try testing.expectEqual(@as(?u32, 3), alloc.refcount(4));
     try testing.expectEqual(@as(?u32, null), alloc.refcount(5));
     try testing.expect(alloc.bitIsSet(5));
+
+    // Round-trip arrival restores block 4's folded remote token (3 -> 3 + (3 - 1) = 5)
+    // while leaving untracked blocks 1 and 5 untracked.
+    _ = pl.walkTreeRefBlocks(t, .restore_handed_in);
+    try testing.expectEqual(@as(?u32, null), alloc.refcount(1));
+    try testing.expectEqual(@as(?u32, 1), alloc.refcount(2));
+    try testing.expectEqual(@as(?u32, 5), alloc.refcount(4));
+    try testing.expectEqual(@as(?u32, null), alloc.refcount(5));
 }
 
 test "stats JSON names every plane instrument" {

@@ -20319,7 +20319,10 @@ const merged_pack_files: usize = 8;
 fn mergedPackScript(gpa: std.mem.Allocator, dir: []const u8, base_skip: usize) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
-    try w.writer.print("mkdir -p {s}; i=0; while [ $i -lt {d} ]; do dd if=\"$1/image\" of={s}/f$i bs=64k skip=$(({d} + i)) count=1 conv=fsync status=none; i=$((i + 1)); done; sha256sum {s}/f* > \"$1/{s}.sha\"; echo filled", .{ dir, merged_pack_files, dir, base_skip, dir, dir });
+    // Opt `dir` into `user.squeezefs.gather` so on a fresh volume (where
+    // A_max == node_size) all 8 tenants live in one slot and pack into ONE
+    // KD-SYM-8 slot-scoped pack block.
+    try w.writer.print("mkdir -p {s} && setfattr -n user.squeezefs.gather -v 1 {s}; i=0; while [ $i -lt {d} ]; do dd if=\"$1/image\" of={s}/f$i bs=64k skip=$(({d} + i)) count=1 conv=fsync status=none; i=$((i + 1)); done; sha256sum {s}/f* > \"$1/{s}.sha\"; echo filled", .{ dir, dir, merged_pack_files, dir, base_skip, dir, dir });
     return w.toOwnedSlice();
 }
 

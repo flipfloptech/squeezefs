@@ -663,7 +663,10 @@ pub const KvBackend = struct {
                 // manager, never preempted: the open refuses.
                 if (try guard.gate.Guard.freshClaimEarly(gpa, io, opts.env, pool, path, local, probe)) |c| return guard.gate.Guard.refuseFresh(path, c, opts.join_door);
                 holdEarlyIfArmed(io, opts.env, path, "SQUEEZEFS_TEST_EARLY_HOLD_PARK", "the claim probed again, the hold not taken");
-                e.takeHold(opts.env, path) catch return error.HostAdmissionRefused;
+                e.takeHold(opts.env, path) catch |err| return switch (err) {
+                    error.LostRace => if (opts.join_door) error.Busy else error.HostAdmissionRefused,
+                    error.Refused => error.HostAdmissionRefused,
+                };
                 // Once more under the hold: a writer that committed its claim
                 // in the instant between that probe and the hold held the
                 // reservation then, so this hold preempted its host — fenced,

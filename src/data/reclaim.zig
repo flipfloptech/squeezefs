@@ -2900,7 +2900,7 @@ const UntrackedReleaseModel = struct {
     }
 };
 
-test "handed-over untracked multi-tenant pack block: non-holder suppresses nonterminal ships while local durable refs > 0, concurrent deletes of the last two tenants ship exactly ONE FreeBlocks, abandoned holds never leak or block the terminal free, and clearHandedOutRefcount clears non-SHARED while preserving SHARED" {
+test "handed-over untracked multi-tenant pack block: non-holder suppresses nonterminal ships while local durable refs > 0, concurrent deletes of the last two tenants ship exactly ONE FreeBlocks, abandoned holds never leak or block the terminal free, and releaseHandedOutRefcount clears non-SHARED while preserving SHARED" {
     // 1. Exhaustive 3-thread model check (+ both weakening proofs).
     UntrackedReleaseModel.weakening = .none;
     UntrackedReleaseModel.scenario = .three_commit;
@@ -2994,18 +2994,18 @@ test "handed-over untracked multi-tenant pack block: non-holder suppresses nonte
     try testing.expectEqual(@as(u32, 2), holder.shipped);
     try testing.expectEqual(blk_idx2, holder.last_idx);
 
-    // 3. `clearHandedOutRefcount`: clears non-SHARED blocks while keeping bit SET
+    // 3. `releaseHandedOutRefcount`: clears non-SHARED blocks while keeping bit SET
     //    and state `.allocated`, and refuses to clear SHARED blocks.
     try f.mintPublished(4);
     try testing.expect(f.alloc.incrementRefcount(1));
     try testing.expectEqual(@as(?u32, 2), f.alloc.refcount(1));
-    try testing.expect(f.alloc.clearHandedOutRefcount(1));
+    try testing.expect(f.alloc.releaseHandedOutRefcount(1, 2));
     try testing.expectEqual(@as(?u32, null), f.alloc.refcount(1));
     try testing.expect(f.alloc.bitIsSet(1));
     try testing.expectEqual(block_alloc.State.allocated, f.alloc.stateOf(1));
     // SHARED block is untouched.
     f.alloc.markShared(2);
-    try testing.expect(!f.alloc.clearHandedOutRefcount(2));
+    try testing.expect(!f.alloc.releaseHandedOutRefcount(2, 1));
     try testing.expectEqual(@as(?u32, 1), f.alloc.refcount(2));
 }
 

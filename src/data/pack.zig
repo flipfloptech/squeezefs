@@ -809,6 +809,19 @@ pub const Packer = struct {
         }
     }
 
+    /// Volume tag of an existing unsealed open pack for `scope`, if any
+    /// (lets scoped packed promotions reuse one open pack instead of scattering
+    /// a slot's small files across every data volume).
+    pub fn openVolumeForScope(self: *Packer, scope: u64) ?u64 {
+        self.rows_lock.lock();
+        defer self.rows_lock.unlock();
+        for (self.rows.items) |r| {
+            if (r.key.scope != scope) continue;
+            if (r.pack.load(.acquire)) |p| if (!p.isSealed()) return r.key.vol_tag;
+        }
+        return null;
+    }
+
     /// True iff `scope` still has an unsealed open pack or any tenant in flight
     /// (handover Step 1c cleanliness check).
     pub fn hasOpenPackForScope(self: *Packer, scope: u64) bool {
@@ -2201,6 +2214,7 @@ test "pack table grows dynamically past initial capacity and sealScope seals onl
     }
     try testing.expect(packer.hasOpenPackForScope(s1));
     try testing.expect(packer.hasOpenPackForScope(s2));
+    try testing.expectEqual(@as(?u64, 0x11), packer.openVolumeForScope(s2));
     // Land all prepared tenants before sealing s1.
     p1a.tenant.pack.landed();
     p1b.tenant.pack.landed();
@@ -2209,6 +2223,7 @@ test "pack table grows dynamically past initial capacity and sealScope seals onl
     // `sealScope(s1)` seals s1 on BOTH 0x11 and 0x22 while leaving s2 open.
     try testing.expectEqual(@as(u32, 2), packer.sealScope(s1, .drain));
     try testing.expect(!packer.hasOpenPackForScope(s1));
+    try testing.expectEqual(@as(?u64, null), packer.openVolumeForScope(s1));
     try testing.expect(packer.openPack(k1_a) == null);
     try testing.expect(packer.openPack(k1_b) == null);
     try testing.expect(packer.hasOpenPackForScope(s2));

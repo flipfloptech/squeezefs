@@ -561,6 +561,7 @@ fn mountMain(ctx: *Ctx) u8 {
         .gpa = gpa,
         .law = mount_options.TtlLaw.init(ctx.opts.ttls, ctx.opts.explicit_ttls | mount_options.envExplicitTtls(env), mount_options.isolatedTtlNs(lease_clock.T_OWNER_MS), reader or be.volumes[0].joined != null),
         .opens = &opens,
+        .plane = plane,
     };
     coherence.init() catch return ctx.failed("out of memory (the kernel view's queue)", .{});
     defer coherence.deinit();
@@ -2256,17 +2257,22 @@ fn mountDevice(sqz: *SqzIo, mountpoint: [:0]const u8) ?u64 {
     return sqz.runBlocking(SelfRequest.deviceOf, .{mountpoint.ptr}) catch null;
 }
 
-/// The plane's `write_fixed` face: the session's `storeHeld`.
+/// The plane's `write_fixed` face: the session's `storeHeld` + fallback `extractHeld`.
 const HeldStore = struct {
     session: *Session,
 
     fn face(self: *HeldStore) plane_mod.HeldStoreFace {
-        return .{ .ctx = self, .store = &store };
+        return .{ .ctx = self, .store = &store, .extract = &extract };
     }
 
     fn store(ctx: *anyopaque, src: slot.HeldSource, fd: linux.fd_t, off: u64, io: Io) slot.ExtractError!void {
         const self: *HeldStore = @ptrCast(@alignCast(ctx));
         return self.session.storeHeld(src, fd, off, io);
+    }
+
+    fn extract(ctx: *anyopaque, src: slot.HeldSource, io: Io) slot.ExtractError![]const u8 {
+        const self: *HeldStore = @ptrCast(@alignCast(ctx));
+        return self.session.extractHeld(src, io);
     }
 };
 
@@ -2285,6 +2291,7 @@ const KernelCoherence = struct {
     gpa: std.mem.Allocator,
     law: mount_options.TtlLaw,
     opens: *open_table.OpenTable,
+    plane: ?*plane_mod.DataPlane = null,
     queue: mpmc.BoundedMpmc(Item) = undefined,
     /// Bumped at every push; the notifier parks on it.
     kick: futex.Word = .init(0),
@@ -2376,6 +2383,7 @@ const KernelCoherence = struct {
     fn enterPeered(ctx: *anyopaque) void {
         const self: *KernelCoherence = @ptrCast(@alignCast(ctx));
         if (!self.law.enterPeered()) return;
+        if (self.plane) |p| p.notePeered();
         handler.kv_fs.fuse_ttl_law_peered.set(1);
         log.info("mount: a member joined — the kernel's TTLs take the peered classes (decision 0003 §AB.2); its whole view is invalidated", .{});
         if (self.thread == null) return;

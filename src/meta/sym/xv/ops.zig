@@ -953,7 +953,7 @@ pub fn Plane(comptime Store: type) type {
             // A `Busy` answer (the holder's try-lock met a held stripe) is
             // retried from here with the guard ask's backoff and bound.
             const deadline = clock.monotonicNs() + guards.GUARD_CONTENTION_BOUND_MS * std.time.ns_per_ms;
-            var backoff_ms: u64 = guards.GUARD_RETRY_BACKOFF_MIN_MS;
+            var backoff_us: u64 = guards.GUARD_RETRY_BACKOFF_MIN_US;
             const rep: verbs.Reply = blk: while (true) {
                 const r = link.call(link.ctx, .{ .xv_step = .{ .head = .{ .volume = self.volume, .step_idx = @intCast(idx), .flags = flags, .requester_id_plus1 = req_id_plus1, .tx_id = tx_id, .scope = scope, .step = rec.w }, .name = rec.name } }) catch |e| switch (e) {
                     error.Busy => {
@@ -963,8 +963,8 @@ pub fn Plane(comptime Store: type) type {
                             return error.ShipFailed;
                         }
                         guards.stats.xv_cross_owner_guard_retries.inc();
-                        self.io.sleep(.fromMilliseconds(@intCast(@min(backoff_ms, (deadline - now) / std.time.ns_per_ms + 1))), .awake) catch {};
-                        backoff_ms = @min(backoff_ms * 2, guards.GUARD_RETRY_BACKOFF_MAX_MS);
+                        self.io.sleep(.fromMicroseconds(@intCast(@min(backoff_us, (deadline - now) / std.time.ns_per_us + 1))), .awake) catch {};
+                        backoff_us = @min(backoff_us * 2, guards.GUARD_RETRY_BACKOFF_MAX_US);
                         continue;
                     },
                     error.SlotMoved, error.StaleHolderView => return null,

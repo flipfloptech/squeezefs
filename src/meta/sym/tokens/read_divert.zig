@@ -604,7 +604,7 @@ pub const LinkPusher = struct {
     peers: Peers,
 
     pub fn pusher(self: *LinkPusher) table.Pusher {
-        return .{ .ctx = self, .push = &push };
+        return .{ .ctx = self, .push = &push, .parallel = true };
     }
 
     fn push(ctx: *anyopaque, client: ClientId, frame_id: u64, objects: []const Object, names: table.RecallNames) table.PushVerdict {

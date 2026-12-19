@@ -97,13 +97,13 @@ pub const stats = struct {
     pub var xv_cross_owner_guard_contention_refusals: counters.ShardedCounter = .{};
 };
 
-/// The initiator's backoff after a `Busy` ask: the first retry one
-/// millisecond on (a stripe is held for a plan's local steps — tens of
-/// microseconds to a few milliseconds), doubling to the cap (a holder's
-/// commit under device pressure), under the wire's reply bound — the
-/// patience a parked ask had before the holder stopped parking.
-pub const GUARD_RETRY_BACKOFF_MIN_MS: u64 = 1;
-pub const GUARD_RETRY_BACKOFF_MAX_MS: u64 = 16;
+/// The initiator's backoff after a `Busy` ask: starts at 200 µs (a stripe
+/// is held for a plan's local steps — tens to hundreds of microseconds),
+/// doubling to 16 ms (a holder's commit under device pressure), under the
+/// wire's reply bound — the patience a parked ask had before the holder
+/// stopped parking.
+pub const GUARD_RETRY_BACKOFF_MIN_US: u64 = 200;
+pub const GUARD_RETRY_BACKOFF_MAX_US: u64 = 16_000;
 pub const GUARD_CONTENTION_BOUND_MS: u64 = @import("../../../wire/session.zig").DIAL_TIMEOUT_MS;
 
 /// Lower 40 bits hold the per-mount sequence; upper 24 bits hold the
@@ -561,7 +561,7 @@ fn askRemote(gpa: Allocator, io: Io, t: *Travelling, tables: Tables, a: AcquireA
     const t0 = clock.monotonicNs();
     stats.xv_cross_owner_guard_rpcs.inc();
     const deadline = t0 + GUARD_CONTENTION_BOUND_MS * std.time.ns_per_ms;
-    var backoff_ms: u64 = GUARD_RETRY_BACKOFF_MIN_MS;
+    var backoff_us: u64 = GUARD_RETRY_BACKOFF_MIN_US;
     const rep: verbs.Reply = blk: while (true) {
         const r = link.call(link.ctx, .{ .xv_guards = .{ .head = .{ .volume = a.volume, .n_inodes = @intCast(ni), .n_dentries = nd, .reserved = 0, .scope = a.scope }, .inodes = inodes[0..ni], .dentries_bytes = db.written() } }) catch |e| {
             if (e == error.Busy) {
@@ -569,8 +569,8 @@ fn askRemote(gpa: Allocator, io: Io, t: *Travelling, tables: Tables, a: AcquireA
                 const now = clock.monotonicNs();
                 if (now < deadline) {
                     stats.xv_cross_owner_guard_retries.inc();
-                    io.sleep(.fromMilliseconds(@intCast(@min(backoff_ms, (deadline - now) / std.time.ns_per_ms + 1))), .awake) catch {};
-                    backoff_ms = @min(backoff_ms * 2, GUARD_RETRY_BACKOFF_MAX_MS);
+                    io.sleep(.fromMicroseconds(@intCast(@min(backoff_us, (deadline - now) / std.time.ns_per_us + 1))), .awake) catch {};
+                    backoff_us = @min(backoff_us * 2, GUARD_RETRY_BACKOFF_MAX_US);
                     continue;
                 }
                 stats.xv_cross_owner_guard_contention_refusals.inc();

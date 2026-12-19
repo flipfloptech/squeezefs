@@ -971,6 +971,10 @@ pub const Plane = struct {
         };
         self.parkMidInstall();
         try self.table.load(slot, .{ .variant = .leased, .appender_id = self.me, .g = g, .root = words.root, .cursor = words.cursor, .slot_tree_extents = words.extents, .seq_floor = words.seq_floor });
+        // A slot acquired by handover (`g > 1`, never initial mount `g == 1`)
+        // arms the local cooldown valve so a joiner cannot immediately bounce
+        // the slot to a third node inside `cooldown_ns` (e.g. shifted deletes).
+        if (g > 1) self.table.noteHandover(slot, clock.monotonicNs()) catch {};
         self.syncLeaseGauge();
     }
 

@@ -2030,7 +2030,10 @@ pub const WirePlane = struct {
     /// Recall every remote peer holding a token on `object` (used after a
     /// holder W1 in-place patch on a watched inode so remote readers purge
     /// stale cached blocks + kernel pages immediately; `shared_write_model`).
+    /// Confirms at least one LIVE grant exists before pushing so a hash
+    /// collision in `live_watch` never recalls §AG.2 pinned-only entries.
     pub fn recallObject(self: *WirePlane, object: u64) void {
+        if (!self.holder.heldLive(object)) return;
         const objs = [_]u64{object};
         _ = self.holder.recallAndWait(self.io, &objs, .{}, self.pusher.pusher()) catch return;
         self.holder.settle(self.io, &objs);
@@ -2712,11 +2715,21 @@ const RenameStore = struct {
 /// discard (a foreign file's publish ships to its holder), so nothing is
 /// ever `dirty_kept` here.
 pub const RecallSink = struct {
+    /// Optional filesystem hooks invoked on incoming recalls (bound before
+    /// the FUSE session starts and cleared before `WirePlane.stop` via
+    /// release/acquire on `fs_hooks`).
+    pub const FsHooks = struct {
+        ctx: *anyopaque,
+        on_recall: *const fn (ctx: *anyopaque, object: u64) void,
+        on_name: *const fn (ctx: *anyopaque, parent: u64, name: []const u8) void,
+    };
+
     notify: ?tokens.divert.NotifySeam = null,
     /// The data plane whose tiers a recall purges: bound once it is open
     /// (release here, acquire at the recall); a recall before it purges
     /// nothing — no read has deposited yet.
     plane: std.atomic.Value(?*DataPlane) = .init(null),
+    fs_hooks: std.atomic.Value(?*const FsHooks) = .init(null),
 
     pub fn bindSession(self: *RecallSink, seam: tokens.divert.NotifySeam) void {
         self.notify = seam;
@@ -2724,6 +2737,10 @@ pub const RecallSink = struct {
 
     pub fn bindPlane(self: *RecallSink, dp: *DataPlane) void {
         self.plane.store(dp, .release);
+    }
+
+    pub fn bindFsHooks(self: *RecallSink, hooks: ?*const FsHooks) void {
+        self.fs_hooks.store(hooks, .release);
     }
 
     pub fn sink(self: *RecallSink) tokens.cache.RecallSink {
@@ -2754,6 +2771,7 @@ pub const RecallSink = struct {
     fn noteRecalled(ctx: *anyopaque, object: u64) void {
         const self: *RecallSink = @ptrCast(@alignCast(ctx));
         lease_epoch.bump(object);
+        if (self.fs_hooks.load(.acquire)) |h| h.on_recall(h.ctx, object);
         const seam = self.notify orelse return;
         var inval: tokens.divert.KernelInvalidator = .{ .notify = seam };
         inval.noteRecalled(object);
@@ -2761,6 +2779,7 @@ pub const RecallSink = struct {
 
     fn noteName(ctx: *anyopaque, parent: u64, name: []const u8) void {
         const self: *RecallSink = @ptrCast(@alignCast(ctx));
+        if (self.fs_hooks.load(.acquire)) |h| h.on_name(h.ctx, parent, name);
         const seam = self.notify orelse return;
         var inval: tokens.divert.KernelInvalidator = .{ .notify = seam };
         inval.noteName(parent, name);
@@ -2824,11 +2843,22 @@ pub const SetRecordSource = struct {
 
     fn dentries(ctx: *anyopaque, arena: Allocator, object: u64, after: u64, max: usize, out: *std.ArrayList(tokens.table.DirRec)) tokens.table.SourceError!bool {
         const self: *SetRecordSource = @ptrCast(@alignCast(ctx));
+        // Seek directly to the first dentry key strictly after `after` and read
+        // at most `max + 1` records (O(log N + max)) instead of scanning the
+        // whole directory tree.
+        const max_suffix = key.dentryKeySuffix(key.HASH54_MAX, std.math.maxInt(u8));
+        const next_cookie = after +| 1;
+        const start = if (next_cookie <= key.READDIR_COOKIE_BIAS)
+            key.dentryKey(object, 0, 0)
+        else blk: {
+            const next_payload = next_cookie - key.READDIR_COOKIE_BIAS;
+            if (next_payload > max_suffix) return false;
+            break :blk key.dentryKey(object, next_payload >> @bitSizeOf(u8), @truncate(next_payload));
+        };
+        const end = key.dentryKey(object, key.HASH54_MAX, std.math.maxInt(u8));
         var kvs: std.ArrayList(tree.KeyValue) = .empty;
         defer tree.deinitKeyValues(self.set.gpa, &kvs);
-        const start = key.dentryKey(object, 0, 0);
-        const end = key.dentryKey(object, key.HASH54_MAX, std.math.maxInt(u8));
-        self.set.range(self.set.gpa, key.TREE_DENTRIES, &start, &end, std.math.maxInt(usize), &kvs) catch |e| return mapErr(e);
+        self.set.range(self.set.gpa, key.TREE_DENTRIES, &start, &end, max +| 1, &kvs) catch |e| return mapErr(e);
         var n: usize = 0;
         for (kvs.items) |kv| {
             const dk = key.DentryKey.decode(kv.key) catch return error.Corrupt;

@@ -279,7 +279,7 @@ pub const WriteFace = struct {
     write: *const fn (ctx: *anyopaque, global: u64, offset: u64, data: []const u8, flags: u16) WriteResultError!WriteResult,
     fsync: *const fn (ctx: *anyopaque, global: u64, datasync: bool) WriteResultError!void,
 
-    pub const WriteResult = struct { written: u32, new_size: u64, inode: ?InodeValue = null };
+    pub const WriteResult = struct { written: u32, written_offset: u64 = 0, new_size: u64, inode: ?InodeValue = null };
     pub const WriteResultError = error{ OutOfMemory, SlotMoved, Gone, Deferred, PermissionDenied, FileTooBig, NoSpaceLeft, QuotaExceeded, InvalidArgument, Io };
 };
 
@@ -704,9 +704,22 @@ pub const ServedSink = struct {
     /// path already reconciled holder custody under the holder's block locks:
     /// drop the holder's attr cache and invalidate its kernel pages + attrs.
     pub fn noteServedData(self: *const ServedSink, global: u64) void {
+        self.noteServedDataRange(global, 0, 0);
+    }
+
+    /// Range-scoped variant of `noteServedData`: invalidates kernel attrs and
+    /// ONLY pages overlapping `[off, off + len)` (`len == 0` invalidates to EOF),
+    /// preventing whole-file xarray scans / folio contention on concurrent shared
+    /// writers at disjoint offsets (e.g. `ior-hard`).
+    pub fn noteServedDataRange(self: *const ServedSink, global: u64, off: u64, len: u64) void {
         if (self.caches) |c| c.dropAttr(c.ctx, global);
         const k = self.kernel orelse return;
-        k.invalInode(k.ctx, global, 0, 0) catch return;
+        const max_i64: u64 = @intCast(std.math.maxInt(i64));
+        if (len > 0 and off <= max_i64 and len <= max_i64) {
+            k.invalInode(k.ctx, global, @intCast(off), @intCast(len)) catch return;
+        } else {
+            k.invalInode(k.ctx, global, 0, 0) catch return;
+        }
         stats.served_mutation_invals.inc();
         if (self.caps.writeback_cache and self.caps.prune_capable) {
             k.prune(k.ctx, &.{global}) catch return;
@@ -801,7 +814,7 @@ pub fn RecordShipService(comptime Store: type) type {
             // neither local nor remote writes incremented `holderOps`,
             // driving `ops_h` to 0 and triggering spurious mid-write
             // handovers on actively shared files (e.g. `ior-hard`).
-            self.sink.noteServedData(r.head.ino);
+            self.sink.noteServedDataRange(r.head.ino, res.written_offset, res.written);
             var w: verbs.ShipWriteReply = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .has_inode = 0, .reserved = 0, .written = res.written, .new_size = res.new_size, .inode = std.mem.zeroes(verbs.InodeValueWire), .reserved2 = @splat(0) };
             if (res.inode) |v| {
                 w.has_inode = 1;
@@ -1305,12 +1318,14 @@ test "the setattr words round-trip through the wire; the served sink: attrs-only
         invals: u32 = 0,
         prunes: u32 = 0,
         last_off: i64 = 0,
+        last_len: i64 = 0,
         drops: u32 = 0,
         verdict: DiscardVerdict = .discarded,
-        fn inval(ctx: *anyopaque, _: u64, off: i64, _: i64) error{QueueFull}!void {
+        fn inval(ctx: *anyopaque, _: u64, off: i64, len: i64) error{QueueFull}!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.invals += 1;
             self.last_off = off;
+            self.last_len = len;
         }
         fn prune(ctx: *anyopaque, _: []const u64) error{QueueFull}!void {
             @as(*@This(), @ptrCast(@alignCast(ctx))).prunes += 1;
@@ -1349,4 +1364,14 @@ test "the setattr words round-trip through the wire; the served sink: attrs-only
     const skipped0 = stats.served_mutation_discard_skipped.load();
     sink.noteServed(9, false);
     try testing.expectEqual(skipped0 + 1, stats.served_mutation_discard_skipped.load());
+    // Range-scoped served data invalidation (`noteServedDataRange`).
+    sink.noteServedDataRange(9, 4096, 8192);
+    try testing.expectEqual(@as(i64, 4096), rec.last_off);
+    try testing.expectEqual(@as(i64, 8192), rec.last_len);
+    sink.noteServedDataRange(9, 4096, 0);
+    try testing.expectEqual(@as(i64, 0), rec.last_off);
+    try testing.expectEqual(@as(i64, 0), rec.last_len);
+    sink.noteServedData(9);
+    try testing.expectEqual(@as(i64, 0), rec.last_off);
+    try testing.expectEqual(@as(i64, 0), rec.last_len);
 }

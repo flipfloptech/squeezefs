@@ -92,6 +92,12 @@ pub fn Stripes(comptime Fs: type) type {
         pub const Store = Fs.StoreType;
         pub const Plane = Fs.XvPlane;
         pub const Core = stripe.Striping(Store);
+        /// Fallback re-check cadence while a foreign directory is cached as migrating.
+        const MIGRATING_RECHECK_NS: u64 = 250 * std.time.ns_per_ms; // 1/4 s: well under 1 s peered TTL; marker recall clears immediately
+        const MapEntry = struct {
+            map: StripeMap,
+            migrating_checked_ns: u64 = 0,
+        };
 
         gpa: Allocator,
         io: Io,
@@ -105,7 +111,7 @@ pub fn Stripes(comptime Fs: type) type {
         /// 0.32–0.39 per create on mdtest -np 32) into handler-fiber
         /// demotions and parked the rest behind each other.
         lock: sync.RwLock = .init,
-        maps: std.AutoHashMapUnmanaged(u64, StripeMap) = .empty,
+        maps: std.AutoHashMapUnmanaged(u64, MapEntry) = .empty,
         /// stripe → its directory (the ancestry walk's hop; 0 = unknown).
         stripe_of: std.AutoHashMapUnmanaged(u64, u64) = .empty,
         /// dir → the lease generation its plain verdict was read under.
@@ -117,8 +123,9 @@ pub fn Stripes(comptime Fs: type) type {
             const self = try gpa.create(Self);
             errdefer gpa.destroy(self);
             self.* = .{ .gpa = gpa, .io = io, .fs = fs, .plane = plane, .core = undefined };
-            self.core = try Core.init(plane, .{ .ctx = self, .page = &pageFn, .inode = &inodeFn }, .{ .ctx = self, .mint = &mintFn }, k, floor);
+            self.core = try Core.init(plane, .{ .ctx = self, .page = &pageFn, .inode = &inodeFn, .find = &findFn, .parallel_fold = true }, .{ .ctx = self, .mint = &mintFn }, k, floor);
             self.core.flipped = .{ .ctx = self, .note = &flippedFn };
+            self.core.flip_wake = .{ .ctx = self, .wake = &flipWakeFn };
             // The caches grow to their caps on demand; the first reserve
             // is a rotor's width of directories (`MINT_SPREAD`) for the
             // maps and the census' directory bound for the hints.
@@ -155,6 +162,23 @@ pub fn Stripes(comptime Fs: type) type {
         fn inodeFn(ctx: *anyopaque, ino: u64) Error!?InodeValue {
             const self: *Self = @ptrCast(@alignCast(ctx));
             return self.fs.readInodeOpt(try Fs.localOf(ino));
+        }
+
+        fn findFn(ctx: *anyopaque, arena: Allocator, dir: u64, name: []const u8) Error!?stripe.DirRec {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const f = (try self.fs.findDentry(try Fs.localOf(dir), name)) orelse return null;
+            const dk = key.DentryKey.decode(&f.pos.key) catch return error.InputOutput;
+            return .{
+                .cookie = key.encodeReaddirCookie(dk.hash54(), dk.collSeq()),
+                .child = f.global,
+                .file_type = f.pos.file_type,
+                .name = try arena.dupe(u8, name),
+            };
+        }
+
+        fn flipWakeFn(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.fs.kickStripeFlip();
         }
 
         /// A stripe ino in this mount's slot on `dir`'s volume: the
@@ -204,9 +228,12 @@ pub fn Stripes(comptime Fs: type) type {
         }
 
         fn install(self: *Self, map: StripeMap) void {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            self.installLocked(map);
+            {
+                self.lock.lockUncancelable(self.io);
+                defer self.lock.unlock(self.io);
+                self.installLocked(map);
+            }
+            if (map.migrating) self.fs.kickStripeFlip();
         }
 
         /// The cache lock as the caller may take it. A try-only reader
@@ -250,9 +277,26 @@ pub fn Stripes(comptime Fs: type) type {
             self.stripe_of.ensureUnusedCapacity(self.gpa, map.k) catch return stats.dir_stripe_cache_drops.inc();
             self.migrating.ensureUnusedCapacity(self.gpa, 1) catch return stats.dir_stripe_cache_drops.inc();
             _ = self.plain.remove(map.dir);
-            self.maps.putAssumeCapacity(map.dir, map);
+            self.maps.putAssumeCapacity(map.dir, .{ .map = map, .migrating_checked_ns = if (map.migrating) clock.monotonicNs() else 0 });
             for (map.slice()) |s| self.stripe_of.putAssumeCapacity(s, map.dir);
             if (map.migrating) self.migrating.appendAssumeCapacity(map.dir);
+        }
+
+        /// Zero-lock fast hook for local holder inserts: feeds the census only
+        /// when a remote creator already entered `dir`, triggering early flips.
+        pub fn noteLocalInsert(self: *Self, dir: u64) void {
+            self.core.noteLocal(dir);
+        }
+
+        /// Called when a peer's recall names `\0sqz.migrating` on `dir`:
+        /// arms an immediate re-check on the next verdict so foreign nodes
+        /// drop `migrating` as soon as the holder clears the marker.
+        pub fn noteMigratingMarkerRecalled(self: *Self, dir: u64) void {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            if (self.maps.getPtr(dir)) |me| if (me.map.migrating) {
+                me.migrating_checked_ns = 0;
+            };
         }
 
         // ---- the verdict ----
@@ -283,12 +327,12 @@ pub fn Stripes(comptime Fs: type) type {
         /// a lookup's or a stat's read; the miss path reads it otherwise).
         fn verdictRecord(self: *Self, global: u64, known: ?InodeValue, plain_miss: PlainMiss) Error!Verdict {
             const g = self.plane.localGen(global);
-            {
+            const cached_entry: ?MapEntry = blk: {
                 try self.lockCacheShared();
                 defer self.lock.unlockShared(self.io);
-                if (self.maps.get(global)) |m| {
+                if (self.maps.get(global)) |me| {
                     stats.dir_stripe_verdict_hits.inc();
-                    return .{ .striped = m };
+                    break :blk me;
                 }
                 if (self.stripe_of.get(global)) |owner| {
                     stats.dir_stripe_verdict_hits.inc();
@@ -298,6 +342,27 @@ pub fn Stripes(comptime Fs: type) type {
                     stats.dir_stripe_verdict_hits.inc();
                     return .plain;
                 };
+                break :blk null;
+            };
+            if (cached_entry) |me| {
+                if (!me.map.migrating or self.plane.isLocal(global) or node_cache.try_only) {
+                    return .{ .striped = me.map };
+                }
+                const now_ns = clock.monotonicNs();
+                if (me.migrating_checked_ns != 0 and now_ns -| me.migrating_checked_ns < MIGRATING_RECHECK_NS) {
+                    return .{ .striped = me.map };
+                }
+                const still_mig = (try self.fs.findDentry(try Fs.localOf(global), stripe.MIGRATING)) != null;
+                var updated = me.map;
+                updated.migrating = still_mig;
+                try self.lockCache();
+                defer self.lock.unlock(self.io);
+                if (self.maps.getPtr(global)) |slot| {
+                    slot.migrating_checked_ns = now_ns;
+                    if (!still_mig) slot.map.migrating = false;
+                    updated = slot.map;
+                }
+                return .{ .striped = updated };
             }
             stats.dir_stripe_verdict_reads.inc();
             const local = try Fs.localOf(global);
@@ -390,6 +455,7 @@ pub fn Stripes(comptime Fs: type) type {
             stats.dir_stripe_routed_lookups.inc();
             const r = map.routeName(name, self.fs.store.nameKey());
             const reader: DentryReader = .{ .fs = self.fs };
+            if (!map.migrating) return reader.find(r.stripe, name);
             return stripe.locateName(Fs.Found, reader, r.stripe, map.dir, name);
         }
 
@@ -405,7 +471,9 @@ pub fn Stripes(comptime Fs: type) type {
         /// insert keys the stripe; a dying stripe (no record / nlink 0)
         /// refuses ENOENT; a foreign stripe is a ship.
         pub fn insertParent(self: *Self, map: *const StripeMap, name: []const u8) Error!u64 {
-            if (try self.fs.findDentry(try Fs.localOf(map.dir), name) != null) return error.PathAlreadyExists;
+            if (map.migrating) {
+                if (try self.fs.findDentry(try Fs.localOf(map.dir), name) != null) return error.PathAlreadyExists;
+            }
             const r = map.routeName(name, self.fs.store.nameKey());
             try self.refuseDying(r.stripe);
             if (!self.plane.isLocal(r.stripe)) stripe.stats.dir_stripe_ships.inc();
@@ -453,7 +521,7 @@ pub fn Stripes(comptime Fs: type) type {
         fn forget(self: *Self, dir: u64) void {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
-            if (self.maps.fetchRemove(dir)) |kv| for (kv.value.slice()) |s| {
+            if (self.maps.fetchRemove(dir)) |kv| for (kv.value.map.slice()) |s| {
                 _ = self.stripe_of.remove(s);
             };
             for (self.migrating.items, 0..) |d, i| if (d == dir) {
@@ -492,41 +560,47 @@ pub fn Stripes(comptime Fs: type) type {
 
         // ---- the cadence ----
 
-        /// The census' due flips, then one migration round per migrating
-        /// directory: a page of names moved into their stripes; a directory
-        /// re-verified empty of user names clears `migrating` and leaves
-        /// the queue.
+        /// The census' due flips, then drain pending migration rounds up to
+        /// `MIGRATION_ROUNDS_MAX`: each round moves a page of names into their
+        /// stripes and clears `migrating` once `D` is re-verified empty of user
+        /// names (avoiding multi-second stalls between `RECLAIM_CADENCE_NS` ticks).
         pub fn tick(self: *Self) void {
             self.core.runPending();
-            var dirs: [16]u64 = undefined;
-            var n: usize = 0;
-            {
-                self.lock.lockUncancelable(self.io);
-                defer self.lock.unlock(self.io);
-                for (self.migrating.items) |d| {
-                    if (n == dirs.len) break;
-                    dirs[n] = d;
-                    n += 1;
-                }
-            }
-            for (dirs[0..n]) |d| {
-                var map = (self.mapOf(d) catch continue) orelse {
-                    self.forget(d);
-                    continue;
-                };
-                if (!self.plane.isLocal(d)) continue;
-                const done = self.core.migrateRound(&map, Fs.nowNs()) catch continue;
-                stats.dir_stripe_migration_rounds.inc();
-                if (done) {
-                    stats.dir_stripe_migrations_done.inc();
+            for (0..stripe.MIGRATION_ROUNDS_MAX) |_| {
+                var dirs: [16]u64 = undefined;
+                var n: usize = 0;
+                {
                     self.lock.lockUncancelable(self.io);
                     defer self.lock.unlock(self.io);
-                    if (self.maps.getPtr(d)) |m| m.migrating = false;
-                    for (self.migrating.items, 0..) |x, i| if (x == d) {
-                        _ = self.migrating.swapRemove(i);
-                        break;
-                    };
+                    for (self.migrating.items) |d| {
+                        if (n == dirs.len) break;
+                        dirs[n] = d;
+                        n += 1;
+                    }
                 }
+                if (n == 0) break;
+                var progressed = false;
+                for (dirs[0..n]) |d| {
+                    var map = (self.mapOf(d) catch continue) orelse {
+                        self.forget(d);
+                        continue;
+                    };
+                    if (!self.plane.isLocal(d)) continue;
+                    const done = self.core.migrateRound(&map, Fs.nowNs()) catch continue;
+                    stats.dir_stripe_migration_rounds.inc();
+                    progressed = true;
+                    if (done) {
+                        stats.dir_stripe_migrations_done.inc();
+                        self.lock.lockUncancelable(self.io);
+                        defer self.lock.unlock(self.io);
+                        if (self.maps.getPtr(d)) |me| me.map.migrating = false;
+                        for (self.migrating.items, 0..) |x, i| if (x == d) {
+                            _ = self.migrating.swapRemove(i);
+                            break;
+                        };
+                    }
+                }
+                if (!progressed) break;
             }
         }
 

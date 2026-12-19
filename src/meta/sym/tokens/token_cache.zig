@@ -309,6 +309,26 @@ pub const Entry = struct {
         return null;
     }
 
+    /// O(log N) binary-search name lookup over the cookie-ordered dentry array
+    /// using the name's seeded `hash54` (all records of `hash54` lie in the
+    /// contiguous cookie range `[encodeReaddirCookie(hash54, 0), encodeReaddirCookie(hash54, max)]`).
+    pub fn lookupNameByHash(self: *const Entry, hash54: u64, name: []const u8) ?DirRecord {
+        const d = self.dir orelse return null;
+        const first = key.encodeReaddirCookie(hash54, 0);
+        const last = key.encodeReaddirCookie(hash54, std.math.maxInt(u8));
+        var lo: usize = 0;
+        var hi: usize = d.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (d[mid].cookie < first) lo = mid + 1 else hi = mid;
+        }
+        var i = lo;
+        while (i < d.len and d[i].cookie <= last) : (i += 1) {
+            if (std.mem.eql(u8, d[i].name, name)) return d[i];
+        }
+        return null;
+    }
+
     /// Does the resident window answer a page STRICTLY after `cookie`:
     /// the window starts at or before it and either reaches the set's end
     /// or holds at least one record past it.
@@ -1540,4 +1560,19 @@ test "Entry: pageAfter is the strict cookie successor; lookupName finds by full 
     try testing.expectEqual(@as(usize, 0), e.pageAfter(30).len);
     try testing.expectEqual(@as(u64, 2), e.lookupName("b").?.child_ino);
     try testing.expectEqual(@as(?DirRecord, null), e.lookupName("zz"));
+    // O(log N) lookupNameByHash over cookie-ordered entries (including hash collision chain).
+    const h1: u64 = 100;
+    const h2: u64 = 200;
+    var hashed = [_]DirRecord{
+        .{ .cookie = key.encodeReaddirCookie(h1, 0), .child_ino = 11, .file_type = 8, .name = "alpha" },
+        .{ .cookie = key.encodeReaddirCookie(h1, 1), .child_ino = 12, .file_type = 8, .name = "alpha_coll" },
+        .{ .cookie = key.encodeReaddirCookie(h2, 0), .child_ino = 21, .file_type = 8, .name = "beta" },
+    };
+    var eh: Entry = .{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .object = 2, .attrs = .{}, .xattrs = &.{}, .xattrs_complete = true, .dir = &hashed, .bytes = 0 };
+    defer eh.arena.deinit();
+    try testing.expectEqual(@as(u64, 11), eh.lookupNameByHash(h1, "alpha").?.child_ino);
+    try testing.expectEqual(@as(u64, 12), eh.lookupNameByHash(h1, "alpha_coll").?.child_ino);
+    try testing.expectEqual(@as(u64, 21), eh.lookupNameByHash(h2, "beta").?.child_ino);
+    try testing.expectEqual(@as(?DirRecord, null), eh.lookupNameByHash(h1, "missing"));
+    try testing.expectEqual(@as(?DirRecord, null), eh.lookupNameByHash(150, "missing"));
 }

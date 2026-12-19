@@ -668,8 +668,12 @@ fn mountMain(ctx: *Ctx) u8 {
     // cross-owner families, the endpoint published for the joiners. A
     // `-o ro` reader's plane is above and arms no wire listener.
     const wire: ?*sym_wire.WirePlane = if (xv_bound) |xb| sym_wire.WirePlane.start(gpa, io, be, env, facts.cpus, ctx.budget_bytes, &xb.plane, ctx.opts.read_only) catch |e| return ctx.failed("the cluster wire could not arm: {s}", .{sym_wire.startReason(e)}) else null;
+    const fs_recall_hooks: sym_wire.RecallSink.FsHooks = .{ .ctx = &fs, .on_recall = &fsOnRecall, .on_name = &fsOnRecallName };
     var wire_live = true;
-    defer if (wire_live) if (wire) |wp| wp.stop();
+    defer if (wire_live) if (wire) |wp| {
+        wp.sink.bindFsHooks(null);
+        wp.stop();
+    };
     var quota_bound = false;
     defer if (quota_bound) {
         fs.bindQsd(null);
@@ -698,7 +702,7 @@ fn mountMain(ctx: *Ctx) u8 {
         // A delete a member may hold a grant on kicks the destroy that
         // recalls it, and a file gone at its holder drops this mount's
         // kernel view of it (decision 0003 §DH).
-        fs.bindForeignWatch(.{ .ctx = wp, .held = &holderHeld, .may_hold = &holderMayHold, .drop_kernel_view = &dropKernelView, .recall = &holderRecall });
+        fs.bindForeignWatch(.{ .ctx = wp, .held = &holderHeldLive, .may_hold = &holderMayHold, .may_hold_live = &holderMayHoldLive, .drop_kernel_view = &dropKernelView, .recall = &holderRecall });
         fs.bindForeignWrite(.{ .ctx = wp, .write = &shipForeignWriteFn, .fsync = &shipForeignFsyncFn });
         // The read divert: a foreign slot's records come under a token or
         // answer the typed EAGAIN, never off this mount's cache; a token
@@ -727,6 +731,7 @@ fn mountMain(ctx: *Ctx) u8 {
         // A recall purges the plane's tiers of the object's blocks before
         // it acks (the plane outlives the wire).
         wp.sink.bindPlane(plane);
+        wp.sink.bindFsHooks(&fs_recall_hooks);
         // The data planes' arms: the manager holds the allocation lease
         // and serves the grants; a joiner mints from pulled grants and
         // ships its terminal frees.
@@ -1204,6 +1209,7 @@ fn mountMain(ctx: *Ctx) u8 {
             xv_bound.?.plane.apply.armQsd(null);
             quota_bound = false;
         }
+        wp.sink.bindFsHooks(null);
         fs.bindForeignWatch(null);
         fs.bindForeignWrite(null);
         plane.bindForeignLayout(null);
@@ -1414,14 +1420,19 @@ fn grantDeleted(ctx: *anyopaque, object: u64) bool {
 }
 
 /// `KvFs.ForeignWatch` over the wire's token holder and recall sink.
-fn holderHeld(ctx: *anyopaque, local: u64) bool {
+fn holderHeldLive(ctx: *anyopaque, local: u64) bool {
     const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
-    return wp.holder.held(local);
+    return wp.holder.heldLive(local);
 }
 
 fn holderMayHold(ctx: *anyopaque, local: u64) bool {
     const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
     return wp.holder.mayHoldOrdered(local);
+}
+
+fn holderMayHoldLive(ctx: *anyopaque, local: u64) bool {
+    const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
+    return wp.holder.mayHoldLiveOrdered(local);
 }
 
 fn dropKernelView(ctx: *anyopaque, local: u64) void {
@@ -1432,6 +1443,17 @@ fn dropKernelView(ctx: *anyopaque, local: u64) void {
 fn holderRecall(ctx: *anyopaque, local: u64) void {
     const wp: *sym_wire.WirePlane = @ptrCast(@alignCast(ctx));
     wp.recallObject(local);
+}
+
+fn fsOnRecall(ctx: *anyopaque, object: u64) void {
+    const fs: *BackendFs = @ptrCast(@alignCast(ctx));
+    fs.noteForeignRecalled(object);
+}
+
+fn fsOnRecallName(ctx: *anyopaque, parent: u64, name: []const u8) void {
+    if (!std.mem.eql(u8, name, sym_xv.stripe.MIGRATING)) return;
+    const fs: *BackendFs = @ptrCast(@alignCast(ctx));
+    if (fs.stripes) |st| st.noteMigratingMarkerRecalled(parent);
 }
 
 fn shipForeignWriteFn(ctx: *anyopaque, global: u64, offset: u64, data: []const u8, flags: u16) errors.Error!?sym_xv.record_ship.WriteFace.WriteResult {
@@ -1795,12 +1817,19 @@ const ReclaimCadence = struct {
                 wake.cancel(self.io);
                 return;
             }
-            _ = wake.waitUntilUncancelable(self.io, next_tick_ns);
+            if (!self.fs.hasStripeKick()) {
+                _ = wake.waitUntilUncancelable(self.io, next_tick_ns);
+            } else {
+                wake.cancel(self.io);
+            }
             if (self.stop.load(.acquire)) return;
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
             var ctx: filesystem.Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
             if (clock.monotonicNs() < next_tick_ns) {
+                if (self.fs.takeStripeKick()) {
+                    if (self.fs.stripes) |st| st.tick();
+                }
                 // A full store kicked the gather (decision 0003 §CR): the
                 // tail too, now; else full batches alone.
                 if (self.fs.takeCorpseKick()) {
@@ -1808,6 +1837,7 @@ const ReclaimCadence = struct {
                 } else self.fs.reclaimDrainFull(&ctx) catch |e| log.err("reclaim cadence: drain failed: {t}", .{e});
                 continue;
             }
+            _ = self.fs.takeStripeKick();
             _ = self.fs.takeCorpseKick();
             self.fs.reclaimDrain(&ctx) catch |e| log.err("reclaim cadence: drain failed: {t}", .{e});
             self.fs.pruneDeleted();

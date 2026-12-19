@@ -1122,6 +1122,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// The data plane's ENOSPC valve asked for the gather's destroy
         /// before the tick (`kickCorpses`).
         corpse_kick: std.atomic.Value(bool) = .init(false),
+        /// Directory striping queued a census flip or migration (`kickStripeFlip`)
+        /// and wants `ReclaimCadence` woken immediately instead of waiting up to
+        /// `RECLAIM_CADENCE_NS` (5 s).
+        stripe_kick: std.atomic.Value(bool) = .init(false),
         /// The inos this holder deleted whose record stands (decision 0003
         /// §DH; `DeleteRegistry`). Written only on a mount with a wire.
         deleted: DeleteRegistry,
@@ -1161,9 +1165,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// Cross-node `ship_write` / `ship_fsync` client face (`ForeignWrite`).
         foreign_write: ?ForeignWrite = null,
         /// Per-ino contention cache for foreign sub-block writes: once a
-        /// foreign conditional `merge_blocks` conflicts on `ino`, sub-block
-        /// writes route directly to `ship_write` for `CONTENDED_TTL_NS` (2 s).
+        /// foreign conditional `merge_blocks` conflicts or an external recall
+        /// arrives on `ino`, sub-block writes route directly to `ship_write`
+        /// for `CONTENDED_TTL_NS` (2 s).
         contended_foreign: [CONTENDED_SLOTS]ContendedEntry = @splat(.{}),
+        /// Counts in-flight self-initiated foreign direct publishes / claims
+        /// per stripe so recalls triggered by our own `merge_blocks` /
+        /// `shipSizeClaim` do not falsely mark an uncontended file contended.
+        foreign_direct_inflight: [CONTENDED_SLOTS]std.atomic.Value(u32) = @splat(.init(0)),
         /// Serializes concurrent remote `O_APPEND` `ship_write` calls at the
         /// holder strictly above level (1) so EOF reads never race.
         append_ship_lock: sync.Mutex = .init,
@@ -1283,7 +1292,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// Dekker pair of `DeleteRegistry`) — and `drop_kernel_view`, this mount's
         /// kernel view of `local` invalidated as a recall invalidates it
         /// (its pages and attributes, queued on the sideband).
-        const CONTENDED_SLOTS: usize = 256;
+        const CONTENDED_SLOTS: usize = 1024;
         const CONTENDED_TTL_NS: u64 = 2 * std.time.ns_per_s;
         const ContendedEntry = struct {
             ino: std.atomic.Value(u64) = .init(0),
@@ -1294,11 +1303,19 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             ctx: *anyopaque,
             held: *const fn (ctx: *anyopaque, local: u64) bool,
             may_hold: *const fn (ctx: *anyopaque, local: u64) bool,
+            /// Live-only variant of `may_hold` (excluding §AG.2 kernel-pinned-only
+            /// grants) used by regular-file write watch (`recallIfWatched`,
+            /// `directWriteEligible`); null falls back to `may_hold`.
+            may_hold_live: ?*const fn (ctx: *anyopaque, local: u64) bool = null,
             drop_kernel_view: *const fn (ctx: *anyopaque, local: u64) void,
             /// Recall remote tokens on a size-neutral local write (e.g. W1
             /// in-place patch) so remote readers purge stale cached blocks
             /// immediately (`shared_write_model.W1Watch`).
             recall: ?*const fn (ctx: *anyopaque, local: u64) void = null,
+
+            fn mayHoldLive(self: ForeignWatch, local: u64) bool {
+                return if (self.may_hold_live) |f| f(self.ctx, local) else self.may_hold(self.ctx, local);
+            }
         };
 
         pub const ForeignWrite = struct {
@@ -1382,8 +1399,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             self.data.abortHoleWriters(ino, first_blk, last_blk);
         }
 
+        fn contendedSlotIdx(local: u64) usize {
+            return @intCast(dlm.splitmix64(local) & (CONTENDED_SLOTS - 1));
+        }
+
         fn contendedSlot(self: *Self, local: u64) *ContendedEntry {
-            return &self.contended_foreign[@intCast(dlm.splitmix64(local) & (CONTENDED_SLOTS - 1))];
+            return &self.contended_foreign[contendedSlotIdx(local)];
         }
 
         fn markContendedForeign(self: *Self, local: u64) void {
@@ -1396,6 +1417,18 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const e = self.contendedSlot(local);
             if (e.ino.load(.acquire) != local) return false;
             return clock.monotonicNs() < e.until_ns.load(.monotonic);
+        }
+
+        /// Called on incoming token recalls: if `global` is a foreign inode
+        /// and this mount is NOT currently executing its own direct foreign
+        /// publish / size claim on it (`foreign_direct_inflight == 0`),
+        /// another node is actively mutating it — mark it contended at once
+        /// so sub-block writes route straight to `ship_write` from write #1.
+        pub fn noteForeignRecalled(self: *Self, global: u64) void {
+            if (!self.foreignSlot(global)) return;
+            const local = localOf(global) catch return;
+            if (self.foreign_direct_inflight[contendedSlotIdx(local)].load(.acquire) != 0) return;
+            self.markContendedForeign(local);
         }
 
         /// Arm the `il0` rendezvous blob (an interception mount's session
@@ -3248,7 +3281,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             while (try self.tokenServe(parent, wants)) |served| {
                 defer served.release(self.io);
                 const e = served.entry orelse return null;
-                if (e.lookupName(name)) |rec| return try foundFromToken(parent, rec);
+                if (e.lookupNameByHash(hash54, name)) |rec| return try foundFromToken(parent, rec);
                 if (e.coversName(hash54)) return null;
                 wants.after = e.lastCookie();
             }
@@ -4295,6 +4328,22 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// The cadence's wake asked for the tail (`kickCorpses`): consumed.
         pub fn takeCorpseKick(self: *Self) bool {
             return self.corpse_kick.swap(false, .acq_rel);
+        }
+
+        /// Wake the reclaim cadence fiber immediately to run a due directory
+        /// stripe flip or drain pending stripe migration rounds.
+        pub fn kickStripeFlip(self: *Self) void {
+            if (!self.stripe_kick.swap(true, .acq_rel)) self.reclaim_wake.notifyOne(self.io);
+        }
+
+        /// Register-then-check predicate for `ReclaimCadence` before parking.
+        pub fn hasStripeKick(self: *const Self) bool {
+            return self.stripe_kick.load(.acquire);
+        }
+
+        /// Consume a pending stripe flip/migration wake.
+        pub fn takeStripeKick(self: *Self) bool {
+            return self.stripe_kick.swap(false, .acq_rel);
         }
 
         // ---- THE CROSS-MEMBER DELETE (decision 0003 §DH) ----
@@ -5612,6 +5661,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     return e;
                 };
                 qres.finish();
+                if (self.stripes) |st| {
+                    if (parent_global == logical_parent) st.noteLocalInsert(parent_global);
+                }
                 if (is_dir) {
                     self.rememberParent(global, logical_parent);
                     self.rememberDepth(global, rec_depth);
@@ -6464,7 +6516,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (!self.times_park or self.landing_hold != null or self.write_hold or self.write_hold_pre_guard) return false;
             if (flags & SYNC_FLAGS != 0) return false;
             if (write_flags & abi.FUSE_WRITE_KILL_SUIDGID != 0) return false;
-            if (self.foreign_watch) |w| if (w.may_hold(w.ctx, local)) return false;
+            if (self.foreign_watch) |w| if (w.mayHoldLive(local)) return false;
             return true;
         }
 
@@ -7236,6 +7288,26 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // write whose bytes are not durable yet is the extension law's
             // mark (§AL.1) — its range is never this write's gap.
             var old_size = self.claimedSize(local, probe);
+            // Re-check contended status after token/layout probes: if an
+            // external recall landed while fetching the grant, route sub-block
+            // writes straight to `ship_write` before touching the OST.
+            const write_len = end - a.offset;
+            if (is_foreign and self.foreign_write != null and self.foreign_claim_hold == null and self.isContendedForeign(local) and (write_len < self.block_size or a.offset % self.block_size != 0)) {
+                self.dropLayoutLock(layout_lock);
+                const bytes = try self.payloadBytes(a);
+                if (try self.shipForeignWrite(c, local, a, bytes)) |res| {
+                    self.markContendedForeign(local);
+                    fuse_write_foreign_striped.inc();
+                    fuse_write_striped.inc();
+                    return .{ .size = res.written };
+                }
+                return error.SlotMoved;
+            }
+            const direct_slot = if (is_foreign) contendedSlotIdx(local) else 0;
+            if (is_foreign) _ = self.foreign_direct_inflight[direct_slot].fetchAdd(1, .acq_rel);
+            defer if (is_foreign) {
+                _ = self.foreign_direct_inflight[direct_slot].fetchSub(1, .release);
+            };
             // The promotion's layout RMW runs under the (3.7) guard the
             // write took; the data plane's own I/O below runs without it.
             // A foreign promotion that conflicts with a concurrent promotion,
@@ -7391,7 +7463,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// (`shared_write_model.W1Watch`). Zero-cost (1 atomic load) when unshared.
         fn recallIfWatched(self: *Self, local: u64) void {
             const w = self.foreign_watch orelse return;
-            if (!w.may_hold(w.ctx, local)) return;
+            if (!w.mayHoldLive(local)) return;
             if (w.recall) |r| r(w.ctx, local);
         }
 
@@ -7754,7 +7826,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             const is_append = flags & wire_verbs.SHIP_WRITE_APPEND != 0;
             if (data.len == 0) {
                 const cur = (self.readInodeOpt(local) catch return error.Io) orelse return error.Gone;
-                return .{ .written = 0, .new_size = self.claimedSize(local, cur), .inode = cur };
+                return .{ .written = 0, .written_offset = offset, .new_size = self.claimedSize(local, cur), .inode = cur };
             }
             // Level-1 per-inode op guard — the SAME admission law local FUSE
             // writes take (`lifecycle.zig` `.write`): extending, non-striped,
@@ -7832,9 +7904,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     };
                 }
             }
+            if (shared_size) |ss| {
+                return .{ .written = w.size, .written_offset = eff_offset, .new_size = ss, .inode = null };
+            }
             const after = self.readInodeOpt(local) catch null;
             const sz: u64 = if (after) |v| self.claimedSize(local, v) else eff_offset + w.size;
-            return .{ .written = w.size, .new_size = sz, .inode = after };
+            return .{ .written = w.size, .written_offset = eff_offset, .new_size = sz, .inode = after };
         }
 
         fn servedFsync(ctx: *anyopaque, global: u64, datasync: bool) sym_xv.record_ship.WriteFace.WriteResultError!void {
@@ -15853,6 +15928,18 @@ test "contended foreign sub-block write shortcuts to shipForeignWrite before lay
     try testing.expectEqual(@as(u32, 512), wr.size);
     try testing.expectEqual(@as(u32, 1), fw.calls);
     try testing.expectEqual(@as(u32, 0), res.grants);
+    // External recall marks an idle foreign file contended; a recall arriving
+    // while `foreign_direct_inflight` is non-zero (self-initiated publish) is ignored.
+    const f2: u64 = 9999;
+    const local2 = try H.Fs.localOf(f2);
+    try testing.expect(!h.fs.isContendedForeign(local2));
+    const slot2 = H.Fs.contendedSlotIdx(local2);
+    _ = h.fs.foreign_direct_inflight[slot2].fetchAdd(1, .acq_rel);
+    h.fs.noteForeignRecalled(f2);
+    _ = h.fs.foreign_direct_inflight[slot2].fetchSub(1, .release);
+    try testing.expect(!h.fs.isContendedForeign(local2));
+    h.fs.noteForeignRecalled(f2);
+    try testing.expect(h.fs.isContendedForeign(local2));
     h.release(f);
 }
 

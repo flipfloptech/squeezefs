@@ -419,15 +419,33 @@ pub const DirCensus = struct {
     cur: Bucket = .{},
     prev: Bucket = .{},
     last_touch_ns: u64 = 0,
+    first_remote_ns: u64 = 0,
+    remote_creators: [MAX_CREATORS]u32 = @splat(0),
+    remote_n: u8 = 0,
 
     pub fn note(self: *DirCensus, creator: u32, now_ns: u64, t_idle_ns: u64) void {
         const e = windowEpoch(now_ns, t_idle_ns);
         if (self.cur.epoch != e) {
-            self.prev = if (self.cur.epoch + 1 == e) self.cur else .{};
+            if (self.cur.epoch + 1 == e) {
+                self.prev = self.cur;
+            } else {
+                self.prev = .{};
+                self.first_remote_ns = 0;
+                self.remote_n = 0;
+            }
             self.cur = .{ .epoch = e };
         }
         self.cur.note(creator);
         self.last_touch_ns = now_ns;
+    }
+
+    fn noteRemote(self: *DirCensus, creator: u32, now_ns: u64) void {
+        if (self.first_remote_ns == 0) self.first_remote_ns = now_ns;
+        for (self.remote_creators[0..self.remote_n]) |c| if (c == creator) return;
+        if (self.remote_n < MAX_CREATORS) {
+            self.remote_creators[self.remote_n] = creator;
+            self.remote_n += 1;
+        }
     }
 
     pub fn total(self: *const DirCensus) u32 {
@@ -503,10 +521,18 @@ pub const Floor = union(enum) {
 /// The per-mount trigger state: a bounded census (least-recently-touched
 /// evicted at the cap) and the single-flight set.
 pub const Census = struct {
+    /// Grace window for a holder-plus-1-remote directory before local creates
+    /// trigger a flip, giving a 3rd+ cluster node time to land its first insert
+    /// so all active creators join `suppliers`.
+    pub const LOCAL_FLIP_GRACE_NS: u64 = 50 * std.time.ns_per_ms;
+
     io: Io,
     lock: sync.Mutex = .init,
     dirs: std.AutoHashMapUnmanaged(u64, DirCensus) = .empty,
     in_flight: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Lock-free filter for `mayTrack`: non-zero when at least one remotely
+    /// touched directory hashing to the cell is active in `dirs`.
+    watch: [64]std.atomic.Value(u32) = @splat(.init(0)),
     t_idle_ns: u64 = T_IDLE_NS,
     floor: Floor,
 
@@ -522,6 +548,19 @@ pub const Census = struct {
         self.in_flight.deinit(gpa);
     }
 
+    fn watchCell(self: *const Census, dir: u64) *std.atomic.Value(u32) {
+        // Fibonacci hashing: top bits index the power-of-two `watch` array.
+        const shift: u6 = @intCast(@as(u32, 64) - std.math.log2_int(usize, self.watch.len));
+        const idx: usize = @intCast((dir *% 0x9E3779B97F4A7C15) >> shift); // 2^64 / phi Fibonacci multiplier
+        return @constCast(&self.watch[idx]);
+    }
+
+    /// Zero-lock fast filter: true iff a remote creator may currently have
+    /// `dir` active in the census (false is exact for unshared directories).
+    pub fn mayTrack(self: *const Census, dir: u64) bool {
+        return self.watchCell(dir).load(.monotonic) != 0;
+    }
+
     /// A served insert into `dir` by `creator`: due ⇒ the heaviest
     /// creators into `suppliers` and `true` (the caller flips, contained).
     pub fn noteServedInsert(self: *Census, dir: u64, creator: u32, now_ns: u64, suppliers: []u32) ?[]u32 {
@@ -531,11 +570,31 @@ pub const Census = struct {
         const gop = self.dirs.getOrPutAssumeCapacity(dir);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{};
+            _ = self.watchCell(dir).fetchAdd(1, .release);
             if (self.dirs.count() > CENSUS_DIRS_MAX) self.evictOldest(dir);
             stats.dir_stripe_census_dirs.set(self.dirs.count());
         }
         const c = self.dirs.getPtr(dir).?;
         c.note(creator, now_ns, self.t_idle_ns);
+        c.noteRemote(creator, now_ns);
+        if (!c.due(self.floor.now())) return null;
+        const out = c.heaviest(suppliers);
+        self.in_flight.putAssumeCapacity(dir, {});
+        return out;
+    }
+
+    /// A local insert by `own_id` into `dir`, counted ONLY if a remote creator
+    /// already entered `dir` into the census: ensures a hot holder + remote
+    /// writers flip in tens of milliseconds instead of stalling while the
+    /// holder dumps thousands of local files ahead of starved remote creators.
+    pub fn noteLocalInsert(self: *Census, dir: u64, own_id: u32, now_ns: u64, suppliers: []u32) ?[]u32 {
+        if (!self.mayTrack(dir)) return null;
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (self.in_flight.contains(dir)) return null;
+        const c = self.dirs.getPtr(dir) orelse return null;
+        c.note(own_id, now_ns, self.t_idle_ns);
+        if (c.remote_n < 2 and now_ns -| c.first_remote_ns < LOCAL_FLIP_GRACE_NS) return null;
         if (!c.due(self.floor.now())) return null;
         const out = c.heaviest(suppliers);
         self.in_flight.putAssumeCapacity(dir, {});
@@ -553,7 +612,9 @@ pub const Census = struct {
                 oldest = e.key_ptr.*;
             }
         }
-        if (oldest) |o| _ = self.dirs.remove(o);
+        if (oldest) |o| if (self.dirs.remove(o)) {
+            _ = self.watchCell(o).fetchSub(1, .release);
+        };
     }
 
     /// The flip finished (or failed): the directory leaves the census.
@@ -561,7 +622,7 @@ pub const Census = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         _ = self.in_flight.remove(dir);
-        _ = self.dirs.remove(dir);
+        if (self.dirs.remove(dir)) _ = self.watchCell(dir).fetchSub(1, .release);
         stats.dir_stripe_census_dirs.set(self.dirs.count());
     }
 };
@@ -583,6 +644,12 @@ pub const DirSource = struct {
     /// The record of `ino` at its holder (null = absent; an unreachable
     /// holder is the error).
     inode: *const fn (ctx: *anyopaque, ino: u64) errors.Error!?InodeValue,
+    /// Optional O(1) point lookup of `name` under `dir` (names allocated from
+    /// `arena` when found); null falls back to scanning `page`.
+    find: ?*const fn (ctx: *anyopaque, arena: Allocator, dir: u64, name: []const u8) errors.Error!?DirRec = null,
+    /// When true, `statFold` fans out foreign stripe `inode` reads concurrently
+    /// via `io.async` (safe when `inode` is fiber-safe, e.g. `KvFs`).
+    parallel_fold: bool = false,
 };
 
 /// The dentry records of a KEY range as `DirRec`s (the local source's
@@ -657,6 +724,7 @@ pub fn locate(src: DirSource, arena: Allocator, map: *const StripeMap, name: []c
 }
 
 fn findName(src: DirSource, arena: Allocator, dir: u64, name: []const u8) errors.Error!?DirRec {
+    if (src.find) |f| return f(src.ctx, arena, dir, name);
     var recs: std.ArrayList(DirRec) = .empty;
     var after: u64 = 0;
     while (true) {
@@ -1004,6 +1072,10 @@ pub fn Striping(comptime Store: type) type {
         /// What a flip the census triggered hands back (the filesystem's
         /// map cache, the migration's queue); null = the harness.
         flipped: ?FlippedSink = null,
+        /// Optional wake called after `noteServed` queues a due flip, so the
+        /// daemon's cadence fiber runs `runPending` immediately rather than
+        /// waiting up to `RECLAIM_CADENCE_NS` (5 s) while creates pile into `D`.
+        flip_wake: ?FlipWake = null,
         /// Directories the census found due, with their suppliers: the
         /// flips run on the cadence (`runPending`), NEVER inside the served
         /// step that made them due — that step's initiator still holds its
@@ -1017,6 +1089,11 @@ pub fn Striping(comptime Store: type) type {
         pub const FlippedSink = struct {
             ctx: *anyopaque,
             note: *const fn (ctx: *anyopaque, map: StripeMap) void,
+        };
+
+        pub const FlipWake = struct {
+            ctx: *anyopaque,
+            wake: *const fn (ctx: *anyopaque) void,
         };
 
         const PendingFlip = struct { dir: u64, suppliers: [DirCensus.MAX_CREATORS * 2]u32, n: u8 };
@@ -1044,9 +1121,38 @@ pub fn Striping(comptime Store: type) type {
             var pf: PendingFlip = .{ .dir = parent, .suppliers = undefined, .n = 0 };
             const sup = self.census.noteServedInsert(parent, creator, clock.monotonicNs(), &pf.suppliers) orelse return;
             pf.n = @intCast(sup.len);
-            self.pending_lock.lockUncancelable(self.plane.io);
-            defer self.pending_lock.unlock(self.plane.io);
-            self.pending.append(self.plane.gpa, pf) catch self.census.flipDone(parent);
+            const queued = blk: {
+                self.pending_lock.lockUncancelable(self.plane.io);
+                defer self.pending_lock.unlock(self.plane.io);
+                self.pending.append(self.plane.gpa, pf) catch {
+                    self.census.flipDone(parent);
+                    break :blk false;
+                };
+                break :blk true;
+            };
+            if (queued) if (self.flip_wake) |w| w.wake(w.ctx);
+        }
+
+        /// Local holder insert hook: zero-lock noop unless a remote creator
+        /// already put `parent` in the census; queues a flip and wakes the
+        /// cadence when `due`.
+        pub fn noteLocal(self: *Self, parent: u64) void {
+            if (self.k <= 1) return;
+            if (!self.census.mayTrack(parent)) return;
+            var pf: PendingFlip = .{ .dir = parent, .suppliers = undefined, .n = 0 };
+            const own_id = self.plane.own_id.load(.acquire);
+            const sup = self.census.noteLocalInsert(parent, own_id, clock.monotonicNs(), &pf.suppliers) orelse return;
+            pf.n = @intCast(sup.len);
+            const queued = blk: {
+                self.pending_lock.lockUncancelable(self.plane.io);
+                defer self.pending_lock.unlock(self.plane.io);
+                self.pending.append(self.plane.gpa, pf) catch {
+                    self.census.flipDone(parent);
+                    break :blk false;
+                };
+                break :blk true;
+            };
+            if (queued) if (self.flip_wake) |w| w.wake(w.ctx);
         }
 
         /// The cadence's half of the trigger: every directory the census
@@ -1165,6 +1271,7 @@ pub fn Striping(comptime Store: type) type {
         /// stripe alone.
         pub fn mutationParent(self: *Self, map: *const StripeMap, name: []const u8, now: u64) Error!u64 {
             const r = map.routeName(name, self.plane.apply.store.nameKey());
+            if (!map.migrating) return r.stripe;
             var arena_state = std.heap.ArenaAllocator.init(self.plane.gpa);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
@@ -1291,8 +1398,51 @@ pub fn Striping(comptime Store: type) type {
         /// `stat D`: every stripe's record at its holder, folded; the
         /// times persisted onto `D` once per cadence (the holder only).
         pub fn statFold(self: *Self, map: *const StripeMap, d: InodeValue, now: u64) Error!InodeValue {
-            var vals: [K_MAX]?InodeValue = undefined;
-            for (map.slice(), 0..) |s, i| vals[i] = self.src.inode(self.src.ctx, s) catch null;
+            var vals: [K_MAX]?InodeValue = @splat(null);
+            if (!self.src.parallel_fold or map.k <= 1) {
+                for (map.slice(), 0..) |s, i| vals[i] = self.src.inode(self.src.ctx, s) catch null;
+            } else {
+                const FOLD_WAVE: usize = 16; // bounded stack-allocated wave of concurrent foreign stripe fetches per RTT
+                const FetchTask = struct {
+                    src: DirSource,
+                    ino: u64,
+                    out: *?InodeValue,
+
+                    fn run(task: *@This()) void {
+                        task.out.* = task.src.inode(task.src.ctx, task.ino) catch null;
+                    }
+                };
+                var foreign: [K_MAX]usize = undefined;
+                var n_foreign: usize = 0;
+                for (map.slice(), 0..) |s, i| {
+                    if (self.plane.isLocal(s)) {
+                        vals[i] = self.src.inode(self.src.ctx, s) catch null;
+                    } else {
+                        foreign[n_foreign] = i;
+                        n_foreign += 1;
+                    }
+                }
+                var wave: usize = 0;
+                while (wave < n_foreign) {
+                    const end = @min(wave + FOLD_WAVE, n_foreign);
+                    const count = end - wave;
+                    if (count == 1) {
+                        const idx = foreign[wave];
+                        vals[idx] = self.src.inode(self.src.ctx, map.stripes[idx]) catch null;
+                    } else {
+                        var tasks: [FOLD_WAVE]FetchTask = undefined;
+                        var futs: [FOLD_WAVE - 1]Io.Future(void) = undefined;
+                        for (0..count) |j| {
+                            const idx = foreign[wave + j];
+                            tasks[j] = .{ .src = self.src, .ino = map.stripes[idx], .out = &vals[idx] };
+                        }
+                        for (0..count - 1) |j| futs[j] = self.plane.io.async(FetchTask.run, .{&tasks[j]});
+                        tasks[count - 1].run();
+                        for (0..count - 1) |j| futs[j].await(self.plane.io);
+                    }
+                    wave = end;
+                }
+            }
             const folded = foldAttrs(d, vals[0..map.k]);
             if (self.plane.isLocal(map.dir) and (economy.laterThan(folded.mtime, d.mtime) or economy.laterThan(folded.ctime, d.ctime))) {
                 // The cadence slot is claimed BEFORE the commit: a fold
@@ -1774,4 +1924,80 @@ test "readdirMerged: a reply WIDER than D's stream page lists a name the lazy mi
             }
         }
     }
+}
+
+test "DirSource.find short-circuits findName in O(1) without calling page (avoids O(N^2) linear readdir scans during migration and mutationParent)" {
+    const gpa = testing.allocator;
+    const Mock = struct {
+        page_calls: u32 = 0,
+        find_calls: u32 = 0,
+        fn pageFn(ctx: *anyopaque, _: Allocator, _: u64, _: u64, _: usize, _: *std.ArrayList(DirRec)) errors.Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.page_calls += 1;
+            return false;
+        }
+        fn inodeFn(_: *anyopaque, _: u64) errors.Error!?InodeValue {
+            return null;
+        }
+        fn findFn(ctx: *anyopaque, arena: Allocator, dir: u64, name: []const u8) errors.Error!?DirRec {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.find_calls += 1;
+            if (dir == 10 and std.mem.eql(u8, name, "hit")) {
+                return .{ .cookie = 99, .child = 777, .file_type = 8, .name = try arena.dupe(u8, name) };
+            }
+            return null;
+        }
+    };
+    var mock: Mock = .{};
+    const src: DirSource = .{ .ctx = &mock, .page = &Mock.pageFn, .inode = &Mock.inodeFn, .find = &Mock.findFn };
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const hit = (try findName(src, arena_state.allocator(), 10, "hit")).?;
+    try testing.expectEqual(@as(u64, 777), hit.child);
+    try testing.expectEqual(@as(u32, 1), mock.find_calls);
+    try testing.expectEqual(@as(u32, 0), mock.page_calls);
+    try testing.expectEqual(@as(?DirRec, null), try findName(src, arena_state.allocator(), 10, "miss"));
+    try testing.expectEqual(@as(u32, 2), mock.find_calls);
+    try testing.expectEqual(@as(u32, 0), mock.page_calls);
+}
+
+test "Census.noteLocalInsert ignores unshared dirs via mayTrack, waits 50ms grace with 1 remote creator, and flips immediately once 2 remote creators are present" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var census = try Census.init(gpa, io, .{ .fixed = 5 });
+    defer census.deinit(gpa);
+    var sup: [DirCensus.MAX_CREATORS * 2]u32 = undefined;
+
+    // Unshared directory: zero-lock mayTrack is false; local inserts never flip.
+    try testing.expect(!census.mayTrack(100));
+    try testing.expect(census.noteLocalInsert(100, 0, 1_000, &sup) == null);
+
+    // 1 remote creator enters dir 100 -> mayTrack becomes true, but local
+    // inserts inside LOCAL_FLIP_GRACE_NS wait so a 3rd node can join suppliers.
+    try testing.expect(census.noteServedInsert(100, 1, 1_000, &sup) == null);
+    try testing.expect(census.mayTrack(100));
+    for (0..10) |i| {
+        try testing.expect(census.noteLocalInsert(100, 0, 1_000 + @as(u64, i) * 1_000, &sup) == null);
+    }
+    // Past LOCAL_FLIP_GRACE_NS, 2-node shared dir flips with [0, 1].
+    const got2 = census.noteLocalInsert(100, 0, 1_000 + Census.LOCAL_FLIP_GRACE_NS, &sup);
+    try testing.expect(got2 != null);
+    try testing.expectEqual(@as(usize, 2), got2.?.len);
+    census.flipDone(100);
+    try testing.expect(!census.mayTrack(100));
+
+    // 2 remote creators on dir 200 -> local inserts flip immediately with all 3 suppliers.
+    try testing.expect(census.noteServedInsert(200, 1, 10_000, &sup) == null);
+    try testing.expect(census.noteServedInsert(200, 2, 11_000, &sup) == null);
+    var flipped: ?[]u32 = null;
+    for (0..10) |i| {
+        if (census.noteLocalInsert(200, 0, 12_000 + @as(u64, i) * 100, &sup)) |s| {
+            flipped = s;
+            break;
+        }
+    }
+    try testing.expect(flipped != null);
+    try testing.expectEqual(@as(usize, 3), flipped.?.len);
+    census.flipDone(200);
+    try testing.expect(!census.mayTrack(200));
 }

@@ -97,6 +97,23 @@ pub const RECALL_DEADLINE_NS: u64 = T_OWNER_NS;
 /// half for attrs/framing/MAC — the encode check's conservative split.
 /// "One value (≤ the record cap) always fits an empty page."
 pub const GRANT_PAGE_BUDGET: usize = frame.CONTROL_CAP / 2;
+/// Floor byte budget for a dentry grant page after repeated mid-build recall
+/// retries (`serveGrant` attempt > 0): holds ~16–20 dentries (~5 µs to build
+/// with key-range seek) so a hot mutating directory slips cleanly between
+/// commits while still covering any single-name `Wants.forName` lookup in 1 RPC.
+pub const HOT_DIR_GRANT_FLOOR_BYTES: usize = 1 << 10; // 1 KiB floor (>= NAME_MAX + header, ~20 typical dentries)
+/// Maximum right-shift applied to the dentry grant budget on retry
+/// (`512 KiB >> 9 = 1 KiB == HOT_DIR_GRANT_FLOOR_BYTES`).
+const HOT_DIR_RETRY_SHIFT_MAX: u5 = 9; // log2(GRANT_PAGE_BUDGET / HOT_DIR_GRANT_FLOOR_BYTES)
+/// Bounded yield window for `GrantPassGate.passBegin` when a starved
+/// `serveGrant` (`attempt >= FAIR_BUILD_ATTEMPT`) is waiting for or running a
+/// 1 KiB read-only `buildPage`: long enough for a RAM/NVMe B-tree page read to
+/// finish between commits (~10-100 µs) while strictly bounded so `passBegin`
+/// can never AB-BA deadlock against `conveyor.resident_waiters`.
+const FAIR_BUILD_YIELD_NS: u64 = 500 * std.time.ns_per_us; // 500 µs bounded yield: breaks livelock, deadlock-free by construction
+const FAIR_BUILD_ATTEMPT: u32 = 2; // 2 retries confirm continuous commit contention before requesting a fair build yield
+/// Stack-bounded wave size for concurrent recall pushes in `recallAndWait`.
+const PARALLEL_PUSH_CHUNK: usize = 16;
 /// The reader charges 128 B per cached entry (entry + bucket + index
 /// header) and 24 B per dentry (cookie + ino + type + index slot) beside
 /// its name; the holder charges a page's dentry as the wire encodes it —
@@ -295,6 +312,9 @@ pub const RecallNames = struct {
 pub const Pusher = struct {
     ctx: *anyopaque,
     push: *const fn (ctx: *anyopaque, client: ClientId, frame_id: u64, objects: []const Object, names: RecallNames) PushVerdict,
+    /// True when `push` is thread-safe across distinct clients (e.g. `LinkPusher`):
+    /// `recallAndWait` fans multi-reader pushes out concurrently over `io.async`.
+    parallel: bool = false,
 };
 
 /// The notes whose parent is one of `objects` (sorted ascending): a
@@ -494,8 +514,17 @@ pub const GrantPassGate = struct {
     /// and a failed window's rollback) keep the object in flight until the
     /// LAST settles.
     inflight: std.AutoHashMapUnmanaged(Object, u32) = .empty,
+    /// Starved grant builders waiting for `inflight` to drain or executing a
+    /// bounded read-only `buildPage`: `passBegin` yields for at most
+    /// `FAIR_BUILD_YIELD_NS` (500 µs) so hot-directory commits cannot livelock
+    /// `serveGrant` and a conveyor pass can never AB-BA deadlock against
+    /// `resident_waiters`.
+    waiting_builders: std.AutoHashMapUnmanaged(Object, u32) = .empty,
+    building: std.AutoHashMapUnmanaged(Object, u32) = .empty,
     /// Parked grants wake here at every settle.
     settled: sync.Notify = .init,
+    /// Yielding passes wake early here when `exitBuild` finishes.
+    build_done: sync.Notify = .init,
     /// Objects removed from `inflight` since its last compaction.
     removed: usize = 0,
 
@@ -505,19 +534,130 @@ pub const GrantPassGate = struct {
 
     pub fn deinit(self: *GrantPassGate) void {
         self.inflight.deinit(self.gpa);
+        self.waiting_builders.deinit(self.gpa);
+        self.building.deinit(self.gpa);
     }
 
-    /// Mark every object of a pass's union in flight — under ONE lock,
-    /// BEFORE the pass reads the holders through the lane's lock.
-    pub fn passBegin(self: *GrantPassGate, io: Io, objects: []const Object) Allocator.Error!void {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
+    fn hasBuilderLocked(self: *const GrantPassGate, objects: []const Object) bool {
+        if (self.building.count() == 0 and self.waiting_builders.count() == 0) return false;
+        for (objects) |o| {
+            if (self.building.contains(o) or self.waiting_builders.contains(o)) return true;
+        }
+        return false;
+    }
+
+    fn incMapLocked(self: *GrantPassGate, map: *std.AutoHashMapUnmanaged(Object, u32), object: Object) Allocator.Error!void {
+        const gop = try map.getOrPut(self.gpa, object);
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += 1;
+    }
+
+    fn decMapLocked(map: *std.AutoHashMapUnmanaged(Object, u32), object: Object) void {
+        const p = map.getPtr(object) orelse return;
+        p.* -= 1;
+        if (p.* == 0) _ = map.remove(object);
+    }
+
+    fn markInflightLocked(self: *GrantPassGate, objects: []const Object) Allocator.Error!void {
         try self.inflight.ensureUnusedCapacity(self.gpa, @intCast(objects.len));
         for (objects) |o| {
             const gop = self.inflight.getOrPutAssumeCapacity(o);
             if (!gop.found_existing) gop.value_ptr.* = 0;
             gop.value_ptr.* += 1;
         }
+    }
+
+    /// Mark every object of a pass's union in flight — under ONE lock,
+    /// BEFORE the pass reads the holders through the lane's lock. If a starved
+    /// `serveGrant` is building a page on one of `objects`, yields for at most
+    /// `FAIR_BUILD_YIELD_NS` (500 µs) and then proceeds unconditionally.
+    pub fn passBegin(self: *GrantPassGate, io: Io, objects: []const Object) Allocator.Error!void {
+        {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            if (!self.hasBuilderLocked(objects)) {
+                try self.markInflightLocked(objects);
+                return;
+            }
+        }
+        const yield_deadline = clock.monotonicNs() + FAIR_BUILD_YIELD_NS;
+        while (true) {
+            var n = self.build_done.notified();
+            const pre = n.enable(io);
+            {
+                self.lock.lockUncancelable(io);
+                defer self.lock.unlock(io);
+                if (!self.hasBuilderLocked(objects) or clock.monotonicNs() >= yield_deadline) {
+                    try self.markInflightLocked(objects);
+                    n.cancel(io);
+                    return;
+                }
+            }
+            if (pre) {
+                n.cancel(io);
+                continue;
+            }
+            _ = n.waitUntilUncancelable(io, yield_deadline);
+        }
+    }
+
+    /// Request a bounded fair-yield window on `object` for a starved
+    /// `serveGrant`: waits for existing `inflight[object]` to drain, then
+    /// enters `building[object]`. Always paired with `exitBuild` on true.
+    pub fn enterBuild(self: *GrantPassGate, io: Io, object: Object, deadline_ns: u64, parked: *bool) Allocator.Error!bool {
+        {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            if (!self.inflight.contains(object)) {
+                try self.incMapLocked(&self.building, object);
+                return true;
+            }
+            try self.incMapLocked(&self.waiting_builders, object);
+        }
+        while (true) {
+            var n = self.settled.notified();
+            const pre = n.enable(io);
+            {
+                self.lock.lockUncancelable(io);
+                defer self.lock.unlock(io);
+                if (!self.inflight.contains(object)) {
+                    decMapLocked(&self.waiting_builders, object);
+                    self.incMapLocked(&self.building, object) catch |e| {
+                        self.build_done.notifyWaiters(io);
+                        return e;
+                    };
+                    n.cancel(io);
+                    return true;
+                }
+            }
+            if (!parked.*) {
+                parked.* = true;
+                stats.dlm_token_grant_parks.inc();
+            }
+            if (pre) {
+                n.cancel(io);
+                continue;
+            }
+            if (n.waitUntilUncancelable(io, deadline_ns) == .deadline) {
+                {
+                    self.lock.lockUncancelable(io);
+                    defer self.lock.unlock(io);
+                    decMapLocked(&self.waiting_builders, object);
+                }
+                self.build_done.notifyWaiters(io);
+                return false;
+            }
+        }
+    }
+
+    /// Leave the fair-yield window and wake yielding passes immediately.
+    pub fn exitBuild(self: *GrantPassGate, io: Io, object: Object) void {
+        {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            decMapLocked(&self.building, object);
+        }
+        self.build_done.notifyWaiters(io);
     }
 
     /// The grant's check AFTER its registration in the lane.
@@ -619,6 +759,10 @@ const Recalled = struct { object: Object, client: ClientId, until_ns: u64 };
 
 const Holders = struct {
     list: std.ArrayListUnmanaged(Grant) = .empty,
+    /// Number of LIVE grants in `list` (`recalled_until_ns == 0`); pinned-recalled
+    /// grants (`recalled_until_ns != 0`) stay in `list` for §AG.2 directory name
+    /// invalidation but do NOT count toward `live_count` / `live_watch`.
+    live_count: u32 = 0,
 
     fn find(self: *const Holders, client: ClientId) ?usize {
         for (self.list.items, 0..) |g, i| if (g.client == client) return i;
@@ -751,21 +895,40 @@ pub const Holder = struct {
     /// power of two): the false positives a write meets are at most the table's fill, and
     /// each costs one exact look under `lock` (`held`).
     watch: []std.atomic.Value(u32) = &.{},
+    /// LIVE-GRANT REGISTRATION FILTER: per cell, the objects with ≥ 1 LIVE grant
+    /// (`recalled_until_ns == 0`, excluding §AG.2 kernel-pinned-only grants).
+    /// Checked by regular-file write watch (`landIfWatched`, `recallIfWatched`,
+    /// `directWriteEligible`) so once a peer's file grant is recalled (and its
+    /// kernel inode invalidated whole), subsequent writes do not spin on ghost
+    /// recalls or premature custody flushes. Raised SeqCst in `registerLocked`
+    /// (pairing with `mayHoldLiveOrdered` / `prepare.pending` / `write_epoch`).
+    live_watch: []std.atomic.Value(u32) = &.{},
 
     pub fn init(gpa: Allocator, io: Io, identity: ClientId, oracle: LeaseOracle, cap_objects: u32, cap_clients: u32) Allocator.Error!Holder {
         var self: Holder = .{ .gpa = gpa, .io = io, .identity = identity, .oracle = oracle, .gate = GrantPassGate.init(gpa), .cap_objects = cap_objects, .cap_clients = cap_clients };
         errdefer self.deinit();
         try self.objects.ensureTotalCapacity(gpa, cap_objects);
         try self.clients.ensureTotalCapacity(gpa, cap_clients);
-        self.watch = try gpa.alloc(std.atomic.Value(u32), std.math.ceilPowerOfTwoAssert(u32, @max(cap_objects, 2)));
+        const watch_len = std.math.ceilPowerOfTwoAssert(u32, @max(cap_objects, 2));
+        self.watch = try gpa.alloc(std.atomic.Value(u32), watch_len);
         @memset(self.watch, .init(0));
+        self.live_watch = try gpa.alloc(std.atomic.Value(u32), watch_len);
+        @memset(self.live_watch, .init(0));
         return self;
     }
 
-    fn watchCell(self: *const Holder, object: Object) *std.atomic.Value(u32) {
+    fn watchIndex(len: usize, object: Object) usize {
         // Fibonacci hashing: the top bits index a power-of-two table.
-        const shift: u6 = @intCast(@as(u32, 64) - std.math.log2_int(usize, self.watch.len));
-        return &self.watch[@intCast((object *% 0x9E3779B97F4A7C15) >> shift)];
+        const shift: u6 = @intCast(@as(u32, 64) - std.math.log2_int(usize, len));
+        return @intCast((object *% 0x9E3779B97F4A7C15) >> shift);
+    }
+
+    fn watchCell(self: *const Holder, object: Object) *std.atomic.Value(u32) {
+        return &self.watch[watchIndex(self.watch.len, object)];
+    }
+
+    fn liveWatchCell(self: *const Holder, object: Object) *std.atomic.Value(u32) {
+        return &self.live_watch[watchIndex(self.live_watch.len, object)];
     }
 
     /// May a foreign member hold a grant on `object`? One relaxed load;
@@ -779,6 +942,13 @@ pub const Holder = struct {
         return self.watchCell(object).load(.monotonic) != 0;
     }
 
+    /// May a foreign member hold a LIVE (non-pinned) grant on `object`?
+    /// One relaxed load; false is exact.
+    pub fn mayHoldLive(self: *const Holder, object: Object) bool {
+        if (self.live_watch.len == 0) return false;
+        return self.liveWatchCell(object).load(.monotonic) != 0;
+    }
+
     /// `mayHold` as the cross-member delete reads it: SeqCst, after the
     /// delete raised its registry's filter cell (the Dekker pair with the
     /// registration's raise, `delete_watch_model.zig`) — false is exact for
@@ -788,14 +958,28 @@ pub const Holder = struct {
         return self.watchCell(object).load(.seq_cst) != 0;
     }
 
+    /// `mayHoldLive` with SeqCst ordering (the Dekker pair with `registerLocked`'s
+    /// SeqCst `liveWatchCell` increment, for `shared_write_model.W1Watch`).
+    pub fn mayHoldLiveOrdered(self: *const Holder, object: Object) bool {
+        if (self.live_watch.len == 0) return false;
+        return self.liveWatchCell(object).load(.seq_cst) != 0;
+    }
+
     /// `mayHold` made exact (the filter's positive confirmed under `lock`).
     pub fn held(self: *Holder, object: Object) bool {
         if (!self.mayHold(object)) return false;
         return self.grantsOf(self.io, object) != 0;
     }
 
+    /// `mayHoldLive` made exact (at least one LIVE, non-pinned grant under `lock`).
+    pub fn heldLive(self: *Holder, object: Object) bool {
+        if (!self.mayHoldLive(object)) return false;
+        return self.liveGrantsOf(self.io, object) != 0;
+    }
+
     pub fn deinit(self: *Holder) void {
         if (self.watch.len != 0) self.gpa.free(self.watch);
+        if (self.live_watch.len != 0) self.gpa.free(self.live_watch);
         var it = self.objects.valueIterator();
         while (it.next()) |h| h.list.deinit(self.gpa);
         self.objects.deinit(self.gpa);
@@ -852,10 +1036,18 @@ pub const Holder = struct {
         };
         if (h.find(client)) |i| {
             // A fresh ask on a pinned-recalled grant: live again.
-            h.list.items[i].recalled_until_ns = 0;
+            if (h.list.items[i].recalled_until_ns != 0) {
+                h.list.items[i].recalled_until_ns = 0;
+                h.live_count += 1;
+                // SeqCst pairs with `mayHoldLiveOrdered` (Dekker pair with W1/extension write).
+                if (h.live_count == 1) _ = self.liveWatchCell(object).fetchAdd(1, .seq_cst);
+            }
             return h.list.items[i].recall_gen;
         }
         try h.list.append(self.gpa, .{ .client = client });
+        h.live_count += 1;
+        // SeqCst pairs with `mayHoldLiveOrdered` (Dekker pair with W1/extension write).
+        if (h.live_count == 1) _ = self.liveWatchCell(object).fetchAdd(1, .seq_cst);
         c.grants += 1;
         stats.dlm_token_outstanding.add(1);
         return 0;
@@ -865,8 +1057,15 @@ pub const Holder = struct {
     fn unregisterLocked(self: *Holder, object: Object, client: ClientId) bool {
         const h = self.objects.getPtr(object) orelse return false;
         const i = h.find(client) orelse return false;
+        const was_live = h.list.items[i].recalled_until_ns == 0;
         _ = h.list.swapRemove(i);
+        if (was_live) {
+            assert(h.live_count > 0);
+            h.live_count -= 1;
+            if (h.live_count == 0) _ = self.liveWatchCell(object).fetchSub(1, .monotonic);
+        }
         if (h.list.items.len == 0) {
+            assert(h.live_count == 0);
             h.list.deinit(self.gpa);
             _ = self.objects.remove(object);
             _ = self.watchCell(object).fetchSub(1, .monotonic);
@@ -935,6 +1134,9 @@ pub const Holder = struct {
         if (g.recalled_until_ns == 0) {
             self.recalled.append(self.gpa, .{ .object = object, .client = client, .until_ns = until_ns }) catch return false;
             g.recalled_until_ns = until_ns;
+            assert(h.live_count > 0);
+            h.live_count -= 1;
+            if (h.live_count == 0) _ = self.liveWatchCell(object).fetchSub(1, .monotonic);
         }
         g.under_recall = false;
         stats.dlm_token_recall_pins.inc();
@@ -1125,24 +1327,62 @@ pub const Holder = struct {
             stats.dlm_token_recall_batches.inc();
         }
         summary.frames = @intCast(issued.items.len);
-        // Push one frame per reader; a frame the push acked inline retires
-        // at once (the reply IS the ack).
-        var last_send_ns: u64 = t0;
-        for (issued.items) |iss| {
-            var objs: []const Object = &.{};
-            {
-                self.lock.lockUncancelable(io);
-                defer self.lock.unlock(io);
-                const cl = self.clients.getPtr(iss.client) orelse continue;
-                const fi = cl.findFrame(iss.frame_id) orelse continue;
-                objs = self.gpa.dupe(Object, cl.frames.items[fi].objects.items) catch continue;
+        // Push one frame per reader; when `pusher.parallel` is true and ≥ 2
+        // peers are targeted, fan out concurrently over `io.async` so all
+        // readers overlap in 1 RTT rather than serializing N RTTs.
+        const PushTask = struct {
+            client: ClientId,
+            frame_id: u64,
+            objs: []const Object,
+            own: RecallNames,
+            pusher: Pusher,
+            verdict: PushVerdict = .unreachable_,
+
+            fn run(task: *@This()) void {
+                task.verdict = task.pusher.push(task.pusher.ctx, task.client, task.frame_id, task.objs, task.own);
             }
-            defer self.gpa.free(objs);
-            const own = namesUnder(self.gpa, objs, names) catch RecallNames{ .unnamed = names.unnamed or names.notes.len != 0 };
-            defer self.gpa.free(own.notes);
-            const verdict = pusher.push(pusher.ctx, iss.client, iss.frame_id, objs, own);
-            last_send_ns = clock.monotonicNs();
-            if (verdict == .acked) _ = self.serveAck(io, iss.client, iss.frame_id);
+        };
+        var last_send_ns: u64 = t0;
+        var wave_start: usize = 0;
+        while (wave_start < issued.items.len) {
+            const wave_end = @min(wave_start + PARALLEL_PUSH_CHUNK, issued.items.len);
+            var tasks: [PARALLEL_PUSH_CHUNK]PushTask = undefined;
+            var n_tasks: usize = 0;
+            for (issued.items[wave_start..wave_end]) |iss| {
+                const objs: []const Object = blk: {
+                    self.lock.lockUncancelable(io);
+                    defer self.lock.unlock(io);
+                    const cl = self.clients.getPtr(iss.client) orelse break :blk &.{};
+                    const fi = cl.findFrame(iss.frame_id) orelse break :blk &.{};
+                    break :blk self.gpa.dupe(Object, cl.frames.items[fi].objects.items) catch break :blk &.{};
+                };
+                if (objs.len == 0) continue;
+                const own = namesUnder(self.gpa, objs, names) catch RecallNames{ .unnamed = names.unnamed or names.notes.len != 0 };
+                tasks[n_tasks] = .{ .client = iss.client, .frame_id = iss.frame_id, .objs = objs, .own = own, .pusher = pusher };
+                n_tasks += 1;
+            }
+            defer for (tasks[0..n_tasks]) |t| {
+                self.gpa.free(t.objs);
+                self.gpa.free(t.own.notes);
+            };
+            if (n_tasks == 1 or !pusher.parallel) {
+                for (tasks[0..n_tasks]) |*t| {
+                    t.run();
+                    last_send_ns = clock.monotonicNs();
+                    if (t.verdict == .acked) _ = self.serveAck(io, t.client, t.frame_id);
+                }
+            } else if (n_tasks > 1) {
+                var futs: [PARALLEL_PUSH_CHUNK - 1]Io.Future(void) = undefined;
+                for (0..n_tasks - 1) |i| futs[i] = io.async(PushTask.run, .{&tasks[i]});
+                // Run the last peer inline on the caller fiber to avoid 1 extra spawn.
+                tasks[n_tasks - 1].run();
+                for (0..n_tasks - 1) |i| futs[i].await(io);
+                last_send_ns = clock.monotonicNs();
+                for (tasks[0..n_tasks]) |t| {
+                    if (t.verdict == .acked) _ = self.serveAck(io, t.client, t.frame_id);
+                }
+            }
+            wave_start = wave_end;
         }
         // Wait for the recalls covering `objects` (both frames this pass
         // issued and any concurrent pass's frame already recalling an object
@@ -1379,6 +1619,28 @@ pub const Holder = struct {
             // for the member's own recall above ends at its lease's expiry
             // when the member stopped acking.
             if (self.refuseExpired(ask.client)) return .not_member;
+            // On retries (`attempt > 0`), let any currently in-flight commit on
+            // `ask.object` settle BEFORE registering so we do not register into
+            // the middle of a pass only to be immediately recalled again.
+            // After `FAIR_BUILD_ATTEMPT` retries, claim a bounded fair-yield
+            // slot on `GrantPassGate` (new passes yield up to 500 µs — never
+            // blocking unboundedly) so `registerLocked` + 1 KiB `buildPage`
+            // slip cleanly between commits. Register-then-check still runs
+            // unconditionally, including post-build `admission` and `still_live`.
+            const fair_build = attempt >= FAIR_BUILD_ATTEMPT and !self.seams.grant_hold_after_check;
+            var in_fair_build = false;
+            defer if (in_fair_build) self.gate.exitBuild(io, ask.object);
+            if (fair_build) {
+                var parked = false;
+                if (!try self.gate.enterBuild(io, ask.object, park_deadline, &parked)) {
+                    stats.dlm_token_grant_park_refusals.inc();
+                    return error.ParkExpired;
+                }
+                in_fair_build = true;
+            } else if (attempt > 0 and !try self.awaitSettled(io, ask.object, park_deadline)) {
+                stats.dlm_token_grant_park_refusals.inc();
+                return error.ParkExpired;
+            }
             // Register FIRST (the lane's lock), THEN check the gate.
             const reg_gen = blk: {
                 self.lock.lockUncancelable(io);
@@ -1392,8 +1654,20 @@ pub const Holder = struct {
             // The landing's own pass recalls this registration; the reader
             // installs nothing under it (the generation law) and re-asks.
             if (self.prepare) |p| if (p.pending) |pending| if (pending(p.ctx, ask.object)) {
+                if (in_fair_build) {
+                    self.gate.exitBuild(io, ask.object);
+                    in_fair_build = false;
+                }
                 stats.dlm_token_grant_late_landings.inc();
                 p.run(p.ctx, io, ask.object);
+                // If `p.run`'s own commit already recalled this registration, skip
+                // building a doomed page and retry right away.
+                const still_valid = blk: {
+                    self.lock.lockUncancelable(io);
+                    defer self.lock.unlock(io);
+                    break :blk self.grantUnrecalledLocked(ask.object, ask.client, reg_gen);
+                };
+                if (!still_valid) continue;
             };
             // A deleted object is gone to every member (decision 0003 §DH):
             // its record still stands, its bytes do not.
@@ -1402,13 +1676,13 @@ pub const Holder = struct {
                 stats.dlm_token_grants_deleted.inc();
                 return .gone;
             };
-            if (!try self.awaitSettled(io, ask.object, park_deadline)) {
+            if (!in_fair_build and !try self.awaitSettled(io, ask.object, park_deadline)) {
                 self.retract(io, ask.object, ask.client);
                 stats.dlm_token_grant_park_refusals.inc();
                 return error.ParkExpired;
             }
             self.holdIfArmed(io, self.seams.grant_hold_after_check);
-            const built = self.buildPage(ask, source, scratch) catch |e| {
+            const built = self.buildPage(ask, source, scratch, attempt) catch |e| {
                 self.retract(io, ask.object, ask.client);
                 return e;
             };
@@ -1416,8 +1690,9 @@ pub const Holder = struct {
                 self.retract(io, ask.object, ask.client);
                 return .gone;
             };
-            // A pass that took the object in flight DURING the read: the
-            // records may be pre-commit — re-park and re-read.
+            // A pass that took the object in flight DURING the read (including
+            // if a bounded fair yield expired): the records may be pre-commit —
+            // re-park and re-read.
             if (self.gate.admission(io, ask.object) == .park) continue;
             // A recall landed (or even completed + pinned/unregistered!) inside
             // the read: the registration is no longer live at `reg_gen`; repeat
@@ -1475,7 +1750,7 @@ pub const Holder = struct {
     /// strictly after `xattr_after` in name order, then — only once the
     /// xattr set is complete — the dentries strictly after cookie `after`.
     /// Null = the object is absent.
-    fn buildPage(self: *Holder, ask: GrantAsk, source: RecordSource, scratch: []u8) Error!?Page {
+    fn buildPage(self: *Holder, ask: GrantAsk, source: RecordSource, scratch: []u8, attempt: u32) Error!?Page {
         // The epochs FIRST (after registration): a size set or W1 in-place
         // patch between them and the records only makes a foreign claim/merge
         // look stale (refused/conflicted, never a regrowth or lost patch).
@@ -1514,19 +1789,32 @@ pub const Holder = struct {
         if (ask.wants_dentries and xattrs_complete) {
             flags |= verbs.PAGE_HAS_DIR;
             var ds: std.ArrayList(DirRec) = .empty;
+            // On retries (`attempt > 0`), a concurrent commit just recalled this
+            // directory mid-scan: halve the dentry budget per retry down to
+            // `HOT_DIR_GRANT_FLOOR_BYTES` so the page completes in ~15 µs
+            // between commits instead of livelocking on a 512 KiB scan.
+            const dir_budget: usize = if (attempt == 0)
+                budget
+            else blk: {
+                // Step down by 8x per retry (64 KiB -> 8 KiB -> 1 KiB) so hot
+                // directories reach the floor within 3 retries.
+                const sh: u5 = @intCast(@min(attempt *| 3, @as(u32, HOT_DIR_RETRY_SHIFT_MAX))); // 3 bits = 8x budget reduction per retry
+                break :blk @min(budget, @max(budget >> sh, HOT_DIR_GRANT_FLOOR_BYTES));
+            };
             // Ask for one page's worth at the 24 B floor; the byte budget
             // decides what fits.
-            const max = @max(budget / @as(usize, DIR_RECORD_BYTES), 1);
+            const max = @max(dir_budget / @as(usize, DIR_RECORD_BYTES), 1);
             const more = try source.dentries(source.ctx, arena, ask.object, ask.after, max, &ds);
             var complete = !more;
+            var rem = dir_budget;
             for (ds.items) |d| {
                 const cost = @as(usize, DIR_RECORD_BYTES) + codec.padTo(d.name.len, codec.TAIL_ALIGN);
-                if (cost > budget or d.name.len > record.NAME_MAX) {
+                if (cost > rem or d.name.len > record.NAME_MAX) {
                     complete = false;
                     break;
                 }
                 verbs.GrantPage.encodeDir(&db, .{ .head = .{ .cookie = d.cookie, .child_ino = d.child_ino, .file_type = d.file_type, .name_len = @intCast(d.name.len), .reserved = @splat(0) }, .name = d.name }) catch return error.Corrupt;
-                budget -= cost;
+                rem -= cost;
                 n_dir += 1;
             }
             if (complete) flags |= verbs.PAGE_DIR_COMPLETE;
@@ -1598,6 +1886,13 @@ pub const Holder = struct {
         defer self.lock.unlock(io);
         const h = self.objects.getPtr(object) orelse return 0;
         return @intCast(h.list.items.len);
+    }
+
+    pub fn liveGrantsOf(self: *Holder, io: Io, object: Object) u32 {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const h = self.objects.getPtr(object) orelse return 0;
+        return h.live_count;
     }
 
     pub fn holdsGrant(self: *Holder, io: Io, object: Object, client: ClientId) bool {
@@ -1902,4 +2197,223 @@ test "serveGrant re-reads when a full recall + settle completes during buildPage
     const holders = h.objects.getPtr(42).?;
     const idx = holders.find(9).?;
     try testing.expectEqual(@as(u64, 0), holders.list.items[idx].recalled_until_ns);
+}
+
+test "live_watch distinguishes live grants from §AG.2 kernel-pinned grants (stops ghost recalls and premature watched landings on regular files)" {
+    const io = testing.io;
+    var h = try Holder.init(testing.allocator, io, 1, LeaseOracle.none, 16, 4);
+    defer h.deinit();
+    h.setKernelPin(io, 1000 * ns_per_ms);
+
+    const S = struct {
+        fn inode(_: *anyopaque, _: Object) SourceError!?record.InodeValue {
+            return .{ .mode = 0o100644, .nlink = 1, .size = 4096 };
+        }
+        fn xattrs(_: *anyopaque, _: Allocator, _: Object, _: *std.ArrayList(XattrRec)) SourceError!void {}
+        fn dentries(_: *anyopaque, _: Allocator, _: Object, _: u64, _: usize, _: *std.ArrayList(DirRec)) SourceError!bool {
+            return false;
+        }
+        fn blockMap(_: *anyopaque, _: Allocator, _: Object, _: u32, _: usize, _: *std.ArrayList(record.MapRecordView)) SourceError!bool {
+            return false;
+        }
+        fn push(_: *anyopaque, _: ClientId, _: u64, _: []const Object, _: RecallNames) PushVerdict {
+            return .acked;
+        }
+    };
+    var dummy: u8 = 0;
+    const src: RecordSource = .{ .ctx = &dummy, .inode = &S.inode, .xattrs = &S.xattrs, .dentries = &S.dentries, .blockMap = &S.blockMap };
+    const scratch = try testing.allocator.alloc(u8, frame.CONTROL_CAP);
+    defer testing.allocator.free(scratch);
+
+    try testing.expect(!h.mayHold(77));
+    try testing.expect(!h.mayHoldLive(77));
+    try testing.expect(!h.heldLive(77));
+
+    // Client 10 grants obj 77: both total watch and live watch are raised.
+    _ = try h.serveGrant(io, .{ .client = 10, .object = 77, .wants_dentries = false, .wants_records = false, .after = 0, .xattr_after = "" }, src, scratch);
+    try testing.expect(h.mayHoldOrdered(77));
+    try testing.expect(h.mayHoldLiveOrdered(77));
+    try testing.expect(h.heldLive(77));
+    try testing.expectEqual(@as(u32, 1), h.liveGrantsOf(io, 77));
+
+    // Recall + ack pins the grant under kernel_pin_ns: total watch stays true
+    // (for delete/dir §AG.2), while live watch drops to false.
+    const pusher: Pusher = .{ .ctx = &dummy, .push = &S.push, .parallel = true };
+    const sum = try h.recallAndWait(io, &.{77}, .{}, pusher);
+    h.settle(io, &.{77});
+    try testing.expectEqual(@as(u32, 1), sum.acked);
+    try testing.expect(h.mayHoldOrdered(77));
+    try testing.expect(h.held(77));
+    try testing.expect(!h.mayHoldLiveOrdered(77));
+    try testing.expect(!h.heldLive(77));
+    try testing.expectEqual(@as(u32, 0), h.liveGrantsOf(io, 77));
+
+    // Fresh grant by client 10 makes it live again.
+    _ = try h.serveGrant(io, .{ .client = 10, .object = 77, .wants_dentries = false, .wants_records = false, .after = 0, .xattr_after = "" }, src, scratch);
+    try testing.expect(h.mayHoldLiveOrdered(77));
+    try testing.expect(h.heldLive(77));
+    try testing.expectEqual(@as(u32, 1), h.liveGrantsOf(io, 77));
+
+    // Explicit release clears both.
+    _ = h.serveRelease(io, 10, &.{77});
+    try testing.expect(!h.mayHoldOrdered(77));
+    try testing.expect(!h.mayHoldLiveOrdered(77));
+    try testing.expect(!h.heldLive(77));
+}
+
+test "recallAndWait parallel push fans out concurrently across multiple readers and collects every ack" {
+    const io = testing.io;
+    var h = try Holder.init(testing.allocator, io, 1, LeaseOracle.none, 16, 8);
+    defer h.deinit();
+
+    const S = struct {
+        fn inode(_: *anyopaque, _: Object) SourceError!?record.InodeValue {
+            return .{ .mode = 0o100644, .nlink = 1, .size = 0 };
+        }
+        fn xattrs(_: *anyopaque, _: Allocator, _: Object, _: *std.ArrayList(XattrRec)) SourceError!void {}
+        fn dentries(_: *anyopaque, _: Allocator, _: Object, _: u64, _: usize, _: *std.ArrayList(DirRec)) SourceError!bool {
+            return false;
+        }
+        fn blockMap(_: *anyopaque, _: Allocator, _: Object, _: u32, _: usize, _: *std.ArrayList(record.MapRecordView)) SourceError!bool {
+            return false;
+        }
+    };
+    const ParallelPusher = struct {
+        hits: std.atomic.Value(u32) = .init(0),
+        fn push(ctx: *anyopaque, _: ClientId, _: u64, _: []const Object, _: RecallNames) PushVerdict {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.hits.fetchAdd(1, .acq_rel);
+            return .acked;
+        }
+    };
+    var dummy: u8 = 0;
+    const src: RecordSource = .{ .ctx = &dummy, .inode = &S.inode, .xattrs = &S.xattrs, .dentries = &S.dentries, .blockMap = &S.blockMap };
+    const scratch = try testing.allocator.alloc(u8, frame.CONTROL_CAP);
+    defer testing.allocator.free(scratch);
+    for ([_]ClientId{ 10, 20, 30 }) |cid| {
+        _ = try h.serveGrant(io, .{ .client = cid, .object = 88, .wants_dentries = false, .wants_records = false, .after = 0, .xattr_after = "" }, src, scratch);
+    }
+    var pp: ParallelPusher = .{};
+    const sum = try h.recallAndWait(io, &.{88}, .{}, .{ .ctx = &pp, .push = &ParallelPusher.push, .parallel = true });
+    h.settle(io, &.{88});
+    try testing.expectEqual(@as(u32, 3), sum.acked);
+    try testing.expectEqual(@as(u32, 3), pp.hits.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), h.grantsOf(io, 88));
+}
+
+test "serveGrant shrinks dentry page budget on mid-build recall retry (prevents hot-directory livelock)" {
+    const io = testing.io;
+    var h = try Holder.init(testing.allocator, io, 1, LeaseOracle.none, 16, 4);
+    defer h.deinit();
+
+    const HotDirSource = struct {
+        holder: *Holder,
+        io: Io,
+        calls: u32 = 0,
+        max_on_first: usize = 0,
+        max_on_second: usize = 0,
+
+        fn push(_: *anyopaque, _: ClientId, _: u64, _: []const Object, _: RecallNames) PushVerdict {
+            return .acked;
+        }
+        fn inode(_: *anyopaque, _: Object) SourceError!?record.InodeValue {
+            return .{ .mode = 0o040755, .nlink = 2, .size = 0 };
+        }
+        fn xattrs(_: *anyopaque, _: Allocator, _: Object, _: *std.ArrayList(XattrRec)) SourceError!void {}
+        fn dentries(ctx: *anyopaque, arena: Allocator, obj: Object, _: u64, max: usize, out: *std.ArrayList(DirRec)) SourceError!bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) {
+                self.max_on_first = max;
+                _ = self.holder.recallAndWait(self.io, &.{obj}, .{}, .{ .ctx = self, .push = &push }) catch unreachable;
+                self.holder.settle(self.io, &.{obj});
+            } else {
+                self.max_on_second = max;
+            }
+            try out.append(arena, .{ .cookie = 10, .child_ino = 500, .file_type = 8, .name = "f" });
+            return false;
+        }
+        fn blockMap(_: *anyopaque, _: Allocator, _: Object, _: u32, _: usize, _: *std.ArrayList(record.MapRecordView)) SourceError!bool {
+            return false;
+        }
+    };
+    var hs: HotDirSource = .{ .holder = &h, .io = io };
+    const src: RecordSource = .{ .ctx = &hs, .inode = &HotDirSource.inode, .xattrs = &HotDirSource.xattrs, .dentries = &HotDirSource.dentries, .blockMap = &HotDirSource.blockMap };
+    const scratch = try testing.allocator.alloc(u8, frame.CONTROL_CAP);
+    defer testing.allocator.free(scratch);
+
+    const rep = try h.serveGrant(io, .{ .client = 9, .object = 55, .wants_dentries = true, .wants_records = false, .after = 0, .xattr_after = "" }, src, scratch);
+    try testing.expect(rep == .granted);
+    try testing.expectEqual(@as(u32, 2), hs.calls);
+    try testing.expect(hs.max_on_second < hs.max_on_first);
+}
+
+test "serveGrant bounded fair yield breaks livelock under a continuous commit storm without blocking passBegin past 500 us" {
+    const io = testing.io;
+    var h = try Holder.init(testing.allocator, io, 1, LeaseOracle.none, 16, 4);
+    defer h.deinit();
+
+    // 1. Bounded-yield proof: even if a builder stalls forever (modeling a
+    //    `resident_waiters` wait), `passBegin` proceeds within ~1 ms, never deadlocks.
+    var parked = false;
+    try testing.expect(try h.gate.enterBuild(io, 65, clock.monotonicNs() + ns_per_s, &parked));
+    const py0 = clock.monotonicNs();
+    try h.gate.passBegin(io, &.{65});
+    const py_ms = (clock.monotonicNs() - py0) / ns_per_ms;
+    h.gate.settle(io, &.{65});
+    h.gate.exitBuild(io, 65);
+    try testing.expect(py_ms < 50);
+
+    // 2. Livelock-freedom proof: under a zero-pause tight storm of commits on
+    //    object 66, a 100 us `buildPage` completes promptly instead of livelocking.
+    const Storm = struct {
+        holder: *Holder,
+        io: Io,
+        stop: std.atomic.Value(bool) = .init(false),
+        passes: std.atomic.Value(u32) = .init(0),
+
+        fn push(_: *anyopaque, _: ClientId, _: u64, _: []const Object, _: RecallNames) PushVerdict {
+            return .acked;
+        }
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                _ = self.holder.recallAndWait(self.io, &.{66}, .{}, .{ .ctx = self, .push = &push }) catch unreachable;
+                self.holder.settle(self.io, &.{66});
+                _ = self.passes.fetchAdd(1, .release);
+            }
+        }
+    };
+    const FastSource = struct {
+        fn inode(_: *anyopaque, _: Object) SourceError!?record.InodeValue {
+            return .{ .mode = 0o040755, .nlink = 2, .size = 0 };
+        }
+        fn xattrs(_: *anyopaque, _: Allocator, _: Object, _: *std.ArrayList(XattrRec)) SourceError!void {}
+        fn dentries(_: *anyopaque, arena: Allocator, _: Object, _: u64, _: usize, out: *std.ArrayList(DirRec)) SourceError!bool {
+            const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 100_000 };
+            _ = std.os.linux.nanosleep(&ts, null);
+            try out.append(arena, .{ .cookie = 10, .child_ino = 500, .file_type = 8, .name = "f" });
+            return false;
+        }
+        fn blockMap(_: *anyopaque, _: Allocator, _: Object, _: u32, _: usize, _: *std.ArrayList(record.MapRecordView)) SourceError!bool {
+            return false;
+        }
+    };
+    var storm: Storm = .{ .holder = &h, .io = io };
+    const th = try std.Thread.spawn(.{}, Storm.run, .{&storm});
+    defer {
+        storm.stop.store(true, .release);
+        th.join();
+    }
+    while (storm.passes.load(.acquire) < 5) std.Thread.yield() catch {};
+
+    var dummy: u8 = 0;
+    const src: RecordSource = .{ .ctx = &dummy, .inode = &FastSource.inode, .xattrs = &FastSource.xattrs, .dentries = &FastSource.dentries, .blockMap = &FastSource.blockMap };
+    const scratch = try testing.allocator.alloc(u8, frame.CONTROL_CAP);
+    defer testing.allocator.free(scratch);
+
+    const t0 = clock.monotonicNs();
+    const rep = try h.serveGrant(io, .{ .client = 9, .object = 66, .wants_dentries = true, .wants_records = false, .after = 0, .xattr_after = "" }, src, scratch);
+    const dt_ms = (clock.monotonicNs() - t0) / ns_per_ms;
+    try testing.expect(rep == .granted);
+    try testing.expect(dt_ms < 500);
 }

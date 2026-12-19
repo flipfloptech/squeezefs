@@ -51,37 +51,37 @@ shared-disk model.
 
 ## Status
 
-Release train `0.3.2` (tag `v0.3.2`, 2026-12-12 — judged on Linux 7.4-rc5 with the FUSE module
-rebuilt for the abort fix named below: full venue gate `75/75`, full `pjdfstest` `8,798/8,798`,
-full `LTP` `fs` + `syscalls`, and full `xfstests -g auto` `798` tests passing with zero
-unadjudicated failures and clean `fsck --offline --scrub`, `docs/evidence/v0.3.2-conformance.md`;
-`v0.3.1` of 2026-12-07 added lazy binding in the `LD_PRELOAD` shim over `v0.3.0` of 2026-12-06;
-`v0.2.0` of 2026-11-29 was the last train judged on 7.3.1). The on-disk format and the wire
-protocol are forward-only: an older binary refuses a newer volume, and a mount refuses an unknown
-format bit loudly. Treat it as pre-production software: releases run xfstests (`-g auto`), LTP,
-pjdfstest, mdtest and the project's own smoke and crash-consistency rows on the floor kernel (the
-few adjudicated exceptions are listed with their reasons in `docs/gates/`), and the NVMe-oF fencing
-rows once more across two guests under the kernel's default native multipath (`scripts/dev/y-rig
-cross`) — but it has not seen a production fleet yet.
-Over `v0.3.1`, `v0.3.2` adds cross-node shared-file sub-block coherence and `kvmap` foreign writes
-(`docs/evidence/cross-node-shared-writes.md`), online and offline CoW cloning across all layouts
-(`docs/evidence/cow-clone-online-kvmap.md`), unified multi-MDT/OST CLI reporting (`status`, `df`,
-`clients` / `clients detail`), fixes landed for all remaining rare flake rows in
-`docs/gates/flakes.md` (awaiting 3/3 gate-train retirement), Waves 1–3 of read/write path
-simplification and profile-guided lifts (`docs/evidence/rw-kiss-waves-1-2.md`,
-`docs/evidence/rw-kiss-wave-3.md`), kernel directory page caching (`FOPEN_CACHE_DIR` with
-`relatime` and peer-join invalidation) plus packed small-file `ReadCache`/`WarmLadder` serving
-(`docs/evidence/dir-and-packed-read-cache.md`), and PR-8 retirement of the pre-WEAR migration-only
-paths (`error.FencerNode`, `claim convert-pr`, and appender-page layout-1;
-`docs/evidence/pr8-retire-migration-code.md`). On `dev` since `v0.3.2`, distributed user, group, and
-project quotas (`QUOTAS` incompat bit 5, pre-compression `alloc_bytes`, `Qmt`/`Qsd` grant-based
-enforcement, `squeezefs quota` and `squeezefs project` CLIs, online `quota recount`, and `fsck` Class
-C18; `docs/evidence/phase1-quota-format.md`–`phase4-quota-cli-fsck.md`) and retirement of the legacy
-`--single-writer` flat format (`docs/evidence/phase0-retire-single-writer.md`) have landed.
+Release train `0.3.3` (tag `v0.3.3`, 2026-12-19 — judged on Linux 7.4-rc5 with the FUSE module
+rebuilt for the abort fix named below: full venue gate `75/75` [`4,027/4,262` passed, `0` failed],
+full `pjdfstest` `8,798/8,798`, full `LTP` `fs` + `syscalls`, full `xfstests -g auto` `798` tests
+passing with zero unadjudicated failures and clean `fsck --offline --scrub`, and cross-host NVMe-oF
+TCP fencing `scripts/dev/y-rig cross` `7/7` green under default native multipath `Y`,
+`docs/evidence/v0.3.3-conformance.md`; `v0.3.2` of 2026-12-12 added cross-node shared-file writes,
+CoW cloning, and Waves 1–3; `v0.3.1` of 2026-12-07 added lazy binding in the `LD_PRELOAD` shim over
+`v0.3.0` of 2026-12-06; `v0.2.0` of 2026-11-29 was the last train judged on 7.3.1). The on-disk
+format and the wire protocol are forward-only: an older binary refuses a newer volume, and a mount
+refuses an unknown format bit loudly. Treat it as pre-production software: releases run xfstests
+(`-g auto`), LTP, pjdfstest, mdtest and the project's own smoke and crash-consistency rows on the
+floor kernel (the few adjudicated exceptions are listed with their reasons in `docs/gates/`), and
+the NVMe-oF fencing rows once more across two guests under the kernel's default native multipath
+(`scripts/dev/y-rig cross`) — but it has not seen a production fleet yet.
+Over `v0.3.2`, `v0.3.3` ships distributed user, group, and project quotas (`QUOTAS` incompat bit 5,
+pre-compression `alloc_bytes`, `Qmt`/`Qsd` grant-based enforcement, `squeezefs quota` and
+`squeezefs project` CLIs, online `quota recount`, and `fsck` Class C18;
+`docs/evidence/phase1-quota-format.md`–`phase4-quota-cli-fsck.md`), retirement of the legacy
+`--single-writer` flat format (`docs/evidence/phase0-retire-single-writer.md`), major multi-node
+shared-file and shared-directory cluster optimizations (2.42× 3-node IO500 TOTAL score, 5.87×
+`ior-hard-write`, 2.18× `mdtest-hard-write`: lock-free slot resolution, per-lane `SlotWriteGate`,
+zero-copy staged writes, direct-IO contended foreign writes with `-EINVAL` unaligned bounce
+fallback, shared directory guards, exact hot-dir lookups, full-cluster stripe supply, and fast
+bidirectional multi-MDT slot handovers), KD-SYM-8 per-slot pack scoping on peered sets with the
+model-checked `Reclaimer` Step 0½ untracked release arbiter, actionable mount error diagnostics
+(`StaleClaim`, `ManagerUnreachable`, `PredecessorLive`, `Capacity`, `HostAdmissionRefused`),
+two-phase multi-volume `MetaSet` teardown, and a 5-VM RAM-backed NVMe-oF + Slurm + IO500 lab
+(`scripts/dev/slurm-lab.sh`).
 
-Indicative rates for `v0.3.2` (`e798897e`, code head `ebf98140`, 2026-12-11 — single clean
-`-Dprofile=dist` build covering Waves 1–3, `FOPEN_CACHE_DIR`, and packed small-file `ReadCache`,
-`docs/evidence/perf-dev-2026-12-11.md`) on the development workstation (32 threads, RAM-backed NVMe
+Indicative rates for `v0.3.3` (`32fed727`, 2026-12-19 — single clean `-Dprofile=dist` build,
+`docs/evidence/perf-dev-2026-12-19.md`) on the development workstation (32 threads, RAM-backed NVMe
 namespaces, 2 metadata + 2 data volumes, Linux 7.4-rc5 with the rebuilt FUSE module; data rows `fio`
 `psync` 10 s under `scripts/perf/quiet.sh`, p50 latency on QD1, FUSE `io_uring` shown in
 parentheses; `mdtest -n 10000 -u -i 1` 32 ranks; GiB/s = 1024 MiB/s), by the way an application
@@ -90,29 +90,31 @@ shim's direct arm (a trusted client reading and writing the data devices itself 
 
 | | FUSE mount | ring | direct |
 |---|---|---|---|
-| 4 KiB random read, queue depth 1 | 105 k IOPS · 7.9 µs | 659 k IOPS · 1.4 µs | 190 k IOPS · 4.8 µs |
-| 4 KiB random read, depth 32 | 688 k IOPS (883 k `io_uring`; 1.32 M QD32×4) | 4.79 M IOPS | 2.46 M IOPS |
-| 4 KiB random write, queue depth 1 | 95 k IOPS · 8.9 µs | 176 k IOPS · 4.9 µs | 179 k IOPS · 5.2 µs |
-| 4 KiB random write, depth 32 | 665 k IOPS (759 k `io_uring`; 1.25 M QD32×4) | 1.25 M IOPS | 2.44 M IOPS |
-| 64 KiB random write, depth 16 × 4 | 28.6 GiB/s (43.0 GiB/s `io_uring`) | 37.6 GiB/s | 70.1 GiB/s |
-| 1 MiB sequential read, depth 16 × 4 | 84.7 GiB/s | 85.7 GiB/s | 91.3 GiB/s |
-| 1 MiB sequential write, depth 16 × 4 | 49.9 GiB/s | 50.6 GiB/s | 80.5 GiB/s |
-| `mdtest` open + close, 32 ranks | 862 k ops/s | 854 k ops/s | 831 k ops/s |
-| `mdtest` file creation, 32 ranks | 233 k ops/s | 206 k ops/s | 211 k ops/s |
-| `mdtest` file stat, 32 ranks | 8.97 M ops/s | 8.71 M ops/s | 9.22 M ops/s |
-| `mdtest` file removal, 32 ranks | 307 k ops/s | 274 k ops/s | 274 k ops/s |
+| 4 KiB random read, queue depth 1 | 111 k IOPS · 7.8 µs | 691 k IOPS · 1.3 µs | 193 k IOPS · 4.7 µs |
+| 4 KiB random read, depth 32 | 766 k IOPS (879 k `io_uring`; 1.34 M QD32×4) | 4.78 M IOPS | 2.52 M IOPS |
+| 4 KiB random write, queue depth 1 | 94 k IOPS · 8.5 µs | 175 k IOPS · 4.9 µs | 180 k IOPS · 5.2 µs |
+| 4 KiB random write, depth 32 | 754 k IOPS (748 k `io_uring`; 1.25 M QD32×4) | 1.25 M IOPS | 2.49 M IOPS |
+| 64 KiB random write, depth 16 × 4 | 36.0 GiB/s (42.1 GiB/s `io_uring`) | 37.6 GiB/s | 71.2 GiB/s |
+| 1 MiB sequential read, depth 16 × 4 | 87.0 GiB/s | 87.5 GiB/s | 92.7 GiB/s |
+| 1 MiB sequential write, depth 16 × 4 | 52.0 GiB/s | 51.3 GiB/s | 80.5 GiB/s |
+| `mdtest` open + close, 32 ranks | 956 k ops/s | 787 k ops/s | 858 k ops/s |
+| `mdtest` file creation, 32 ranks | 234 k ops/s | 209 k ops/s | 211 k ops/s |
+| `mdtest` file stat, 32 ranks | 9.79 M ops/s | 9.22 M ops/s | 11.82 M ops/s |
+| `mdtest` file removal, 32 ranks | 313 k ops/s | 283 k ops/s | 276 k ops/s |
 
 With lazy binding (`docs/evidence/il-lazy-binding.md`) and the Waves 1–3 hot-path cuts
 (`docs/evidence/rw-kiss-waves-1-2.md`, `docs/evidence/rw-kiss-wave-3.md`), preloaded `mdtest`
-open+close runs within 1–4 % of plain FUSE (854 k ring / 831 k direct against 862 k plain; up from
-197 k / 215 k before lazy binding) and file creation reaches 206–211 k ops/s against 233 k plain
-(273 k mkdir/s, 277 k rmdir/s, 251 k dir rename/s, 10.6 M dir stat/s on plain FUSE). For large
-directory trees on isolated read-write mounts, `FOPEN_CACHE_DIR` plus packed small-file
-`ReadCache`/`WarmLadder` serving (`docs/evidence/dir-and-packed-read-cache.md`) cuts a 2,000-file
-`os.walk` from 7.07 ms cold to 0.47 ms warm (15× faster, 0 daemon `READDIR` entries) and lifts
-repeated `O_DIRECT` reads of 2,000 × 12 KiB packed files from 22.7 k to 66.4 k files/s (2.9× faster,
-0 device reads). Comparison against ext4 and xfs on the same substrate lives in
-`docs/evidence/rung-10-localfs-comparison.md`. Those are RAM figures:
+file creation reaches 209–211 k ops/s against 234 k plain (270 k mkdir/s, 280 k rmdir/s, 255 k dir
+rename/s, 12.9 M dir stat/s on plain FUSE) and file stat reaches 9.22 M (ring) / 11.82 M (direct)
+against 9.79 M plain. On the 3-node Slurm cluster over 2 RAM-backed NVMe-oF TCP storage VMs
+(`scripts/dev/slurm-lab.sh`), full IO500 (`job 141`) scores **2.530 TOTAL** (`0.908 GiB/s` BW,
+`7.048 kIOPS`, `ior-easy-write` `3.674 GiB/s`, `mdtest-easy-write` `40.18 kIOPS`, `0` findings,
+`0` tripwires). For large directory trees on isolated read-write mounts, `FOPEN_CACHE_DIR` plus
+packed small-file `ReadCache`/`WarmLadder` serving (`docs/evidence/dir-and-packed-read-cache.md`)
+cuts a 2,000-file `os.walk` from 7.07 ms cold to 0.47 ms warm (15× faster, 0 daemon `READDIR`
+entries) and lifts repeated `O_DIRECT` reads of 2,000 × 12 KiB packed files from 22.7 k to 66.4 k
+files/s (2.9× faster, 0 device reads). Comparison against ext4 and xfs on the same substrate lives
+in `docs/evidence/rung-10-localfs-comparison.md`. Those are RAM figures:
 a mount on image files over one consumer SSD runs at the device's own latency — 4 KiB random reads
 at queue depth 1 measured 16.1 k IOPS through SqueezeFS against 16.3 k for a plain file on the same
 SSD (2026-12-06) — so judge the filesystem at depth, or through the bypass, and put image files on

@@ -1981,6 +1981,40 @@ test "striping livePeers: flip distributes stripes to live cluster peers even wh
     try testing.expectEqual(@as(u16, 3), route_table.slotOf(map.stripes[3]));
 }
 
+test "ship_fsync and ship_write propagate POSIX user refusals (NoSpaceLeft, QuotaExceeded) via userRefused without firing cluster_wire_service_refusals" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    var view: HolderView = .{};
+    var rs_b: RecordShipService = .{ .plane = &f.b.plane, .sink = view.sink() };
+    rs_b.register(&f.b.svc);
+    const file = gino(50, 3);
+    try f.b.seedFile(file, 1);
+
+    const Stub = struct {
+        err: record_ship.WriteFace.WriteResultError = error.NoSpaceLeft,
+        fn write(ctx: *anyopaque, _: u64, _: u64, _: []const u8, _: u16) record_ship.WriteFace.WriteResultError!record_ship.WriteFace.WriteResult {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return s.err;
+        }
+        fn fsync(ctx: *anyopaque, _: u64, _: bool) record_ship.WriteFace.WriteResultError!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            return s.err;
+        }
+    };
+    var stub: Stub = .{ .err = error.NoSpaceLeft };
+    const wf: record_ship.WriteFace = .{ .ctx = &stub, .write = &Stub.write, .fsync = &Stub.fsync };
+    rs_b.armWrite(&wf);
+
+    const wire_stats = @import("../../../wire/stats.zig");
+    const trips0 = wire_stats.cluster_wire_service_refusals.load();
+    try testing.expectError(error.NoSpaceLeft, record_ship.shipWrite(f.a.plane.resolver, 0, file, 0, "abc", 0));
+    try testing.expectError(error.NoSpaceLeft, record_ship.shipFsync(f.a.plane.resolver, 0, file, true));
+    stub.err = error.QuotaExceeded;
+    try testing.expectError(error.QuotaExceeded, record_ship.shipFsync(f.a.plane.resolver, 0, file, false));
+    try testing.expectEqual(trips0, wire_stats.cluster_wire_service_refusals.load());
+}
+
 test "the stats family names every instrument of the xv namespaces" {
     var buf: [65536]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);

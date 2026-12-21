@@ -595,7 +595,7 @@ pub fn shipMergeBlocks(resolver: ops.Resolver, volume: u16, global: u64, req_in:
 
 /// Ship an `fsync` / `fdatasync` of a foreign-slot file to its slot holder (`ship_fsync`).
 /// Returns `null` if a redirect moved the slot to this mount.
-pub fn shipFsync(resolver: ops.Resolver, volume: u16, global: u64, datasync: bool) ShipError!?void {
+pub fn shipFsync(resolver: ops.Resolver, volume: u16, global: u64, datasync: bool) ShipWriteError!?void {
     var home = try resolve(resolver, global);
     var redirected = false;
     while (true) {
@@ -618,6 +618,11 @@ pub fn shipFsync(resolver: ops.Resolver, volume: u16, global: u64, datasync: boo
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Deferred => return error.Deferred,
                     error.Rejected => return error.Rejected,
+                    error.NoSpaceLeft => return error.NoSpaceLeft,
+                    error.QuotaExceeded => return error.QuotaExceeded,
+                    error.PermissionDenied => return error.PermissionDenied,
+                    error.FileTooBig => return error.FileTooBig,
+                    error.InvalidArgument => return error.InvalidArgument,
                     error.ConnectionLost, error.HolderUnreachable, error.NotManager => return error.HolderUnreachable,
                     else => return error.Io,
                 };
@@ -798,11 +803,11 @@ pub fn RecordShipService(comptime Store: type) type {
                 },
                 error.Deferred => service.Answer.deferred("ship_write deferred at holder"),
                 error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving ship_write"),
-                error.PermissionDenied => service.Answer.refused(error.PermissionDenied, "ship_write refused by inode flags"),
-                error.FileTooBig => service.Answer.refused(error.FileTooBig, "ship_write past file size limit"),
-                error.NoSpaceLeft => service.Answer.refused(error.NoSpaceLeft, "ship_write out of space"),
+                error.PermissionDenied => service.Answer.userRefused(error.PermissionDenied, "ship_write refused by inode flags"),
+                error.FileTooBig => service.Answer.userRefused(error.FileTooBig, "ship_write past file size limit"),
+                error.NoSpaceLeft => service.Answer.userRefused(error.NoSpaceLeft, "ship_write out of space"),
                 error.QuotaExceeded => service.Answer.userRefused(error.QuotaExceeded, "ship_write quota exceeded"),
-                error.InvalidArgument => service.Answer.refused(error.InvalidArgument, "ship_write invalid argument"),
+                error.InvalidArgument => service.Answer.userRefused(error.InvalidArgument, "ship_write invalid argument"),
                 error.Io => service.Answer.refused(error.InputOutput, "ship_write I/O error at holder"),
             };
             stats.foreign_write_served.inc();
@@ -882,6 +887,8 @@ pub fn RecordShipService(comptime Store: type) type {
                 },
                 error.Deferred => service.Answer.deferred("ship_fsync deferred at holder"),
                 error.OutOfMemory => service.Answer.refused(error.OutOfMemory, "out of memory serving ship_fsync"),
+                error.NoSpaceLeft => service.Answer.userRefused(error.NoSpaceLeft, "ship_fsync out of space"),
+                error.QuotaExceeded => service.Answer.userRefused(error.QuotaExceeded, "ship_fsync quota exceeded"),
                 else => service.Answer.refused(error.InputOutput, "ship_fsync failed at holder"),
             };
             stats.foreign_fsync_served.inc();

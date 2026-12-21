@@ -799,12 +799,10 @@ pub const Plane = struct {
         self.joined = j;
         self.me = j.appenderId();
         self.setOwn(&.{self.me});
-        self.m = j.m;
         self.a_max = acquire.resolveAffinityCeiling(self.affinity_mib, self.usedLeafBytes(), be.sb.node_size, be.sb.heap.len) catch |e| {
             log.err("meta volume {s}: SQUEEZEFS_SYM_AFFINITY_MAX_MB is {s} (node {d} B, heap {d} B) — refusing the mount", .{ be.path, @errorName(e), be.sb.node_size, be.sb.heap.len });
             return error.Refused;
         };
-        acquire.stats.slot_rotor.set(self.m);
         acquire.stats.affinity_a_max_bytes.set(self.a_max);
         self.door.first_touch = .{ .ctx = self, .acquire = firstTouchFn };
         var kvs: std.ArrayList(manager.KeyValue) = .empty;
@@ -832,6 +830,11 @@ pub const Plane = struct {
             error.Rejected, error.Busy, error.NotManager, error.SlotMoved => error.Refused,
             else => error.Io,
         };
+        // `j.m` is computed inside `acquireRotor` above; mirror it into `self.m`
+        // and the `slot_rotor` gauge now so startup logs and pre-cadence rotor
+        // replenishment never observe `M == 0`.
+        self.m = j.m;
+        acquire.stats.slot_rotor.set(self.m);
         for (grants) |g| {
             try self.installWireGrant(g.slot, g.g, g.words, false);
             self.table.setRotor(g.slot, true);

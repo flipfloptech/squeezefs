@@ -8058,6 +8058,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 error.SlotMoved => error.SlotMoved,
                 error.StaleHandle, error.FileNotFound => error.Gone,
                 error.Deferred => error.Deferred,
+                error.NoSpaceLeft => error.NoSpaceLeft,
+                error.QuotaExceeded => error.QuotaExceeded,
                 else => error.Io,
             };
         }

@@ -2132,7 +2132,7 @@ pub const WirePlane = struct {
     /// if the slot moved locally on redirect.
     pub fn shipForeignFsync(self: *WirePlane, global: u64, datasync: bool) errors.Error!?void {
         const p = self.steps.plane;
-        return xv.record_ship.shipFsync(p.resolver, p.volume, global, datasync) catch |e| return xv.record_ship.coreError(e);
+        return xv.record_ship.shipFsync(p.resolver, p.volume, global, datasync) catch |e| return xv.record_ship.writeCoreError(e);
     }
 
     fn foreignLayoutFn(ctx: *anyopaque, gpa: Allocator, ino: u64) errors.Error!@import("../../data/plane.zig").DataPlane.ForeignLayout.Verdict {

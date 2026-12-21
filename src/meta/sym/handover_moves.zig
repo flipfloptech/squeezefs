@@ -1876,3 +1876,50 @@ test "linux: WIRE GRANT INSTALL RAISES TABLE GENERATION BEFORE WALKING THE TRANS
     defer gpa.free(got);
     try testing.expectEqualStrings("from-C-g2", got);
 }
+
+test "linux: JOINER armJoined SETS M AFTER acquireRotor AND ONLINE FSCK ON A JOINER NEVER TRAVERSES STALE TREE 8" {
+    const gpa = testing.allocator;
+    const fsck_runner = @import("../../ops/fsck/runner.zig");
+    const s = try meta_set.TestSet.create(gpa, "joiner-m-and-tree8", 1);
+    defer s.destroy();
+    try s.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    const io = s.io();
+    const set = try s.open();
+    defer set.close();
+    var a: Member = undefined;
+    try a.arm(gpa, io, set, &s.env);
+    defer a.disarm(gpa);
+
+    // Joiner B opens and runs `armJoined` (NO `runCadence` tick yet!).
+    const b = try MetaSet.open(gpa, io, s.pathList(), .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .join = .{ .mountpoint = "/build/tmp/mnt-joiner-m-tree8", .endpoint = a.plane.advertised } });
+    defer b.close();
+    const bj = b.volumes[0];
+
+    // Bug D: `slots.m` and `slot_rotor` gauge must already match `joined.m` (> 0),
+    // never 0 before the first cadence tick.
+    try testing.expect(bj.joined.?.m > 0);
+    try testing.expectEqual(bj.joined.?.m, bj.slots.m);
+    try testing.expectEqual(@as(u64, bj.joined.?.m), acquire.stats.slot_rotor.load());
+
+    // Bug C: simulate the manager advancing/overwriting the root extent of
+    // B's stale mount-time `TREE_CONTROL` (`tree 8`) projection by bumping its
+    // cached root seq so any traversal of `tree 8` on B fails with overwritten-root
+    // retry exhaustion (error log). `bind` + `refreshLiveScope` on a joined mount
+    // MUST NOT traverse `tree 8`, MUST set `host.forest == null`, and MUST scope
+    // only B's live leased slots (everything else `foreign_live`, 0 `unleased`).
+    const arc_swap = @import("../../sync/arc_swap.zig");
+    const tree_mod = @import("../tree.zig");
+    const ctrl = for (bj.trees.load()) |t| {
+        if (t.tree_id == key.TREE_CONTROL) break t;
+    } else return error.NoControlTree;
+    var r_stale = ctrl.rootPtr();
+    r_stale.seq +|= 999;
+    ctrl.root.store(try arc_swap.Arc(tree_mod.RootPtr).create(gpa, r_stale));
+    const bound = try fsck_runner.linux.bind(gpa, io, b, null, .{ .env = &s.env, .mode = .online, .mem_budget = 64 << 20 });
+    defer fsck_runner.linux.destroy(bound);
+    try testing.expect(!bound.scope.window_unknown);
+    try testing.expectEqual(@as(?@import("../../ops/fsck/classes.zig").ForestFace, null), bound.host.forest);
+    try testing.expectEqual(@as(usize, 0), bound.scope.unleased.count());
+    try testing.expectEqual(bj.slots.table.heldCount(bj.slots.me), bound.scope.leased.count());
+    try testing.expect(bound.scope.leased.count() > 0);
+}

@@ -294,7 +294,11 @@ pub const linux = if (builtin.os.tag == .linux) struct {
             .dlm = if (opts.fs) |fs| &fs.locks else null,
             .pack = if (plane) |pl| .{ .ctx = pl, .isOpenPack = &isOpenPack } else null,
             .staging = if (b.staging_face) |*sf| sf.face() else null,
-            .forest = b.forest.face(),
+            // A joined appender's `TREE_CONTROL` (`tree 8`) is a mount-time
+            // snapshot whose extents the manager rewrites and recycles on
+            // handovers; only the manager (or an offline open) owns forest
+            // custody checks.
+            .forest = if (be.posture == .joined) null else b.forest.face(),
             .reader = if (plane) |pl| .{ .ctx = pl, .read = &readBlock } else null,
             .mem_budget = opts.mem_budget,
             .shard = opts.shard,
@@ -393,16 +397,28 @@ pub const linux = if (builtin.os.tag == .linux) struct {
                 },
             };
             for (before..pages.items.len) |_| try vol_of_page.append(gpa, @intCast(vi));
-            ForestBind.readTree0(gpa, a, be, @intCast(vi), &tree0) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => b.scope.window_unknown = true,
-            };
+            // A joined appender's tree 0 (`TREE_CONTROL`) is a mount-time
+            // projection whose root extent the manager rewrites and recycles
+            // on handovers; traversing it post-mount chases overwritten roots
+            // and never reflects live leases. On a joiner, `be.slots.table`
+            // below is the live authority on its own leased slots, and every
+            // other slot is unjudged (`foreign_live`).
+            if (be.posture != .joined) {
+                ForestBind.readTree0(gpa, a, be, @intCast(vi), &tree0) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => b.scope.window_unknown = true,
+                };
+            }
         }
         var s: u32 = 0;
         while (s < inos.ROUTING_WIDTH) : (s += 1) {
             const slot: u16 = @intCast(s);
             const vi = set.volumeIndexOfSlot(slot);
             const be = set.volumes[vi];
+            if (be.posture == .joined) {
+                try b.scope.foreign_live.put(gpa, slot, {});
+                continue;
+            }
             const mine = ownAppenderId(be);
             var row: ?cr.SlotState = null;
             for (tree0.items) |r| if (r.vol == vi and r.slot == slot) {

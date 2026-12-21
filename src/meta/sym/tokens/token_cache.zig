@@ -1224,7 +1224,22 @@ pub const Reader = struct {
 
             var ask_objs: [verbs.TOKEN_GRANT_BATCH_MAX]Object = undefined;
             var ask_gens: [verbs.TOKEN_GRANT_BATCH_MAX]u64 = undefined;
-            const n_ask = self.cache.uncachedWithGens(io, chunk, &ask_objs, &ask_gens);
+            var n_ask = self.cache.uncachedWithGens(io, chunk, &ask_objs, &ask_gens);
+            if (n_ask == 0) continue;
+            // Skip any object already being single-flight fetched by `serve()` so
+            // a speculative batch prefetch never races an active single grant.
+            {
+                self.fetch_lock.lockUncancelable(io);
+                defer self.fetch_lock.unlock(io);
+                var keep: usize = 0;
+                for (0..n_ask) |i| {
+                    if (self.fetching.contains(ask_objs[i])) continue;
+                    ask_objs[keep] = ask_objs[i];
+                    ask_gens[keep] = ask_gens[i];
+                    keep += 1;
+                }
+                n_ask = keep;
+            }
             if (n_ask == 0) continue;
 
             const t0 = clock.monotonicNs();

@@ -1021,10 +1021,18 @@ pub const Holder = struct {
 
     // ---- the lane (every function below runs under `lock`) ----
 
+    const RegPrior = enum(u8) { none, live, pinned };
+    const RegResult = struct {
+        recall_gen: u64 = 0,
+        prior: RegPrior = .none,
+        prior_until_ns: u64 = 0,
+    };
+
     /// Register `(object, client)` asked at `now_ns`; returns the grant's
-    /// current `recall_gen` so `serveGrant` detects any recall that ran (and
-    /// even finished) during `buildPage`.
-    fn registerLocked(self: *Holder, object: Object, client: ClientId, now_ns: u64) Error!u64 {
+    /// current `recall_gen` plus whether `(object, client)` ALREADY existed
+    /// (`.live` or `.pinned`) so a failed/fallback grant retract never strips
+    /// a pre-existing live token or §AG.2 kernel pin from recall tracking.
+    fn registerLocked(self: *Holder, object: Object, client: ClientId, now_ns: u64) Error!RegResult {
         const c = self.clients.getPtr(client) orelse blk: {
             if (self.clients.count() >= self.cap_clients) return error.TableFull;
             self.clients.putAssumeCapacity(client, .{});
@@ -1045,14 +1053,16 @@ pub const Holder = struct {
             break :blk self.objects.getPtr(object).?;
         };
         if (h.find(client)) |i| {
+            const prev_until = h.list.items[i].recalled_until_ns;
             // A fresh ask on a pinned-recalled grant: live again.
-            if (h.list.items[i].recalled_until_ns != 0) {
+            if (prev_until != 0) {
                 h.list.items[i].recalled_until_ns = 0;
                 h.live_count += 1;
                 // SeqCst pairs with `mayHoldLiveOrdered` (Dekker pair with W1/extension write).
                 if (h.live_count == 1) _ = self.liveWatchCell(object).fetchAdd(1, .seq_cst);
+                return .{ .recall_gen = h.list.items[i].recall_gen, .prior = .pinned, .prior_until_ns = prev_until };
             }
-            return h.list.items[i].recall_gen;
+            return .{ .recall_gen = h.list.items[i].recall_gen, .prior = .live };
         }
         try h.list.append(self.gpa, .{ .client = client });
         h.live_count += 1;
@@ -1060,7 +1070,20 @@ pub const Holder = struct {
         if (h.live_count == 1) _ = self.liveWatchCell(object).fetchAdd(1, .seq_cst);
         c.grants += 1;
         stats.dlm_token_outstanding.add(1);
-        return 0;
+        return .{ .recall_gen = 0, .prior = .none };
+    }
+
+    /// Undo ONLY what this call's `registerLocked` added:
+    /// - `.none`: freshly inserted by this call -> unregister.
+    /// - `.live`: client ALREADY held a live token -> keep live so future writes recall it.
+    /// - `.pinned`: client ALREADY held a §AG.2 kernel pin -> restore pin (or leave live on OOM).
+    fn retractWithPriorLocked(self: *Holder, object: Object, client: ClientId, reg: RegResult) void {
+        if (!self.grantUnrecalledLocked(object, client, reg.recall_gen)) return;
+        switch (reg.prior) {
+            .none => _ = self.unregisterLocked(object, client),
+            .live => {},
+            .pinned => _ = self.pinRecalledLocked(object, client, reg.prior_until_ns),
+        }
     }
 
     /// Drop `(object, client)`; true when it was held.
@@ -1602,6 +1625,8 @@ pub const Holder = struct {
         if (self.prepare) |p| p.run(p.ctx, io, ask.object);
         const park_deadline = now + self.recallDeadlineNs();
         var attempt: u32 = 0;
+        var origin_prior: RegPrior = .none;
+        var origin_until_ns: u64 = 0;
         while (true) : (attempt += 1) {
             // A pending recall of this (client, object) is waited out: served
             // on the doomed registration, the token would stand at the
@@ -1652,11 +1677,17 @@ pub const Holder = struct {
                 return error.ParkExpired;
             }
             // Register FIRST (the lane's lock), THEN check the gate.
-            const reg_gen = blk: {
+            const raw_reg = blk: {
                 self.lock.lockUncancelable(io);
                 defer self.lock.unlock(io);
                 break :blk try self.registerLocked(ask.object, ask.client, now);
             };
+            if (attempt == 0 or raw_reg.prior != .live) {
+                origin_prior = raw_reg.prior;
+                origin_until_ns = raw_reg.prior_until_ns;
+            }
+            const reg: RegResult = .{ .recall_gen = raw_reg.recall_gen, .prior = origin_prior, .prior_until_ns = origin_until_ns };
+            const reg_gen = reg.recall_gen;
             // THEN the holder state a write parked after `prepare` ran: that
             // write's look at the filter may have preceded the registration
             // above, so it landed nothing — this check, after the
@@ -1682,22 +1713,22 @@ pub const Holder = struct {
             // A deleted object is gone to every member (decision 0003 §DH):
             // its record still stands, its bytes do not.
             if (self.prepare) |p| if (p.deleted) |deleted| if (deleted(p.ctx, ask.object)) {
-                self.retract(io, ask.object, ask.client);
+                self.retractWithPrior(io, ask.object, ask.client, reg);
                 stats.dlm_token_grants_deleted.inc();
                 return .gone;
             };
             if (!in_fair_build and !try self.awaitSettled(io, ask.object, park_deadline)) {
-                self.retract(io, ask.object, ask.client);
+                self.retractWithPrior(io, ask.object, ask.client, reg);
                 stats.dlm_token_grant_park_refusals.inc();
                 return error.ParkExpired;
             }
             self.holdIfArmed(io, self.seams.grant_hold_after_check);
             const built = self.buildPage(ask, source, scratch, attempt) catch |e| {
-                self.retract(io, ask.object, ask.client);
+                self.retractWithPrior(io, ask.object, ask.client, reg);
                 return e;
             };
             const page = built orelse {
-                self.retract(io, ask.object, ask.client);
+                self.retractWithPrior(io, ask.object, ask.client, reg);
                 return .gone;
             };
             // A pass that took the object in flight DURING the read (including
@@ -1745,7 +1776,7 @@ pub const Holder = struct {
 
         const Status = enum(u8) { pending, candidate, granted, gone_retract, gone, fallback_retract, fallback, not_holder, holder_dead };
         var status: [verbs.TOKEN_GRANT_BATCH_MAX]Status = @splat(.pending);
-        var reg_gen: [verbs.TOKEN_GRANT_BATCH_MAX]u64 = @splat(0);
+        var reg: [verbs.TOKEN_GRANT_BATCH_MAX]RegResult = @splat(.{});
         var redir_holder: [verbs.TOKEN_GRANT_BATCH_MAX]u32 = @splat(0);
         var item_attrs: [verbs.TOKEN_GRANT_BATCH_MAX]verbs.InodeValueWire = undefined;
         var item_size_epoch: [verbs.TOKEN_GRANT_BATCH_MAX]u64 = @splat(0);
@@ -1802,7 +1833,7 @@ pub const Holder = struct {
                     status[i] = .fallback;
                     continue;
                 }
-                const g = self.registerLocked(obj, client, now) catch |e| switch (e) {
+                const r = self.registerLocked(obj, client, now) catch |e| switch (e) {
                     error.TableFull => {
                         table_full = true;
                         status[i] = .fallback;
@@ -1810,12 +1841,12 @@ pub const Holder = struct {
                     },
                     else => {
                         for (0..i) |k| {
-                            if (status[k] == .pending) _ = self.unregisterLocked(objects[k], client);
+                            if (status[k] == .pending) self.retractWithPriorLocked(objects[k], client, reg[k]);
                         }
                         return e;
                     },
                 };
-                reg_gen[i] = g;
+                reg[i] = r;
                 registered_count += 1;
             }
         }
@@ -1907,15 +1938,15 @@ pub const Holder = struct {
                 const obj = objects[i];
                 switch (status[i]) {
                     .gone_retract => {
-                        if (self.grantUnrecalledLocked(obj, client, reg_gen[i])) _ = self.unregisterLocked(obj, client);
+                        self.retractWithPriorLocked(obj, client, reg[i]);
                         status[i] = .gone;
                     },
                     .fallback_retract => {
-                        if (self.grantUnrecalledLocked(obj, client, reg_gen[i])) _ = self.unregisterLocked(obj, client);
+                        self.retractWithPriorLocked(obj, client, reg[i]);
                         status[i] = .fallback;
                     },
                     .candidate => {
-                        if (self.grantUnrecalledLocked(obj, client, reg_gen[i])) {
+                        if (self.grantUnrecalledLocked(obj, client, reg[i].recall_gen)) {
                             status[i] = .granted;
                             granted_count += 1;
                         } else {
@@ -1982,10 +2013,10 @@ pub const Holder = struct {
         return true;
     }
 
-    fn retract(self: *Holder, io: Io, object: Object, client: ClientId) void {
+    fn retractWithPrior(self: *Holder, io: Io, object: Object, client: ClientId, reg: RegResult) void {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
-        _ = self.unregisterLocked(object, client);
+        self.retractWithPriorLocked(object, client, reg);
     }
 
     /// Park while the object is in flight; false past the deadline.
@@ -2680,4 +2711,65 @@ test "serveGrant bounded fair yield breaks livelock under a continuous commit st
     const dt_ms = (clock.monotonicNs() - t0) / ns_per_ms;
     try testing.expect(rep == .granted);
     try testing.expect(dt_ms < 500);
+}
+
+test "serveGrantBatch fallback never unregisters a pre-existing live grant or §AG.2 kernel pin" {
+    const io = testing.io;
+    var h = try Holder.init(testing.allocator, io, 1, LeaseOracle.none, 16, 4);
+    defer h.deinit();
+    h.setKernelPin(io, 60 * ns_per_s);
+
+    const S = struct {
+        recalled: u32 = 0,
+        fn inode(_: *anyopaque, _: Object) SourceError!?record.InodeValue {
+            return .{ .mode = 0o040755, .nlink = 5, .size = 0 };
+        }
+        fn xattrs(_: *anyopaque, _: Allocator, _: Object, _: *std.ArrayList(XattrRec)) SourceError!void {}
+        fn dentries(_: *anyopaque, _: Allocator, _: Object, _: u64, _: usize, _: *std.ArrayList(DirRec)) SourceError!bool {
+            return false;
+        }
+        fn blockMap(_: *anyopaque, _: Allocator, _: Object, _: u32, _: usize, _: *std.ArrayList(record.MapRecordView)) SourceError!bool {
+            return false;
+        }
+        fn push(ctx: *anyopaque, _: ClientId, _: u64, _: []const Object, _: RecallNames) PushVerdict {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.recalled += 1;
+            return .acked;
+        }
+    };
+    var s: S = .{};
+    const src: RecordSource = .{ .ctx = &s, .inode = &S.inode, .xattrs = &S.xattrs, .dentries = &S.dentries, .blockMap = &S.blockMap };
+    const scratch = try testing.allocator.alloc(u8, frame.CONTROL_CAP);
+    defer testing.allocator.free(scratch);
+
+    // 1) Client 9 holds a LIVE grant on object 65 (e.g. a directory with nlink=5).
+    const g1 = try h.serveGrant(io, .{ .client = 9, .object = 65, .wants_dentries = true, .wants_records = true, .after = 0, .xattr_after = "" }, src, scratch);
+    try testing.expect(g1 == .granted);
+    try testing.expect(h.heldLive(65));
+
+    // 2) While a pass is in flight on object 65, a concurrent `serveGrantBatch([65, 66])`
+    //    hits `.fallback_retract` for 65 while granting 66 (freshly inserted).
+    try h.gate.passBegin(io, &.{65});
+    const batch = try h.serveGrantBatch(io, 9, &.{ 65, 66 }, src, scratch, null, null);
+    h.gate.settle(io, &.{65});
+    try testing.expect(batch == .page);
+
+    // Client 9's pre-existing LIVE grant on 65 MUST still be registered so the next
+    // write recalls it (previously `unregisterLocked` silently dropped 65!).
+    try testing.expect(h.heldLive(65));
+    try testing.expect(h.heldLive(66));
+    _ = try h.recallAndWait(io, &.{65}, .{}, .{ .ctx = &s, .push = &S.push });
+    h.settle(io, &.{65});
+    try testing.expectEqual(@as(u32, 1), s.recalled);
+
+    // 3) Object 65 is now §AG.2 pinned-recalled (`recalled_until_ns != 0`, !heldLive).
+    //    A fallback batch must restore its pin rather than unregistering it!
+    try testing.expect(!h.heldLive(65));
+    try h.gate.passBegin(io, &.{65});
+    _ = try h.serveGrantBatch(io, 9, &.{65}, src, scratch, null, null);
+    h.gate.settle(io, &.{65});
+    try testing.expect(!h.heldLive(65));
+    _ = try h.recallAndWait(io, &.{65}, .{}, .{ .ctx = &s, .push = &S.push });
+    h.settle(io, &.{65});
+    try testing.expectEqual(@as(u32, 2), s.recalled);
 }

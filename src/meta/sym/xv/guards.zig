@@ -97,6 +97,13 @@ pub const stats = struct {
     pub var xv_cross_owner_guard_contention_refusals: counters.ShardedCounter = .{};
 };
 
+/// Bounded wait at the holder when serving `XvGuards` (`ParkedScopes.serve`):
+/// 5 ms is 10-50x a local metadata commit (so active shared readers finish and
+/// yield via `RwLock`'s write-preference instead of starving a remote exclusive
+/// ask indefinitely), while staying 2,000x under the wire reply bound so a wire
+/// thread never wedges.
+pub const SERVE_GUARD_WAIT_NS: u64 = 5 * std.time.ns_per_ms;
+
 /// The initiator's backoff after a `Busy` ask: starts at 200 µs (a stripe
 /// is held for a plan's local steps — tens to hundreds of microseconds),
 /// doubling to 16 ms (a holder's commit under device pressure), under the
@@ -211,6 +218,8 @@ pub const ParkedScopes = struct {
     /// `T_owner` once bound (the owner's eviction clock — a client it
     /// never listed cannot be evicted, so its scope lives one lease).
     grace_ns: u64 = SCOPE_GRACE_NS,
+    /// Bounded wait per `serve` call before returning `error.Contended`.
+    serve_wait_ns: u64 = SERVE_GUARD_WAIT_NS,
 
     pub fn init(gpa: Allocator, io: Io, locks: *dlm.Manager) ParkedScopes {
         return .{ .gpa = gpa, .io = io, .locks = locks };
@@ -264,7 +273,11 @@ pub const ParkedScopes = struct {
             }
         }
         if (ni == 0 and nd == 0) return;
-        var set = (self.locks.tryLockManyWide(self.io, need_i[0..ni], need_d[0..nd]) catch return error.PlanTooLarge) orelse {
+        const maybe_set = (if (self.serve_wait_ns == 0)
+            self.locks.tryLockManyWide(self.io, need_i[0..ni], need_d[0..nd])
+        else
+            self.locks.tryLockManyWideUntil(self.io, need_i[0..ni], need_d[0..nd], clock.monotonicNs() + self.serve_wait_ns)) catch return error.PlanTooLarge;
+        var set = maybe_set orelse {
             stats.xv_cross_owner_guards_contended.inc();
             return error.Contended;
         };
@@ -486,12 +499,13 @@ pub const AcquireArgs = struct {
 };
 
 /// Acquire the op's set across tables in ascending appender-id order: the
-/// local table at `own_id`'s rank, each remote set ONE `XvGuards`. A
-/// refused/unreachable ask releases everything taken so far.
+/// local table at `own_id`'s rank, each remote set ONE `XvGuards`.
+/// On remote `Busy` (`error.Contended`), releases ALL already-acquired local
+/// and remote guards BEFORE sleeping backoff so no node ever holds local DLM
+/// locks across a contention backoff loop (preventing 10 s AB-BA stalls and
+/// `lock_ticked_reregisters` storms).
 pub fn acquire(gpa: Allocator, io: Io, locks: *dlm.Manager, tables: Tables, a: AcquireArgs) Error!Travelling {
     assert(a.scope != 0);
-    var t: Travelling = .{ .io = io, .scope = a.scope, .volume = a.volume };
-    errdefer t.release(gpa);
     // The distinct tables, ascending by appender id.
     var ids: [dlm.wide_requests * 2]AppenderId = undefined;
     var links: [dlm.wide_requests * 2]?Link = undefined;
@@ -500,8 +514,47 @@ pub fn acquire(gpa: Allocator, io: Io, locks: *dlm.Manager, tables: Tables, a: A
     for (a.inodes) |r| try noteTable(tables, r.ino, a.own_id, &ids, &links, &n, &has_local);
     for (a.dentries) |r| try noteTable(tables, r.parent, a.own_id, &ids, &links, &n, &has_local);
     sortTables(ids[0..n], links[0..n]);
+
+    const t0 = clock.monotonicNs();
+    const deadline = t0 + GUARD_CONTENTION_BOUND_MS * std.time.ns_per_ms;
+    var backoff_us: u64 = GUARD_RETRY_BACKOFF_MIN_US;
+    var counted_rpc = false;
+
+    while (true) {
+        if (try acquireOnce(gpa, io, locks, tables, a, ids[0..n], links[0..n], has_local, &counted_rpc)) |t| {
+            return t;
+        }
+        const now = clock.monotonicNs();
+        if (now >= deadline) {
+            stats.xv_cross_owner_guard_contention_refusals.inc();
+            return error.GuardRefused;
+        }
+        stats.xv_cross_owner_guard_retries.inc();
+        // Per-scope jitter (+0..25%) breaks lock-step contention between peers.
+        const jitter = (backoff_us >> 2) * ((a.scope ^ (now >> 10)) & 3) / 3;
+        const wait_us = @min(backoff_us + jitter, (deadline - now) / std.time.ns_per_us + 1);
+        io.sleep(.fromMicroseconds(@intCast(wait_us)), .awake) catch {};
+        backoff_us = @min(backoff_us * 2, GUARD_RETRY_BACKOFF_MAX_US);
+    }
+}
+
+/// One pass across `ids[0..n]`. Returns `null` (with ALL acquired local and
+/// remote guards already released!) if any remote table answered `Busy`.
+fn acquireOnce(
+    gpa: Allocator,
+    io: Io,
+    locks: *dlm.Manager,
+    tables: Tables,
+    a: AcquireArgs,
+    ids: []const AppenderId,
+    links: []const ?Link,
+    has_local: bool,
+    counted_rpc: *bool,
+) Error!?Travelling {
+    var t: Travelling = .{ .io = io, .scope = a.scope, .volume = a.volume };
+    errdefer t.release(gpa);
     var local_taken = false;
-    for (ids[0..n], links[0..n]) |id, link_opt| {
+    for (ids, links) |id, link_opt| {
         if (a.discovery and id != a.own_id) continue;
         if (has_local and !local_taken and a.own_id < id) {
             t.local = try lockLocal(locks, io, tables, a);
@@ -509,7 +562,11 @@ pub fn acquire(gpa: Allocator, io: Io, locks: *dlm.Manager, tables: Tables, a: A
         }
         if (id == a.own_id) continue;
         const link = link_opt orelse return error.HolderUnreachable;
-        try askRemote(gpa, io, &t, tables, a, id, link);
+        const ok = try askRemoteOnce(gpa, &t, tables, a, id, link, counted_rpc);
+        if (!ok) {
+            t.release(gpa);
+            return null;
+        }
     }
     if (has_local and !local_taken) t.local = try lockLocal(locks, io, tables, a);
     return t;
@@ -564,7 +621,9 @@ fn lockLocal(locks: *dlm.Manager, io: Io, tables: Tables, a: AcquireArgs) Error!
     return locks.lockManyWide(io, inodes[0..ni], dents[0..nd]) catch return error.PlanTooLarge;
 }
 
-fn askRemote(gpa: Allocator, io: Io, t: *Travelling, tables: Tables, a: AcquireArgs, holder: AppenderId, link: Link) Error!void {
+/// Send ONE `xv_guards` RPC to `holder`. Returns `false` on `error.Busy` so
+/// the caller drops all held local/remote guards before backing off.
+fn askRemoteOnce(gpa: Allocator, t: *Travelling, tables: Tables, a: AcquireArgs, holder: AppenderId, link: Link, counted_rpc: *bool) Error!bool {
     var inodes: [dlm.wide_requests]verbs.GuardInodeWire = undefined;
     var ni: usize = 0;
     var dbuf: [dlm.wide_requests * (16 + 256)]u8 = undefined;
@@ -585,35 +644,24 @@ fn askRemote(gpa: Allocator, io: Io, t: *Travelling, tables: Tables, a: AcquireA
         else => {},
     };
     const t0 = clock.monotonicNs();
-    stats.xv_cross_owner_guard_rpcs.inc();
-    const deadline = t0 + GUARD_CONTENTION_BOUND_MS * std.time.ns_per_ms;
-    var backoff_us: u64 = GUARD_RETRY_BACKOFF_MIN_US;
-    const rep: verbs.Reply = blk: while (true) {
-        const r = link.call(link.ctx, .{ .xv_guards = .{ .head = .{ .volume = a.volume, .n_inodes = @intCast(ni), .n_dentries = nd, .reserved = 0, .scope = a.scope }, .inodes = inodes[0..ni], .dentries_bytes = db.written() } }) catch |e| {
-            if (e == error.Busy) {
-                // A held stripe at the holder: wait HERE, under the bound.
-                const now = clock.monotonicNs();
-                if (now < deadline) {
-                    stats.xv_cross_owner_guard_retries.inc();
-                    io.sleep(.fromMicroseconds(@intCast(@min(backoff_us, (deadline - now) / std.time.ns_per_us + 1))), .awake) catch {};
-                    backoff_us = @min(backoff_us * 2, GUARD_RETRY_BACKOFF_MAX_US);
-                    continue;
-                }
-                stats.xv_cross_owner_guard_contention_refusals.inc();
-            }
-            // A refused or timed-out ask gets a fire-and-forget release behind it.
-            _ = link.call(link.ctx, .{ .xv_release = .{ .volume = a.volume, .reserved = 0, .reserved2 = 0, .scope = a.scope, .ino = 0 } }) catch {};
-            return switch (e) {
-                error.StaleHolderView, error.SlotMoved => error.StaleHolderView,
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.GuardRefused,
-            };
+    if (!counted_rpc.*) {
+        stats.xv_cross_owner_guard_rpcs.inc();
+        counted_rpc.* = true;
+    }
+    const rep = link.call(link.ctx, .{ .xv_guards = .{ .head = .{ .volume = a.volume, .n_inodes = @intCast(ni), .n_dentries = nd, .reserved = 0, .scope = a.scope }, .inodes = inodes[0..ni], .dentries_bytes = db.written() } }) catch |e| {
+        if (e == error.Busy) return false;
+        // A refused or timed-out ask gets a fire-and-forget release behind it.
+        _ = link.call(link.ctx, .{ .xv_release = .{ .volume = a.volume, .reserved = 0, .reserved2 = 0, .scope = a.scope, .ino = 0 } }) catch {};
+        return switch (e) {
+            error.StaleHolderView, error.SlotMoved => error.StaleHolderView,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.GuardRefused,
         };
-        break :blk r;
     };
     stats.xv_cross_owner_guard_rtt_ns.record(clock.monotonicNs() -| t0);
     _ = rep.xv_guards;
     t.remotes.append(gpa, .{ .holder = holder, .link = link }) catch return error.OutOfMemory;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -741,4 +789,96 @@ test "distinct clients sending the same scope id never share or bypass each othe
     try testing.expect(mintScopeFor(0, 0) != mintScopeFor(1, 0));
     try testing.expect(mintScopeFor(1, 0) != mintScopeFor(2, 0));
     try testing.expect(mintScopeFor(1, 0) != 0 and mintScopeFor(2, 0) != 0);
+}
+
+test "guards.acquire drops local DLM guards on remote Busy before backing off (never deadlocks AB-BA) and ParkedScopes.serve acquires exclusive under continuous shared readers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1) `acquire` drops local locks on remote `Busy`: a mock remote answers Busy
+    //    until a concurrent local thread acquires and releases the local inode lock.
+    //    Before the fix `acquire` held `t.local` across the whole 10 s backoff -> deadlock/timeout!
+    var locks_a = try dlm.Manager.init(gpa, 64);
+    defer locks_a.deinit();
+    const MockRemote = struct {
+        locks_a: *dlm.Manager,
+        io: Io,
+        unblocked: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(u32) = .init(0),
+        peer_started: std.atomic.Value(bool) = .init(false),
+
+        fn call(ctx: *anyopaque, req: verbs.Request) errors.Error!verbs.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (req) {
+                .xv_guards => {
+                    _ = self.calls.fetchAdd(1, .acq_rel);
+                    if (!self.unblocked.load(.acquire)) return error.Busy;
+                    return .{ .xv_guards = .fresh };
+                },
+                .xv_release => return .{ .xv_release = .fresh },
+                else => return error.Unexpected,
+            }
+        }
+        fn tableOf(ctx: *anyopaque, ino: u64) Table {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return if (ino == 10) .local else .{ .remote = .{ .holder = 1, .link = .{ .ctx = self, .call = &call } } };
+        }
+        fn peerThread(self: *@This()) void {
+            while (self.calls.load(.acquire) == 0) std.Thread.yield() catch {};
+            self.peer_started.store(true, .release);
+            // Must acquire local ino 10 exclusive DURING `acquire`'s Busy backoff!
+            var g = self.locks_a.lockInode(self.io, dlmKey(10), .exclusive) catch unreachable;
+            g.release(self.io);
+            self.unblocked.store(true, .release);
+        }
+    };
+    var mock: MockRemote = .{ .locks_a = &locks_a, .io = io };
+    const pt = try std.Thread.spawn(.{}, MockRemote.peerThread, .{&mock});
+    var trav = try acquire(gpa, io, &locks_a, .{ .ctx = &mock, .tableOf = &MockRemote.tableOf }, .{
+        .own_id = 0,
+        .volume = 0,
+        .scope = mintScopeFor(0, 1),
+        .inodes = &.{ .{ .ino = 10, .mode = .exclusive }, .{ .ino = 20, .mode = .exclusive } },
+        .dentries = &.{},
+    });
+    pt.join();
+    trav.release(gpa);
+    try testing.expect(mock.unblocked.load(.acquire));
+    try testing.expect(mock.calls.load(.acquire) >= 2);
+
+    // 2) `ParkedScopes.serve` acquires exclusive under a 2-thread continuous shared-reader storm
+    //    via `RwLock.tryAcquireGuardUntil` write-preference instead of starving.
+    var locks_b = try dlm.Manager.init(gpa, 64);
+    defer locks_b.deinit();
+    var parked = ParkedScopes.init(gpa, io, &locks_b);
+    defer parked.deinit();
+    const Storm = struct {
+        locks: *dlm.Manager,
+        io: Io,
+        stop: std.atomic.Value(bool) = .init(false),
+        entered: std.atomic.Value(u32) = .init(0),
+        fn run(self: *@This()) void {
+            var first = true;
+            while (!self.stop.load(.acquire)) {
+                var g = self.locks.lockInode(self.io, dlmKey(99), .shared) catch unreachable;
+                if (first) {
+                    _ = self.entered.fetchAdd(1, .acq_rel);
+                    first = false;
+                }
+                self.io.sleep(.fromMicroseconds(50), .awake) catch {};
+                g.release(self.io);
+            }
+        }
+    };
+    var storm: Storm = .{ .locks = &locks_b, .io = io };
+    var ths: [2]std.Thread = undefined;
+    for (&ths) |*th| th.* = try std.Thread.spawn(.{}, Storm.run, .{&storm});
+    defer {
+        storm.stop.store(true, .release);
+        for (ths) |th| th.join();
+    }
+    while (storm.entered.load(.acquire) < 2) std.Thread.yield() catch {};
+    const sc = mintScopeFor(0, 2);
+    try parked.serve(sc, 7, &.{.{ .ino = 99, .mode = .exclusive }}, &.{});
+    try testing.expect(parked.release(7, sc));
 }

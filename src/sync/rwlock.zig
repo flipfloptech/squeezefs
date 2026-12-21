@@ -176,6 +176,16 @@ pub const RwLock = struct {
         return .{ .lock = self, .mode = mode };
     }
 
+    /// Bounded-wait acquisition with full FIFO / write-preference queueing:
+    /// unlike `tryAcquireGuard`, an exclusive caller enqueues into the wait
+    /// queue (blocking fresh shared barging!) so continuous shared readers
+    /// finish and yield cleanly, while still bounding the wait to `deadline_ns`
+    /// and cleaning up safely if the deadline expires.
+    pub fn tryAcquireGuardUntil(self: *RwLock, io: Io, mode: Mode, deadline_ns: u64) ?Guard {
+        if (!self.acquireUntil(io, mode, deadline_ns)) return null;
+        return .{ .lock = self, .mode = mode };
+    }
+
     /// Parked acquirers — the deterministic "the writer is parked on this
     /// lock" observable tests use in place of a sleep.
     pub fn waiters(self: *RwLock, io: Io) u32 {
@@ -282,6 +292,45 @@ pub const RwLock = struct {
         if (!self.grantLocked(mode, false)) return false;
         if (mode == .shared) self.wakeLeadingSharedLocked(io);
         return true;
+    }
+
+    fn acquireUntil(self: *RwLock, io: Io, mode: Mode, deadline_ns: u64) bool {
+        if (self.tryFastAcquire(mode)) return true;
+        var w: Waiter = .{ .mode = mode };
+        {
+            self.interior.lockUncancelable(io);
+            defer {
+                self.syncWaitersBitLocked();
+                self.interior.unlock(io);
+            }
+            _ = self.state.fetchOr(WAITERS_BIT, .acq_rel);
+            if (self.grantLocked(mode, false)) {
+                if (mode == .shared) self.wakeLeadingSharedLocked(io);
+                return true;
+            }
+            if (clock.monotonicNs() >= deadline_ns) return false;
+            self.pushLocked(&w);
+        }
+        while (true) {
+            const outcome = tick.parkUntilUncancelable(io, &w.state, deadline_ns, &tick.lock_ticked_reregisters);
+            self.interior.lockUncancelable(io);
+            defer {
+                self.syncWaitersBitLocked();
+                self.interior.unlock(io);
+            }
+            w.state.store(0, .monotonic);
+            if (self.grantLocked(mode, true)) {
+                self.unlinkLocked(&w);
+                if (mode == .shared) self.wakeLeadingSharedLocked(io);
+                return true;
+            }
+            if (outcome == .deadline or clock.monotonicNs() >= deadline_ns) {
+                const was_front = self.head == &w;
+                self.unlinkLocked(&w);
+                if (was_front) self.wakeFrontLocked(io);
+                return false;
+            }
+        }
     }
 
     fn acquire(self: *RwLock, io: Io, mode: Mode, comptime cancelable: bool) Io.Cancelable!void {
@@ -714,4 +763,49 @@ fn fibersAndThreadsContend(io: Io) !void {
 
 test "fibers on both lanes and raw threads contend for one lock: every acquire lands" {
     try sync_testing.underBoth(fibersAndThreadsContend);
+}
+
+test "tryAcquireGuardUntil: times out cleanly without lock_ticked_reregisters and wakes following waiters; acquires exclusive via write-preference under shared-reader storm" {
+    const io = testing.io;
+    var l: RwLock = .init;
+
+    // 1) Timeout returns null without incrementing lock_ticked_reregisters and leaves lock healthy.
+    const rereg0 = tick.lock_ticked_reregisters.load();
+    const held = l.acquireGuardUncancelable(io, .exclusive);
+    const miss = l.tryAcquireGuardUntil(io, .exclusive, clock.monotonicNs() + 2 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(?RwLock.Guard, null), miss);
+    try testing.expectEqual(rereg0, tick.lock_ticked_reregisters.load());
+    held.release(io);
+    try testing.expectEqual(RwLock.init, l);
+
+    // 2) Continuous shared-reader storm: bounded exclusive wait asserts write-preference and wins.
+    const Storm = struct {
+        l: *RwLock,
+        io: Io,
+        stop: std.atomic.Value(bool) = .init(false),
+        entered: std.atomic.Value(u32) = .init(0),
+        fn run(self: *@This()) void {
+            var first = true;
+            while (!self.stop.load(.acquire)) {
+                self.l.lockSharedUncancelable(self.io);
+                if (first) {
+                    _ = self.entered.fetchAdd(1, .acq_rel);
+                    first = false;
+                }
+                std.Thread.yield() catch {};
+                self.l.unlockShared(self.io);
+            }
+        }
+    };
+    var st: Storm = .{ .l = &l, .io = io };
+    var ts: [2]std.Thread = undefined;
+    for (&ts) |*t| t.* = try std.Thread.spawn(.{}, Storm.run, .{&st});
+    defer {
+        st.stop.store(true, .release);
+        for (ts) |t| t.join();
+    }
+    while (st.entered.load(.acquire) < 2) std.Thread.yield() catch {};
+    const won = l.tryAcquireGuardUntil(io, .exclusive, clock.monotonicNs() + 50 * std.time.ns_per_ms);
+    try testing.expect(won != null);
+    won.?.release(io);
 }

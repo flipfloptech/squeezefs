@@ -288,6 +288,19 @@ const LockClass = struct {
         self.stamp(stripe, key);
         return .{ .lock = cell, .mode = mode, .acquired_ns = if (hold_timed) clock.monotonicNs() else 0 };
     }
+
+    fn tryLockStripeUntil(self: *LockClass, io: Io, stripe: usize, key: u64, mode: Mode, hold_timed: bool, deadline_ns: u64) ?Guard {
+        const cell = &self.locks[stripe];
+        if (cell.tryAcquireGuard(io, mode) == null) {
+            self.classifyContended(stripe, key);
+            const t0 = clock.monotonicNs();
+            if (cell.tryAcquireGuardUntil(io, mode, deadline_ns) == null) return null;
+            lock_phase_dlm_guard_wait.record(clock.monotonicNs() -| t0);
+        }
+        lock_order.acquiredTry(.object);
+        self.stamp(stripe, key);
+        return .{ .lock = cell, .mode = mode, .acquired_ns = if (hold_timed) clock.monotonicNs() else 0 };
+    }
 };
 
 /// One class's canonical plan: `(stripe, census key, mode)` sorted by stripe
@@ -400,6 +413,30 @@ pub const Manager = struct {
 
     pub fn tryLockManyWide(self: *Manager, io: Io, inodes: []const InodeReq, dentries: []const DentryReq) PlanError!?WideGuardSet {
         return self.tryLockManyOf(wide_requests, io, inodes, dentries);
+    }
+
+    /// Bounded-wait canonical wide acquisition: uses `RwLock.tryAcquireGuardUntil`
+    /// so an exclusive remote guard ask asserts write-preference against continuous
+    /// local shared readers instead of starving, while never parking past `deadline_ns`.
+    pub fn tryLockManyWideUntil(self: *Manager, io: Io, inodes: []const InodeReq, dentries: []const DentryReq, deadline_ns: u64) PlanError!?WideGuardSet {
+        var set: WideGuardSet = .{};
+        var iplan = try self.inodePlanOf(wide_requests, inodes);
+        for (iplan.canonical()) |e| {
+            const g = self.inode.tryLockStripeUntil(io, e.stripe, e.key, e.mode, e.mode == .exclusive, deadline_ns) orelse {
+                set.release(io);
+                return null;
+            };
+            set.push(g);
+        }
+        var dplan = try self.dentryPlanOf(wide_requests, dentries);
+        for (dplan.canonical()) |e| {
+            const g = self.dentry.tryLockStripeUntil(io, e.stripe, e.key, e.mode, false, deadline_ns) orelse {
+                set.release(io);
+                return null;
+            };
+            set.push(g);
+        }
+        return set;
     }
 
     fn tryLockManyOf(self: *Manager, comptime cap: usize, io: Io, inodes: []const InodeReq, dentries: []const DentryReq) PlanError!?GuardSetOf(cap) {

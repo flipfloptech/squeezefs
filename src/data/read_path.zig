@@ -919,8 +919,17 @@ pub const ReadPath = struct {
         const idx = key.blockIdx(self.stride());
         if (a.incarnationWord(idx) == 0) return .untracked;
         return switch (a.stateOf(idx)) {
-            .allocated => .{ .live = a.stampOf(idx) },
-            else => .dead,
+            .allocated => blk: {
+                const st = a.stampOf(idx);
+                break :blk if (st != block_alloc.STAMP_NONE) .{ .live = st } else .untracked;
+            },
+            .limbo => .dead,
+            // A locally ended lifetime (`.free` / `.virgin` / `.trim_windowed` /
+            // `.quarantined`) re-stabilized its word (`endLifetime`) so another
+            // member's re-mint of `idx` validates via `still` + the binding
+            // recheck (`block_alloc.zig`'s ended-lifetime law) while
+            // `fillDepositable` still keeps it out of the tiers.
+            .free, .virgin, .trim_windowed, .quarantined => .untracked,
         };
     }
 
@@ -3996,4 +4005,44 @@ test "packed small-file ReadCache: cold DMA deposits grains, warm reads (unalign
     try testing.expect(purge.purgeBlockKey(f.rp.tiers, k) >= 1);
     try testing.expect(!f.rp.grains.contains(k, 8192, 8192 + 4096));
     try testing.expect(!f.rp.grains.contains(k, 64 * derive.KiB, 64 * derive.KiB + 4096));
+}
+
+test "foreign re-mint of a locally freed block: 4 KiB ranged read and O_DIRECT device-true read serve in one DMA with zero rebinds and no tier deposit" {
+    const io = testing.io;
+    const f = try Fixture.init(testing.allocator, .{ .read_lane = false, .direct_device_true = true });
+    defer f.deinit();
+    // Simulate a block this node previously allocated and freed (`state == .free`,
+    // `incarnation != 0` re-stabilized by `endLifetime`), then carved to another
+    // cluster member whose file binding now names it.
+    const m = try f.alloc.allocateBlock();
+    f.alloc.publishBlock(m.idx);
+    try testing.expectEqual(block_alloc.BeginFree.terminal, try f.alloc.freeBlock(m.idx));
+    try testing.expect(f.alloc.incarnationWord(m.idx) != 0);
+    try testing.expectEqual(block_alloc.State.free, f.alloc.stateOf(m.idx));
+    try testing.expect(!f.alloc.fillDepositable(m.idx));
+
+    f.size = Fixture.bs;
+    // Bind directly to the foreign member's mapping WITHOUT re-minting locally
+    // (Fixture.bind calls self.mint which would flip state back to .allocated).
+    const foreign_stamp: u64 = (@as(u64, 9) << block_alloc.STAMP_SEQ_BITS) | 777;
+    f.bindings[0] = Mapping.wholeBlock(Fixture.vol_tag, m.idx * f.chunk, foreign_stamp);
+    const out = try alignedBuf(testing.allocator, 4096);
+    defer testing.allocator.free(out);
+
+    // 1. Buffered 4 KiB ranged read: must complete in 1 ranged DMA with 0 rebinds
+    //    (not 8 rebinds + 15 ms backoffSleep + 4 MiB whole-block fallback!).
+    const rebinds0 = stats.ranged_read_rebinds.load();
+    const reads0 = f.device_reads.load(.monotonic);
+    try testing.expectEqual(@as(usize, 4096), try f.rp.read(io, 91, 4096, 4096, .{ .buf = out }, .{}));
+    try Fixture.expected(m.idx * Fixture.bs + 4096, out);
+    try testing.expectEqual(rebinds0, stats.ranged_read_rebinds.load());
+    try testing.expectEqual(reads0 + 1, f.device_reads.load(.monotonic));
+    try testing.expect(!f.rp.hot.contains(.init(Fixture.vol_tag, m.idx * Fixture.bs)));
+
+    // 2. O_DIRECT device-true 4 KiB read: must succeed with 0 rebinds and no EIO.
+    @memset(out, 0);
+    try testing.expectEqual(@as(usize, 4096), try f.rp.read(io, 91, 8192, 4096, .{ .buf = out }, .{ .odirect = true }));
+    try Fixture.expected(m.idx * Fixture.bs + 8192, out);
+    try testing.expectEqual(rebinds0, stats.ranged_read_rebinds.load());
+    try testing.expectEqual(reads0 + 2, f.device_reads.load(.monotonic));
 }

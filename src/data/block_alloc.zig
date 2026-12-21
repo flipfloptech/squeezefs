@@ -1180,6 +1180,7 @@ pub const BlockAllocator = struct {
                 cur = actual;
                 continue;
             }
+            if (next == 0) self.cell(idx).stamp.store(STAMP_NONE, .release);
             return true;
         }
         return false;
@@ -1348,6 +1349,7 @@ pub const BlockAllocator = struct {
     /// clear bit means).
     fn publishFreeList(self: *BlockAllocator, idx: u64, site: Site) void {
         const c = self.cell(idx);
+        c.stamp.store(STAMP_NONE, .release);
         endLifetime(c);
         const listed = idx < self.highest.load(.acquire);
         c.setStateSeqCst(if (listed) .free else .virgin);
@@ -1463,6 +1465,7 @@ pub const BlockAllocator = struct {
             // (`block_claim_anomalies`) that the release then zeroed.
             const c = self.cell(idx);
             _ = Refcount.release(&c.refcount);
+            c.stamp.store(STAMP_NONE, .release);
             Incarnation.retire(&c.incarnation);
             c.setState(.virgin);
             endLifetime(c);
@@ -1710,6 +1713,7 @@ pub const BlockAllocator = struct {
             self.debitFree();
             self.cancelElidedDebt(idx);
         }
+        c.stamp.store(STAMP_NONE, .release);
         c.setState(.virgin);
         return true;
     }
@@ -1756,7 +1760,9 @@ pub const BlockAllocator = struct {
     /// what a clear bit means.
     pub fn holderReturnBit(self: *BlockAllocator, idx: u64) bool {
         const listed = idx < self.highest.load(.acquire);
-        self.cell(idx).setState(if (listed) .free else .virgin);
+        const c = self.cell(idx);
+        c.stamp.store(STAMP_NONE, .release);
+        c.setState(if (listed) .free else .virgin);
         if (!self.clearBit(idx)) return false;
         if (listed) self.creditListed(idx);
         return true;
@@ -2944,6 +2950,78 @@ test "releaseHandedOutRefcount and restoreHandedOutRefcount: single-slot clears 
     try testing.expect(a.isShared(b2.idx));
     try testing.expect(!a.restoreHandedOutRefcount(b2.idx, 2));
     try testing.expect(a.isShared(b2.idx));
+}
+
+test "ended local lifetime clears cell stamp to STAMP_NONE across free, abandon, carve, return, and handover so foreign re-mints pass liveIncarnation while local re-claims still reject stale stamps" {
+    const a = try BlockAllocator.init(testing.allocator, .{ .vol_tag = 1, .vol = 0, .block_size = 4096, .capacity_bytes = 32 * 4096 });
+    defer a.deinit();
+    const foreign_stamp: u64 = (@as(u64, 9) << STAMP_SEQ_BITS) | 777;
+
+    // 1. Free via publishFreeList clears stamp to STAMP_NONE.
+    const m0 = try a.allocateBlock();
+    try testing.expect(m0.stamp != STAMP_NONE);
+    try testing.expectEqual(BeginFree.terminal, try a.freeBlock(m0.idx));
+    try testing.expectEqual(STAMP_NONE, a.stampOf(m0.idx));
+    try testing.expect(a.liveIncarnation(m0.idx, foreign_stamp));
+
+    // 2. Local re-claim mints a fresh stamp that still rejects the old stamp and foreign stamps.
+    const m0_local = try a.allocateBlock();
+    try testing.expectEqual(m0.idx, m0_local.idx);
+    try testing.expect(!a.liveIncarnation(m0_local.idx, m0.stamp));
+    try testing.expect(!a.liveIncarnation(m0_local.idx, foreign_stamp));
+    try testing.expect(a.liveIncarnation(m0_local.idx, m0_local.stamp));
+    try testing.expectEqual(BeginFree.terminal, try a.freeBlock(m0_local.idx));
+
+    // 3. Carve for a foreign grant (holderTakeBit) leaves stamp STAMP_NONE so
+    //    when the holder later frees that foreign-minted block, liveIncarnation passes.
+    try testing.expect(a.holderTakeBit(m0.idx));
+    try testing.expectEqual(STAMP_NONE, a.stampOf(m0.idx));
+    try testing.expect(a.liveIncarnation(m0.idx, foreign_stamp));
+    try testing.expect(a.holderReturnBit(m0.idx));
+    try testing.expectEqual(STAMP_NONE, a.stampOf(m0.idx));
+
+    // 4. Handover / foreign publish dropping local refcount to 0 clears stamp;
+    //    partial fold (remaining local refs > 0) keeps the local stamp.
+    const m1 = try a.allocateBlock();
+    const m2 = try a.allocateBlock();
+    a.fsckSetRefcount(m2.idx, 3);
+    try testing.expect(a.releaseHandedOutRefcount(m1.idx, 1));
+    try testing.expectEqual(STAMP_NONE, a.stampOf(m1.idx));
+    try testing.expect(a.liveIncarnation(m1.idx, foreign_stamp));
+    try testing.expect(a.releaseHandedOutRefcount(m2.idx, 1));
+    try testing.expectEqual(m2.stamp, a.stampOf(m2.idx));
+
+    // 5. abandonUnpublished returning to a grant window clears stamp to STAMP_NONE.
+    const Win = struct {
+        next: u64 = 10,
+        given_back: ?u64 = null,
+        fn mint(ctx: *anyopaque) MintAnswer {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = w.next;
+            w.next += 1;
+            return .{ .minted = idx };
+        }
+        fn giveBack(ctx: *anyopaque, idx: u64) bool {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            w.given_back = idx;
+            return true;
+        }
+        fn remaining(_: *anyopaque) u64 {
+            return 4;
+        }
+        fn wantsTopup(_: *anyopaque) bool {
+            return false;
+        }
+        fn noteExhausted(_: *anyopaque) void {}
+        const vt: GrantSource.VTable = .{ .mint = &mint, .giveBack = &giveBack, .remaining = &remaining, .wantsTopup = &wantsTopup, .noteExhausted = &noteExhausted };
+    };
+    var win: Win = .{};
+    a.grant_source = .{ .ctx = &win, .vtable = &Win.vt };
+    const m3 = try a.allocateBlock();
+    try testing.expect(m3.stamp != STAMP_NONE);
+    a.abandonUnpublished(m3.idx);
+    try testing.expectEqual(@as(?u64, m3.idx), win.given_back);
+    try testing.expectEqual(STAMP_NONE, a.stampOf(m3.idx));
 }
 
 test "stats JSON names every family" {

@@ -4766,9 +4766,15 @@ pub const DataPlane = struct {
                 else => error.Transient,
             };
         };
+        for (req.inserts) |ins| self.releaseForeignPublishedBlock(ins.binding.vol_tag, ins.binding.offset);
         stats.layout_map_merges.inc();
         stats.layout_map_merges_shipped.inc();
         stats.layout_map_merge_blocks.add(req.inserts.len);
+    }
+
+    fn releaseForeignPublishedBlock(self: *DataPlane, vol_tag: u64, offset: u64) void {
+        const v = self.vols.byTag(vol_tag) orelse return;
+        _ = v.alloc.releaseHandedOutRefcount(v.alloc.idxOf(offset), 1);
     }
 
     /// Conditional block-delta merge ship (`merge_blocks`, verb `0x0308`):
@@ -4830,6 +4836,11 @@ pub const DataPlane = struct {
                 return error.BlockConflict;
             },
             .served => |s| {
+                for (req.inserts) |ins| {
+                    if (s.clipped == 0 or @as(u64, ins.block) * self.block_size < s.new_size) {
+                        self.releaseForeignPublishedBlock(ins.binding.vol_tag, ins.binding.offset);
+                    }
+                }
                 stats.layout_map_merges.inc();
                 stats.layout_map_merges_shipped.inc();
                 stats.layout_map_merge_blocks.add(req.inserts.len);
@@ -5123,7 +5134,10 @@ pub const DataPlane = struct {
         var wire: [verbs.PUBLISH_PROOFS_MAX]verbs.DmaProofWire = undefined;
         for (proofs, 0..) |p, i| wire[i] = .{ .vol_tag = p.vol_tag, .offset = p.offset, .len = p.len, .completed_ns = p.completed_ns };
         const ok = try f.ship(f.ctx, route_table.globalOfEffective(ino), value, wire[0..proofs.len], promote, expected_write_epoch);
-        if (ok) stats.layout_map_merges_shipped.inc();
+        if (ok) {
+            for (proofs) |p| self.releaseForeignPublishedBlock(p.vol_tag, p.offset);
+            stats.layout_map_merges_shipped.inc();
+        }
         return ok;
     }
 

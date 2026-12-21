@@ -187,7 +187,7 @@ const ArmSource = struct {
         const m = self.arm.mintBlock();
         if (m.asked) {
             stats.block_grant_inline_topups.inc();
-            self.alloc.supply_edge.notifyWaiters(self.io);
+            if (m.answer == .minted) self.alloc.supply_edge.notifyWaiters(self.io);
         }
         return m.answer;
     }
@@ -964,4 +964,41 @@ test "a joiner's Freed or NonTerminal verdict for a block it never tracked touch
     try testing.expectEqual(@as(?u32, null), a.refcount(mine.idx));
     try testing.expectEqual(@as(u64, 2), v.freed_since_word.load(.acquire));
     try testing.expectEqual(refused0, counters.tripwireCount("block_untracked_free_refusals"));
+}
+
+test "ArmSource.mint rings supply_edge only when a top-up lands blocks, never on Full (prevents parked-flush spin livelock)" {
+    const a = try block_alloc.BlockAllocator.init(testing.allocator, .{ .vol_tag = 0xF2, .vol = 0, .block_size = 4096, .capacity_bytes = 64 * 4096 });
+    defer a.deinit();
+    const Sink = struct {
+        full: bool = true,
+        fn ask(ctx: *anyopaque, _: u64, _: u64) block_grant.GrantAnswer {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.full) return .{ .full = .{ .blocks = 64, .population = 64, .frontier = 64 } };
+            var g: block_grant.Grants = .{};
+            _ = g.push(.{ .start = 0, .len = 4 });
+            return .{ .granted = .{ .grants = g, .already = false, .word = .{ .blocks = 64, .population = 4, .frontier = 4 } } };
+        }
+    };
+    var sink: Sink = .{};
+    var arm: block_grant.WriterArm = .{
+        .capacity_blocks = 64,
+        .sink = .{ .ctx = &sink, .ask = &Sink.ask, .inline_answer = false },
+    };
+    var src: ArmSource = .{ .arm = &arm, .alloc = a, .io = testing.io };
+    // Register a waiter on supply_edge before asking a FULL holder.
+    var w1 = a.supply_edge.notified();
+    try testing.expect(!w1.enable(testing.io));
+    try testing.expectEqual(block_alloc.MintAnswer.full, ArmSource.mint(&src));
+    // Must NOT have been woken by a `.full` answer (a wakeup here creates an
+    // instant ping-pong livelock between concurrent parked flushes).
+    try testing.expectEqual(false, w1.enable(testing.io));
+    w1.cancel(testing.io);
+    // When a top-up actually lands blocks, supply_edge MUST ring.
+    sink.full = false;
+    var w2 = a.supply_edge.notified();
+    try testing.expect(!w2.enable(testing.io));
+    const ans = ArmSource.mint(&src);
+    try testing.expect(ans == .minted);
+    try testing.expectEqual(true, w2.enable(testing.io));
+    w2.cancel(testing.io);
 }

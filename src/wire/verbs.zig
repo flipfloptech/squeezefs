@@ -57,8 +57,8 @@ pub const MANAGER_SCHEMA: u32 = 2;
 /// `RECORD_SHIP_PUBLISH_PROMOTE` and `RecordShipReplyKind.conflict` for
 /// atomic conflict-safe foreign promotion).
 pub const META_SHIP_SCHEMA: u32 = 5;
-/// 2: `GrantPageHead` carries `write_epoch` for conditional delta-merge CAS.
-pub const TOKEN_SCHEMA: u32 = 2;
+/// 3: adds `token_grant_batch` for batched foreign inode prefetch (readdirplus).
+pub const TOKEN_SCHEMA: u32 = 3;
 /// The job fabric's block (`ops/jobs/frames.zig`): ours, starts at 1.
 pub const JOB_SCHEMA: u32 = job_frames.JOB_SCHEMA;
 /// The admin lane's block (`ops/jobs/admin_frames.zig`): ours, starts at 1.
@@ -119,6 +119,7 @@ pub const Verb = enum(u16) {
     token_recall = 0x0401,
     token_release = 0x0403,
     custody_grant = 0x0404,
+    token_grant_batch = 0x0405,
     // ---- manager 0x0500 (low byte = the reference's documented code) ----
     join_appender = 0x0500,
     extent_grant = 0x0501,
@@ -1255,6 +1256,115 @@ pub const GrantPage = struct {
     }
 };
 
+/// Maximum objects in one `token_grant_batch` call (fits a typical 64 KiB
+/// `FUSE_READDIRPLUS` window inside one control frame with generous xattr room).
+pub const TOKEN_GRANT_BATCH_MAX: usize = 256;
+
+pub const TokenGrantBatchHead = extern struct {
+    volume: u16,
+    n: u16,
+    reserved: u32,
+    client_id: u64,
+
+    pub fn check(self: TokenGrantBatchHead) bool {
+        return self.n != 0 and self.n <= TOKEN_GRANT_BATCH_MAX and self.reserved == 0;
+    }
+};
+pub const TokenGrantBatchReq = HeadWithArray(TokenGrantBatchHead, u64, "n", TOKEN_GRANT_BATCH_MAX);
+
+pub const BatchGrantKind = enum(u8) { granted = 0, gone = 1, fallback = 2, not_holder = 3, holder_dead = 4 };
+
+pub const BatchGrantItemHead = extern struct {
+    object: u64,
+    kind: u8,
+    flags: u8,
+    n_xattrs: u16,
+    holder: u32,
+    attrs: InodeValueWire,
+    reserved: [4]u8,
+    size_epoch: u64 = 0,
+    write_epoch: u64 = 0,
+
+    pub fn check(self: BatchGrantItemHead) bool {
+        return self.kind <= @backingInt(BatchGrantKind.holder_dead) and
+            self.flags & ~PAGE_XATTRS_COMPLETE == 0 and
+            (self.kind == @backingInt(BatchGrantKind.granted) or self.n_xattrs == 0) and
+            std.mem.allEqual(u8, &self.reserved, 0);
+    }
+};
+
+pub const BatchGrantItem = struct {
+    head: BatchGrantItemHead,
+    xattrs_bytes: []const u8,
+
+    pub fn xattrs(self: BatchGrantItem) XattrIterator {
+        return .{ .c = .init(self.xattrs_bytes), .left = self.head.n_xattrs };
+    }
+};
+
+pub const BatchGrantIterator = struct {
+    c: Cursor,
+    left: usize,
+
+    pub fn next(self: *BatchGrantIterator) ?BatchGrantItem {
+        if (self.left == 0) return null;
+        self.left -= 1;
+        const head = self.c.take(BatchGrantItemHead) catch unreachable;
+        const xs = self.c.pos;
+        var i: usize = 0;
+        while (i < head.n_xattrs) : (i += 1) {
+            const h = self.c.take(XattrHead) catch unreachable;
+            _ = self.c.takeBytes(@as(usize, h.name_len) + h.value_len) catch unreachable;
+            self.c.takePadding(@as(usize, h.name_len) + h.value_len, codec.TAIL_ALIGN) catch unreachable;
+        }
+        return .{ .head = head, .xattrs_bytes = self.c.bytes[xs..self.c.pos] };
+    }
+};
+
+pub const GrantBatchHead = extern struct {
+    n: u32,
+    reserved: u32,
+
+    pub fn check(self: GrantBatchHead) bool {
+        return self.n <= TOKEN_GRANT_BATCH_MAX and self.reserved == 0;
+    }
+};
+
+pub const GrantBatchPage = struct {
+    head: GrantBatchHead,
+    items_bytes: []const u8,
+
+    pub fn encodeItem(b: *Builder, item: BatchGrantItem) codec.BuildError!void {
+        try b.put(BatchGrantItemHead, item.head);
+        try b.putBytes(item.xattrs_bytes);
+    }
+
+    pub fn encode(self: GrantBatchPage, b: *Builder) codec.BuildError!void {
+        try b.put(GrantBatchHead, self.head);
+        try b.putBytes(self.items_bytes);
+    }
+
+    pub fn decode(c: *Cursor) Error!GrantBatchPage {
+        const head = try c.take(GrantBatchHead);
+        const start = c.pos;
+        var i: usize = 0;
+        while (i < head.n) : (i += 1) {
+            const ih = try c.take(BatchGrantItemHead);
+            var j: usize = 0;
+            while (j < ih.n_xattrs) : (j += 1) {
+                const xh = try c.take(XattrHead);
+                _ = try c.takeBytes(@as(usize, xh.name_len) + xh.value_len);
+                try c.takePadding(@as(usize, xh.name_len) + xh.value_len, codec.TAIL_ALIGN);
+            }
+        }
+        return .{ .head = head, .items_bytes = c.bytes[start..c.pos] };
+    }
+
+    pub fn items(self: GrantBatchPage) BatchGrantIterator {
+        return .{ .c = .init(self.items_bytes), .left = self.head.n };
+    }
+};
+
 /// The recall is a PUSH (decision 0002 row 257): the holder dials the
 /// reader's listener and hands it ONE frame per pass — `holder` is the
 /// pushing member's identity word, `frame_id` the holder's per-client
@@ -2111,6 +2221,7 @@ pub fn ReqType(comptime v: Verb) type {
         .merge_blocks => MergeBlocksReq,
         .ship_fsync => ShipFsyncReq,
         .token_grant => TokenGrantReq,
+        .token_grant_batch => TokenGrantBatchReq,
         .token_recall => TokenRecallReq,
         .token_release => TokenReleaseReq,
         .custody_grant => CustodyGrantReq,
@@ -2183,6 +2294,7 @@ pub fn RepType(comptime v: Verb) type {
         .merge_blocks => MergeBlocksReply,
         .ship_fsync => ShipFsyncReply,
         .token_grant => GrantPage,
+        .token_grant_batch => GrantBatchPage,
         .token_recall => RecallVerdict,
         .token_release => Released,
         .custody_grant => CustodyReply,
@@ -2562,6 +2674,24 @@ test "token payloads: the grant ask, a page with xattrs and a dentry page, recal
     try testing.expectEqual(@as(u32, 2), cr.page().?.head.n_xattrs);
     const cr2 = try roundTrip(CustodyReply, .{ .head = .{ .kind = 1, .reserved = @splat(0), .status = 7, .grant_epoch = 0, .page_len = 0, .reserved2 = 0 }, .page_bytes = "" });
     try testing.expectEqual(@as(?GrantPage, null), cr2.page());
+    _ = try roundTrip(TokenGrantBatchReq, .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .client_id = 77 }, .items = &objs });
+    var bbuf: [1024]u8 = undefined;
+    var bb: Builder = .init(&bbuf);
+    try GrantBatchPage.encodeItem(&bb, .{ .head = .{ .object = 1000, .kind = @backingInt(BatchGrantKind.granted), .flags = PAGE_XATTRS_COMPLETE, .n_xattrs = 2, .holder = 0, .attrs = attrs, .reserved = @splat(0), .size_epoch = 3, .write_epoch = 4 }, .xattrs_bytes = xbb.written() });
+    try GrantBatchPage.encodeItem(&bb, .{ .head = .{ .object = 1001, .kind = @backingInt(BatchGrantKind.fallback), .flags = 0, .n_xattrs = 0, .holder = 0, .attrs = attrs, .reserved = @splat(0) }, .xattrs_bytes = "" });
+    const bg = try roundTrip(GrantBatchPage, .{ .head = .{ .n = 2, .reserved = 0 }, .items_bytes = bb.written() });
+    var bgit = bg.items();
+    const bi0 = bgit.next().?;
+    try testing.expectEqual(@as(u64, 1000), bi0.head.object);
+    try testing.expectEqual(@as(u64, 3), bi0.head.size_epoch);
+    var bix = bi0.xattrs();
+    try testing.expectEqualStrings("user.a", bix.next().?.name);
+    try testing.expectEqualStrings("LLLLLLLLLLLL", bix.next().?.value);
+    try testing.expectEqual(@as(?XattrEntry, null), bix.next());
+    const bi1 = bgit.next().?;
+    try testing.expectEqual(@as(u64, 1001), bi1.head.object);
+    try testing.expectEqual(@as(u8, @backingInt(BatchGrantKind.fallback)), bi1.head.kind);
+    try testing.expectEqual(@as(?BatchGrantItem, null), bgit.next());
 }
 
 test "cross-owner payloads: a step with a name, the exact lookup, travelling guards in ascending order, the record ship, shipped frees" {

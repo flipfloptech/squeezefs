@@ -1837,3 +1837,73 @@ test "Deferred (TableFull) never fail-closes the reader's channel or wipes its c
     try testing.expectEqual(@as(u64, 13), s13.entry.?.attrs.mtime);
     s13.release(io);
 }
+
+test "token_grant_batch + prefetchReaddirWindow: 62 foreign objects granted in 1 wire round with full recall coherence; parked and gone objects handled cleanly; warm visible windows send 0 RPCs" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const f = try TwoMembers.init(gpa, io, 1);
+    defer f.deinit();
+
+    // Seed 63 objects (100..162); object 163 is absent (gone); object 105 will be parked in-flight.
+    var objs: [64]table.Object = undefined;
+    for (0..64) |i| {
+        objs[i] = objectOf(100 + i);
+        if (i < 63) {
+            try f.records.putInode(objs[i], .{ .mode = 0o100644, .nlink = 1, .size = (i + 1) * 10, .mtime = 500 + i });
+        }
+    }
+    try f.records.putXattr(objs[10], "user.tag", "batched-xattr");
+
+    // Mark object 105 in-flight on the holder's GrantPassGate so batch returns `.fallback` without parking.
+    try f.holder.gate.passBegin(io, &.{objs[5]});
+
+    const b = f.reader(0);
+    // Warm plane binding with object 3 so round counts measure strictly the batch call.
+    var s0 = (try b.serve(io, objectOf(3), .{})).?;
+    s0.release(io);
+
+    const rounds0 = cache.stats.dlm_token_channel_rounds.load();
+    const served0 = table.stats.dlm_token_grants_served.load();
+    const hits0 = cache.stats.dlm_token_hits.load();
+
+    // Miss on visible[0..16] triggers ONE lookahead batch covering all 64 objects.
+    b.prefetchReaddirWindow(io, objs[0..16], objs[0..64]);
+    try testing.expectEqual(rounds0 + 1, cache.stats.dlm_token_channel_rounds.load());
+    // 62 granted (63 present minus 1 parked = 62; 1 absent = gone).
+    try testing.expectEqual(served0 + 62, table.stats.dlm_token_grants_served.load());
+    try testing.expect(!f.holder.holdsGrant(io, objs[5], 1));
+    try testing.expect(!f.holder.holdsGrant(io, objs[63], 1));
+
+    // A second readdirplus window whose visible entries are ALL cached sends 0 RPCs!
+    b.prefetchReaddirWindow(io, objs[16..32], objs[16..64]);
+    try testing.expectEqual(rounds0 + 1, cache.stats.dlm_token_channel_rounds.load());
+
+    // Serving every one of the 62 batch-granted objects hits cache with 0 wire RPCs.
+    for (0..63) |i| {
+        if (i == 5) continue;
+        var s = (try b.serve(io, objs[i], .{})).?;
+        defer s.release(io);
+        try testing.expectEqual(@as(u64, (i + 1) * 10), s.entry.?.attrs.size);
+        if (i == 10) {
+            try testing.expectEqual(@as(usize, 1), s.entry.?.xattrs.len);
+            try testing.expectEqualStrings("user.tag", s.entry.?.xattrs[0].name);
+            try testing.expectEqualStrings("batched-xattr", s.entry.?.xattrs[0].value);
+        }
+    }
+    try testing.expectEqual(rounds0 + 1, cache.stats.dlm_token_channel_rounds.load());
+    try testing.expectEqual(hits0 + 62, cache.stats.dlm_token_hits.load());
+
+    // Settle parked object 105 and verify normal single serve succeeds.
+    f.holder.gate.settle(io, &.{objs[5]});
+    var s5 = (try b.serve(io, objs[5], .{})).?;
+    try testing.expectEqual(@as(u64, 60), s5.entry.?.attrs.size);
+    s5.release(io);
+
+    // Full GPFS coherence: modifying and recalling a batch-granted object evicts it on B.
+    try f.records.putInode(objs[10], .{ .mode = 0o100644, .nlink = 1, .size = 9999, .mtime = 999 });
+    _ = try f.holder.recallAndWait(io, &.{objs[10]}, .{}, f.pusher.pusher());
+    f.holder.settle(io, &.{objs[10]});
+    var s10_new = (try b.serve(io, objs[10], .{})).?;
+    try testing.expectEqual(@as(u64, 9999), s10_new.entry.?.attrs.size);
+    s10_new.release(io);
+}

@@ -835,6 +835,16 @@ pub const GrantReply = union(enum) {
     not_member,
 };
 
+pub const BatchRedirect = union(enum) {
+    not_holder: u32,
+    holder_dead: u32,
+};
+
+pub const GrantBatchReply = union(enum) {
+    page: verbs.GrantBatchPage,
+    not_member,
+};
+
 pub const RecallSummary = struct {
     /// Grants recalled in this batch.
     recalled: u32 = 0,
@@ -1706,6 +1716,260 @@ pub const Holder = struct {
             stats.dlm_token_grants_served.inc();
             return .{ .granted = page };
         }
+    }
+
+    /// Non-blocking batched inode+xattr grant (`token_grant_batch`, used by
+    /// foreign `readdirplus` prefetch): checks membership once, takes
+    /// `Holder.lock` at most twice for up to `TOKEN_GRANT_BATCH_MAX` objects,
+    /// and never parks — any object that is dirty, mid-commit, under recall,
+    /// or over the remaining frame budget answers `.fallback` so the caller
+    /// seamlessly handles it with a normal single `token_grant`.
+    pub fn serveGrantBatch(
+        self: *Holder,
+        io: Io,
+        client: ClientId,
+        objects: []align(1) const Object,
+        source: RecordSource,
+        scratch: []u8,
+        redirect_ctx: ?*anyopaque,
+        redirect_fn: ?*const fn (?*anyopaque, Object) ?BatchRedirect,
+    ) Error!GrantBatchReply {
+        const now = clock.monotonicNs();
+        if (self.refuseExpired(client)) return .not_member;
+        const half = scratch.len / 2;
+        const cap_bytes: usize = @min(GRANT_PAGE_BUDGET, half) -| codec.wireSize(verbs.GrantBatchHead);
+        const item_head_wire = codec.wireSize(verbs.BatchGrantItemHead);
+        const max_items = cap_bytes / item_head_wire;
+        const n = @min(@min(objects.len, verbs.TOKEN_GRANT_BATCH_MAX), max_items);
+        if (n == 0) return .{ .page = .{ .head = .{ .n = 0, .reserved = 0 }, .items_bytes = "" } };
+
+        const Status = enum(u8) { pending, candidate, granted, gone_retract, gone, fallback_retract, fallback, not_holder, holder_dead };
+        var status: [verbs.TOKEN_GRANT_BATCH_MAX]Status = @splat(.pending);
+        var reg_gen: [verbs.TOKEN_GRANT_BATCH_MAX]u64 = @splat(0);
+        var redir_holder: [verbs.TOKEN_GRANT_BATCH_MAX]u32 = @splat(0);
+        var item_attrs: [verbs.TOKEN_GRANT_BATCH_MAX]verbs.InodeValueWire = undefined;
+        var item_size_epoch: [verbs.TOKEN_GRANT_BATCH_MAX]u64 = @splat(0);
+        var item_write_epoch: [verbs.TOKEN_GRANT_BATCH_MAX]u64 = @splat(0);
+        var item_n_xattrs: [verbs.TOKEN_GRANT_BATCH_MAX]u16 = @splat(0);
+        var item_xattrs: [verbs.TOKEN_GRANT_BATCH_MAX][]const u8 = @splat("");
+
+        // Phase 0: redirect & duplicate screen + cheap non-dirty prepare.
+        for (0..n) |i| {
+            const obj = objects[i];
+            var dup = false;
+            for (0..i) |j| {
+                if (objects[j] == obj) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                status[i] = .fallback;
+                continue;
+            }
+            if (redirect_fn) |rf| if (rf(redirect_ctx, obj)) |red| {
+                switch (red) {
+                    .not_holder => |h| {
+                        status[i] = .not_holder;
+                        redir_holder[i] = h;
+                    },
+                    .holder_dead => |h| {
+                        status[i] = .holder_dead;
+                        redir_holder[i] = h;
+                    },
+                }
+                continue;
+            };
+            if (self.prepare) |p| {
+                if (p.pending) |pending| if (pending(p.ctx, obj)) {
+                    status[i] = .fallback;
+                    continue;
+                };
+                p.run(p.ctx, io, obj);
+            }
+        }
+
+        // Phase 1: register all eligible objects under ONE `Holder.lock` acquire.
+        var table_full = false;
+        var registered_count: usize = 0;
+        {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            for (0..n) |i| {
+                if (status[i] != .pending) continue;
+                const obj = objects[i];
+                if (table_full or self.pendingRecallLocked(obj, client)) {
+                    status[i] = .fallback;
+                    continue;
+                }
+                const g = self.registerLocked(obj, client, now) catch |e| switch (e) {
+                    error.TableFull => {
+                        table_full = true;
+                        status[i] = .fallback;
+                        continue;
+                    },
+                    else => {
+                        for (0..i) |k| {
+                            if (status[k] == .pending) _ = self.unregisterLocked(objects[k], client);
+                        }
+                        return e;
+                    },
+                };
+                reg_gen[i] = g;
+                registered_count += 1;
+            }
+        }
+        if (table_full and registered_count == 0) return error.TableFull;
+
+        // Phase 2: post-registration Dekker checks & record reads (no `Holder.lock`).
+        // All `n` fixed item headers are already accounted for in `n * item_head_wire`,
+        // so `xattr_budget` strictly bounds variable xattr payloads and Phase 4 cannot overflow.
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var xattr_budget: usize = cap_bytes - n * item_head_wire;
+
+        var xs: std.ArrayList(XattrRec) = .empty;
+        for (0..n) |i| {
+            if (status[i] != .pending) continue;
+            const obj = objects[i];
+            if (self.prepare) |p| {
+                if (p.pending) |pending| if (pending(p.ctx, obj)) {
+                    status[i] = .fallback_retract;
+                    continue;
+                };
+                if (p.deleted) |deleted| if (deleted(p.ctx, obj)) {
+                    stats.dlm_token_grants_deleted.inc();
+                    status[i] = .gone_retract;
+                    continue;
+                };
+            }
+            if (self.gate.admission(io, obj) == .park) {
+                status[i] = .fallback_retract;
+                continue;
+            }
+            const size_epoch: u64 = if (self.prepare) |p| (if (p.size_epoch) |f| f(p.ctx, obj) else 0) else 0;
+            const write_epoch: u64 = if (self.prepare) |p| (if (p.write_epoch) |f| f(p.ctx, obj) else 0) else 0;
+            const v_opt = source.inode(source.ctx, obj) catch {
+                status[i] = .fallback_retract;
+                continue;
+            };
+            const v = v_opt orelse {
+                status[i] = .gone_retract;
+                continue;
+            };
+            xs.clearRetainingCapacity();
+            source.xattrs(source.ctx, arena, obj, &xs) catch {
+                status[i] = .fallback_retract;
+                continue;
+            };
+            var xb: codec.Builder = .init(scratch[half..]);
+            var x_budget: usize = @min(xattr_budget, scratch.len - half);
+            var n_x: u16 = 0;
+            var fit = true;
+            for (xs.items) |x| {
+                if (!isCarriedXattr(x.name)) continue;
+                const cost = encodedXattrLen(x);
+                if (cost > x_budget or n_x == std.math.maxInt(u16)) {
+                    fit = false;
+                    break;
+                }
+                verbs.GrantPage.encodeXattr(&xb, .{ .name = x.name, .value = x.value }) catch {
+                    fit = false;
+                    break;
+                };
+                x_budget -= cost;
+                n_x += 1;
+            }
+            if (!fit or self.gate.admission(io, obj) == .park) {
+                status[i] = .fallback_retract;
+                continue;
+            }
+            const xbytes = arena.dupe(u8, xb.written()) catch {
+                status[i] = .fallback_retract;
+                continue;
+            };
+            xattr_budget -= xbytes.len;
+            item_attrs[i] = std.mem.bytesToValue(verbs.InodeValueWire, &v.encode());
+            item_size_epoch[i] = size_epoch;
+            item_write_epoch[i] = write_epoch;
+            item_n_xattrs[i] = n_x;
+            item_xattrs[i] = xbytes;
+            status[i] = .candidate;
+        }
+
+        // Phase 3: verify registrations survived unrecalled & retract rejected items under ONE lock.
+        var granted_count: u64 = 0;
+        {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            for (0..n) |i| {
+                const obj = objects[i];
+                switch (status[i]) {
+                    .gone_retract => {
+                        if (self.grantUnrecalledLocked(obj, client, reg_gen[i])) _ = self.unregisterLocked(obj, client);
+                        status[i] = .gone;
+                    },
+                    .fallback_retract => {
+                        if (self.grantUnrecalledLocked(obj, client, reg_gen[i])) _ = self.unregisterLocked(obj, client);
+                        status[i] = .fallback;
+                    },
+                    .candidate => {
+                        if (self.grantUnrecalledLocked(obj, client, reg_gen[i])) {
+                            status[i] = .granted;
+                            granted_count += 1;
+                        } else {
+                            status[i] = .fallback;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (granted_count != 0) stats.dlm_token_grants_served.add(granted_count);
+
+        // Phase 4: encode reply items into `scratch[0..half]`.
+        var ob: codec.Builder = .init(scratch[0..half]);
+        var emitted: u32 = 0;
+        const zero_attrs = std.mem.zeroes(verbs.InodeValueWire);
+        for (0..n) |i| {
+            const obj = objects[i];
+            const item: verbs.BatchGrantItem = switch (status[i]) {
+                .granted => .{
+                    .head = .{
+                        .object = obj,
+                        .kind = @backingInt(verbs.BatchGrantKind.granted),
+                        .flags = verbs.PAGE_XATTRS_COMPLETE,
+                        .n_xattrs = item_n_xattrs[i],
+                        .holder = 0,
+                        .attrs = item_attrs[i],
+                        .reserved = @splat(0),
+                        .size_epoch = item_size_epoch[i],
+                        .write_epoch = item_write_epoch[i],
+                    },
+                    .xattrs_bytes = item_xattrs[i],
+                },
+                .gone => .{
+                    .head = .{ .object = obj, .kind = @backingInt(verbs.BatchGrantKind.gone), .flags = 0, .n_xattrs = 0, .holder = 0, .attrs = zero_attrs, .reserved = @splat(0) },
+                    .xattrs_bytes = "",
+                },
+                .not_holder => .{
+                    .head = .{ .object = obj, .kind = @backingInt(verbs.BatchGrantKind.not_holder), .flags = 0, .n_xattrs = 0, .holder = redir_holder[i], .attrs = zero_attrs, .reserved = @splat(0) },
+                    .xattrs_bytes = "",
+                },
+                .holder_dead => .{
+                    .head = .{ .object = obj, .kind = @backingInt(verbs.BatchGrantKind.holder_dead), .flags = 0, .n_xattrs = 0, .holder = redir_holder[i], .attrs = zero_attrs, .reserved = @splat(0) },
+                    .xattrs_bytes = "",
+                },
+                else => .{
+                    .head = .{ .object = obj, .kind = @backingInt(verbs.BatchGrantKind.fallback), .flags = 0, .n_xattrs = 0, .holder = 0, .attrs = zero_attrs, .reserved = @splat(0) },
+                    .xattrs_bytes = "",
+                },
+            };
+            verbs.GrantBatchPage.encodeItem(&ob, item) catch break;
+            emitted += 1;
+        }
+        return .{ .page = .{ .head = .{ .n = emitted, .reserved = 0 }, .items_bytes = ob.written() } };
     }
 
     /// The membership lease FIRST (the frame law): a client the owner lists

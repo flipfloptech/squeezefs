@@ -311,6 +311,120 @@ pub const Divert = struct {
         return self.resolver.homeOf(self.resolver.ctx, slot) != .local;
     }
 
+    /// Miss-triggered lookahead prefetch for `readdirplus`: checks whether any
+    /// foreign object in `visible` (the entries fitting the current FUSE reply
+    /// buffer) is absent from its holder's `TokenCache`; if ALL are cached,
+    /// issues 0 RPCs. Otherwise prefetches up to `lookahead` (capped to half
+    /// the cache's entry capacity so tiny-budget tests never self-thrash).
+    pub fn prefetchReaddirWindow(self: *Divert, io: Io, visible: []const Object, lookahead: []const Object) void {
+        if (visible.len == 0 or node_cache.try_only or self.evict_after_serve) return;
+        const MAX_GROUPS = 8;
+        const VisGroup = struct {
+            identity: ClientId = 0,
+            objs: [verbs.TOKEN_GRANT_BATCH_MAX]Object = undefined,
+            len: usize = 0,
+        };
+        var groups: [MAX_GROUPS]VisGroup = undefined;
+        var n_groups: usize = 0;
+        var any_miss = false;
+        for (visible) |obj| {
+            const slot = route_table.slotOfEffective(obj);
+            const home = self.resolver.homeOf(self.resolver.ctx, slot);
+            const f = switch (home) {
+                .foreign => |x| x,
+                else => continue,
+            };
+            var gi: ?usize = null;
+            for (0..n_groups) |i| {
+                if (groups[i].identity == f.identity) {
+                    gi = i;
+                    break;
+                }
+            }
+            if (gi == null) {
+                if (n_groups == MAX_GROUPS) {
+                    any_miss = true;
+                    break;
+                }
+                groups[n_groups] = .{ .identity = f.identity };
+                gi = n_groups;
+                n_groups += 1;
+            }
+            const g = &groups[gi.?];
+            if (g.len == g.objs.len) {
+                any_miss = true;
+                break;
+            }
+            g.objs[g.len] = obj;
+            g.len += 1;
+        }
+        if (!any_miss) {
+            for (0..n_groups) |i| {
+                const plane = self.planeOf(io, groups[i].identity) orelse {
+                    any_miss = true;
+                    break;
+                };
+                if (plane.cache.anyUncached(io, groups[i].objs[0..groups[i].len])) {
+                    any_miss = true;
+                    break;
+                }
+            }
+        }
+        if (!any_miss) return;
+        const budget_cap = @as(usize, @intCast(@min(self.budget_bytes / (2 * table.TOKEN_ENTRY_BYTES), verbs.TOKEN_GRANT_BATCH_MAX)));
+        const want = @min(lookahead.len, @max(visible.len, budget_cap));
+        self.prefetchInodes(io, lookahead[0..want]);
+    }
+
+    /// Best-effort batched inode+xattr prefetch for foreign objects (e.g.
+    /// `readdirplus`): groups foreign objects by holder and sends one
+    /// `token_grant_batch` RPC per holder chunk instead of N sequential RPCs.
+    pub fn prefetchInodes(self: *Divert, io: Io, objects: []const Object) void {
+        if (objects.len == 0 or node_cache.try_only or self.evict_after_serve) return;
+        const MAX_GROUPS = 8;
+        const Group = struct {
+            identity: ClientId = 0,
+            holder: u32 = 0,
+            objs: [verbs.TOKEN_GRANT_BATCH_MAX]Object = undefined,
+            len: usize = 0,
+        };
+        var groups: [MAX_GROUPS]Group = undefined;
+        var n_groups: usize = 0;
+        for (objects) |obj| {
+            const slot = route_table.slotOfEffective(obj);
+            const home = self.resolver.homeOf(self.resolver.ctx, slot);
+            const f = switch (home) {
+                .foreign => |x| x,
+                else => continue,
+            };
+            var gi: ?usize = null;
+            for (0..n_groups) |i| {
+                if (groups[i].identity == f.identity) {
+                    gi = i;
+                    break;
+                }
+            }
+            if (gi == null) {
+                if (n_groups == MAX_GROUPS) continue;
+                groups[n_groups] = .{ .identity = f.identity, .holder = f.holder };
+                gi = n_groups;
+                n_groups += 1;
+            }
+            const g = &groups[gi.?];
+            if (g.len == g.objs.len) {
+                if (self.planeFor(io, g.identity, g.holder)) |plane| plane.prefetchInodes(io, g.objs[0..g.len]) else |_| {}
+                g.len = 0;
+            }
+            g.objs[g.len] = obj;
+            g.len += 1;
+        }
+        for (0..n_groups) |i| {
+            const g = &groups[i];
+            if (g.len == 0) continue;
+            if (self.planeFor(io, g.identity, g.holder)) |plane| plane.prefetchInodes(io, g.objs[0..g.len]) else |_| {}
+        }
+    }
+
     /// `tokenServe(object, wants)`: null = read locally; else the served
     /// entry (`Serve.gone()` = gone at its holder).
     pub fn serve(self: *Divert, io: Io, object: Object, wants: cache.Wants) Error!?cache.Serve {
@@ -449,12 +563,14 @@ pub const HolderService = struct {
 
     pub fn register(self: *HolderService, svc: *service.Service) void {
         svc.register(.token_grant, .{ .ctx = self, .serve = &serveGrant });
+        svc.register(.token_grant_batch, .{ .ctx = self, .serve = &serveGrantBatch });
         svc.register(.token_release, .{ .ctx = self, .serve = &serveRelease });
         svc.register(.custody_grant, .{ .ctx = self, .serve = &serveCustody });
     }
 
     pub fn unregister(_: *HolderService, svc: *service.Service) void {
         svc.unregister(.token_grant);
+        svc.unregister(.token_grant_batch);
         svc.unregister(.token_release);
         svc.unregister(.custody_grant);
     }
@@ -499,6 +615,41 @@ pub const HolderService = struct {
         }
         if (self.redirect(r.head.object)) |page| return .{ .ok = .{ .token_grant = page } };
         return grantAnswer(self.holder.serveGrant(self.io, .{ .client = r.head.client_id, .object = r.head.object, .wants_dentries = r.head.wants & verbs.WANT_DENTRIES != 0, .wants_records = r.head.wants & verbs.WANT_RECORDS != 0, .wants_map = r.head.wants & verbs.WANT_MAP != 0, .after = r.head.after, .xattr_after = r.bytes }, self.source, scratch));
+    }
+
+    fn batchRedirect(ctx: ?*anyopaque, object: Object) ?table.BatchRedirect {
+        const self: *HolderService = @ptrCast(@alignCast(ctx.?));
+        return switch (self.resolver.homeOf(self.resolver.ctx, route_table.slotOfEffective(object))) {
+            .local => null,
+            .foreign => |f| blk: {
+                table.stats.dlm_token_not_holder_redirects.inc();
+                break :blk .{ .not_holder = f.holder };
+            },
+            .unreachable_ => |u| .{ .not_holder = u.holder },
+            .dead => |d| blk: {
+                table.stats.dlm_token_holder_dead_redirects.inc();
+                break :blk .{ .holder_dead = d.holder };
+            },
+        };
+    }
+
+    fn serveGrantBatch(ctx: *anyopaque, req: *const service.Request, scratch: []u8) Answer {
+        const self: *HolderService = @ptrCast(@alignCast(ctx));
+        const r = req.payload.token_grant_batch;
+        switch (screen.tokenGrantBatch(r)) {
+            .ok => {},
+            .rejected => |why| return Answer.rejected(@tagName(why)),
+        }
+        const rep = self.holder.serveGrantBatch(self.io, r.head.client_id, r.items, self.source, scratch, self, &batchRedirect) catch |e| return switch (e) {
+            error.TableFull => Answer.deferred("the holder's grant table is full"),
+            error.ParkExpired => Answer.deferred("the grant batch parked"),
+            error.OutOfMemory => Answer.refused(error.OutOfMemory, "out of memory building grant batch"),
+            error.Io, error.Corrupt => Answer.refused(error.InputOutput, "the holder's records could not be read"),
+        };
+        return switch (rep) {
+            .page => |p| .{ .ok = .{ .token_grant_batch = p } },
+            .not_member => .{ .status = .{ .status = .not_member } },
+        };
     }
 
     fn serveRelease(ctx: *anyopaque, req: *const service.Request, _: []u8) Answer {

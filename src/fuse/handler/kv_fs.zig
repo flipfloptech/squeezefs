@@ -1851,6 +1851,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return d.serve(self.io, object, wants) catch |e| return read_divert.coreError(e);
         }
 
+        fn prefetchReaddirForeign(self: *Self, visible: []const u64, lookahead: []const u64) void {
+            const d = self.divert orelse return;
+            if (visible.len == 0 or node_cache.try_only) return;
+            d.prefetchReaddirWindow(self.io, visible, lookahead);
+        }
+
         // ---- the virtual control inodes (virtual_inodes.zig) ----
 
         /// The frozen attributes of a generation: a regular 0400 file owned
@@ -8610,8 +8616,31 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     var recs: std.ArrayList(sym_xv.stripe.DirRec) = .empty;
                     try st.readdir(arena, &map, cursor, READDIR_SCAN, &recs);
                     if (recs.items.len == 0) break;
+                    if (plus and self.divert != null) {
+                        var pf: [wire_verbs.TOKEN_GRANT_BATCH_MAX]u64 = undefined;
+                        var n_vis: usize = 0;
+                        var n_pf: usize = 0;
+                        var est: usize = rich.len;
+                        var in_vis = true;
+                        for (recs.items) |rec| {
+                            if (n_pf == pf.len) break;
+                            if (in_vis) {
+                                const rec_len = abi.fuse_direntplus.recordLen(rec.name.len);
+                                if (est + rec_len > rich.max) in_vis = false else est += rec_len;
+                            }
+                            const cl = localOf(rec.child) catch continue;
+                            pf[n_pf] = cl;
+                            n_pf += 1;
+                            if (in_vis) n_vis = n_pf;
+                        }
+                        self.prefetchReaddirForeign(pf[0..n_vis], pf[0..n_pf]);
+                    }
                     for (recs.items) |rec| {
                         cursor = rec.cookie;
+                        if (!plus and rec.file_type != 0) {
+                            if (!(try self.emitPlain(&plain, rec.child, rec.cookie, rec.file_type, rec.name))) return .{ .len = self.written(&plain, &rich, plus) };
+                            continue;
+                        }
                         const child_local = localOf(rec.child) catch {
                             dentry_without_inode.fire("readdir found a dentry naming a foreign-slot ino");
                             continue;
@@ -8630,9 +8659,39 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (try self.tokenServe(dir, .{ .dentries = true, .after = after })) |served| {
                 defer served.release(self.io);
                 const e = served.entry orelse return error.FileNotFound;
-                for (e.pageAfter(after)) |rec| {
+                const page_recs = e.pageAfter(after);
+                if (plus and self.divert != null) {
+                    var pf: [wire_verbs.TOKEN_GRANT_BATCH_MAX]u64 = undefined;
+                    var n_vis: usize = 0;
+                    var n_pf: usize = 0;
+                    var est: usize = rich.len;
+                    var in_vis = true;
+                    for (page_recs) |rec| {
+                        if (sym_xv.stripe.isMarkerName(rec.name)) continue;
+                        if (n_pf == pf.len) {
+                            if (!in_vis) break;
+                            self.prefetchReaddirForeign(pf[0..n_vis], pf[0..n_pf]);
+                            n_vis = 0;
+                            n_pf = 0;
+                        }
+                        if (in_vis) {
+                            const rec_len = abi.fuse_direntplus.recordLen(rec.name.len);
+                            if (est + rec_len > rich.max) in_vis = false else est += rec_len;
+                        }
+                        const cl = localOf(rec.child_ino) catch continue;
+                        pf[n_pf] = cl;
+                        n_pf += 1;
+                        if (in_vis) n_vis = n_pf;
+                    }
+                    self.prefetchReaddirForeign(pf[0..n_vis], pf[0..n_pf]);
+                }
+                for (page_recs) |rec| {
                     // The striping markers (NUL-led) never show (the ONE pager).
                     if (sym_xv.stripe.isMarkerName(rec.name)) continue;
+                    if (!plus and rec.file_type != 0) {
+                        if (!(try self.emitPlain(&plain, rec.child_ino, rec.cookie, rec.file_type, rec.name))) break;
+                        continue;
+                    }
                     const child_local = localOf(rec.child_ino) catch {
                         dentry_without_inode.fire("readdir found a dentry naming a foreign-slot ino");
                         continue;
@@ -8656,6 +8715,26 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 defer tree.deinitKeyValues(self.gpa, &kvs);
                 self.store.range(self.gpa, key.TREE_DENTRIES, &start, &end, READDIR_SCAN, &kvs) catch |e| return storeErr(e);
                 if (kvs.items.len == 0) break;
+                if (plus and self.divert != null) {
+                    var pf: [READDIR_SCAN]u64 = undefined;
+                    var n_vis: usize = 0;
+                    var n_pf: usize = 0;
+                    var est: usize = rich.len;
+                    var in_vis = true;
+                    for (kvs.items) |kv| {
+                        const dent = record.DentryValue.decode(kv.value) catch continue;
+                        if (sym_xv.stripe.isMarkerName(dent.name)) continue;
+                        if (in_vis) {
+                            const rec_len = abi.fuse_direntplus.recordLen(dent.name.len);
+                            if (est + rec_len > rich.max) in_vis = false else est += rec_len;
+                        }
+                        const cl = localOf(dent.child_ino) catch continue;
+                        pf[n_pf] = cl;
+                        n_pf += 1;
+                        if (in_vis) n_vis = n_pf;
+                    }
+                    self.prefetchReaddirForeign(pf[0..n_vis], pf[0..n_pf]);
+                }
                 var last_hash: u64 = 0;
                 var last_coll: u8 = 0;
                 for (kvs.items) |kv| {
@@ -8665,6 +8744,10 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     const dent = record.DentryValue.decode(kv.value) catch return error.InputOutput;
                     const cookie = key.encodeReaddirCookie(last_hash, last_coll);
                     if (sym_xv.stripe.isMarkerName(dent.name)) continue;
+                    if (!plus and dent.file_type != 0) {
+                        if (!(try self.emitPlain(&plain, dent.child_ino, cookie, dent.file_type, dent.name))) break :scan;
+                        continue;
+                    }
                     const child_local = localOf(dent.child_ino) catch {
                         dentry_without_inode.fire("readdir found a dentry naming a foreign-slot ino");
                         continue;
@@ -8680,6 +8763,17 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 cursor = nextDentryKey(dir, last_hash, last_coll);
             }
             return .{ .len = self.written(&plain, &rich, plus) };
+        }
+
+        /// Plain `readdir` fast path: emits directly from the dentry's stored
+        /// `file_type` without touching the child inode record (0 foreign RPCs).
+        fn emitPlain(_: *Self, plain: *codec.DirentWriter, global: u64, cookie: u64, file_type: u8, name: []const u8) Error!bool {
+            plain.add(global, cookie, @as(u32, file_type) << 12, name) catch |err| return switch (err) {
+                error.Full => false,
+                error.EmptyName, error.NameTooLong => error.InputOutput,
+            };
+            fuse_readdir_entries.inc();
+            return true;
         }
 
         /// The smallest dentry key of `dir` strictly after `(hash54, coll)`;
@@ -16220,4 +16314,147 @@ test "writeStaged zero-copy fast path and sparse truncate-up: fresh 4 KiB write 
     h.release(f1);
     h.release(f2);
     h.release(f3);
+}
+
+test "plain readdir skips child inode reads (0 foreign token grants) while readdirplus batches foreign children via token_grant_batch" {
+    const H = HarnessOf(NoData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const dir = try h.mkdir(1, "d");
+    var child_inos: [10]u64 = undefined;
+    for (0..10) |i| {
+        var name_buf: [16]u8 = undefined;
+        const nm = try std.fmt.bufPrint(&name_buf, "f{d}", .{i});
+        child_inos[i] = try h.create(dir, nm, 0o644);
+    }
+    const sub = try h.mkdir(dir, "sub");
+
+    const sym_tokens = @import("../../meta/sym/tokens.zig");
+    const MockLink = struct {
+        dir_ino: u64,
+        children: []const u64,
+        sub_ino: u64,
+        single_grants: u32 = 0,
+        child_single_grants: u32 = 0,
+        batch_grants: u32 = 0,
+        batch_items: u32 = 0,
+        scratch: [65536]u8 = undefined,
+
+        fn call(ctx: *anyopaque, req: wire_verbs.Request) errors.Error!wire_verbs.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (req) {
+                .token_grant => |r| {
+                    self.single_grants += 1;
+                    if (r.head.object == route_table.effectiveIno(self.dir_ino)) {
+                        var db: @import("../../wire/codec.zig").Builder = .init(&self.scratch);
+                        var n_dir: u32 = 0;
+                        for (self.children, 0..) |ci, i| {
+                            var nm_buf: [16]u8 = undefined;
+                            const nm = std.fmt.bufPrint(&nm_buf, "f{d}", .{i}) catch unreachable;
+                            wire_verbs.GrantPage.encodeDir(&db, .{ .head = .{ .cookie = i + 10, .child_ino = ci, .file_type = 8, .name_len = @intCast(nm.len), .reserved = @splat(0) }, .name = nm }) catch return error.OutOfMemory;
+                            n_dir += 1;
+                        }
+                        wire_verbs.GrantPage.encodeDir(&db, .{ .head = .{ .cookie = 100, .child_ino = self.sub_ino, .file_type = 4, .name_len = 3, .reserved = @splat(0) }, .name = "sub" }) catch return error.OutOfMemory;
+                        n_dir += 1;
+                        const dv: record.InodeValue = .{ .mode = 0o040755, .nlink = 3 };
+                        return .{ .token_grant = .{
+                            .head = .{ .kind = 0, .flags = wire_verbs.PAGE_XATTRS_COMPLETE | wire_verbs.PAGE_HAS_DIR | wire_verbs.PAGE_DIR_COMPLETE, .reserved = 0, .n_xattrs = 0, .n_dir = n_dir, .holder = 2, .attrs = std.mem.bytesToValue(wire_verbs.InodeValueWire, &dv.encode()), .reserved2 = @splat(0) },
+                            .xattrs_bytes = "",
+                            .dir_bytes = db.written(),
+                        } };
+                    }
+                    if (r.head.object != 1) self.child_single_grants += 1;
+                    const fv: record.InodeValue = .{ .mode = if (r.head.object == route_table.effectiveIno(self.sub_ino)) 0o040755 else 0o100644, .nlink = 1, .size = 42 };
+                    return .{ .token_grant = .{
+                        .head = .{ .kind = 0, .flags = wire_verbs.PAGE_XATTRS_COMPLETE, .reserved = 0, .n_xattrs = 0, .n_dir = 0, .holder = 2, .attrs = std.mem.bytesToValue(wire_verbs.InodeValueWire, &fv.encode()), .reserved2 = @splat(0) },
+                        .xattrs_bytes = "",
+                        .dir_bytes = "",
+                    } };
+                },
+                .token_grant_batch => |r| {
+                    self.batch_grants += 1;
+                    self.batch_items += @intCast(r.items.len);
+                    var ob: @import("../../wire/codec.zig").Builder = .init(&self.scratch);
+                    for (r.items) |obj| {
+                        const fv: record.InodeValue = .{ .mode = if (obj == route_table.effectiveIno(self.sub_ino)) 0o040755 else 0o100644, .nlink = 1, .size = 42 };
+                        wire_verbs.GrantBatchPage.encodeItem(&ob, .{
+                            .head = .{
+                                .object = obj,
+                                .kind = @backingInt(wire_verbs.BatchGrantKind.granted),
+                                .flags = wire_verbs.PAGE_XATTRS_COMPLETE,
+                                .n_xattrs = 0,
+                                .holder = 0,
+                                .attrs = std.mem.bytesToValue(wire_verbs.InodeValueWire, &fv.encode()),
+                                .reserved = @splat(0),
+                            },
+                            .xattrs_bytes = "",
+                        }) catch return error.OutOfMemory;
+                    }
+                    return .{ .token_grant_batch = .{ .head = .{ .n = @intCast(r.items.len), .reserved = 0 }, .items_bytes = ob.written() } };
+                },
+                .token_release => |r| return .{ .token_release = .{ .count = r.head.n, .reserved = 0 } },
+                .ping => return .{ .ping = .{} },
+                else => return error.NotSupported,
+            }
+        }
+    };
+    const Res = struct {
+        link: sym_tokens.cache.Link,
+        fn homeOf(_: *anyopaque, _: u16) read_divert.Home {
+            return .{ .foreign = .{ .holder = 2, .identity = 2 } };
+        }
+        fn refresh(_: *anyopaque, _: u16, _: u32) read_divert.Home {
+            return .{ .foreign = .{ .holder = 2, .identity = 2 } };
+        }
+        fn dial(ctx: *anyopaque, _: sym_tokens.table.ClientId, _: u32) ?sym_tokens.cache.Link {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.link;
+        }
+    };
+    var ml: MockLink = .{ .dir_ino = dir, .children = &child_inos, .sub_ino = sub };
+    var res: Res = .{ .link = .{ .ctx = &ml, .call = &MockLink.call } };
+    var div = read_divert.Divert.init(testing.allocator, testing.io, .{ .ctx = &res, .homeOf = &Res.homeOf, .refresh = &Res.refresh, .dial = &Res.dial }, 1, 0, sym_tokens.cache.RecallSink.none, sym_tokens.cache.SelfLease.always, 1 << 20);
+    defer div.deinit();
+    h.fs.bindDivert(&div);
+    defer h.fs.divert = null;
+
+    const in: abi.fuse_read_in = .{ .fh = 1, .offset = 0, .size = 8192, .read_flags = 0, .lock_owner = 0, .flags = 0, .padding = 0 };
+
+    // 1) Plain readdir: fetches only `dir` (and `..` parent = 1), ZERO child token_grants!
+    const rd = h.call(.{ .readdir = in }, dir);
+    try testing.expectEqual(@as(?linux.E, null), rd.errno());
+    try testing.expect(rd.body.len > 0);
+    // Verify emitted dirents carry exact DT_REG (8) / DT_DIR (4) types without child reads.
+    var off: usize = 0;
+    var n_entries: usize = 0;
+    var saw_f0 = false;
+    var saw_sub = false;
+    while (off + abi.fuse_dirent.NAME_OFFSET <= rd.body.len) : (n_entries += 1) {
+        const rec = abi.decodePrefix(abi.fuse_dirent, rd.body[off..]).?;
+        const name = rd.body[off + abi.fuse_dirent.NAME_OFFSET ..][0..rec.namelen];
+        if (std.mem.eql(u8, name, "f0")) {
+            saw_f0 = true;
+            try testing.expectEqual(@as(u32, 8), rec.type);
+        } else if (std.mem.eql(u8, name, "sub")) {
+            saw_sub = true;
+            try testing.expectEqual(@as(u32, 4), rec.type);
+        }
+        off += abi.fuse_dirent.recordLen(rec.namelen);
+    }
+    try testing.expectEqual(@as(usize, 13), n_entries); // ., .., f0..f9, sub
+    try testing.expect(saw_f0 and saw_sub);
+    try testing.expectEqual(@as(u32, 0), ml.child_single_grants);
+    try testing.expectEqual(@as(u32, 0), ml.batch_grants);
+
+    // 2) Readdirplus: triggers ONE `token_grant_batch` covering all 11 children and ZERO single child grants!
+    const singles_before_plus = ml.single_grants;
+    const rdp = h.call(.{ .readdirplus = in }, dir);
+    try testing.expectEqual(@as(?linux.E, null), rdp.errno());
+    try testing.expect(rdp.body.len > 0);
+    try testing.expectEqual(@as(u32, 1), ml.batch_grants);
+    try testing.expectEqual(@as(u32, 11), ml.batch_items);
+    try testing.expectEqual(@as(u32, 0), ml.child_single_grants);
+    try testing.expectEqual(singles_before_plus, ml.single_grants);
 }

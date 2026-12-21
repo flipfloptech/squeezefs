@@ -407,6 +407,11 @@ pub fn tokenGrant(req: verbs.TokenGrantReq) Verdict {
     return if (req.head.object == 0) reject(.object_zero) else .ok;
 }
 
+pub fn tokenGrantBatch(req: verbs.TokenGrantBatchReq) Verdict {
+    for (req.items) |o| if (o == 0) return reject(.object_zero);
+    return .ok;
+}
+
 /// A pushed recall frame names local key inos ≥ 1 (the codec bounded its
 /// count at the batch cap).
 pub fn tokenRecall(req: verbs.TokenRecallReq) Verdict {
@@ -705,6 +710,8 @@ test "tokens, steps, guards, the record ship" {
         if (row.why) |why| try expectRejected(why, tokenRecall(fr)) else try testing.expect(tokenRecall(fr).isOk());
     }
     try expectRejected(.object_zero, tokenRelease(.{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .client_id = 1 }, .items = &objs }));
+    try expectRejected(.object_zero, tokenGrantBatch(.{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .client_id = 1 }, .items = &objs }));
+    try testing.expect(tokenGrantBatch(.{ .head = .{ .volume = 0, .n = 1, .reserved = 0, .client_id = 1 }, .items = objs[0..1] }).isOk());
     try expectRejected(.object_zero, custodyGrant(.{ .volume = 0, .concurrent_write = 0, .reserved = 0, .wait_ms = 0, .client_id = 1, .object = 0, .span_start = 0, .span_len = 0, .lease_epoch = 0, .reserved2 = 0 }));
     const insert: verbs.XvStepWire = .{ .kind = 2, .parent_update = 1, .name_len = 1, .flags = 0, .ft_bits = 0o100000, .a = 5, .b = 6, .c = 0, .w0 = 0, .w1 = 0, .w2 = 0, .w3 = 0 };
     try testing.expect(xvStep(insert).isOk());
@@ -778,6 +785,7 @@ fn screenFuzz(_: void, smith: *std.testing.Smith) !void {
     if (verbs.decodeRequest(.return_blocks, bytes)) |r| _ = returnBlocks(r.return_blocks, dataVolume(&dvs, r.return_blocks.vol_tag)) else |_| {}
     if (verbs.decodeRequest(.join, bytes)) |r| _ = join(r.join) else |_| {}
     if (verbs.decodeRequest(.join_appender, bytes)) |r| _ = joinAppenderKey(r.join_appender, smith.value(bool)) else |_| {}
+    if (verbs.decodeRequest(.token_grant_batch, bytes)) |r| _ = tokenGrantBatch(r.token_grant_batch) else |_| {}
     _ = joinedNodeSeqBase(smith.value(u64), smith.value(u64));
 }
 

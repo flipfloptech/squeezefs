@@ -68,12 +68,13 @@ pub const ClientId = table.ClientId;
 // Constants — value and WHY.
 // ---------------------------------------------------------------------------
 
-/// `records_budget_bytes = max(mem_budget / 256, CONTROL_CAP)`: 64 MiB at
-/// 16 GiB ≈ 1.6 M dentries or ≈ 1 000 full `layout` values — a reader's
-/// live interest set; the floor is the physical minimum under which one
-/// grant page could be resident.
+/// `records_budget_bytes = max(mem_budget / 64, CONTROL_CAP)`: 256 MiB at
+/// 16 GiB (45 MiB at 2.9 GiB ≈ 350 K file tokens per peer alongside live
+/// directory dentry windows) — keeps `find` → `stat` working sets resident
+/// without thrashing `kernel_pinned_drops`, while staying R5-sheddable; the
+/// floor is the physical minimum under which one grant page could be resident.
 pub fn recordsBudgetBytes(mem_budget_bytes: u64) u64 {
-    return @max(mem_budget_bytes / 256, @as(u64, frame.CONTROL_CAP));
+    return @max(mem_budget_bytes / 64, @as(u64, frame.CONTROL_CAP));
 }
 
 /// The dentry WINDOW a directory's entry holds resident (spec Q13, the
@@ -90,7 +91,7 @@ pub fn dirWindowBytes(records_budget_bytes: u64) u64 {
 const PRESSURE_COLD_RELEASE_BATCH: usize = 256;
 
 comptime {
-    assert(recordsBudgetBytes(16 << 30) == 64 << 20);
+    assert(recordsBudgetBytes(16 << 30) == 256 << 20);
     assert(recordsBudgetBytes(0) == 1 << 20);
 }
 
@@ -274,6 +275,9 @@ pub const Entry = struct {
     state: State = .live,
     /// The second-chance bit of `evictToBudget`.
     used: bool = false,
+    /// Intrusive Clock/LRU links maintained under `Cache.lock` so eviction is O(1).
+    lru_prev: ?*Entry = null,
+    lru_next: ?*Entry = null,
     pins: u32 = 0,
     /// Until this instant the kernel may cache an answer a serve built from
     /// this entry (decision 0003 §AG.2): the last serve + the mount's
@@ -425,6 +429,10 @@ pub const Cache = struct {
     /// a needless recall, never a stale kernel entry).
     kernel_pin_ns: u64 = std.math.maxInt(u64),
     entries: std.AutoHashMapUnmanaged(Object, *Entry) = .empty,
+    /// Intrusive Clock/LRU list over all live entries in `entries` (oldest at
+    /// `lru_head`, newest / second-chance rotated at `lru_tail`).
+    lru_head: ?*Entry = null,
+    lru_tail: ?*Entry = null,
     /// Per-recall increments, never merged (the monotone-word lesson).
     revoke_gens: std.AutoHashMapUnmanaged(Object, u64) = .empty,
     bytes: u64 = 0,
@@ -470,10 +478,61 @@ pub const Cache = struct {
         self.pending_releases.deinit(self.gpa);
     }
 
+    fn lruAppendLocked(self: *Cache, e: *Entry) void {
+        assert(e.lru_prev == null and e.lru_next == null);
+        e.lru_prev = self.lru_tail;
+        if (self.lru_tail) |t| t.lru_next = e else self.lru_head = e;
+        self.lru_tail = e;
+    }
+
+    fn lruRemoveLocked(self: *Cache, e: *Entry) void {
+        if (e.lru_prev) |p| p.lru_next = e.lru_next else self.lru_head = e.lru_next;
+        if (e.lru_next) |n| n.lru_prev = e.lru_prev else self.lru_tail = e.lru_prev;
+        e.lru_prev = null;
+        e.lru_next = null;
+    }
+
     pub fn revokeGen(self: *Cache, io: Io, object: Object) u64 {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         return self.revoke_gens.get(object) orelse 0;
+    }
+
+    /// True when at least one object in `objects` is absent or not live.
+    pub fn anyUncached(self: *Cache, io: Io, objects: []const Object) bool {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        for (objects) |obj| {
+            const e = self.entries.get(obj) orelse return true;
+            if (e.state != .live) return true;
+        }
+        return false;
+    }
+
+    /// Filter `objects` down to those not currently live in the cache and
+    /// snapshot each one's `revoke_gen` under ONE `Cache.lock` acquire.
+    pub fn uncachedWithGens(self: *Cache, io: Io, objects: []const Object, out_objs: []Object, out_gens: []u64) usize {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        var n: usize = 0;
+        for (objects) |obj| {
+            if (n >= out_objs.len) break;
+            if (self.entries.get(obj)) |e| {
+                if (e.state == .live) continue;
+            }
+            var dup = false;
+            for (out_objs[0..n]) |prev| {
+                if (prev == obj) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            out_objs[n] = obj;
+            out_gens[n] = self.revoke_gens.get(obj) orelse 0;
+            n += 1;
+        }
+        return n;
     }
 
     /// A hit: LIVE and carrying the dentries when asked; pinned.
@@ -564,6 +623,7 @@ pub const Cache = struct {
             e.destroy();
             return .oversize;
         };
+        self.lruAppendLocked(e);
         self.bytes += e.bytes;
         stats.dlm_token_cached_bytes.add(e.bytes);
         stats.dlm_token_cached.add(1);
@@ -574,6 +634,7 @@ pub const Cache = struct {
 
     fn removeLocked(self: *Cache, e: *Entry) void {
         _ = self.entries.remove(e.object);
+        self.lruRemoveLocked(e);
         self.bytes -= e.bytes;
         stats.dlm_token_cached_bytes.sub(e.bytes);
         stats.dlm_token_cached.sub(1);
@@ -606,7 +667,8 @@ pub const Cache = struct {
         return held;
     }
 
-    /// Voluntary room: second-chance `used` bit, then any; the retired
+    /// Voluntary room: O(1) intrusive Clock / second-chance eviction over
+    /// `lru_head..lru_tail` (zero allocations, no full-table scan); the retired
     /// objects go to `out` and their entries, pinned, to `kept` (the
     /// caller's drain + purge + `Release`, then the unpin). An entry the
     /// kernel may still cache an answer from is dropped WITHOUT a release,
@@ -614,22 +676,21 @@ pub const Cache = struct {
     pub fn evictToBudget(self: *Cache, io: Io, need: u64, out: *std.ArrayList(Object), kept: *std.ArrayList(?*Entry), dropped: *std.ArrayList(*Entry)) Allocator.Error!void {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
+        if (self.bytes + need <= self.budget_bytes) return;
         const now = clock.monotonicNs();
         var pass: u8 = 0;
         while (pass < 2 and self.bytes + need > self.budget_bytes) : (pass += 1) {
-            var victims: std.ArrayListUnmanaged(*Entry) = .empty;
-            defer victims.deinit(self.gpa);
-            var it = self.entries.valueIterator();
-            while (it.next()) |ep| {
-                const e = ep.*;
+            var remaining = self.entries.count();
+            while (remaining > 0 and self.bytes + need > self.budget_bytes) : (remaining -= 1) {
+                const e = self.lru_head orelse break;
                 if (pass == 0 and e.used) {
                     e.used = false;
+                    if (self.lru_head != self.lru_tail) {
+                        self.lruRemoveLocked(e);
+                        self.lruAppendLocked(e);
+                    }
                     continue;
                 }
-                try victims.append(self.gpa, e);
-            }
-            for (victims.items) |e| {
-                if (self.bytes + need <= self.budget_bytes) break;
                 try self.dropOrRetireLocked(e, now, out, kept, dropped);
             }
         }
@@ -727,26 +788,25 @@ pub const Cache = struct {
     }
 
     /// Evict up to `max` cold (non-kernel-pinned) cached entries for voluntary
-    /// release when the holder reports `Deferred` (`TableFull`).
+    /// release when the holder reports `Deferred` (`TableFull`), oldest first.
     pub fn retireColdBatch(self: *Cache, io: Io, now_ns: u64, max: usize, out: *std.ArrayList(Object), kept: *std.ArrayList(?*Entry)) void {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
-        var victims: std.ArrayListUnmanaged(*Entry) = .empty;
-        defer victims.deinit(self.gpa);
-        var it = self.entries.valueIterator();
-        while (it.next()) |ep| {
-            const e = ep.*;
-            if (kernelPinned(e, now_ns)) continue;
-            victims.append(self.gpa, e) catch break;
-            if (victims.items.len >= max) break;
-        }
-        for (victims.items) |e| {
-            out.ensureUnusedCapacity(self.gpa, 1) catch break;
-            kept.ensureUnusedCapacity(self.gpa, 1) catch break;
-            out.appendAssumeCapacity(e.object);
-            e.pins += 1;
-            kept.appendAssumeCapacity(e);
-            self.removeLocked(e);
+        var cur = self.lru_head;
+        var taken: usize = 0;
+        while (cur) |e| {
+            const next = e.lru_next;
+            if (!kernelPinned(e, now_ns)) {
+                out.ensureUnusedCapacity(self.gpa, 1) catch break;
+                kept.ensureUnusedCapacity(self.gpa, 1) catch break;
+                out.appendAssumeCapacity(e.object);
+                e.pins += 1;
+                kept.appendAssumeCapacity(e);
+                self.removeLocked(e);
+                taken += 1;
+                if (taken >= max) break;
+            }
+            cur = next;
         }
     }
 
@@ -1142,6 +1202,130 @@ pub const Reader = struct {
             .recalled_mid_fetch => .recalled_mid_fetch,
             .oversize => error.Oversize,
         };
+    }
+
+    /// Best-effort batched inode+xattr prefetch (`token_grant_batch`, used by
+    /// foreign `readdirplus`): skips already-resident entries, snapshots
+    /// `revoke_gen` for the rest under ONE lock, sends ONE batch RPC per up to
+    /// `TOKEN_GRANT_BATCH_MAX` objects, and installs every `.granted` entry
+    /// under the exact install-under-generation law. Any item that returns
+    /// `.fallback`/`.gone`/`.not_holder` or misses is simply left uncached for
+    /// the caller's normal `serve()` path.
+    pub fn prefetchInodes(self: *Reader, io: Io, objects: []const Object) void {
+        if (objects.len == 0) return;
+        if (!self.lease.live(self.lease.ctx, clock.monotonicNs())) return;
+        if (!self.channel_ok.load(.acquire)) return;
+        _ = self.drainExpiredReleases(io);
+        var off: usize = 0;
+        while (off < objects.len) {
+            const chunk_end = @min(off + verbs.TOKEN_GRANT_BATCH_MAX, objects.len);
+            const chunk = objects[off..chunk_end];
+            off = chunk_end;
+
+            var ask_objs: [verbs.TOKEN_GRANT_BATCH_MAX]Object = undefined;
+            var ask_gens: [verbs.TOKEN_GRANT_BATCH_MAX]u64 = undefined;
+            const n_ask = self.cache.uncachedWithGens(io, chunk, &ask_objs, &ask_gens);
+            if (n_ask == 0) continue;
+
+            const t0 = clock.monotonicNs();
+            const rep = self.link.call(self.link.ctx, .{ .token_grant_batch = .{
+                .head = .{ .volume = self.volume, .n = @intCast(n_ask), .reserved = 0, .client_id = self.client_id },
+                .items = ask_objs[0..n_ask],
+            } }) catch |err| {
+                switch (err) {
+                    error.StaleHolderView, error.Deferred => {},
+                    else => self.noteRoundFailed(),
+                }
+                if (err == error.Deferred) {
+                    _ = self.drainExpiredReleases(io);
+                    self.releaseColdForPressure(io, PRESSURE_COLD_RELEASE_BATCH);
+                }
+                return;
+            };
+            self.noteRound();
+            stats.dlm_token_grant_rtt_ns.record(clock.monotonicNs() -| t0);
+
+            var retired: std.ArrayList(Object) = .empty;
+            defer retired.deinit(self.gpa);
+            var retired_kept: std.ArrayList(?*Entry) = .empty;
+            defer {
+                for (retired_kept.items) |k| if (k) |x| self.cache.unpin(io, x);
+                retired_kept.deinit(self.gpa);
+            }
+            var dropped: std.ArrayList(*Entry) = .empty;
+            defer dropped.deinit(self.gpa);
+
+            var it = rep.token_grant_batch.items();
+            while (it.next()) |item| {
+                if (item.head.kind != @backingInt(verbs.BatchGrantKind.granted)) continue;
+                const gen0: u64 = blk: {
+                    for (ask_objs[0..n_ask], ask_gens[0..n_ask]) |ao, ag| {
+                        if (ao == item.head.object) break :blk ag;
+                    }
+                    continue;
+                };
+                const attrs = record.InodeValue.decode(&std.mem.toBytes(item.head.attrs)) catch continue;
+                const e = self.gpa.create(Entry) catch break;
+                e.* = .{
+                    .arena = std.heap.ArenaAllocator.init(self.gpa),
+                    .object = item.head.object,
+                    .attrs = attrs,
+                    .size_epoch = item.head.size_epoch,
+                    .write_epoch = item.head.write_epoch,
+                    .xattrs = &.{},
+                    .xattrs_complete = true,
+                    .dir = null,
+                    .bytes = table.TOKEN_ENTRY_BYTES,
+                };
+                var consumed = false;
+                defer if (!consumed) e.destroy();
+                const arena = e.arena.allocator();
+                var xattrs: std.ArrayList(Xattr) = .empty;
+                var xs = item.xattrs();
+                var ok = true;
+                while (xs.next()) |x| {
+                    const name = arena.dupe(u8, x.name) catch {
+                        ok = false;
+                        break;
+                    };
+                    const value = arena.dupe(u8, x.value) catch {
+                        ok = false;
+                        break;
+                    };
+                    xattrs.append(arena, .{ .name = name, .value = value }) catch {
+                        ok = false;
+                        break;
+                    };
+                    e.bytes += name.len + value.len;
+                }
+                if (!ok or e.bytes > self.cache.budget_bytes) continue;
+                e.xattrs = xattrs.items;
+
+                // O(1) eviction only when this entry actually crosses budget.
+                if (self.cache.bytesHeld(io) + e.bytes > self.cache.budget_bytes) {
+                    self.cache.evictToBudget(io, e.bytes, &retired, &retired_kept, &dropped) catch continue;
+                    if (dropped.items.len != 0) {
+                        self.purgeDropped(io, dropped.items);
+                        dropped.clearRetainingCapacity();
+                    }
+                    if (retired.items.len != 0) {
+                        self.releaseRetired(retired.items, retired_kept.items);
+                        for (retired_kept.items) |k| if (k) |x| self.cache.unpin(io, x);
+                        retired.clearRetainingCapacity();
+                        retired_kept.clearRetainingCapacity();
+                    }
+                }
+                consumed = true;
+                switch (self.cache.install(io, e, gen0)) {
+                    .installed => |inst| {
+                        self.cache.unpin(io, inst);
+                        stats.dlm_token_grants.inc();
+                    },
+                    .recalled_mid_fetch, .oversize => {},
+                }
+            }
+            self.purgeDisplaced(io);
+        }
     }
 
     /// The map-bearing entries installs displaced leave as drops do: their
@@ -1575,4 +1759,53 @@ test "Entry: pageAfter is the strict cookie successor; lookupName finds by full 
     try testing.expectEqual(@as(u64, 21), eh.lookupNameByHash(h2, "beta").?.child_ino);
     try testing.expectEqual(@as(?DirRecord, null), eh.lookupNameByHash(h1, "missing"));
     try testing.expectEqual(@as(?DirRecord, null), eh.lookupNameByHash(150, "missing"));
+}
+
+test "Cache intrusive Clock eviction: O(1) eviction across 4,096 installs keeps exact byte/count closure and preserves used hot entries" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const cap_entries: usize = 256;
+    var c = Cache.init(gpa, cap_entries * table.TOKEN_ENTRY_BYTES);
+    defer c.deinit();
+    c.kernel_pin_ns = 0;
+
+    var out: std.ArrayList(Object) = .empty;
+    defer out.deinit(gpa);
+    var kept: std.ArrayList(?*Entry) = .empty;
+    defer kept.deinit(gpa);
+    var dropped: std.ArrayList(*Entry) = .empty;
+    defer dropped.deinit(gpa);
+
+    // Install 4,096 entries while repeatedly touching object 1 so Clock gives it second chances.
+    var evicted_total: usize = 0;
+    for (1..4097) |i| {
+        const obj: Object = @intCast(i);
+        if (i > 1 and i % 128 == 0) {
+            if (c.probe(io, 1, .{})) |hit| c.unpin(io, hit);
+        }
+        try c.evictToBudget(io, table.TOKEN_ENTRY_BYTES, &out, &kept, &dropped);
+        try testing.expectEqual(@as(usize, 0), dropped.items.len);
+        for (kept.items) |k| if (k) |x| c.unpin(io, x);
+        evicted_total += out.items.len;
+        out.clearRetainingCapacity();
+        kept.clearRetainingCapacity();
+        const e = try gpa.create(Entry);
+        e.* = .{ .arena = std.heap.ArenaAllocator.init(gpa), .object = obj, .attrs = .{}, .xattrs = &.{}, .xattrs_complete = true, .dir = null, .bytes = table.TOKEN_ENTRY_BYTES };
+        const inst = c.install(io, e, 0).installed;
+        c.unpin(io, inst);
+    }
+    try testing.expectEqual(cap_entries, c.count(io));
+    try testing.expectEqual(@as(u64, cap_entries * table.TOKEN_ENTRY_BYTES), c.bytesHeld(io));
+    try testing.expectEqual(@as(usize, 4096 - cap_entries), evicted_total);
+    // Object 1 was kept hot and survived all 3,840 evictions.
+    const hot = c.probe(io, 1, .{}).?;
+    c.unpin(io, hot);
+    // Verify intrusive list count matches hash map count exactly.
+    var fwd: usize = 0;
+    var cur = c.lru_head;
+    while (cur) |e| {
+        fwd += 1;
+        cur = e.lru_next;
+    }
+    try testing.expectEqual(cap_entries, fwd);
 }

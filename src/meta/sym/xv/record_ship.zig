@@ -840,6 +840,7 @@ pub fn RecordShipService(comptime Store: type) type {
                 return .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.gone), .clipped = 0, .reserved = @splat(0), .new_size = 0 } } };
             };
             const face = self.merge_face.load(.acquire) orelse return service.Answer.rejected("merge_blocks face not armed");
+            const t0 = clock.monotonicNs();
             const res = face.merge(face.ctx, r.head.ino, r) catch |e| return switch (e) {
                 error.SlotMoved => .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.slot_moved), .clipped = 0, .reserved = @splat(0), .new_size = 0 } } },
                 error.Gone => blk: {
@@ -863,7 +864,8 @@ pub fn RecordShipService(comptime Store: type) type {
                     stats.record_served.inc();
                     stats.foreign_publish_served.inc();
                     if (self.served_ship) |ss| if (req.peer) |p| {
-                        _ = ss.note(ss.ctx, route_table.slotOf(r.head.ino), p, null);
+                        const wall_ns = @max(clock.monotonicNs() -| t0, 1);
+                        _ = ss.note(ss.ctx, route_table.slotOf(r.head.ino), p, null, wall_ns);
                     };
                     self.sink.noteServedData(r.head.ino);
                     return .{ .ok = .{ .merge_blocks = .{ .kind = @backingInt(verbs.MergeBlocksReplyKind.served), .clipped = s.clipped, .reserved = @splat(0), .new_size = s.new_size } } };
@@ -908,6 +910,7 @@ pub fn RecordShipService(comptime Store: type) type {
                     break :blk .{ .publish_layout = .{ .value = r.value, .proofs = r.proofs, .promote = r.head.flags & verbs.RECORD_SHIP_PUBLISH_PROMOTE != 0, .expected_write_epoch = r.head.expected_write_epoch } };
                 },
             };
+            const t0 = clock.monotonicNs();
             const rep = self.apply(r.head.ino, call) catch |e| return switch (e) {
                 error.SlotMoved => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.slot_moved), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) } } },
                 error.Gone => .{ .ok = .{ .record_ship = .{ .kind = @backingInt(verbs.RecordShipReplyKind.gone), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) } } },
@@ -932,8 +935,9 @@ pub fn RecordShipService(comptime Store: type) type {
             };
             const obj_slot = route_table.slotOf(r.head.ino);
             const req_hint: ?ops.AppenderId = if (r.head.requester_id_plus1 != 0) r.head.requester_id_plus1 - 1 else null;
+            const wall_ns = @max(clock.monotonicNs() -| t0, 1);
             const offered_holder: ?ops.AppenderId = if (self.served_ship) |ss|
-                if (req.peer) |p| ss.note(ss.ctx, obj_slot, p, req_hint) else null
+                if (req.peer) |p| ss.note(ss.ctx, obj_slot, p, req_hint, wall_ns) else null
             else
                 null;
             var w: verbs.RecordShipReply = .{ .kind = @backingInt(verbs.RecordShipReplyKind.served), .has_inode = 0, .inode = std.mem.zeroes(verbs.InodeValueWire) };

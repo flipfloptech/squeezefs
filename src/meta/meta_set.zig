@@ -1902,7 +1902,7 @@ test "rotor mints and mint windows evacuate a slot receiving foreign ships so lo
     try testing.expectEqual(pressured_slot, route_table.slotOfEffective(second));
     // A remote peer ships an op into `pressured_slot`: caller 101's window
     // and rotor census must immediately evacuate `pressured_slot`.
-    _ = set.volumeOfSlot(pressured_slot).slots.noteWireShip(pressured_slot, 7);
+    _ = set.volumeOfSlot(pressured_slot).slots.noteWireShip(pressured_slot, 7, 0);
     for (0..16) |_| {
         const next = try set.allocateIno(set.effectiveIno(inos.ROOT_INO), true, false, 101, .file);
         try testing.expect(route_table.slotOfEffective(next) != pressured_slot);

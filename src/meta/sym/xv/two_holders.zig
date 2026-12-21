@@ -2015,6 +2015,46 @@ test "ship_fsync and ship_write propagate POSIX user refusals (NoSpaceLeft, Quot
     try testing.expectEqual(trips0, wire_stats.cluster_wire_service_refusals.load());
 }
 
+test "StepService.serveStep and RecordShipService.serve report non-zero wall_ns to ServedShipSink for Judge.foldShip" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    var view: HolderView = .{};
+    var rs_b: RecordShipService = .{ .plane = &f.b.plane, .sink = view.sink() };
+    rs_b.register(&f.b.svc);
+
+    const Recorder = struct {
+        calls: u32 = 0,
+        last_wall_ns: u64 = 0,
+        fn note(ctx: *anyopaque, _: u16, _: verbs.WireIdentity, _: ?ops.AppenderId, wall_ns: u64) ?ops.AppenderId {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.last_wall_ns = wall_ns;
+            return null;
+        }
+    };
+    var rec: Recorder = .{};
+    f.b.step_svc.served_ship = .{ .ctx = &rec, .note = &Recorder.note };
+    rs_b.served_ship = .{ .ctx = &rec, .note = &Recorder.note };
+
+    // 1) Cross-owner StepService.serveStep (create on B's slot 3) feeds wall_ns >= 1.
+    const dir = gino(60, 3);
+    try f.b.seedDir(dir);
+    const child = try f.a.create(dir, "step-wall", S.IFREG | 0o644);
+    try testing.expect(child != 0);
+    try testing.expect(rec.calls >= 1);
+    try testing.expect(rec.last_wall_ns >= 1);
+
+    // 2) RecordShipService.serve (setattr on B's slot 3 file) also feeds wall_ns >= 1.
+    const file = gino(61, 3);
+    try f.b.seedFile(file, 1);
+    const calls_before = rec.calls;
+    rec.last_wall_ns = 0;
+    _ = try record_ship.ship(f.a.plane.resolver, 0, file, .{ .setattr = .{ .mode = 0o100600, .ctime = 200 } }, 0);
+    try testing.expectEqual(calls_before + 1, rec.calls);
+    try testing.expect(rec.last_wall_ns >= 1);
+}
+
 test "the stats family names every instrument of the xv namespaces" {
     var buf: [65536]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);

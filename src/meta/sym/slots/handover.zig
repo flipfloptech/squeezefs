@@ -329,8 +329,8 @@ pub const Judge = struct {
     window: DominanceWindow,
     t_idle_ns: u64,
     cooldown_ns: u64,
-    /// Single-writer words under the handover mutex (spec §9 Q15: the
-    /// folds are CAS-free because the mutex serializes them).
+    /// Lock-free atomic EWMA words: `foldShip` runs concurrently across wire
+    /// service lanes while `foldHandover` runs under the handover mutex.
     ewma_handover_ns: std.atomic.Value(u64) = .init(0),
     ewma_ship_ns: std.atomic.Value(u64) = .init(0),
 
@@ -340,6 +340,15 @@ pub const Judge = struct {
 
     pub fn deinit(self: *Judge) void {
         self.window.deinit();
+    }
+
+    fn ewmaFoldAtomic(slot: *std.atomic.Value(u64), sample: u64) void {
+        var cur = slot.load(.acquire);
+        while (true) {
+            const next = ewmaFold(cur, sample);
+            // AcqRel pairs with concurrent fold/seed/nFloorNow loads and CAS stores.
+            cur = slot.cmpxchgWeak(cur, next, .acq_rel, .acquire) orelse return;
+        }
     }
 
     /// The cold start: `4 × barrier + 3 × rtt` for the handover, one ship
@@ -355,12 +364,12 @@ pub const Judge = struct {
     }
 
     pub fn foldHandover(self: *Judge, wall_ns: u64) void {
-        self.ewma_handover_ns.store(ewmaFold(self.ewma_handover_ns.load(.acquire), wall_ns), .release);
+        ewmaFoldAtomic(&self.ewma_handover_ns, wall_ns);
         stats.slot_offer_n_floor.set(self.nFloorNow());
     }
 
     pub fn foldShip(self: *Judge, wall_ns: u64) void {
-        self.ewma_ship_ns.store(ewmaFold(self.ewma_ship_ns.load(.acquire), @max(wall_ns, 1)), .release);
+        ewmaFoldAtomic(&self.ewma_ship_ns, @max(wall_ns, 1));
         stats.slot_offer_n_floor.set(self.nFloorNow());
     }
 
@@ -1096,4 +1105,27 @@ test "handover defers cleanly at step 1c when the departing slot has active data
     try testing.expectEqual(@as(u32, 2), f.data_clean_checks);
     try testing.expectEqual(@as(u32, 1), f.released);
     try testing.expectEqual(lt.State.unleased, f.table.view(5).state);
+}
+
+test "Judge.foldShip keeps N_floor bounded under loaded handover latencies instead of exploding against stale 300 us cold seed" {
+    const gpa = testing.allocator;
+    const table = try LeaseTable.init(gpa);
+    defer table.deinit();
+    var judge = Judge.init(gpa, table, T_IDLE_DEFAULT_NS, recallCooldownNs(null, T_IDLE_DEFAULT_NS));
+    defer judge.deinit();
+
+    // Seed with cold values (1 ms barrier, 300 us ship -> handover 4.9 ms, N_floor = 17).
+    const us = std.time.ns_per_us;
+    const ms = std.time.ns_per_ms;
+    judge.seed(1 * ms, 300 * us);
+    try testing.expectEqual(@as(u64, 17), judge.nFloorNow());
+
+    // Without foldShip, loaded handovers (200 ms) explode N_floor to ~667!
+    for (0..32) |_| judge.foldHandover(200 * ms);
+    try testing.expect(judge.nFloorNow() > 600);
+
+    // Folding real loaded ship wall times (4 ms) pulls N_floor right back to ~50.
+    for (0..32) |_| judge.foldShip(4 * ms);
+    const nf = judge.nFloorNow();
+    try testing.expect(nf >= 45 and nf <= 55);
 }

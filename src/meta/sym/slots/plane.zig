@@ -349,7 +349,8 @@ pub const Plane = struct {
     /// `ReleaseSlot`). Answers the holder when an offer stands for
     /// `requester` (freshly made or already standing), so the wire reply
     /// carries the fast offer hint immediately.
-    pub fn noteWireShip(self: *Plane, slot: u16, requester: AppenderId) ?AppenderId {
+    pub fn noteWireShip(self: *Plane, slot: u16, requester: AppenderId, wall_ns: u64) ?AppenderId {
+        if (wall_ns != 0) self.judge.foldShip(wall_ns);
         const holder = self.table.view(slot).holder;
         return if (self.noteShip(slot, holder, requester, true)) holder else null;
     }
@@ -863,6 +864,28 @@ pub const Plane = struct {
         self.onCarriageOffered(slot, holder);
     }
 
+    pub const AcceptResult = enum { accepted, retry_later, give_up };
+
+    /// Non-blocking single attempt to accept an offered slot. Used directly by
+    /// `JoinedHalf.follow` with a deferred retry queue so mutual joiner-to-joiner
+    /// handovers never block each other's outgoing releases behind synchronous sleeps.
+    pub fn tryAcceptOfferOnce(self: *Plane, slot: u16, holder: u32) AcceptResult {
+        const j = self.joined orelse return .give_up;
+        if (self.table.view(slot).leasedBy(self.me)) return .accepted;
+        if (j.left.load(.acquire) or self.be.cv.isClosing()) return .give_up;
+        if (self.firstTouchWire(j, slot)) |_| {
+            join_ladder_mod.stats.joined_wire_offers_accepted.inc();
+            return .accepted;
+        } else |e| {
+            const retry = switch (e) {
+                error.Deferred => true,
+                error.SlotBusy => holder != 0 and self.table.view(slot).holder == holder,
+                else => false,
+            };
+            return if (retry) .retry_later else .give_up;
+        }
+    }
+
     /// Accept an offered slot (either from the fast `StepOutcome`/`RecordShipReply`
     /// offer hint or from the membership renewal carriage). When the holder is
     /// a peer joiner (`holder != 0`), its `OfferSlot` + `ReleaseSlot` runs
@@ -870,25 +893,16 @@ pub const Plane = struct {
     /// while `holder` still owns the slot before giving up until the next hint
     /// or renewal beat.
     pub fn onCarriageOffered(self: *Plane, slot: u16, holder: u32) void {
-        const j = self.joined orelse return;
-        if (self.table.view(slot).leasedBy(self.me)) return;
         const backoffs_ms = [_]u64{ 5, 10, 15, 25, 45, 100 };
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            if (self.table.view(slot).leasedBy(self.me)) return;
-            if (j.left.load(.acquire) or self.be.cv.isClosing()) return;
-            if (self.firstTouchWire(j, slot)) |_| {
-                join_ladder_mod.stats.joined_wire_offers_accepted.inc();
-                return;
-            } else |e| {
-                const retry = switch (e) {
-                    error.Deferred => true,
-                    error.SlotBusy => holder != 0 and self.table.view(slot).holder == holder,
-                    else => false,
-                };
-                if (!retry or attempt >= backoffs_ms.len) return;
-                const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = @intCast(backoffs_ms[attempt] * std.time.ns_per_ms) };
-                _ = std.os.linux.nanosleep(&ts, null);
+            switch (self.tryAcceptOfferOnce(slot, holder)) {
+                .accepted, .give_up => return,
+                .retry_later => {
+                    if (attempt >= backoffs_ms.len) return;
+                    const ts: std.os.linux.timespec = .{ .sec = 0, .nsec = @intCast(backoffs_ms[attempt] * std.time.ns_per_ms) };
+                    _ = std.os.linux.nanosleep(&ts, null);
+                },
             }
         }
     }

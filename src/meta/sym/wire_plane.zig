@@ -431,8 +431,8 @@ const JoinedHalf = struct {
         futex.wakeOne(&self.follow_wake);
     }
 
-    fn waitFollow(self: *JoinedHalf, seen: u32) void {
-        _ = futex.waitTimeout(&self.follow_wake, seen, TICK_MS * std.time.ns_per_ms);
+    fn waitFollow(self: *JoinedHalf, seen: u32, max_wait_ns: u64) void {
+        _ = futex.waitTimeout(&self.follow_wake, seen, @min(TICK_MS * std.time.ns_per_ms, max_wait_ns));
     }
 
     fn pushOffer(self: *JoinedHalf, slot: u16, holder: u32) void {
@@ -452,10 +452,81 @@ const JoinedHalf = struct {
         self.wakeFollow();
     }
 
+    /// Bounded non-blocking retry queue for incoming slot offers whose holder
+    /// (another joiner) has not finished its async release yet. Kept local to
+    /// the follower thread so retries never sleep across outgoing handovers.
+    const PendingOfferQueue = struct {
+        const CAP = OfferQueue.CAP;
+        const BACKOFFS_MS = [_]u64{ 5, 10, 15, 25, 45, 100 };
+
+        const Entry = struct {
+            slot: u16,
+            holder: u32,
+            attempt: u8,
+            next_try_ns: u64,
+        };
+
+        items: [CAP]Entry = undefined,
+        len: usize = 0,
+
+        fn schedule(self: *PendingOfferQueue, slot: u16, holder: u32, attempt: u8, now_ns: u64) void {
+            if (attempt >= BACKOFFS_MS.len) return;
+            const next_ns = now_ns + BACKOFFS_MS[attempt] * std.time.ns_per_ms;
+            for (self.items[0..self.len]) |*e| {
+                if (e.slot == slot) {
+                    e.holder = holder;
+                    e.attempt = attempt;
+                    e.next_try_ns = @min(e.next_try_ns, next_ns);
+                    return;
+                }
+            }
+            if (self.len < CAP) {
+                self.items[self.len] = .{ .slot = slot, .holder = holder, .attempt = attempt, .next_try_ns = next_ns };
+                self.len += 1;
+            }
+        }
+
+        fn remove(self: *PendingOfferQueue, slot: u16) void {
+            var i: usize = 0;
+            while (i < self.len) {
+                if (self.items[i].slot == slot) {
+                    self.len -= 1;
+                    self.items[i] = self.items[self.len];
+                    return;
+                }
+                i += 1;
+            }
+        }
+
+        fn takeDue(self: *PendingOfferQueue, now_ns: u64, out: *[CAP]Entry) []Entry {
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < self.len) {
+                if (self.items[i].next_try_ns <= now_ns) {
+                    out[n] = self.items[i];
+                    n += 1;
+                    self.len -= 1;
+                    self.items[i] = self.items[self.len];
+                } else {
+                    i += 1;
+                }
+            }
+            return out[0..n];
+        }
+
+        fn earliestNs(self: *const PendingOfferQueue) ?u64 {
+            if (self.len == 0) return null;
+            var best: u64 = self.items[0].next_try_ns;
+            for (self.items[1..self.len]) |e| best = @min(best, e.next_try_ns);
+            return best;
+        }
+    };
+
     /// The follower: the member's wire duties besides the renewal, in the
-    /// beat's order — a reclaim's follow-up, the carried offers, joiner
-    /// handover releases, the census, the set-config learn. Ends with the
-    /// beat, or at the poison.
+    /// beat's order — a reclaim's follow-up, outgoing joiner handover releases
+    /// FIRST (so mutual joiner-to-joiner handovers never stall each other),
+    /// then non-blocking incoming offer accepts + due retries, the census, and
+    /// the set-config learn. Ends with the beat, or at the poison.
     fn follow(self: *JoinedHalf) void {
         var name_buf: thread_name.CommBuf = undefined;
         _ = thread_name.nameCurrentThread(&name_buf, "sqz-member-fol");
@@ -463,6 +534,8 @@ const JoinedHalf = struct {
         var grants_handled: u64 = 0;
         var offers: [OfferQueue.CAP]OfferQueue.Offer = undefined;
         var handovers: [OfferQueue.CAP]OfferQueue.Offer = undefined;
+        var pending_offers: PendingOfferQueue = .{};
+        var due_offers: [PendingOfferQueue.CAP]PendingOfferQueue.Entry = undefined;
         while (!self.stop.load(.acquire) and !self.follow_stop.load(.acquire)) {
             if (self.member.words.fenced.load(.acquire) or self.js.park_gate.isExpired()) return;
             self.holdFollowIfArmed();
@@ -474,11 +547,22 @@ const JoinedHalf = struct {
                 rejoins_handled = rejoins;
                 self.followReclaim(self.rejoin_epoch.load(.monotonic));
             }
-            for (self.offers.take(self.plane.io, &offers)) |o| {
-                self.plane.set.volumeOfSlot(o.slot).slots.onCarriageOffered(o.slot, o.holder);
-            }
+            // Drain outgoing releases BEFORE incoming offer accepts so two
+            // joiners handing slots to each other release immediately.
             for (self.handovers.take(self.plane.io, &handovers)) |h| {
                 self.plane.set.volumeOfSlot(h.slot).slots.completeJoinerOffer(h.slot, h.holder);
+            }
+            for (self.offers.take(self.plane.io, &offers)) |o| {
+                switch (self.plane.set.volumeOfSlot(o.slot).slots.tryAcceptOfferOnce(o.slot, o.holder)) {
+                    .accepted, .give_up => pending_offers.remove(o.slot),
+                    .retry_later => pending_offers.schedule(o.slot, o.holder, 0, clock.monotonicNs()),
+                }
+            }
+            for (pending_offers.takeDue(clock.monotonicNs(), &due_offers)) |d| {
+                switch (self.plane.set.volumeOfSlot(d.slot).slots.tryAcceptOfferOnce(d.slot, d.holder)) {
+                    .accepted, .give_up => {},
+                    .retry_later => pending_offers.schedule(d.slot, d.holder, d.attempt + 1, clock.monotonicNs()),
+                }
             }
             self.pullCensusIfDue();
             // The grant's set-config generation ahead of this daemon's
@@ -490,7 +574,14 @@ const JoinedHalf = struct {
                 if (g > lifecycle_stats.volume_config_generation.load()) self.plane.learnSetConfig(g);
             }
             self.maintainManagerLinks();
-            if (!self.stop.load(.acquire) and !self.follow_stop.load(.acquire)) self.waitFollow(wake_seen);
+            if (!self.stop.load(.acquire) and !self.follow_stop.load(.acquire)) {
+                const now_wait = clock.monotonicNs();
+                const wait_ns: u64 = if (pending_offers.earliestNs()) |due_ns|
+                    if (due_ns <= now_wait) 0 else due_ns - now_wait
+                else
+                    TICK_MS * std.time.ns_per_ms;
+                if (wait_ns != 0) self.waitFollow(wake_seen, wait_ns);
+            }
         }
     }
 
@@ -1081,7 +1172,7 @@ pub const WirePlane = struct {
     /// appender id on `slot`'s volume. Answers this holder's appender id when
     /// an offer stands for the requester so the wire reply carries the fast
     /// offer hint immediately.
-    fn servedShipFn(ctx: *anyopaque, slot: u16, peer: verbs.WireIdentity, requester_hint: ?u32) ?u32 {
+    fn servedShipFn(ctx: *anyopaque, slot: u16, peer: verbs.WireIdentity, requester_hint: ?u32, wall_ns: u64) ?u32 {
         const self: *WirePlane = @ptrCast(@alignCast(ctx));
         const be = self.set.volumeOfSlot(slot);
         const requester: u32 = if (be.sym) |s|
@@ -1090,7 +1181,7 @@ pub const WirePlane = struct {
             (requester_hint orelse return null)
         else
             return null;
-        return be.slots.noteWireShip(slot, requester);
+        return be.slots.noteWireShip(slot, requester, wall_ns);
     }
 
     /// Fast offer hint piggybacked on a `StepOutcome` / `RecordShipReply`:
@@ -4172,4 +4263,33 @@ test "foreignLayoutOf and foreignMapRecordOf refuse WouldBlock without dialing u
     try testing.expectError(error.WouldBlock, foreignLayoutOf(&divert, testing.io, testing.allocator, 42));
     try testing.expectError(error.WouldBlock, foreignMapRecordOf(&divert, testing.io, testing.allocator, 42, 0));
     try testing.expectEqual(@as(u32, 0), res.dials);
+}
+
+test "JoinedHalf.PendingOfferQueue schedules non-blocking retries with deduplication, due extraction, and bounded attempts" {
+    const ms = std.time.ns_per_ms;
+    var q: JoinedHalf.PendingOfferQueue = .{};
+    var out: [JoinedHalf.PendingOfferQueue.CAP]JoinedHalf.PendingOfferQueue.Entry = undefined;
+
+    try testing.expectEqual(@as(?u64, null), q.earliestNs());
+    q.schedule(7, 2, 0, 100 * ms); // due at 105 ms
+    q.schedule(9, 3, 1, 100 * ms); // due at 110 ms
+    // Duplicate slot 7 updates holder without growing length or delaying deadline.
+    q.schedule(7, 4, 0, 102 * ms);
+    try testing.expectEqual(@as(usize, 2), q.len);
+    try testing.expectEqual(@as(?u64, 105 * ms), q.earliestNs());
+
+    try testing.expectEqual(@as(usize, 0), q.takeDue(104 * ms, &out).len);
+    const due1 = q.takeDue(105 * ms, &out);
+    try testing.expectEqual(@as(usize, 1), due1.len);
+    try testing.expectEqual(@as(u16, 7), due1[0].slot);
+    try testing.expectEqual(@as(u32, 4), due1[0].holder);
+    try testing.expectEqual(@as(usize, 1), q.len);
+    try testing.expectEqual(@as(?u64, 110 * ms), q.earliestNs());
+
+    // Attempting past BACKOFFS_MS.len drops cleanly without enqueuing.
+    q.schedule(7, 4, JoinedHalf.PendingOfferQueue.BACKOFFS_MS.len, 200 * ms);
+    try testing.expectEqual(@as(usize, 1), q.len);
+    q.remove(9);
+    try testing.expectEqual(@as(usize, 0), q.len);
+    try testing.expectEqual(@as(?u64, null), q.earliestNs());
 }

@@ -248,7 +248,7 @@ pub const ServedInsertSink = struct {
 /// carry the fast offer hint immediately.
 pub const ServedShipSink = struct {
     ctx: *anyopaque,
-    note: *const fn (ctx: *anyopaque, slot: u16, peer: verbs.WireIdentity, requester_hint: ?AppenderId) ?AppenderId,
+    note: *const fn (ctx: *anyopaque, slot: u16, peer: verbs.WireIdentity, requester_hint: ?AppenderId, wall_ns: u64) ?AppenderId,
 };
 
 /// Test seams, read ONCE at the plane's init (never process statics).
@@ -1551,6 +1551,7 @@ pub fn StepService(comptime Store: type) type {
             const step = Step.fromRec(.{ .w = r.head.step, .name = r.name });
             const client = guards.clientOf(req.peer);
             const requester: ?AppenderId = if (self.requesterOf) |f| (if (req.peer) |p| f(p) else null) else null;
+            const t0 = clock.monotonicNs();
             const out = self.plane.serveStep(step, r.head.scope, client, requester, @bitCast(clock.realtimeCoarseNs())) catch |e| return switch (e) {
                 // The slot-moved class is the block's "not holder" word
                 // (`StaleHolderView` at the caller — a redirect, never a
@@ -1573,9 +1574,10 @@ pub fn StepService(comptime Store: type) type {
             // a handover offer.
             const step_slot = route_table.slotOf(step.homeIno());
             const req_hint: ?AppenderId = if (r.head.requester_id_plus1 != 0) @as(AppenderId, r.head.requester_id_plus1 - 1) else null;
+            const wall_ns = @max(clock.monotonicNs() -| t0, 1);
             const offered_holder: ?AppenderId = if (self.served_ship) |ss|
                 if (req.peer) |p|
-                    if (!self.plane.inStripingDomain(step.homeIno())) ss.note(ss.ctx, step_slot, p, req_hint) else null
+                    if (!self.plane.inStripingDomain(step.homeIno())) ss.note(ss.ctx, step_slot, p, req_hint, wall_ns) else null
                 else
                     null
             else

@@ -531,7 +531,7 @@ pub const VolumeBinding = struct {
     fn noteUnleasedFn(ctx: *anyopaque, slot: u16, state: cr.SlotState) Error!void {
         const self = self_(ctx);
         const be = self.be;
-        try be.guest_published.put(self.gpa, slot, .{ .addr = state.root.addr, .seq = state.root.seq });
+        try be.noteGuestPublished(slot, .{ .addr = state.root.addr, .seq = state.root.seq });
         if (be.stamp.native_slot != slot) be.stamp.installFloor(slot, state.cursor) catch return error.OutOfMemory;
         be.slots.cache.forget(slot);
     }
@@ -650,7 +650,7 @@ pub const VolumeBinding = struct {
         // A tree minted by this run whose root tree 0 never named: its
         // extent goes back at once.
         const r = t.rootPtr();
-        const published = be.guest_published.get(slot) != null;
+        const published = be.guestPublished(slot) != null;
         be.trees_lock.lockUncancelable(be.io);
         be.trees.remove(t) catch {};
         be.trees_lock.unlock(be.io);

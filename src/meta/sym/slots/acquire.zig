@@ -469,6 +469,11 @@ pub const Seams = struct {
     /// (the closure reads the images as granted on the way in, returned on
     /// the way out). Null = no in-process region besides the manager's.
     regionImagesMoved: ?*const fn (ctx: *anyopaque, appender_id: AppenderId, extents: []const u64, dir: manager.Manager.ImagesMove) Allocator.Error!void = null,
+    /// Fold live manager-maintained state (live root, node count, cursor
+    /// cell, ring-0 seq frontier) into an unleased slot's tree-0 grant words
+    /// before granting it to a new lessee, covering any in-place writes ring 0
+    /// made while the slot was unleased. Null = the RAM harnesses.
+    unleasedLiveWords: ?*const fn (ctx: *anyopaque, slot: u16, base: SlotWords) SlotWords = null,
 };
 
 pub const Grant = struct { slot: u16, g: u32, words: SlotWords };
@@ -576,11 +581,16 @@ pub const Verbs = struct {
         if (self.mgr.lease != .held) return error.Refused;
     }
 
-    /// The grant-time words of an unleased slot: tree 0's record, else the
-    /// virgin words (an empty slot owns no extent).
+    /// The grant-time words of an unleased slot: tree 0's record folded with
+    /// any live manager-maintained state (in-place writes/allocations ring 0
+    /// made while unleased), else the virgin words (an empty slot owns no extent).
     fn grantWords(self: *Verbs, slot: u16) Error!SlotWords {
-        const s = (try self.readState(slot)) orelse return .{};
-        return .{ .root = s.root, .cursor = @max(s.cursor, inos.LOCAL_INO_BASE), .extents = s.slot_tree_extents, .seq_floor = s.seq_floor };
+        const base: SlotWords = if (try self.readState(slot)) |s|
+            .{ .root = s.root, .cursor = @max(s.cursor, inos.LOCAL_INO_BASE), .extents = s.slot_tree_extents, .seq_floor = s.seq_floor }
+        else
+            .{};
+        if (self.seams.unleasedLiveWords) |f| return f(self.seams.ctx, slot, base);
+        return base;
     }
 
     // ---- the custody move of the trees' images (T1 / T5) ----

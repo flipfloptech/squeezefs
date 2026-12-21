@@ -632,6 +632,7 @@ pub const Plane = struct {
             .parkForRoom = null,
             .treeImages = treeImagesFn,
             .regionImagesMoved = regionImagesMovedFn,
+            .unleasedLiveWords = unleasedLiveWordsFn,
         }, m, a_max);
         self.m = m;
         self.a_max = a_max;
@@ -1172,6 +1173,7 @@ pub const Plane = struct {
                 const r = cur.rootPtr();
                 if (words.root.addr != 0 and r.addr == words.root.addr and r.seq == words.root.seq) {
                     cur.seedNodeCount(words.extents);
+                    be.noteGuestPublished(slot, .{ .addr = words.root.addr, .seq = words.root.seq }) catch {};
                     be.stamp.installFloor(slot, words.cursor) catch {};
                     return;
                 }
@@ -1180,6 +1182,7 @@ pub const Plane = struct {
         if (words.root.addr == 0) {
             if (!own_holder) {
                 if (be.slotTree(slot) != null) be.forgetTree(slot);
+                be.forgetGuestPublished(slot);
                 self.discardMovedNodes(slot);
             }
             return;
@@ -1198,7 +1201,27 @@ pub const Plane = struct {
             opened.destroy();
             return;
         };
+        // Tree 0 ALREADY records `words.root` (`releaseSlot` just landed it):
+        // mirror it into `guest_published` so C1b (`publishGuestRoots`) does
+        // not spuriously republish over the release record before the next
+        // grantee acquires the slot (matches recovery's `noteUnleasedFn`).
+        be.noteGuestPublished(slot, .{ .addr = words.root.addr, .seq = words.root.seq }) catch {};
         be.stamp.installFloor(slot, words.cursor) catch {};
+    }
+
+    fn unleasedLiveWordsFn(ctx: *anyopaque, slot: u16, base: lt.SlotWords) lt.SlotWords {
+        const self = self_(ctx);
+        const be = self.be;
+        var w = base;
+        if (be.slotTree(slot)) |t| {
+            const r = t.rootPtr();
+            w.root = .{ .addr = r.addr, .seq = r.seq };
+            const cnt: u32 = @intCast(@min(t.nodeCount(), std.math.maxInt(u32)));
+            if (cnt != 0) w.extents = cnt;
+            w.seq_floor = @max(w.seq_floor, be.reg.seqFrontier(&be.core));
+        }
+        if (be.stamp.cursorSnapshot(slot)) |c| w.cursor = @max(w.cursor, c);
+        return w;
     }
 
     /// `Seams.treeImages` (0003 §AD.1): the images of `slot`'s tree at

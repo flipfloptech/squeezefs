@@ -488,8 +488,15 @@ pub const KvBackend = struct {
     stamp: *stamp_cell.StampCell,
     /// The durable `slot_state` copy of every guest root (seeded from tree
     /// 0 at open; a root the tree moved past is republished at the next
-    /// cycle's C1b).
+    /// cycle's C1b). Protected by `guest_published_lock` because live
+    /// releases (`adoptUnleasedTree` under `verbs_lock`) and checkpoint
+    /// cycles (`publishGuestRoots` under `smo_lock`) both maintain it.
     guest_published: std.AutoHashMapUnmanaged(u16, tree.RootPtr) = .empty,
+    guest_published_lock: Io.Mutex = .init,
+    /// True only while the current `smo_lock` holder entered the checkpoint
+    /// cycle from `Manager.structuralDoor` (which already holds `verbs_lock`).
+    /// Guarded by `smo_lock`.
+    cycle_holds_verbs: bool = false,
     /// The cursor floors tree 0's `slot_state` records carried at open.
     guest_cursor_floors: std.AutoHashMapUnmanaged(u16, u64) = .empty,
     /// A reader's last `RootStale`: what the refusal names.
@@ -1615,7 +1622,9 @@ pub const KvBackend = struct {
             i -= 1;
             try be.trees.remove(old[i]);
         }
+        be.guest_published_lock.lockUncancelable(be.io);
         be.guest_published.clearRetainingCapacity();
+        be.guest_published_lock.unlock(be.io);
         be.guest_cursor_floors.clearRetainingCapacity();
     }
 
@@ -1830,6 +1839,24 @@ pub const KvBackend = struct {
         defer be.trees_lock.unlock(be.io);
         const t = be.trees.find(.{ .slot = key.guestForestSlot(slot) }) orelse return;
         be.trees.remove(t) catch return;
+        be.forgetGuestPublished(slot);
+    }
+
+    pub fn guestPublished(be: *KvBackend, slot: u16) ?tree.RootPtr {
+        be.guest_published_lock.lockUncancelable(be.io);
+        defer be.guest_published_lock.unlock(be.io);
+        return be.guest_published.get(slot);
+    }
+
+    pub fn noteGuestPublished(be: *KvBackend, slot: u16, root: tree.RootPtr) Allocator.Error!void {
+        be.guest_published_lock.lockUncancelable(be.io);
+        defer be.guest_published_lock.unlock(be.io);
+        try be.guest_published.put(be.gpa, slot, root);
+    }
+
+    pub fn forgetGuestPublished(be: *KvBackend, slot: u16) void {
+        be.guest_published_lock.lockUncancelable(be.io);
+        defer be.guest_published_lock.unlock(be.io);
         _ = be.guest_published.remove(slot);
     }
 
@@ -2650,7 +2677,7 @@ pub const KvBackend = struct {
                 t.seedNodeCount(r.extents);
                 be.seq.raiseTo(root.seq);
                 try be.trees.add(t);
-                try be.guest_published.put(gpa, r.slot, root);
+                try be.noteGuestPublished(r.slot, root);
                 break;
             }
         }
@@ -2903,7 +2930,7 @@ pub const KvBackend = struct {
         be.smo_lock.lockUncancelable(be.io);
         defer be.smo_lock.unlock(be.io);
         for (extents.items) |ext| try be.smo_ctx.freePendingForced(ext, gate);
-        _ = be.guest_published.remove(slot);
+        be.forgetGuestPublished(slot);
     }
 
     /// Every node of `t` (the root, every interior, every leaf) as heap
@@ -2987,7 +3014,23 @@ pub const KvBackend = struct {
             const slot = routing.route_table.slotOfForestSlot(fs);
             if (be.slots.armed and be.slots.table.view(slot).state != .unleased) continue;
             const root = t.rootPtr();
-            if (be.guest_published.get(slot)) |p| if (p.addr == root.addr and p.seq == root.seq) continue;
+            if (be.guestPublished(slot)) |p| if (p.addr == root.addr and p.seq == root.seq) continue;
+            // Serialize tree-0 `slot_state` updates with slot-lease verbs so
+            // C1b never races `acquireSlots`/`releaseSlot` and overwrites a
+            // newly granted `.leased` row with `.unleased`. A non-blocking
+            // `tryLock` preserves the `verbs_lock -> smo_lock` lock order (no
+            // AB-BA deadlock); if a verb holds `verbs_lock`, defer this slot
+            // to the next cycle (`unpublishedGuestFloor` keeps the tail safe).
+            var took_verbs = false;
+            if (be.slots.armed and !be.cycle_holds_verbs) {
+                if (be.sym) |set| {
+                    if (!set.manager.verbs_lock.tryLock()) continue;
+                    took_verbs = true;
+                }
+            }
+            defer if (took_verbs) be.sym.?.manager.verbs_lock.unlock(be.io);
+            if (be.slots.armed and be.slots.table.view(slot).state != .unleased) continue;
+            if (be.guestPublished(slot)) |p| if (p.addr == root.addr and p.seq == root.seq) continue;
             _ = be.writeSlotStateEntry(slot, root) catch |e| switch (e) {
                 // A ring a storm filled: the root stays pending (the next C4b
                 // retries), and `unpublishedGuestFloor` holds the tail under it.
@@ -3000,7 +3043,7 @@ pub const KvBackend = struct {
                 error.JournalWriteFailed => return error.Io,
                 else => |other| return other,
             };
-            try be.guest_published.put(be.gpa, slot, root);
+            try be.noteGuestPublished(slot, root);
         }
         if (test_seams.after_guest_roots) |h| h.call(h.ctx);
     }
@@ -3018,7 +3061,7 @@ pub const KvBackend = struct {
             const slot = routing.route_table.slotOfForestSlot(fs);
             if (be.slots.armed and be.slots.table.view(slot).state != .unleased) continue;
             const root = t.rootPtr();
-            if (be.guest_published.get(slot)) |p| if (p.addr == root.addr and p.seq == root.seq) continue;
+            if (be.guestPublished(slot)) |p| if (p.addr == root.addr and p.seq == root.seq) continue;
             floor = @min(floor, t.rootFloor());
         }
         return floor;
@@ -3044,12 +3087,41 @@ pub const KvBackend = struct {
     /// landed. Returns the entry's position (the pending-free gate of a
     /// teardown). The one-record shape of the SMO's own commit.
     fn writeSlotStateEntry(be: *KvBackend, slot: u16, root: ?tree.RootPtr) Error!u64 {
-        const cursor = be.stamp.cursorSnapshot(slot) orelse inos.LOCAL_INO_BASE;
-        // An unleased tree keeps the generation tree 0 already names (a
-        // republish never resets `g` under a live lease history).
-        var st = slot_state.unleased(if (root) |r| r.addr else 0, if (root) |r| r.seq else 0, cursor);
+        const r = root orelse return be.writeSlotStateRecord(slot, null);
+        // Preserve every durable unleased field (`g`, `cursor`, `slot_tree_extents`,
+        // `last_written`, `seq_floor`) so a root republish never zeroes a prior
+        // lessee's `seq_floor` or extent census (Bug F5). Under an armed plane,
+        // also fold in ring 0's current `seqFrontier` so the next lessee's seq
+        // space strictly dominates anything the manager wrote while unleased.
+        var cur: ?slot_state.SlotState = null;
+        if (be.lookup(be.gpa, key.TREE_CONTROL, slot_state.keyOf(slot).slice()) catch null) |raw| {
+            defer be.gpa.free(raw);
+            cur = slot_state.decode(raw) catch null;
+        }
+        if (be.slots.armed) {
+            if (cur) |c| if (c.variant != .unleased) return be.core.headPos();
+        }
+        const recorded = be.slots.table.wordsOf(slot);
+        var cursor = be.stamp.cursorSnapshot(slot) orelse inos.LOCAL_INO_BASE;
+        cursor = @max(cursor, recorded.cursor);
+        if (cur) |c| cursor = @max(cursor, c.cursor);
+        var st = slot_state.unleased(r.addr, r.seq, cursor);
         st.g = be.slots.table.gOf(slot);
-        return be.writeSlotStateRecord(slot, if (root != null) st else null);
+        if (cur) |c| {
+            st.g = @max(st.g, c.g);
+            st.last_written = c.last_written;
+            st.slot_tree_extents = c.slot_tree_extents;
+            st.seq_floor = c.seq_floor;
+        }
+        if (be.slotTree(slot)) |t| {
+            const cnt: u32 = @intCast(@min(t.nodeCount(), std.math.maxInt(u32)));
+            if (cnt != 0) st.slot_tree_extents = cnt;
+        } else if (st.slot_tree_extents == 0) {
+            st.slot_tree_extents = recorded.extents;
+        }
+        st.seq_floor = @max(st.seq_floor, recorded.seq_floor);
+        if (be.slots.armed) st.seq_floor = @max(st.seq_floor, be.reg.seqFrontier(&be.core));
+        return be.writeSlotStateRecord(slot, st);
     }
 
     /// The lease plane's form: the record verbatim (`Leased`/`Unleased` at
@@ -3269,6 +3341,18 @@ pub const KvBackend = struct {
         std.debug.assert(be.posture != .reader);
         be.smo_lock.lockUncancelable(be.io);
         defer be.smo_lock.unlock(be.io);
+        return be.cp.checkpointNow();
+    }
+
+    /// `checkpointNow` invoked from `Manager.structuralDoor` while the caller
+    /// already holds `Manager.verbs_lock`. Signals `publishGuestRoots` under
+    /// `smo_lock` not to re-acquire `verbs_lock`.
+    pub fn checkpointNowWithVerbsHeld(be: *KvBackend) checkpoint_cycle.CycleError!void {
+        std.debug.assert(be.posture != .reader);
+        be.smo_lock.lockUncancelable(be.io);
+        defer be.smo_lock.unlock(be.io);
+        be.cycle_holds_verbs = true;
+        defer be.cycle_holds_verbs = false;
         return be.cp.checkpointNow();
     }
 

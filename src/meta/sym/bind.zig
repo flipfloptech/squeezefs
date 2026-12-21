@@ -704,6 +704,7 @@ pub const AppenderSet = struct {
         .regionGrantHeld = regionGrantHeldFn,
         .ring0WindowClearOf = windowClearFn,
         .cycleCheckpoint = cycleFn,
+        .cycleCheckpointUnderVerbs = cycleUnderVerbsFn,
         .kickCheckpoint = kickFn,
     };
 
@@ -914,6 +915,12 @@ pub const AppenderSet = struct {
     fn cycleFn(ctx: *anyopaque) error{ Io, Corrupt }!u64 {
         const be = self_(ctx).be;
         be.checkpointNow() catch |e| return errors.narrow(error{ Io, Corrupt }, e, "slot handover: the covering checkpoint");
+        return be.cp.lastLedgerTail();
+    }
+
+    fn cycleUnderVerbsFn(ctx: *anyopaque) error{ Io, Corrupt }!u64 {
+        const be = self_(ctx).be;
+        be.checkpointNowWithVerbsHeld() catch |e| return errors.narrow(error{ Io, Corrupt }, e, "slot handover: the covering checkpoint");
         return be.cp.lastLedgerTail();
     }
 

@@ -519,6 +519,9 @@ pub const Volume = struct {
         ring0WindowClearOf: *const fn (ctx: *anyopaque, slots: []const u16) bool,
         /// One barriered checkpoint cycle under the SMO hold; the new tail.
         cycleCheckpoint: *const fn (ctx: *anyopaque) error{ Io, Corrupt }!u64,
+        /// `cycleCheckpoint` when the caller already holds `Manager.verbs_lock`
+        /// (`structuralDoor`). Null falls back to `cycleCheckpoint` (mocks).
+        cycleCheckpointUnderVerbs: ?*const fn (ctx: *anyopaque) error{ Io, Corrupt }!u64 = null,
         kickCheckpoint: *const fn (ctx: *anyopaque) void,
     };
 
@@ -1929,7 +1932,7 @@ pub const Manager = struct {
         var tail = tail_at_entry;
         var cycles: u32 = 0;
         while (cycles < checkpoint.COVER_CYCLES_MAX) : (cycles += 1) {
-            tail = try self.vol.vt.cycleCheckpoint(self.vol.ctx);
+            tail = if (self.vol.vt.cycleCheckpointUnderVerbs) |f| try f(self.vol.ctx) else try self.vol.vt.cycleCheckpoint(self.vol.ctx);
             stats.slot_grant_door_cycles.inc();
             if (self.vol.vt.ring0WindowClearOf(self.vol.ctx, slots)) return .cleared;
         }

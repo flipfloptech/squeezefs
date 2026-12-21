@@ -1923,3 +1923,146 @@ test "linux: JOINER armJoined SETS M AFTER acquireRotor AND ONLINE FSCK ON A JOI
     try testing.expectEqual(bj.slots.table.heldCount(bj.slots.me), bound.scope.leased.count());
     try testing.expect(bound.scope.leased.count() > 0);
 }
+
+test "linux: MANAGER CHECKPOINT BETWEEN RELEASE AND GRANT PRESERVES seq_floor AND slot_tree_extents (Bug F5: publishGuestRoots clobbered Unleased seq_floor to 0 after adoptUnleasedTree left guest_published stale)" {
+    const gpa = testing.allocator;
+    const s = try meta_set.TestSet.create(gpa, "f5-seq-floor-clobber", 1);
+    defer s.destroy();
+    try s.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    const io = s.io();
+    const set = try s.open();
+    defer set.close();
+    var a: Member = undefined;
+    try a.arm(gpa, io, set, &s.env);
+    defer a.disarm(gpa);
+    const be0 = set.volumes[0];
+
+    // A mints a record into a rotor slot at g = 1 and checkpoints so tree 0
+    // and A's `guest_published` name the g = 1 root.
+    const slot = try managerRotorSlot(gpa, be0);
+    _ = try commitRecord(be0, slot, "from-A-g1");
+    try be0.checkpointNow();
+
+    // B and C join.
+    const b = try MetaSet.open(gpa, io, s.pathList(), .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .join = .{ .mountpoint = "/build/tmp/mnt-f5-b", .endpoint = a.plane.advertised } });
+    defer b.close();
+    const bj = b.volumes[0];
+    const me_b = bj.joined.?.appenderId();
+
+    const c_set = try MetaSet.open(gpa, io, s.pathList(), .{ .env = &s.env, .cache_budget_bytes = 64 << 20, .cpus = 4, .join = .{ .mountpoint = "/build/tmp/mnt-f5-c", .endpoint = a.plane.advertised } });
+    defer c_set.close();
+    const cj = c_set.volumes[0];
+    const me_c = cj.joined.?.appenderId();
+
+    // A hands `slot` to B at g = 2.
+    try testing.expectEqual(acquire.Verbs.OfferResult.offered, try be0.slots.verbs.offerSlot(lt.MANAGER, slot, me_b, std.math.maxInt(u64)));
+    bj.slots.onCarriageOffered(slot, lt.MANAGER);
+    try testing.expect(bj.slots.table.view(slot).leasedBy(me_b));
+
+    // B advances its seq frontier well ahead of C, writes a record, and compacts
+    // the slot's root so its root pointer moves past what A knew at g = 1.
+    const high_floor: u64 = 500_000_000;
+    _ = bj.reg.raiseSeqFloor(&bj.core, high_floor);
+    const k_b = try commitRecord(bj, slot, "from-B-high-seq");
+    try bj.checkpointNow();
+    {
+        const t = bj.slotTree(slot).?;
+        const root_addr = t.rootPtr().addr;
+        bj.smo_lock.lockUncancelable(bj.io);
+        defer bj.smo_lock.unlock(bj.io);
+        const n = try t.getNode(root_addr);
+        defer n.release();
+        var out: smo.MaintenanceOutcome = .{};
+        try testing.expect(try smo.compactForDefrag(t, &bj.smo_ctx, n, &out));
+    }
+    try bj.checkpointNow();
+
+    // B offers `slot` to C and releases it cleanly (lands Unleased with
+    // seq_floor > high_floor and extents >= 1 in tree 0; A adopts the unleased tree).
+    _ = try bj.joined.?.offerSlot(slot, me_c);
+    _ = try slots_mod.handover.transfer(gpa, &bj.slots.door, bj.slots.table, bj.slots.steps(), io, me_b, slot);
+
+    // THE BUG F5 WINDOW: manager A runs a checkpoint while `slot` is Unleased
+    // between B's ReleaseSlot and C's AcquireSlot. Before the fix,
+    // `publishGuestRoots` saw stale `guest_published` and called
+    // `writeSlotStateEntry`, zeroing `seq_floor` and `slot_tree_extents`!
+    try be0.checkpointNow();
+
+    {
+        const raw = (try be0.lookup(gpa, key.TREE_CONTROL, cr.slotStateKey(slot).slice())) orelse return error.TestSlotUnrecorded;
+        defer gpa.free(raw);
+        const st = try cr.SlotStateWire.decode(raw);
+        try testing.expectEqual(cr.SlotVariant.unleased, st.variant);
+        try testing.expect(st.seq_floor > high_floor);
+        try testing.expect(st.slot_tree_extents >= 1);
+    }
+
+    // C (whose frontier starts << 500M) accepts `slot` at g = 3.
+    try testing.expect(cj.reg.seqFrontier(&cj.core) < high_floor);
+    cj.slots.onCarriageOffered(slot, me_b);
+    try testing.expect(cj.slots.table.view(slot).leasedBy(me_c));
+    try testing.expect(cj.reg.seqFrontier(&cj.core) > high_floor);
+
+    // C overwrites B's key and checkpoints: must NEVER be shadowed by B's old seq!
+    {
+        const t = try cj.begin(@src());
+        try t.stagePut(key.TREE_INODES, &k_b, "overwritten-by-C-g3");
+        try cj.commit(t);
+    }
+    try cj.checkpointNow();
+    {
+        const got = (try c_set.lookup(gpa, key.TREE_INODES, &k_b)) orelse return error.TestRecordLost;
+        defer gpa.free(got);
+        try testing.expectEqualStrings("overwritten-by-C-g3", got);
+    }
+
+    // PART 2: C releases `slot` unreserved (stays `.unleased` on A). Manager A
+    // advances ring 0's frontier, compacts the unleased tree's root (forcing
+    // `publishGuestRoots` -> `writeSlotStateEntry` to run for a genuine root
+    // swap), and checkpoints. Tree 0 must stay `.unleased` with
+    // `seq_floor > higher_floor` and `slot_tree_extents >= 1`.
+    _ = try slots_mod.handover.transfer(gpa, &cj.slots.door, cj.slots.table, cj.slots.steps(), io, me_c, slot);
+    const higher_floor: u64 = 900_000_000;
+    _ = be0.reg.raiseSeqFloor(&be0.core, higher_floor);
+    {
+        const t = be0.slotTree(slot).?;
+        const root_addr = t.rootPtr().addr;
+        be0.smo_lock.lockUncancelable(be0.io);
+        defer be0.smo_lock.unlock(be0.io);
+        const n = try t.getNode(root_addr);
+        defer n.release();
+        var out: smo.MaintenanceOutcome = .{};
+        try testing.expect(try smo.compactForDefrag(t, &be0.smo_ctx, n, &out));
+    }
+    try be0.checkpointNow();
+    {
+        const raw = (try be0.lookup(gpa, key.TREE_CONTROL, cr.slotStateKey(slot).slice())) orelse return error.TestSlotUnrecorded;
+        defer gpa.free(raw);
+        const st = try cr.SlotStateWire.decode(raw);
+        try testing.expectEqual(cr.SlotVariant.unleased, st.variant);
+        try testing.expect(st.seq_floor > higher_floor);
+        try testing.expect(st.slot_tree_extents >= 1);
+    }
+
+    // PART 3: Ring 0's frontier advances past `highest_floor` while `slot`
+    // remains `.unleased` with NO root swap (`publishGuestRoots` skips it).
+    // When B acquires the unleased slot, `grantWords` (`unleasedLiveWordsFn`)
+    // must fold in ring 0's live frontier so B's seq space dominates ring 0.
+    const highest_floor: u64 = 1_100_000_000;
+    _ = be0.reg.raiseSeqFloor(&be0.core, highest_floor);
+    try testing.expect(bj.reg.seqFrontier(&bj.core) < highest_floor);
+    bj.slots.onCarriageOffered(slot, lt.MANAGER);
+    try testing.expect(bj.slots.table.view(slot).leasedBy(me_b));
+    try testing.expect(bj.reg.seqFrontier(&bj.core) > highest_floor);
+    {
+        const t = try bj.begin(@src());
+        try t.stagePut(key.TREE_INODES, &k_b, "overwritten-by-B-after-A");
+        try bj.commit(t);
+    }
+    try bj.checkpointNow();
+    {
+        const got = (try b.lookup(gpa, key.TREE_INODES, &k_b)) orelse return error.TestRecordLost;
+        defer gpa.free(got);
+        try testing.expectEqualStrings("overwritten-by-B-after-A", got);
+    }
+}

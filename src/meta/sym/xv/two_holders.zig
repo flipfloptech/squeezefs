@@ -1885,6 +1885,51 @@ test "stripe migrateOne revalidates under guards: a stale scan record whose dent
     try testing.expect((try stripe.locate(src_b.src(), arena, &map, "stale_file", seed)) == null);
 }
 
+test "stripe migrateOne of subdirectories to foreign stripes acquires exclusive guards up front (never self-deadlocks on Step 3 set_nlink)" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+    var src_b: StripeSource = .{ .h = &f.b };
+    var st = try Striping.init(&f.b.plane, src_b.src(), src_b.minter(), 4, .{ .fixed = 1 });
+    defer st.deinit();
+    var src_a: StripeSource = .{ .h = &f.a };
+    f.a.plane.striping = src_a.face();
+    var supply_a: stripe.SupplyService(HolderStore) = .{ .plane = &f.a.plane };
+    supply_a.register(&f.a.svc);
+    try f.b.seedDir(DIR_B);
+
+    // Seed 8 subdirectories in DIR_B before flipping across Holder A (slot 1) and Holder B (slot 3).
+    const names = [_][]const u8{ "sub0", "sub1", "sub2", "sub3", "sub4", "sub5", "sub6", "sub7" };
+    for (names) |nm| _ = try f.b.create(DIR_B, nm, S.IFDIR | 0o755);
+    try testing.expectEqual(@as(u32, 2 + names.len), (try f.b.inode(DIR_B)).?.nlink);
+
+    var map = try st.flip(DIR_B, 4, &.{1});
+    const seed = f.b.store.nameKey();
+    var foreign_subdirs: usize = 0;
+    for (names) |nm| {
+        const dst = map.routeName(nm, seed).stripe;
+        if (route_table.slotOf(dst) == 1) foreign_subdirs += 1;
+    }
+    try testing.expect(foreign_subdirs > 0);
+
+    const abandoned0 = ops.stats.xv_abandoned.load();
+    const took0 = guards.stats.xv_cross_owner_steps_took_guards.load();
+    const moved = try st.migrate(&map, 2_000);
+    try testing.expectEqual(@as(u32, names.len), moved);
+    try testing.expect(!map.migrating);
+    try testing.expectEqual(abandoned0, ops.stats.xv_abandoned.load());
+    try testing.expectEqual(took0, guards.stats.xv_cross_owner_steps_took_guards.load());
+    // Every subdirectory's nlink moved cleanly from DIR_B to its destination stripe.
+    try testing.expectEqual(@as(u32, 2), (try f.b.inode(DIR_B)).?.nlink);
+    var folded_sub: u32 = 0;
+    for (map.slice()) |s| {
+        const hh: *Holder = if (f.a.store.leases(route_table.slotOf(s))) &f.a else &f.b;
+        folded_sub += (try hh.inode(s)).?.nlink - 2;
+    }
+    try testing.expectEqual(@as(u32, names.len), folded_sub);
+    try f.noOpenIntents();
+}
+
 test "cross-owner travelling guards and served steps contend with local kv_fs DLM locks on effectiveIno for non-slot-0 directories" {
     const gpa = testing.allocator;
     const f = try TwoHolders.init(gpa, testing.io, .{}, .{});

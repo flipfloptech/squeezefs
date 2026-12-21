@@ -1316,10 +1316,14 @@ pub fn Striping(comptime Store: type) type {
                     if (economy.isDirMode(lv.mode)) return;
                     loser_count = .{ .ino = rec.child, .nlink = lv.nlink };
                 }
-                // The guards first (D and the stripe are parents: exclusive),
+                // The guards first (for a directory migration include the nlink
+                // steps in the skeleton so both `D` and `stripe` take `.exclusive`
+                // guards up front — otherwise Step 3's `set_nlink(stripe)` misses
+                // `.covered` against our own parked `.shared` guard and self-deadlocks!),
                 // then revalidate D and stripe under them so a concurrent unlink
                 // or re-home can never be resurrected as a dangling dentry.
-                const skeleton = planMigrateOne(map.dir, stripe, rec.name, rec.child, ft_bits, loser_count, null, now);
+                const guard_counts: ?MigrateCounts = if (economy.isDirMode(ft_bits)) .{ .dir_nlink = 2, .stripe_nlink = 2 } else null; // POSIX empty-dir nlink floor (placeholder for guard acquisition)
+                const skeleton = planMigrateOne(map.dir, stripe, rec.name, rec.child, ft_bits, loser_count, guard_counts, now);
                 const scope = self.plane.mintScope();
                 var held = try self.plane.acquirePlanGuards(&skeleton, scope, false);
                 defer held.release(self.plane.gpa);

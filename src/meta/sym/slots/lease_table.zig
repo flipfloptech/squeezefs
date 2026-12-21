@@ -918,6 +918,22 @@ pub const LeaseTable = struct {
         return best;
     }
 
+    /// The lowest non-native lease of `holder` not mid-handover (fallback
+    /// when every rotor-marked lease was handed over before cadence refill).
+    pub fn firstNonNativeHeldBy(self: *LeaseTable, holder: AppenderId, native_slot: ?u16) ?u16 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const l = self.held.get(holder) orelse return null;
+        var best: ?u16 = null;
+        for (l.items) |s| {
+            if (native_slot) |ns| if (s == ns) continue;
+            const v = self.view(s);
+            if (v.state == .releasing) continue;
+            if (best == null or s < best.?) best = s;
+        }
+        return best;
+    }
+
     /// Rotor-marked leases of `holder` (the `2 × M` cap counts these only).
     pub fn rotorHeldBy(self: *LeaseTable, holder: AppenderId) usize {
         self.lock.lock();

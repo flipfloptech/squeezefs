@@ -54,6 +54,10 @@ pub const stats = struct {
     pub var xv_cross_owner_dying_parent_refusals: counters.ShardedCounter = .{};
     /// A minted-but-never-named child destroyed by a compensation.
     pub var xv_cross_owner_mints_destroyed: counters.ShardedCounter = .{};
+    /// `create_inode` collided with an existing inode of a different file type
+    /// (`S_IFMT` never changes across an inode's lifetime — a cursor/mint
+    /// isolation violation).
+    pub var xv_create_inode_type_mismatches: counters.Tripwire = .init("xv_create_inode_type_mismatches");
 };
 
 pub const Error = error{
@@ -406,7 +410,15 @@ pub fn Applier(comptime Store: type) type {
                     const k = route_table.effectiveIno(s.ino);
                     // "Never EEXIST": a replayed create answers the stored
                     // record — times = ts_ns, so every apply answers the same.
-                    if (try self.readInodeKey(k)) |v| return .{ .status = .already_applied, .inode = v };
+                    // File type (`S_IFMT`) never mutates across an inode's life:
+                    // a mismatch proves an inode-cursor collision, never a retry.
+                    if (try self.readInodeKey(k)) |v| {
+                        if ((v.mode & S.IFMT) != (s.mode & S.IFMT)) {
+                            stats.xv_create_inode_type_mismatches.fire("create_inode collided with an existing inode of a different file type");
+                            return .{ .status = .foreign_skipped };
+                        }
+                        return .{ .status = .already_applied, .inode = v };
+                    }
                     const v: InodeValue = .{ .mode = s.mode, .uid = s.uid, .gid = s.gid, .nlink = if (economy.isDirMode(s.mode)) 2 else 1, .flags = if (s.projinherit) record.INODE_FLAG_PROJINHERIT else 0, .rdev = s.rdev, .size = s.size, .atime = s.ts_ns, .mtime = s.ts_ns, .ctime = s.ts_ns, .flags2 = s.flags2, .projid = s.projid };
                     try t.stagePut(key.TREE_INODES, &key.inodeKey(k), &v.encode());
                     if (self.qsd.load(.acquire)) |q| {
@@ -579,4 +591,23 @@ test "every step kind is idempotent under its witness (apply twice ⇒ once) and
     try a.scanHome(intent.homeIno(3), &kvs);
     try testing.expectEqual(@as(usize, 1), kvs.items.len);
     try a.barrier();
+}
+
+test "create_inode refuses a colliding existing inode of a different file type (peered-3 directory/file aliasing guard)" {
+    const log = @import("../../../core/log.zig");
+    const gpa = testing.allocator;
+    var store = try kv_fs.MemStore.init(gpa);
+    defer store.deinit();
+    var a = MemApplier.init(gpa, testing.io, &store);
+    const existing_dir = gino(11, 69);
+    try testing.expectEqual(steps.Status.applied, (try a.apply(.{ .create_inode = .{ .ino = existing_dir, .mode = S.IFDIR | 0o755, .uid = 0, .gid = 0, .rdev = 0, .size = 0, .ts_ns = 100 } }, .none, .none, 100)).status);
+    // A colliding regular-file create at the same ino must NEVER answer
+    // `already_applied` with the pre-existing directory inode.
+    const tw0 = stats.xv_create_inode_type_mismatches.load();
+    stats.xv_create_inode_type_mismatches.resetLogBudgetForTest();
+    log.testing.expectErrorLogs(1);
+    const out = try a.apply(.{ .create_inode = .{ .ino = existing_dir, .mode = S.IFREG | 0o644, .uid = 0, .gid = 0, .rdev = 0, .size = 0, .ts_ns = 200 } }, .none, .none, 200);
+    try log.testing.expectAllFired();
+    try testing.expectEqual(steps.Status.foreign_skipped, out.status);
+    try testing.expectEqual(tw0 + 1, stats.xv_create_inode_type_mismatches.load());
 }

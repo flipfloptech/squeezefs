@@ -3100,6 +3100,10 @@ pub const KvBackend = struct {
     /// is minted on first touch so the record's commit routes.
     pub fn allocateInoInSlot(be: *KvBackend, slot: u16) OpenError!u64 {
         if (be.stamp.native_slot) |ns| if (ns == slot) return be.ino.allocate();
+        // On an armed plane, never mint a guest tree or allocate an ino in a
+        // slot this process does not lease (or maintain unleased on the manager):
+        // prevents cursor aliasing across appenders if a slot moved away.
+        if (be.slots.armed and !be.slots.mayAllocateInSlot(slot)) return error.Deferred;
         if (be.slotTree(slot) == null) _ = try be.mintGuestTree(slot);
         const cell = try be.stamp.cursorFor(slot);
         return cell.allocate();

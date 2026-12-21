@@ -135,6 +135,8 @@ pub const Plane = struct {
     /// The cadence's single flight after a tick.
     cadence: sync.TaskSet = .init,
     cadence_busy: std.atomic.Value(bool) = .init(false),
+    /// Single-flight guard for on-demand / cadence rotor replenishment.
+    replenish_busy: std.atomic.Value(bool) = .init(false),
     t_idle_ns: u64,
     cooldown_ns: u64,
     affinity_mib: ?u64,
@@ -1694,13 +1696,28 @@ pub const Plane = struct {
         return pv.leasedBy(self.me) and pv.state != .releasing;
     }
 
+    /// May this process allocate an inode in `slot`?
+    /// - Leased (including `.releasing`, where `mintStands`'s Dekker pair
+    ///   arbitrates): only if THIS process owns the holder.
+    /// - Unleased: only on the manager (when not reserved for a foreign
+    ///   handover accepter); NEVER on a joiner and NEVER on a foreign lease.
+    pub fn mayAllocateInSlot(self: *const Plane, slot: u16) bool {
+        const rv = self.table.viewReserved(slot, clock.monotonicNs());
+        if (rv.view.state != .unleased and rv.view.state != .migrating) {
+            return ownsFn(@constCast(self), rv.view.holder);
+        }
+        if (self.joined != null or rv.view.state != .unleased) return false;
+        const to = rv.reserved orelse return true;
+        return ownsFn(@constCast(self), to);
+    }
+
     /// The slot an intent of this mount's is written into ALONE when its
     /// step 0 is foreign (`xv/ops.Resolver.ownHome`): the lowest rotor
-    /// lease this region holds and is not releasing — a slot its own door
-    /// admits (a lazy rotor grant's tree is minted by that first commit).
-    /// Null = none held.
+    /// lease this region holds and is not releasing (falling back to any
+    /// non-native non-releasing lease if all rotor slots were handed over
+    /// before cadence refill). Null = none held.
     pub fn ownRotorSlot(self: *Plane) ?u16 {
-        return self.table.firstRotorHeldBy(self.me);
+        return self.table.firstRotorHeldBy(self.me) orelse self.table.firstNonNativeHeldBy(self.me, self.be.stamp.native_slot);
     }
 
     /// A mint's slot and the lease generation its decision read: `g` is
@@ -1721,9 +1738,9 @@ pub const Plane = struct {
         if (!self.armed) return null;
         const be = self.be;
         const native = be.stamp.native_slot == parent_slot;
-        if (acquire.gatherMintSlot(parent_on_this_volume, native, gather, parent_slot)) |s| return .{ .slot = s };
         const pv = self.table.view(parent_slot);
         const parent_leased_non_native = parent_on_this_volume and !native and pv.leasedBy(self.me) and pv.state != .releasing;
+        if (parent_leased_non_native) if (acquire.gatherMintSlot(parent_on_this_volume, native, gather, parent_slot)) |s| return .{ .slot = s, .g = pv.g };
         const parent_tree_bytes = if (parent_leased_non_native) self.treeBytes(parent_slot) else 0;
         // `A_max(t)` is DYNAMIC: the live leaf census at every decision
         // (the static knob, when set, is the whole law). Affinity reads
@@ -1769,12 +1786,30 @@ pub const Plane = struct {
         var fallback: [lt.LeaseTable.PICK_MAX]acquire.RotorTree = undefined;
         var n_fb: usize = 0;
         var free_fb: usize = 0;
+        var non_rotor: [lt.LeaseTable.PICK_MAX]u16 = undefined;
+        var n_nr: usize = 0;
+        var non_rotor_fb: [lt.LeaseTable.PICK_MAX]u16 = undefined;
+        var n_nr_fb: usize = 0;
         var held: std.ArrayList(u16) = .empty;
         defer held.deinit(self.gpa);
         self.table.heldBy(self.me, &held) catch return null;
         for (held.items) |s| {
             const v = self.table.view(s);
-            if (!v.rotor or v.state == .releasing) continue;
+            if (v.state == .releasing) continue;
+            if (!v.rotor) {
+                if (be.stamp.native_slot == s) continue;
+                const avoid_nr = (skip_parent and s == parent_slot) or v.state == .offered or self.hasForeignPressure(s, now_ns);
+                if (avoid_nr) {
+                    if (n_nr_fb < non_rotor_fb.len) {
+                        non_rotor_fb[n_nr_fb] = s;
+                        n_nr_fb += 1;
+                    }
+                } else if (n_nr < non_rotor.len) {
+                    non_rotor[n_nr] = s;
+                    n_nr += 1;
+                }
+                continue;
+            }
             const avoid = (skip_parent and s == parent_slot) or v.state == .offered or self.hasForeignPressure(s, now_ns);
             const claimed = self.windows_on and self.claims.heldByOther(s, minter, now_ms);
             const entry: acquire.RotorTree = .{ .slot = s, .bytes = self.treeBytes(s), .claimed = claimed };
@@ -1806,7 +1841,20 @@ pub const Plane = struct {
         acquire.countChoice(c, in.parent_leased_non_native);
         const slot = switch (c) {
             .overflow => self.overflowRotor(active_rotor),
-            .none => null,
+            .none => blk: {
+                // Every rotor-marked lease was handed over (or is mid-release):
+                // replenish fresh rotor slots on demand, else pick from any
+                // non-releasing non-native lease this mount STILL holds, else
+                // return null (Deferred — never an unowned slot).
+                const want: u16 = @intCast(@max(@as(u64, 1), @min(self.m, 16)));
+                if (self.replenishRotor(want, .park)) |fresh| break :blk fresh;
+                const nr = if (n_nr != 0) non_rotor[0..n_nr] else non_rotor_fb[0..n_nr_fb];
+                if (nr.len != 0) {
+                    acquire.stats.rotor_mints.inc();
+                    break :blk nr[@intCast(rr % nr.len)];
+                }
+                break :blk null;
+            },
             else => c.slot(),
         } orelse return null;
         // The generation is read AFTER the choice (an overflow's grant
@@ -1938,6 +1986,44 @@ pub const Plane = struct {
             };
         }
         return false;
+    }
+
+    /// Replenish a depleted rotor (after handovers drained `v.rotor` leases)
+    /// with up to `want` fresh rotor slots, capped at `self.m`. Single-flight
+    /// to avoid a thundering herd when concurrent creators see `rotor == 0`.
+    fn replenishRotor(self: *Plane, want: u16, admit: acquire.Admit) ?u16 {
+        if (want == 0 or self.m == 0) return null;
+        if (self.replenish_busy.swap(true, .acq_rel)) return null;
+        defer self.replenish_busy.store(false, .release);
+        const cur = self.table.rotorHeldBy(self.me);
+        if (cur >= self.m) return self.table.firstRotorHeldBy(self.me);
+        const ask: u16 = @intCast(@min(@as(u64, want), @min(self.m - cur, lt.LeaseTable.PICK_MAX)));
+        if (ask == 0) return self.table.firstRotorHeldBy(self.me);
+        if (self.joined) |j| {
+            const out = j.acquireSlots(ask) catch return null;
+            switch (out) {
+                .granted => |g| {
+                    defer self.gpa.free(g.grants);
+                    var first: ?u16 = null;
+                    for (g.grants) |grant| {
+                        self.installWireGrant(grant.slot, grant.g, grant.words, false) catch continue;
+                        self.table.setRotor(grant.slot, true);
+                        if (first == null) first = grant.slot;
+                    }
+                    return first;
+                },
+                .refused => return null,
+            }
+        }
+        const out = self.verbs.acquireSlots(self.gpa, .{ .appender_id = self.me, .want = ask, .admit = admit }) catch return null;
+        switch (out) {
+            .granted => |g| {
+                defer out.deinit(self.gpa);
+                if (g.grants.len == 0) return null;
+                return g.grants[0].slot;
+            },
+            .refused => return null,
+        }
     }
 
     /// One more rotor slot (PARK admission in-process; `AcquireSlots(1)`

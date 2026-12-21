@@ -1033,16 +1033,31 @@ pub const MetaSet = struct {
         var burns: u64 = 0;
         while (true) {
             const rr = self.slot_rr.fetchAdd(1, .monotonic);
-            const m = plane.mintSlot(parent_slot, affinity_parent, gather, rr, minter) orelse SlotPlane.Mint{ .slot = self.rotors[v].pickSlot() };
+            // On an ARMED slot plane, NEVER fall back to the unarmed round-robin
+            // `self.rotors[v].pickSlot()`: that rotor walks the volume's first
+            // 64 hosted slots regardless of who leases them, which would mint
+            // an inode inside a foreign appender's slot from a stale cursor.
+            const m: SlotPlane.Mint = if (!plane.armed)
+                .{ .slot = self.rotors[v].pickSlot() }
+            else
+                plane.mintSlot(parent_slot, affinity_parent, gather, rr, minter) orelse return error.Deferred;
             plane.holdMintForTest(m.slot);
             const be = self.volumeOfSlot(m.slot);
-            const local = be.allocateInoInSlot(m.slot) catch |e| return switch (e) {
-                error.OutOfMemory => error.OutOfMemory,
+            const local = be.allocateInoInSlot(m.slot) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
                 // §4.16. The mint waits out a parked hold before this.
-                error.Held => error.Held,
-                error.Deferred => error.Deferred,
-                error.VolumeFailed => error.VolumeFailed,
-                else => error.Io,
+                error.Held => return error.Held,
+                error.Deferred => if (m.g != null) {
+                    // Slot moved out of this mount's custody between `mintSlot`
+                    // and `allocateInoInSlot` (concurrent handover): count as a
+                    // burn and retry on a fresh slot just like `mintStands`.
+                    routing_slots.acquire.stats.mint_burns.inc();
+                    burns += 1;
+                    if (burns >= routing_slots.acquire.rotorCap(routing_slots.acquire.MINT_SPREAD)) return error.Deferred;
+                    continue;
+                } else return error.Deferred,
+                error.VolumeFailed => return error.VolumeFailed,
+                else => return error.Io,
             };
             // The handover law (decision 0003 §BV): the ino is kept only
             // if its slot still stands at the decision's generation.
@@ -2275,4 +2290,40 @@ test "fastSlotWriteState classifies local, releasing, foreign, and stand states 
     // Acquired by foreign peer 2: .slow.
     _ = (try be.slots.table.acquire(slot, 2, false)).granted;
     try testing.expectEqual(MetaSet.SlotWriteProbe.slow, set.fastSlotWriteState(slot));
+}
+
+test "allocateIno on an armed volume never falls back to unarmed rotors[v].pickSlot when rotor leases hit 0 (peered-3 slot 69 inode re-mint repro)" {
+    const gpa = testing.allocator;
+    const s = try TestSet.create(gpa, "rotor-depleted-remint", 1);
+    defer s.destroy();
+    const set = try s.open();
+    defer set.close();
+    const be = set.volumes[0];
+    try testing.expect(be.slots.armed);
+    // Simulate a mount whose initial rotor slots were all handed over while
+    // it only holds non-rotor accepted slots (so `active_rotor.len == 0`).
+    var held: std.ArrayList(u16) = .empty;
+    defer held.deinit(gpa);
+    try be.slots.table.heldBy(be.slots.me, &held);
+    for (held.items) |sl| be.slots.table.setRotor(sl, false);
+    // Release the first slot of the unarmed rotor (`mints[0]`) and assign it
+    // to foreign peer 2, so any fallback to `self.rotors[0].pickSlot()` hits
+    // a foreign-owned slot (exact match to `node2` stepping onto `node1`'s
+    // slot 69 in job 148).
+    const foreign_slot = set.rotors[0].mints[1];
+    try testing.expect(foreign_slot != 0);
+    if (be.slots.table.view(foreign_slot).leasedBy(be.slots.me)) {
+        const g = be.slots.table.beginRelease(foreign_slot, be.slots.me, false).?;
+        _ = try be.slots.table.release(foreign_slot, be.slots.me, g, be.slots.table.wordsOf(foreign_slot), 100);
+    }
+    _ = try be.slots.table.acquire(foreign_slot, 2, false);
+    set.rotors[0].rr.store(1, .monotonic);
+    // Direct `allocateInoInSlot` on a foreign slot must refuse `Deferred`.
+    try testing.expectError(error.Deferred, be.allocateInoInSlot(foreign_slot));
+    // `allocateIno` must replenish / stay strictly inside slots leased by
+    // `be.slots.me`, never minting in `foreign_slot`.
+    const eff = try set.allocateIno(1, false, false, 1, .file);
+    const chosen = route_table.slotOfEffective(eff);
+    try testing.expect(chosen != foreign_slot);
+    try testing.expect(be.slots.table.view(chosen).leasedBy(be.slots.me));
 }

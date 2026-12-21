@@ -577,7 +577,13 @@ pub const Manager = struct {
     verbs_lock: std.Io.Mutex = .init,
     /// The appender → endpoint table (the per-mount `SlotHolderCache`'s
     /// source; the durable home is the member row of the membership wave).
+    /// Guarded by its own short-hold spinlock (taken AFTER `verbs_lock`,
+    /// never held across I/O) so `resolveEndpoint` / `liveAppenders` /
+    /// `retireEndpointOf` never block behind a verb holding `verbs_lock`
+    /// across disk I/O (e.g. an off-fiber FUSE driven-lane read while a
+    /// fiber on the same lane is parked in `acquireSlots` -> `control()`).
     endpoints: std.ArrayList(EndpointRow) = .empty,
+    endpoints_lock: jc.SpinLock = .{},
     /// The directory's Live count as of the last join (the grant cap
     /// divides by it; `appenders_known`).
     appenders_known: u64 = 1,
@@ -1016,8 +1022,8 @@ pub const Manager = struct {
     }
 
     fn retireEndpointRow(self: *Manager, appender_id: u32) void {
-        self.verbs_lock.lockUncancelable(self.io);
-        defer self.verbs_lock.unlock(self.io);
+        self.endpoints_lock.lock();
+        defer self.endpoints_lock.unlock();
         for (self.endpoints.items, 0..) |row, i| if (row.appender_id == appender_id) {
             _ = self.endpoints.swapRemove(i);
             stats.manager_endpoints_retired.inc();
@@ -1832,18 +1838,23 @@ pub const Manager = struct {
         const p = (try self.readPageOf(req.appender_id)) orelse return error.Rejected;
         if (p.state != .live or !p.identity.sameMount(req.identity)) return error.Rejected;
         const t_admit = clock.monotonicNs();
-        for (self.endpoints.items) |*row| if (row.appender_id == req.appender_id) {
-            if (row.endpoint.eql(req.endpoint) and row.pr_key == req.pr_key) {
-                stats.manager_verb_replays.inc();
-                return .{ .already = true };
-            }
-            row.endpoint = req.endpoint;
-            row.identity = .{ .node_token = req.identity.node_token, .mount_slot = req.identity.mount_slot };
-            row.pr_key = req.pr_key;
-            self.ledger.record(clock.monotonicNs(), t_admit - t0, clock.monotonicNs() - t_admit, 0);
-            return .{ .already = false };
+        const already = blk: {
+            self.endpoints_lock.lock();
+            defer self.endpoints_lock.unlock();
+            for (self.endpoints.items) |*row| if (row.appender_id == req.appender_id) {
+                if (row.endpoint.eql(req.endpoint) and row.pr_key == req.pr_key) {
+                    stats.manager_verb_replays.inc();
+                    break :blk true;
+                }
+                row.endpoint = req.endpoint;
+                row.identity = .{ .node_token = req.identity.node_token, .mount_slot = req.identity.mount_slot };
+                row.pr_key = req.pr_key;
+                break :blk false;
+            };
+            try self.endpoints.append(self.gpa, .{ .appender_id = req.appender_id, .identity = .{ .node_token = req.identity.node_token, .mount_slot = req.identity.mount_slot }, .endpoint = req.endpoint, .pr_key = req.pr_key });
+            break :blk false;
         };
-        try self.endpoints.append(self.gpa, .{ .appender_id = req.appender_id, .identity = .{ .node_token = req.identity.node_token, .mount_slot = req.identity.mount_slot }, .endpoint = req.endpoint, .pr_key = req.pr_key });
+        if (already) return .{ .already = true };
         const t_done = clock.monotonicNs();
         self.ledger.record(t_done, t_admit - t0, t_done - t_admit, 0);
         return .{ .already = false };
@@ -1851,16 +1862,16 @@ pub const Manager = struct {
 
     pub fn resolveEndpoint(self: *Manager, req: ResolveEndpoint) VerbError!EndpointReply {
         self.requireLease() catch return error.Refused;
-        self.verbs_lock.lockUncancelable(self.io);
-        defer self.verbs_lock.unlock(self.io);
+        self.endpoints_lock.lock();
+        defer self.endpoints_lock.unlock();
         for (self.endpoints.items) |row| if (row.appender_id == req.appender_id) return .{ .endpoint = row.endpoint };
         return .{ .endpoint = null };
     }
 
     /// Snapshot the live appender IDs with published endpoints into `out`.
     pub fn liveAppenders(self: *Manager, out: []u32) []u32 {
-        self.verbs_lock.lockUncancelable(self.io);
-        defer self.verbs_lock.unlock(self.io);
+        self.endpoints_lock.lock();
+        defer self.endpoints_lock.unlock();
         var n: usize = 0;
         for (self.endpoints.items) |row| {
             if (n == out.len) break;
@@ -1876,8 +1887,8 @@ pub const Manager = struct {
     /// listener it names belongs to a corpse, and the port may be any
     /// other process's next.
     pub fn retireEndpointOf(self: *Manager, identity: cr.StableIdentity) void {
-        self.verbs_lock.lockUncancelable(self.io);
-        defer self.verbs_lock.unlock(self.io);
+        self.endpoints_lock.lock();
+        defer self.endpoints_lock.unlock();
         var i: usize = 0;
         while (i < self.endpoints.items.len) {
             const row = self.endpoints.items[i];
@@ -1890,6 +1901,8 @@ pub const Manager = struct {
 
     /// Drop a left appender's endpoint row.
     pub fn forgetEndpoint(self: *Manager, appender_id: u32) void {
+        self.endpoints_lock.lock();
+        defer self.endpoints_lock.unlock();
         for (self.endpoints.items, 0..) |row, i| if (row.appender_id == appender_id) {
             _ = self.endpoints.swapRemove(i);
             return;
@@ -2983,4 +2996,57 @@ test "the structural door: clear at entry costs nothing; a window that clears wi
     log.testing.expectErrorLogs(1);
     try testing.expectError(error.Corrupt, m.structuralDoor(&.{7}, tv.ring0_head));
     try log.testing.expectAllFired();
+}
+
+test "endpoints: resolveEndpoint, liveAppenders, and retireEndpointOf never wait on verbs_lock (peered-2 driven-lane self-deadlock repro)" {
+    const futex = @import("../../sync/futex.zig");
+    const gpa = testing.allocator;
+    const tv = try TestVolume.init(gpa, 1 << 30, 65_536, 4000);
+    defer tv.deinit();
+    try tv.liveManagerPage();
+    var m = newManager(gpa, tv);
+    defer m.deinit();
+    _ = try m.joinAppender(.{ .identity = ident_a });
+    var ep: Endpoint = .{ .len = 6 };
+    ep.bytes[0..6].* = .{ 127, 0, 0, 1, 0x1F, 0x90 };
+    _ = try m.publishEndpoint(.{ .identity = ident_a, .appender_id = 1, .endpoint = ep, .pr_key = 1 });
+
+    // Hold `verbs_lock` (simulating a fiber parked inside `acquireSlots` ->
+    // `control()` on a driven lane) while another caller resolves/snapshots/
+    // retires endpoints. Before the fix, `resolveEndpoint` waits on
+    // `verbs_lock` untimed — causing a permanent single-thread self-deadlock
+    // on the driven lane.
+    m.verbs_lock.lockUncancelable(m.io);
+    var unlocked = false;
+    defer if (!unlocked) m.verbs_lock.unlock(m.io);
+
+    const Probe = struct {
+        m: *Manager,
+        done: std.atomic.Value(u32) = .init(0),
+        resolved: bool = false,
+        live_count: usize = 0,
+        fn run(self: *@This()) void {
+            const rep = self.m.resolveEndpoint(.{ .appender_id = 1 }) catch null;
+            self.resolved = rep != null and rep.?.endpoint != null;
+            var buf: [8]u32 = undefined;
+            self.live_count = self.m.liveAppenders(&buf).len;
+            self.m.retireEndpointOf(.{ .node_token = ident_a.node_token, .mount_slot = ident_a.mount_slot });
+            self.done.store(1, .release);
+            futex.wake(&self.done, 1);
+        }
+    };
+    var probe: Probe = .{ .m = &m };
+    const th = try std.Thread.spawn(.{}, Probe.run, .{&probe});
+    const completed = blk: {
+        if (probe.done.load(.acquire) == 1) break :blk true;
+        _ = futex.waitTimeout(&probe.done, 0, 500 * std.time.ns_per_ms);
+        break :blk probe.done.load(.acquire) == 1;
+    };
+    m.verbs_lock.unlock(m.io);
+    unlocked = true;
+    th.join();
+    try testing.expect(completed);
+    try testing.expect(probe.resolved);
+    try testing.expectEqual(@as(usize, 1), probe.live_count);
+    try testing.expect((try m.resolveEndpoint(.{ .appender_id = 1 })).endpoint == null);
 }

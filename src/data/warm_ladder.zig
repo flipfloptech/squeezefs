@@ -503,6 +503,12 @@ pub const WarmLadder = struct {
             rp.depositWindow(k, rel, landed, ino, token[5], token[4]);
             stats.direct_leg_deposits.inc();
         }
+        // CQE hook runs on the FUSE drain worker thread (off-fiber): force
+        // `try_only` so `rp.meta.binding` never reads from disk or dials a
+        // foreign holder on the worker thread.
+        const prev_try = node_cache.try_only;
+        node_cache.try_only = true;
+        defer node_cache.try_only = prev_try;
         const valid = rp.incarnationStill(k, token[4]) and (if (rp.meta.binding(rp.meta.ctx, ino, b)) |cur| BlockKey.fromMapping(cur).eql(k) else false);
         if (!valid) {
             if (deposit) _ = rp.grains.purgeRange(k, rel, landed.len);

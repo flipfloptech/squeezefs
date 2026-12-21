@@ -32,6 +32,7 @@ const service = @import("../../../wire/service.zig");
 const screen = @import("../../../wire/screen.zig");
 const codec = @import("../../../wire/codec.zig");
 const record = @import("../../record.zig");
+const node_cache = @import("../../node_cache.zig");
 const route_table = @import("../../routing/route_table.zig");
 const inos = @import("../../inos.zig");
 const economy = @import("../../economy.zig");
@@ -103,6 +104,9 @@ pub const Resolver = struct {
     ctx: *anyopaque,
     /// The home of routing slot `slot`.
     homeOf: *const fn (ctx: *anyopaque, slot: u16) Home,
+    /// Fast, non-blocking ownership check (no endpoint lookup or wire RPC).
+    /// When null, falls back to `homeOf(ctx, slot) != .local`.
+    isForeign: ?*const fn (ctx: *anyopaque, slot: u16) bool = null,
     /// Re-resolve `slot` off DURABLE state after a redirect naming
     /// `current` (the manager's word is fresher than the projection the
     /// ledger cadence hands a joiner).
@@ -112,10 +116,13 @@ pub const Resolver = struct {
     dial: *const fn (ctx: *anyopaque, identity: ClientId, holder: u32) ?Link,
 
     /// Unarmed resolver (offline/unit opens): every slot is local.
-    pub const unarmed: Resolver = .{ .ctx = @ptrFromInt(1), .homeOf = &allLocal, .refresh = &allLocalRefresh, .dial = &noDial };
+    pub const unarmed: Resolver = .{ .ctx = @ptrFromInt(1), .homeOf = &allLocal, .isForeign = &allLocalIsForeign, .refresh = &allLocalRefresh, .dial = &noDial };
 
     fn allLocal(_: *anyopaque, _: u16) Home {
         return .local;
+    }
+    fn allLocalIsForeign(_: *anyopaque, _: u16) bool {
+        return false;
     }
     fn allLocalRefresh(_: *anyopaque, _: u16, _: u32) Home {
         return .local;
@@ -129,11 +136,12 @@ pub const Resolver = struct {
 // The divert.
 // ---------------------------------------------------------------------------
 
-pub const Error = cache.Error || error{ReaderUnbound};
+pub const Error = cache.Error || error{ ReaderUnbound, WouldBlock };
 
 pub fn coreError(e: Error) errors.Error {
     return switch (e) {
         error.ReaderUnbound => error.HolderUnreachable,
+        error.WouldBlock => error.WouldBlock,
         else => |x| cache.coreError(x),
     };
 }
@@ -295,16 +303,27 @@ pub const Divert = struct {
     }
 
     /// Is the object's slot another appender's (a token's business), by
-    /// the resolver's word alone — no plane, no dial, no serve.
+    /// the resolver's ownership word alone — no endpoint lookup, no plane,
+    /// no dial, no serve.
     pub fn isForeign(self: *Divert, object: Object) bool {
-        return self.resolver.homeOf(self.resolver.ctx, route_table.slotOfEffective(object)) != .local;
+        const slot = route_table.slotOfEffective(object);
+        if (self.resolver.isForeign) |f| return f(self.resolver.ctx, slot);
+        return self.resolver.homeOf(self.resolver.ctx, slot) != .local;
     }
 
     /// `tokenServe(object, wants)`: null = read locally; else the served
     /// entry (`Serve.gone()` = gone at its holder).
     pub fn serve(self: *Divert, io: Io, object: Object, wants: cache.Wants) Error!?cache.Serve {
         const slot = route_table.slotOfEffective(object);
+        // A try-only read (off-fiber FUSE worker probe / direct-leg recheck)
+        // never resolves endpoints, parks on `token_cache`, or dials: bail
+        // out BEFORE `homeOf` when `isForeign` is bound, and re-check after
+        // `homeOf` to close any handover TOCTOU race.
+        if (node_cache.try_only) {
+            if (self.resolver.isForeign) |f| if (f(self.resolver.ctx, slot)) return error.WouldBlock;
+        }
         var home = self.resolver.homeOf(self.resolver.ctx, slot);
+        if (node_cache.try_only and home != .local) return error.WouldBlock;
         var followed = false;
         var reprobed = false;
         while (true) {
@@ -830,4 +849,52 @@ test "the kernel invalidator: INVAL_INODE then PRUNE on the GLOBAL ino; a full s
     try testing.expect(rec.entry_ok);
     k.noteUnnamed();
     try testing.expectEqual(@as(u32, 1), rec.epochs);
+}
+
+test "Divert.serve honors node_cache.try_only: returns WouldBlock on a foreign slot without dialing (closes try_only TOCTOU)" {
+    const io = testing.io;
+    const R = struct {
+        dials: u32 = 0,
+        fn homeOf(_: *anyopaque, slot: u16) Home {
+            return if (slot == 3) .{ .foreign = .{ .holder = 2, .identity = 2 } } else .local;
+        }
+        fn refresh(_: *anyopaque, _: u16, _: u32) Home {
+            return .local;
+        }
+        fn dial(ctx: *anyopaque, _: ClientId, _: u32) ?Link {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.dials += 1;
+            return null;
+        }
+    };
+    var r: R = .{};
+    const resolver: Resolver = .{ .ctx = &r, .homeOf = &R.homeOf, .refresh = &R.refresh, .dial = &R.dial };
+    var d = Divert.init(testing.allocator, io, resolver, 1, 0, cache.RecallSink.none, cache.SelfLease.always, 1 << 20);
+    defer d.deinit();
+    const foreign_object = route_table.effectiveIno(inos.makeGlobalIno(5, 3, inos.ROUTING_WIDTH));
+    const prev = node_cache.try_only;
+    node_cache.try_only = true;
+    defer node_cache.try_only = prev;
+    try testing.expectError(error.WouldBlock, d.serve(io, foreign_object, .{}));
+    try testing.expectEqual(@as(u32, 0), r.dials);
+
+    // When `resolver.isForeign` is bound, neither `Divert.isForeign` nor a
+    // `try_only` `Divert.serve` invokes `homeOf` (zero endpoint lookups).
+    const Fast = struct {
+        home_calls: u32 = 0,
+        fn isForeignFn(_: *anyopaque, slot: u16) bool {
+            return slot == 3;
+        }
+        fn homeOfFn(ctx: *anyopaque, slot: u16) Home {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.home_calls += 1;
+            return if (slot == 3) .{ .foreign = .{ .holder = 2, .identity = 2 } } else .local;
+        }
+    };
+    var fast: Fast = .{};
+    var d2 = Divert.init(testing.allocator, io, .{ .ctx = &fast, .homeOf = &Fast.homeOfFn, .isForeign = &Fast.isForeignFn, .refresh = &R.refresh, .dial = &R.dial }, 1, 0, cache.RecallSink.none, cache.SelfLease.always, 1 << 20);
+    defer d2.deinit();
+    try testing.expect(d2.isForeign(foreign_object));
+    try testing.expectError(error.WouldBlock, d2.serve(io, foreign_object, .{}));
+    try testing.expectEqual(@as(u32, 0), fast.home_calls);
 }

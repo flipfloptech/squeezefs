@@ -208,10 +208,19 @@ pub const SlotHolderCache = struct {
         return .{ .foreign = .{ .holder = h.appender_id, .g = h.g, .endpoint = ep } };
     }
 
+    /// Does `slot` belong to another appender? Pure ownership check
+    /// (latch-free when `learnt_n == 0`, spin-locked otherwise) — NEVER
+    /// resolves endpoints or issues wire RPCs, so hot paths and off-fiber
+    /// `try_only` checks stay non-blocking.
+    pub fn isForeignSlot(self: *SlotHolderCache, slot: u16) bool {
+        const h = self.holderOf(slot) orelse return false;
+        return !self.own(self.own_ctx, h.appender_id);
+    }
+
     /// Does any of `slots` belong to another appender (the arms' "this op
     /// is cross-owner" predicate)?
     pub fn spansForeign(self: *SlotHolderCache, slots: []const u16) bool {
-        for (slots) |s| if (self.stepHome(s) != .local) return true;
+        for (slots) |s| if (self.isForeignSlot(s)) return true;
         return false;
     }
 
@@ -478,4 +487,31 @@ test "a slot a handover released stays its ACCEPTER's for routing while the stan
     const g6 = t.beginRelease(6, 2, false).?;
     _ = try t.release(6, 2, g6, .{}, 1);
     try testing.expectEqual(StepHome.local, c.stepHome(6));
+}
+
+test "spansForeign never resolves endpoints through endpoint_source (manager verbs_lock / joiner off-fiber RPC repro)" {
+    const gpa = testing.allocator;
+    const t = try lt.LeaseTable.init(gpa);
+    defer t.deinit();
+    var dummy: u8 = 0;
+    var c = SlotHolderCache.init(gpa, t, &dummy, ownsOne);
+    defer c.deinit();
+    const Src = struct {
+        lookups: u32 = 0,
+        fn lookup(ctx: *anyopaque, id: AppenderId) ?Endpoint {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.lookups += 1;
+            return endpointOfByte(@truncate(id));
+        }
+    };
+    var src: Src = .{};
+    c.endpoint_source = .{ .ctx = &src, .lookup = &Src.lookup, .learn = false };
+    _ = try t.acquire(4, 2, false);
+    // Checking whether a slot is foreign must NOT touch `endpoint_source`:
+    // on the manager that called `resolveEndpoint` and on a joiner it issued
+    // a wire RPC off-fiber under `try_only`.
+    try testing.expect(c.isForeignSlot(4));
+    try testing.expect(!c.isForeignSlot(5));
+    try testing.expect(c.spansForeign(&.{4}));
+    try testing.expectEqual(@as(u32, 0), src.lookups);
 }

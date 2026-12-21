@@ -622,6 +622,7 @@ pub const Plane = struct {
             .ring0Tail = ring0TailFn,
             .raiseRing0SeqFloor = raiseRing0SeqFloorFn,
             .install = installFn,
+            .adoptReleased = adoptReleasedFn,
             .released = releasedFn,
             .foreignGranted = foreignGrantedFn,
             .transfer = transferFn,
@@ -1004,6 +1005,10 @@ pub const Plane = struct {
     /// first touch's install opens the grant's root or mints the virgin).
     pub fn mayMintAtCommit(self: *Plane, slot: u16) bool {
         if (!self.armed) return true;
+        // A slot whose durable lease word already names a root MUST NOT have
+        // a virgin empty tree minted over it (its tree comes from
+        // `openGuestTrees` / `install` / `adoptUnleasedTree`).
+        if (self.table.wordsOf(slot).root.addr != 0) return false;
         const rv = self.table.viewReserved(slot, clock.monotonicNs());
         if (rv.view.leasedBy(self.me)) return true;
         if (self.joined != null or rv.view.state != .unleased) return false;
@@ -1117,6 +1122,15 @@ pub const Plane = struct {
         self.syncLeaseGauge();
     }
 
+    fn adoptReleasedFn(ctx: *anyopaque, slot: u16, holder: AppenderId, words: lt.SlotWords) void {
+        const self = self_(ctx);
+        // The manager maintains every UNLEASED tree (charter §5.5): adopt the
+        // returned tree BEFORE `table.release` exposes `.unleased`, so no
+        // concurrent reader or committer ever observes `.unleased` with a null
+        // tree or races `mintGuestTree` against `adoptTree`.
+        if (self.joined == null) self.adoptUnleasedTree(slot, holder, words);
+    }
+
     fn releasedFn(ctx: *anyopaque, slot: u16) void {
         const self = self_(ctx);
         self.cache.forget(slot);
@@ -1124,31 +1138,47 @@ pub const Plane = struct {
         self.table.resetHolderOps(slot);
         self.foreign_ship_ns[slot].store(0, .monotonic);
         self.syncLeaseGauge();
-        // The manager maintains every UNLEASED tree (charter §5.5): a tree
-        // a wire lessee returned opens here at the released root — its
-        // reads are local from now on (the divert's `local` verdict).
-        if (self.joined == null) self.adoptUnleasedTree(slot);
     }
 
-    fn adoptUnleasedTree(self: *Plane, slot: u16) void {
+    fn adoptUnleasedTree(self: *Plane, slot: u16, holder: AppenderId, words: lt.SlotWords) void {
         const be = self.be;
         if (be.stamp.native_slot == slot or !be.stamp.hosts(slot)) return;
-        const words = self.table.wordsOf(slot);
-        if (be.slotTree(slot) != null) be.forgetTree(slot);
-        // The cache barrier (0003 §X.5): the lessee appended into the
+        const own_holder = ownsFn(self, holder);
+        // When THIS process was the departing holder (e.g. cadence shrink /
+        // LRU release), its live tree and cached nodes are already current at
+        // `words.root` — no cache barrier is needed and dropping+reopening
+        // would waste I/O and leave a null-tree gap.
+        if (own_holder) {
+            if (be.slotTree(slot)) |cur| {
+                const r = cur.rootPtr();
+                if (words.root.addr != 0 and r.addr == words.root.addr and r.seq == words.root.seq) {
+                    cur.seedNodeCount(words.extents);
+                    be.stamp.installFloor(slot, words.cursor) catch {};
+                    return;
+                }
+            }
+        }
+        if (words.root.addr == 0) {
+            if (!own_holder) {
+                if (be.slotTree(slot) != null) be.forgetTree(slot);
+                self.discardMovedNodes(slot);
+            }
+            return;
+        }
+        // The cache barrier (0003 §X.5): a wire lessee appended into the
         // slot's leaves IN PLACE under the root pointer it returns — every
-        // image this process cached before the grant is stale.
+        // image this process cached before the grant is stale. Drop stale
+        // images BEFORE opening the returned root, then publish atomically.
         self.discardMovedNodes(slot);
-        if (words.root.addr == 0) return;
         const opened = tree.KvTree.open(self.gpa, be.cache, .{ .slot = key.guestForestSlot(slot) }, .{ .addr = words.root.addr, .seq = words.root.seq }, &be.seq) catch |e| {
             log.err("meta volume {s}: the tree of released slot {d} could not open at its recorded root 0x{x} ({s}) — its records serve only after a remount", .{ be.path, slot, words.root.addr, @errorName(e) });
             return;
         };
-        be.adoptTree(opened) catch {
+        opened.seedNodeCount(words.extents);
+        be.replaceOrAdoptTree(opened) catch {
             opened.destroy();
             return;
         };
-        opened.seedNodeCount(words.extents);
         be.stamp.installFloor(slot, words.cursor) catch {};
     }
 

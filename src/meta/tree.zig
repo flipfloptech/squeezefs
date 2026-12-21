@@ -1182,6 +1182,34 @@ pub const TreeTable = struct {
         try self.publish(next);
     }
 
+    /// Add `t`, or atomically replace an existing tree of the same identity in
+    /// one list swap (retiring the superseded tree with the table — never
+    /// leaving an intermediate null-tree window).
+    pub fn replaceOrAdd(self: *TreeTable, t: *KvTree) Allocator.Error!void {
+        const cur = self.load();
+        var replaced: ?*KvTree = null;
+        var replaced_idx: usize = 0;
+        for (cur, 0..) |c, i| if (c.identity.eql(t.identity)) {
+            replaced = c;
+            replaced_idx = i;
+            break;
+        };
+        if (replaced) |old| {
+            try self.retired_trees.ensureUnusedCapacity(self.gpa, 1);
+            const next = try self.gpa.dupe(*KvTree, cur);
+            defer self.gpa.free(next);
+            next[replaced_idx] = t;
+            try self.publish(next);
+            self.retired_trees.appendAssumeCapacity(old);
+            return;
+        }
+        const next = try self.gpa.alloc(*KvTree, cur.len + 1);
+        defer self.gpa.free(next);
+        @memcpy(next[0..cur.len], cur);
+        next[cur.len] = t;
+        try self.publish(next);
+    }
+
     /// Drop a tree: it leaves the list now and is destroyed with the table.
     pub fn remove(self: *TreeTable, t: *KvTree) Allocator.Error!void {
         const cur = self.load();

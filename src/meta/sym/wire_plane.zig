@@ -3237,7 +3237,15 @@ const LocalResolver = struct {
     plane: *WirePlane,
 
     fn resolver(self: *LocalResolver) tokens.divert.Resolver {
-        return .{ .ctx = self, .homeOf = &homeOf, .refresh = &refresh, .dial = &dial };
+        return .{ .ctx = self, .homeOf = &homeOf, .isForeign = &isForeignSlotFn, .refresh = &refresh, .dial = &dial };
+    }
+
+    fn isForeignSlotFn(ctx: *anyopaque, slot: u16) bool {
+        const self: *LocalResolver = @ptrCast(@alignCast(ctx));
+        const be = self.plane.set.volumeOfSlot(slot);
+        if (!be.slots.armed) return false;
+        if (be.slots.cache.isForeignSlot(slot)) return true;
+        return be.joined != null and !be.slots.table.view(slot).leasedBy(be.slots.me);
     }
 
     fn homeOf(ctx: *anyopaque, slot: u16) tokens.divert.Home {

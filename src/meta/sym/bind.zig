@@ -795,16 +795,23 @@ pub const AppenderSet = struct {
         if (frames.items.len == 0) return;
         const len = journal.entryLenFor(frames.items) catch return error.ValueTooLarge;
         const adm = be.core.tryAdmit(len, .user) orelse return error.JournalReserveExhausted;
+        var reserved: ?jc.InflightRegistry.Registered = null;
+        var committed = false;
+        errdefer if (!committed) {
+            if (reserved) |r| {
+                be.smo_journal.padAbandoned(r.res);
+            } else {
+                be.core.release(adm);
+            }
+        };
         const control = be.trees.find(.control) orelse return error.Corrupt;
         var st: StampCtx = .{ .j = &be.smo_journal, .adm = adm };
-        var reserved: ?jc.InflightRegistry.Registered = null;
         for (frames.items, 0..) |*f, i| {
             if (journal.untag(f.tag).tree_id != key.TREE_CONTROL) continue;
             const kind: record.RecordKind = if (f.kind == .put) .put else .delete;
             var attempt: u32 = 0;
             while (attempt < node.RETRY_BUDGET) : (attempt += 1) {
                 const leaf = control.resolveLeaf(f.key) catch |e| {
-                    if (reserved == null) be.core.release(adm);
                     return switch (e) {
                         error.OutOfMemory => error.OutOfMemory,
                         error.Io => error.Io,
@@ -814,7 +821,6 @@ pub const AppenderSet = struct {
                 defer leaf.release();
                 const plan: tree.SeqPlan = if (reserved) |r| .{ .replay = .{ .seq = r.seq_base + i, .entry_start = r.res.start } } else .{ .reserve = .{ .ctx = &st, .stamp = StampCtx.stamp } };
                 const outcome = control.applyAtSeqClass(leaf, f.key, kind, f.value, plan, true) catch |e| {
-                    if (reserved == null) be.core.release(adm);
                     return switch (e) {
                         error.OutOfMemory => error.OutOfMemory,
                         error.Io => error.Io,
@@ -823,7 +829,6 @@ pub const AppenderSet = struct {
                 };
                 if (outcome == .applied) break;
             } else {
-                if (reserved == null) be.core.release(adm);
                 return error.Corrupt;
             }
             if (reserved == null) reserved = st.registered.?;
@@ -831,6 +836,8 @@ pub const AppenderSet = struct {
         if (reserved == null) reserved = be.smo_journal.reserve(adm) catch return error.OutOfMemory;
         const r = reserved.?;
         for (frames.items, 0..) |*f, i| f.seq = r.seq_base + i;
+        // `commitEntry` always completes `r.res` on either outcome.
+        committed = true;
         be.smo_journal.commitEntry(r.res, frames.items) catch return error.Io;
         be.dev.barrier() catch return error.Io;
     }
@@ -1705,4 +1712,68 @@ test "kill -9 after cycles moved a page-homed slot's root: records committed bef
         if (got == null) missing += 1;
     }
     try testing.expectEqual(@as(usize, 0), missing);
+}
+
+test "releaseSlot: manager self-release keeps its live tree in place (no null-tree gap or cache discard), and a populated slot refuses mayMintAtCommit (fsck --offline TreeTable.add panic repro)" {
+    const gpa = testing.allocator;
+    const v = try TestVol.create(gpa, "adopt-race");
+    defer v.destroy();
+    const be = try v.open();
+    defer be.close();
+    const iv: record.InodeValue = .{ .mode = 0o100644, .nlink = 1 };
+    const value = iv.encode();
+    // Populate slot 3 and checkpoint so its root is durable and its nodes are cached.
+    const k = try putInodeInSlot(be, 3, 10);
+    defer gpa.free(k);
+    {
+        const t = try be.begin(@src());
+        try t.stagePut(key.TREE_INODES, k, &value);
+        try be.commit(t);
+    }
+    try be.checkpointNow();
+    const tree_before = be.slotTree(3).?;
+    const disc0 = slots.acquire.stats.slot_move_nodes_discarded.load();
+
+    // Release manager's own slot 3 via the handover sequence (same path `runCadence` takes).
+    _ = try slots.handover.transfer(gpa, &be.slots.door, be.slots.table, be.slots.steps(), be.io, 0, 3);
+    try testing.expectEqual(slots.lease_table.State.unleased, be.slots.table.view(3).state);
+    try testing.expect(be.slots.table.wordsOf(3).root.addr != 0);
+    // Manager self-release must keep its live tree in place (no forgetTree +
+    // discardMovedNodes + reopen gap) and must refuse `mayMintAtCommit` on a
+    // slot whose durable words already name a root.
+    try testing.expectEqual(tree_before, be.slotTree(3).?);
+    try testing.expectEqual(disc0, slots.acquire.stats.slot_move_nodes_discarded.load());
+    try testing.expect(!be.slots.mayMintAtCommit(3));
+    const got = try be.lookup(gpa, key.TREE_INODES, k);
+    defer if (got) |g| gpa.free(g);
+    try testing.expect(got != null);
+    // Atomic replace when a tree of the same slot already sits in `be.trees`
+    // (no null-tree gap, no `TreeTable.add` assertion panic).
+    const words = be.slots.table.wordsOf(3);
+    const reopened = try tree.KvTree.open(gpa, be.cache, .{ .slot = key.guestForestSlot(3) }, .{ .addr = words.root.addr, .seq = words.root.seq }, &be.seq);
+    try be.replaceOrAdoptTree(reopened);
+    try testing.expectEqual(reopened, be.slotTree(3).?);
+    const got2 = try be.lookup(gpa, key.TREE_INODES, k);
+    defer if (got2) |g| gpa.free(g);
+    try testing.expect(got2 != null);
+}
+
+test "controlEntryFn: a multi-record control entry failing after record 0 pads and completes its open reservation" {
+    const gpa = testing.allocator;
+    const v = try TestVol.create(gpa, "ctrl-err");
+    defer v.destroy();
+    const be = try v.open();
+    defer be.close();
+    const s = be.sym.?;
+    const ok_key = "test/ok";
+    const ok_val = "v";
+    // Strictly above KEY_SPACE_MAX so record 1 exhausts `RETRY_BUDGET` on
+    // `applyAtSeqClass` AFTER record 0 has already reserved in `be.reg`.
+    const bad_key: [key.KEY_SPACE_MAX.len + 1]u8 = @splat(0xFF);
+    const recs = [_]manager.ControlRecord{
+        .{ .put = .{ .key = ok_key, .value = ok_val } },
+        .{ .put = .{ .key = &bad_key, .value = ok_val } },
+    };
+    try testing.expectError(error.Corrupt, s.manager.vol.vt.controlEntry(s.manager.vol.ctx, &recs));
+    try testing.expectEqual(@as(usize, 0), be.reg.openCount());
 }

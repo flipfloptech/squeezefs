@@ -435,6 +435,13 @@ pub const Seams = struct {
     /// the tree at the words' root, the cursor cell floored, the frontier
     /// reset to the receiving ring's head, the holder cache taught.
     install: *const fn (ctx: *anyopaque, slot: u16, holder: AppenderId, g: u32, words: SlotWords, fresh: bool) Error!void,
+    /// Called on the manager right BEFORE `self.table.release(...)` exposes
+    /// `slot` as `.unleased`: adopts the departing holder's released tree
+    /// (keeping our own live tree in place on a self-release; opening a wire
+    /// lessee's returned tree after discarding stale cached nodes) so no
+    /// concurrent reader or committer ever observes `.unleased` with a null
+    /// tree. Null = the RAM harnesses.
+    adoptReleased: ?*const fn (ctx: *anyopaque, slot: u16, holder: AppenderId, words: SlotWords) void = null,
     /// After a release landed: the slot's tree is the manager's.
     released: *const fn (ctx: *anyopaque, slot: u16) void,
     /// A grant to a WIRE appender landed: the slot's tree (an unleased
@@ -975,7 +982,9 @@ pub const Verbs = struct {
         // durable (the RAM index follows the durable word).
         if (tails_rec != null) try self.table.recordTails(req.slot, req.g, req.tails);
         self.seams.raiseRing0SeqFloor(self.seams.ctx, next.seq_floor);
-        switch (try self.table.release(req.slot, req.appender_id, req.g, .{ .root = next.root, .cursor = next.cursor, .extents = next.slot_tree_extents, .seq_floor = next.seq_floor }, clock.monotonicNs())) {
+        const released_words: SlotWords = .{ .root = next.root, .cursor = next.cursor, .extents = next.slot_tree_extents, .seq_floor = next.seq_floor };
+        if (self.seams.adoptReleased) |adopt| adopt(self.seams.ctx, req.slot, req.appender_id, released_words);
+        switch (try self.table.release(req.slot, req.appender_id, req.g, released_words, clock.monotonicNs())) {
             .released => {},
             .already => {},
             .refused => return error.Corrupt,

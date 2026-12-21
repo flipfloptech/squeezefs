@@ -2875,6 +2875,15 @@ pub const KvBackend = struct {
         try be.trees.add(t);
     }
 
+    /// Adopt `t` into the live set, atomically replacing any existing tree of
+    /// the same identity under `trees_lock` (no intermediate null-tree window).
+    pub fn replaceOrAdoptTree(be: *KvBackend, t: *KvTree) Allocator.Error!void {
+        be.trees_lock.lockUncancelable(be.io);
+        defer be.trees_lock.unlock(be.io);
+        t.setRootFloor(be.core.headPos());
+        try be.trees.replaceOrAdd(t);
+    }
+
     /// Drop a guest tree (the flip's source teardown, a re-run's residue
     /// wipe): the tree leaves the live set, its `slot_state` record is
     /// deleted through a checkpoint-class entry, and every node's extent

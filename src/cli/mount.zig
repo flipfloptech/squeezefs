@@ -646,6 +646,7 @@ fn mountMain(ctx: *Ctx) u8 {
         _ = fs.bindStripes(xb.plane.stripe_k, stripeFloor(be)) catch return ctx.failed("out of memory (directory striping)", .{});
     }
     defer fs.unbindStripes();
+    defer fs.unbindXv();
     // The READER's plane (charter §5.5 "`-o ro` mounts are member-readers
     // + token clients … with NO live writer … the QUIESCENT reader"): the
     // divert over every slot as foreign, or the projection with the

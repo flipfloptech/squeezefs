@@ -2055,6 +2055,45 @@ test "StepService.serveStep and RecordShipService.serve report non-zero wall_ns 
     try testing.expect(rec.last_wall_ns >= 1);
 }
 
+test "served_corpse (decision 0003 §DH.13(d)): cross-owner unlink fires served_corpse on holder immediately; cross-owner rename overwrite defers until xv_release" {
+    const gpa = testing.allocator;
+    const f = try TwoHolders.init(gpa, testing.io, .{}, .{});
+    defer f.deinit();
+
+    const Sink = struct {
+        count: u32 = 0,
+        last_ino: u64 = 0,
+        fn note(ctx: *anyopaque, ino: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            self.last_ino = ino;
+        }
+    };
+    var sink: Sink = .{};
+    f.b.plane.served_corpse = .{ .ctx = &sink, .note = &Sink.note };
+    f.b.plane.parked.on_corpse = .{ .ctx = &sink, .note = &Sink.note };
+
+    // 1) Cross-owner unlink: parent on A (slot 1), child minted in B's rotor (slot 3).
+    //    `set_nlink(1 -> 0)` is the final step (XV_STEP_FLAG_RELEASE_SCOPE) -> fires immediately.
+    try f.a.seedDir(DIR_A);
+    const child_b = try f.b.create(DIR_A, "bfile", S.IFREG | 0o644);
+    try testing.expectEqual(@as(u16, 3), route_table.slotOf(child_b));
+    try f.a.unlink(DIR_A, "bfile", false);
+    try testing.expectEqual(@as(u32, 1), sink.count);
+    try testing.expectEqual(child_b, sink.last_ino);
+
+    // 2) Cross-owner rename overwriting dest on B (slot 3):
+    //    `set_nlink(1 -> 0)` is step 0 -> deferred onto ParkedScopes until xv_release.
+    try f.b.seedDir(DIR_B);
+    const src_a = try f.a.create(DIR_B, "src", S.IFREG | 0o644);
+    const dst_b = try f.b.create(DIR_A, "dst", S.IFREG | 0o644);
+    try testing.expectEqual(@as(u16, 1), route_table.slotOf(src_a));
+    try testing.expectEqual(@as(u16, 3), route_table.slotOf(dst_b));
+    try f.a.rename(DIR_B, "src", DIR_A, "dst");
+    try testing.expectEqual(@as(u32, 2), sink.count);
+    try testing.expectEqual(dst_b, sink.last_ino);
+}
+
 test "the stats family names every instrument of the xv namespaces" {
     var buf: [65536]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);

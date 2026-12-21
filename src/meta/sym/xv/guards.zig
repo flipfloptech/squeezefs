@@ -151,6 +151,17 @@ const Parked = struct {
     client: u64,
     set: dlm.WideGuardSet,
     since_ns: u64,
+    /// Global ino marked `nlink == 0` under this parked scope (e.g. a
+    /// cross-owner rename destination) whose corpse check runs once the
+    /// scope releases (after commit or compensation).
+    corpse_ino: u64 = 0,
+};
+
+/// Callback invoked after a parked scope carrying a `nlink == 0` inode drops
+/// its guards (decision 0003 §DH.13(d)).
+pub const CorpseSink = struct {
+    ctx: *anyopaque,
+    note: *const fn (ctx: *anyopaque, global_ino: u64) void,
 };
 
 pub const ServeGuards = enum { covered, take };
@@ -194,6 +205,8 @@ pub const ParkedScopes = struct {
     lock: sync.Mutex = .init,
     map: std.AutoHashMapUnmanaged(ScopeKey, Parked) = .empty,
     liveness: ?Liveness = null,
+    /// Optional corpse sink invoked after a scope carrying `corpse_ino` releases.
+    on_corpse: ?CorpseSink = null,
     /// The grace window an UNKNOWN client's scope keeps: the plane's
     /// `T_owner` once bound (the owner's eviction clock — a client it
     /// never listed cannot be evicted, so its scope lives one lease).
@@ -280,6 +293,18 @@ pub const ParkedScopes = struct {
         }
     }
 
+    /// Attach a `nlink == 0` candidate corpse to a parked scope so its destroy
+    /// check runs once the scope releases (never mid-rename before a possible
+    /// compensation). Returns false if no matching scope is parked.
+    pub fn noteCorpse(self: *ParkedScopes, client: u64, scope: Scope, global_ino: u64) bool {
+        if (scope == 0 or global_ino == 0) return false;
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const p = self.map.getPtr(.{ .client = client, .scope = scope }) orelse return false;
+        p.corpse_ino = global_ino;
+        return true;
+    }
+
     /// `XvRelease`: the client's scope's guards drop; false when nothing was parked.
     pub fn release(self: *ParkedScopes, client: u64, scope: Scope) bool {
         self.lock.lockUncancelable(self.io);
@@ -287,6 +312,7 @@ pub const ParkedScopes = struct {
         self.lock.unlock(self.io);
         var e = entry orelse return false;
         e.value.set.release(self.io);
+        if (e.value.corpse_ino != 0) if (self.on_corpse) |sc| sc.note(sc.ctx, e.value.corpse_ino);
         return true;
     }
 

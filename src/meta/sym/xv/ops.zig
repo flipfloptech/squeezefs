@@ -241,6 +241,15 @@ pub const ServedInsertSink = struct {
     note: *const fn (ctx: *anyopaque, parent: u64, creator: AppenderId) void,
 };
 
+/// A served `set_nlink(post == 0)` step that turned a local inode into a
+/// corpse on behalf of a remote peer (decision 0003 §DH.13(d)): lets the
+/// holder gather the corpse when its own kernel holds no reference (or prune
+/// an idle cached lookup) so neither inodes nor OST blocks leak across nodes.
+pub const ServedCorpseSink = struct {
+    ctx: *anyopaque,
+    note: *const fn (ctx: *anyopaque, global_ino: u64) void,
+};
+
 /// A served ship by a wire peer on a slot this holder leases: the
 /// handover judge's feed (charter §5.5 "the holder OFFERS slot s to
 /// requester q"; `slots/plane.zig` `noteWireShip`). Answers this holder's
@@ -358,6 +367,7 @@ pub fn Plane(comptime Store: type) type {
         resolver: Resolver,
         witness: ?Witness = null,
         served_insert: ?ServedInsertSink = null,
+        served_corpse: ?ServedCorpseSink = null,
         striping: ?StripingFace = null,
         minter: intent.Minter,
         register: intent.Register,
@@ -1566,8 +1576,19 @@ pub fn StepService(comptime Store: type) type {
             // Piggybacked guard-scope release: when the caller marks this as
             // the plan's final step and it succeeded (no compensation needed),
             // drop the parked scope here so the caller skips `xv_release`.
-            if (r.head.flags & verbs.XV_STEP_FLAG_RELEASE_SCOPE != 0 and r.head.scope != 0 and out.status != .foreign_skipped) {
+            const release_scope = r.head.flags & verbs.XV_STEP_FLAG_RELEASE_SCOPE != 0 and r.head.scope != 0 and out.status != .foreign_skipped;
+            if (release_scope) {
                 _ = self.plane.parked.release(client, r.head.scope);
+            }
+            // Cross-node corpse reclaim (decision 0003 §DH.13(d)): if a served
+            // `set_nlink(post == 0)` just turned a local inode into a corpse,
+            // notify the holder immediately once the plan's scope is released
+            // (all unlinks/rmdirs), or attach to the parked scope (rename
+            // destination) so compensation can restore nlink safely first.
+            if (step == .set_nlink and step.set_nlink.post == 0 and out.status == .applied) {
+                if (release_scope or r.head.scope == 0 or !self.plane.parked.noteCorpse(client, r.head.scope, step.set_nlink.ino)) {
+                    if (self.plane.served_corpse) |sc| sc.note(sc.ctx, step.set_nlink.ino);
+                }
             }
             // "A ship into a striping domain feeds no window" (charter
             // §5.5): a striped directory's or a stripe's ships never earn

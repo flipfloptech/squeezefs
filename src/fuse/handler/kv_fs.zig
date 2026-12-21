@@ -1468,7 +1468,23 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         pub fn bindXv(self: *Self, p: *XvPlane) Error!u32 {
             self.xv = p;
             p.witness = .{ .ctx = self, .readInode = &xvWitnessRead };
+            p.served_corpse = .{ .ctx = self, .note = &xvServedCorpse };
+            p.parked.on_corpse = .{ .ctx = self, .note = &xvServedCorpse };
             return p.recoverOpen(now()) catch |e| return xvErr(e);
+        }
+
+        /// Disarm the cross-owner callbacks before the bound plane is torn down.
+        pub fn unbindXv(self: *Self) void {
+            const p = self.xv orelse return;
+            p.served_corpse = null;
+            p.parked.on_corpse = null;
+            p.witness = null;
+            self.xv = null;
+        }
+
+        fn xvServedCorpse(ctx: *anyopaque, global_ino: u64) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.noteServedCorpse(global_ino);
         }
 
         /// Arm directory striping over the bound plane (after `bindXv`,
@@ -4383,6 +4399,44 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             }
         }
 
+        /// A remote peer's served `set_nlink(post == 0)` turned a locally-held
+        /// inode into a corpse (decision 0003 §DH.13(d)):
+        /// - Local open fd (`count > 0`): untouched (same-member POSIX §DH.1/§DH.9).
+        /// - Idle cached lookup (`count == 0, lookups > 0`): nudge the kernel to
+        ///   evict it via `drop_kernel_view` so `FUSE_FORGET` drives the destroy.
+        /// - Untracked locally (no `FUSE_FORGET` will ever arrive): re-check
+        ///   `nlink == 0`, then register + discard + gather for the reclaim cadence.
+        pub fn noteServedCorpse(self: *Self, global: u64) void {
+            if (@hasDecl(Store, "isReader") and self.store.isReader()) return;
+            const local = localOf(global) catch return;
+            if (self.divert) |d| if (d.isForeign(local)) return;
+            const v = (self.readInodeOpt(local) catch null) orelse return;
+            if (v.nlink != 0) return;
+            if (self.opens) |ot| {
+                if (ot.get(global)) |ent| {
+                    if (ent.count > 0) return;
+                    if (self.foreign_watch) |w| w.drop_kernel_view(w.ctx, local);
+                    return;
+                }
+            }
+            const may_be_held = self.registerDelete(local);
+            if (self.data.hasVolumes()) self.data.discardAtDelete(local);
+            var full = false;
+            {
+                self.reclaim_lock.lock();
+                defer self.reclaim_lock.unlock();
+                self.reclaim.append(self.gpa, local) catch return;
+                self.noteCorpsesPending(1);
+                full = self.reclaim.items.len >= RECLAIM_BATCH;
+            }
+            if (may_be_held) {
+                fuse_delete_kicks.inc();
+                kickCorpses(self);
+            } else if (full) {
+                self.reclaim_wake.notifyOne(self.io);
+            }
+        }
+
         /// A forgotten corpse joins the batch; a full batch wakes the reclaim
         /// cadence, which destroys it (one entry per `RECLAIM_BATCH`) — never
         /// the forgetting thread: the FUSE drain worker runs every ring
@@ -4779,12 +4833,22 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 n_live += 1;
             }
             if (n_live == 0) return;
-            // (2) The locks, ascending stripe, each stripe once.
+            // (2) The locks, ascending stripe (breaking ties by ino), deduplicating
+            // any ino gathered twice by a concurrent FORGET + served-corpse notice.
             std.mem.sort(u64, live[0..n_live], {}, struct {
                 fn lessThan(_: void, a: u64, b: u64) bool {
-                    return layout.LayoutLocks.stripeOf(a) < layout.LayoutLocks.stripeOf(b);
+                    const sa = layout.LayoutLocks.stripeOf(a);
+                    const sb = layout.LayoutLocks.stripeOf(b);
+                    return if (sa != sb) sa < sb else a < b;
                 }
             }.lessThan);
+            var uniq: usize = 0;
+            for (live[0..n_live]) |ino| {
+                if (uniq > 0 and live[uniq - 1] == ino) continue;
+                live[uniq] = ino;
+                uniq += 1;
+            }
+            n_live = uniq;
             var guards: [RECLAIM_BATCH]Data.LayoutGuard = undefined;
             var n_guards: usize = 0;
             defer for (guards[0..n_guards]) |g| g.release(self.io);
@@ -16457,4 +16521,77 @@ test "plain readdir skips child inode reads (0 foreign token grants) while readd
     try testing.expectEqual(@as(u32, 11), ml.batch_items);
     try testing.expectEqual(@as(u32, 0), ml.child_single_grants);
     try testing.expectEqual(singles_before_plus, ml.single_grants);
+}
+
+test "noteServedCorpse (decision 0003 §DH.13(d)): untracked nlink-0 corpse is gathered and destroyed (with duplicate-gather dedup), idle cached lookup is pruned, and open fd is kept POSIX" {
+    const H = HarnessOf(NoData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // Wire a mock ForeignWatch to observe `drop_kernel_view` nudges.
+    const Watch = struct {
+        drops: u32 = 0,
+        last_dropped: u64 = 0,
+        fn held(_: *anyopaque, _: u64) bool {
+            return false;
+        }
+        fn mayHold(_: *anyopaque, _: u64) bool {
+            return false;
+        }
+        fn drop(ctx: *anyopaque, local: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.drops += 1;
+            self.last_dropped = local;
+        }
+    };
+    var watch: Watch = .{};
+    h.fs.bindForeignWatch(.{ .ctx = &watch, .held = &Watch.held, .may_hold = &Watch.mayHold, .drop_kernel_view = &Watch.drop });
+    defer h.fs.bindForeignWatch(null);
+
+    // 1) Untracked nlink-0 corpse (remote unlink after holder forgot inode):
+    //    noteServedCorpse registers + gathers it; duplicate calls dedup safely in destroyCorpses.
+    const f1 = try h.create(1, "served_corpse_1", 0o644);
+    const local1 = try H.Fs.localOf(f1);
+    h.release(f1);
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .unlink = .{ .name = "served_corpse_1" } }, 1).errno());
+    // Clear OpenTable tracking as if this holder's kernel never cached f1.
+    _ = h.opens.returnLookups(f1, 100);
+    try testing.expectEqual(@as(?open_table.Entry, null), h.opens.get(f1));
+
+    const pend0 = fuse_reclaim_gathered.load();
+    h.fs.noteServedCorpse(f1);
+    h.fs.noteServedCorpse(f1); // simulate concurrent FORGET + served notice duplicate
+    try testing.expectEqual(pend0 + 2, fuse_reclaim_gathered.load());
+    try testing.expect(h.fs.deletedHere(local1));
+    var tr = @import("op_trace.zig").OpTrace.begin(1, .other);
+    defer tr.finish();
+    var c: Ctx = .{ .unique = 1, .uid = 0, .gid = 0, .pid = 0, .io = testing.io, .trace = &tr, .wd_slot = null, .window = &.{} };
+    try h.fs.reclaimDrain(&c);
+    try testing.expectEqual(pend0, fuse_reclaim_gathered.load());
+    try testing.expect(!h.fs.deletedHere(local1));
+    try testing.expectEqual(@as(?InodeValue, null), try h.fs.readInodeOpt(local1));
+
+    // 2) Cached lookup with 0 open fds: nudges kernel via drop_kernel_view, does not gather early.
+    const f2 = try h.create(1, "served_corpse_2", 0o644);
+    const local2 = try H.Fs.localOf(f2);
+    h.release(f2); // count == 0, lookups >= 1
+    // Still live (nlink == 1, e.g. compensated rename): no drop, no gather.
+    const drops0 = watch.drops;
+    h.fs.noteServedCorpse(f2);
+    try testing.expectEqual(drops0, watch.drops);
+    try testing.expectEqual(pend0, fuse_reclaim_gathered.load());
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .unlink = .{ .name = "served_corpse_2" } }, 1).errno());
+    h.fs.noteServedCorpse(f2);
+    try testing.expectEqual(drops0 + 1, watch.drops);
+    try testing.expectEqual(local2, watch.last_dropped);
+    try testing.expectEqual(pend0, fuse_reclaim_gathered.load());
+
+    // 3) Locally open fd (`count > 0`): untouched (no drop, no gather — §DH.1/§DH.9 POSIX).
+    const f3 = try h.create(1, "served_corpse_3", 0o644);
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .unlink = .{ .name = "served_corpse_3" } }, 1).errno());
+    h.fs.noteServedCorpse(f3);
+    try testing.expectEqual(drops0 + 1, watch.drops);
+    try testing.expectEqual(pend0, fuse_reclaim_gathered.load());
+    h.release(f3);
 }

@@ -4816,7 +4816,19 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var live: [RECLAIM_BATCH]u64 = undefined;
             var n_live: usize = 0;
             for (corpses) |ino| {
-                const v = (try self.readInodeOpt(ino)) orelse {
+                if (self.divert) |d| if (d.isForeign(ino)) {
+                    self.data.clearDeleted(ino);
+                    self.deleted.remove(ino);
+                    continue;
+                };
+                const v = (self.readInodeOpt(ino) catch |e| switch (e) {
+                    error.SlotMoved => {
+                        self.data.clearDeleted(ino);
+                        self.deleted.remove(ino);
+                        continue;
+                    },
+                    else => return e,
+                }) orelse {
                     self.data.clearDeleted(ino);
                     self.deleted.remove(ino);
                     continue;
@@ -4826,7 +4838,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     self.deleted.remove(ino);
                     continue;
                 }
-                const rec = try self.readLayout(ino);
+                const rec = self.readLayout(ino) catch |e| switch (e) {
+                    error.SlotMoved => {
+                        self.data.clearDeleted(ino);
+                        self.deleted.remove(ino);
+                        continue;
+                    },
+                    else => return e,
+                };
                 defer self.freeLayout(rec);
                 self.discardCustody(ino, rec);
                 live[n_live] = ino;
@@ -4873,7 +4892,14 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // The heap refused a corpse: every later one is deferred untried.
             var refused = false;
             for (live[0..n_live]) |ino| {
-                const v = (try self.readInodeOpt(ino)) orelse continue;
+                const v = (self.readInodeOpt(ino) catch |e| switch (e) {
+                    error.SlotMoved => {
+                        self.data.clearDeleted(ino);
+                        self.deleted.remove(ino);
+                        continue;
+                    },
+                    else => return e,
+                }) orelse continue;
                 var p: Corpse = .{
                     .ino = ino,
                     .triplet = .{ .uid = v.uid, .gid = v.gid, .projid = v.projid },
@@ -4884,7 +4910,19 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     errdefer tree.deinitKeyValues(gpa, &p.kvs);
                     const start = key.xattrKey(ino, 0, 0);
                     const end = key.xattrKey(ino, key.HASH56_MAX, std.math.maxInt(u8));
-                    self.store.range(gpa, key.TREE_XATTRS, &start, &end, 1024, &p.kvs) catch |e| return storeErr(e);
+                    var slot_moved = false;
+                    self.store.range(gpa, key.TREE_XATTRS, &start, &end, 1024, &p.kvs) catch |e| {
+                        const mapped = storeErr(e);
+                        if (mapped == error.SlotMoved) {
+                            slot_moved = true;
+                        } else return mapped;
+                    };
+                    if (slot_moved) {
+                        tree.deinitKeyValues(gpa, &p.kvs);
+                        self.data.clearDeleted(ino);
+                        self.deleted.remove(ino);
+                        continue;
+                    }
                     var tree_mapped = false;
                     for (p.kvs.items) |kv| {
                         const xv = record.XattrValue.decode(kv.value) catch continue;
@@ -4903,6 +4941,11 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                                 break;
                             }
                             self.markKvmapCorpse(c, ino, l) catch |e| {
+                                if (e == error.SlotMoved) {
+                                    self.data.clearDeleted(ino);
+                                    self.deleted.remove(ino);
+                                    break;
+                                }
                                 if (e != error.NoSpaceLeft or deferred == null) return e;
                                 refused = true;
                                 deferred.?.push(ino);
@@ -4971,21 +5014,43 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             if (failed) |e| return e;
         }
 
-        /// `destroyRun` with the full heap's answer (`destroyCorpses`' doc):
-        /// a run refused whole is retried corpse by corpse until one is
-        /// refused alone; it and the rest are deferred.
+        /// `destroyRun` with the full heap's and moving-slot's answers:
+        /// a run refused whole by `NoSpaceLeft` or `SlotMoved` is retried
+        /// corpse by corpse so a moved slot never drops still-local sibling
+        /// corpses in the same batch and never logs a spurious error.
         fn destroyRunOrDefer(self: *Self, c: *Ctx, run: []Corpse, deferred: ?*Deferred, refused: *bool) Error!void {
-            const d = deferred orelse return self.destroyRun(c, run);
             if (!refused.*) {
-                if (self.destroyRun(c, run)) |_| return else |e| if (e != error.NoSpaceLeft) return e;
-                if (run.len == 1) refused.* = true;
+                if (self.destroyRun(c, run)) |_| return else |e| switch (e) {
+                    error.SlotMoved => {
+                        if (run.len == 1) {
+                            self.data.clearDeleted(run[0].ino);
+                            self.deleted.remove(run[0].ino);
+                            return;
+                        }
+                    },
+                    error.NoSpaceLeft => {
+                        if (deferred == null) return e;
+                        if (run.len == 1) refused.* = true;
+                    },
+                    else => return e,
+                }
             }
             for (0..run.len) |i| {
                 if (!refused.*) {
-                    if (self.destroyRun(c, run[i .. i + 1])) |_| continue else |e| if (e != error.NoSpaceLeft) return e;
-                    refused.* = true;
+                    if (self.destroyRun(c, run[i .. i + 1])) |_| continue else |e| switch (e) {
+                        error.SlotMoved => {
+                            self.data.clearDeleted(run[i].ino);
+                            self.deleted.remove(run[i].ino);
+                            continue;
+                        },
+                        error.NoSpaceLeft => {
+                            if (deferred == null) return e;
+                            refused.* = true;
+                        },
+                        else => return e,
+                    }
                 }
-                d.push(run[i].ino);
+                if (deferred) |d| d.push(run[i].ino);
             }
         }
 
@@ -8238,6 +8303,43 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return self.pending.claimOf(ino);
         }
 
+        /// Handover Step 0 corpse drain: destroy every gathered corpse belonging
+        /// to routing slot `slot` BEFORE the slot leaves this holder, so corpses
+        /// never orphan in the moved slot tree nor trigger `SlotMoved` on the
+        /// reclaim cadence later.
+        pub fn drainCorpsesOfSlot(self: *Self, c: *Ctx, slot: u16) void {
+            if (self.destroysHeld()) return;
+            while (true) {
+                var batch: [RECLAIM_BATCH]u64 = undefined;
+                var n: usize = 0;
+                {
+                    self.reclaim_lock.lock();
+                    defer self.reclaim_lock.unlock();
+                    var i: usize = 0;
+                    while (i < self.reclaim.items.len and n < RECLAIM_BATCH) {
+                        if (route_table.slotOfEffective(self.reclaim.items[i]) == slot) {
+                            batch[n] = self.reclaim.swapRemove(i);
+                            n += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                if (n == 0) return;
+                var deferred: Deferred = .{};
+                defer self.noteCorpsesDone(n);
+                self.destroyCorpses(c, batch[0..n], &deferred) catch |e| {
+                    if (e != error.SlotMoved) log.warn("kv_fs: handover corpse drain of slot {d} failed ({t})", .{ slot, e });
+                    return;
+                };
+                if (deferred.n != 0) {
+                    self.regather(deferred.slice());
+                    self.noteSpaceDeferral(deferred.n);
+                    return;
+                }
+            }
+        }
+
         /// The handover's step 0 as the plane calls it (its own op context:
         /// the transfer runs on the wire service or the plane's cadence,
         /// never under a FUSE request).
@@ -8246,6 +8348,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
             var c: Ctx = .{ .unique = 0, .uid = 0, .gid = 0, .pid = 0, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{} };
+            self.drainCorpsesOfSlot(&c, slot);
             return self.drainPendingTimesOfSlot(&c, slot) catch |e| {
                 log.warn("kv_fs: the handover's step-0 times drain of slot {d} failed ({t}); the slot's remaining parked refinements meet the moved door at the next drain and are dropped counted", .{ slot, e });
                 return 0;
@@ -16594,4 +16697,34 @@ test "noteServedCorpse (decision 0003 §DH.13(d)): untracked nlink-0 corpse is g
     try testing.expectEqual(drops0 + 1, watch.drops);
     try testing.expectEqual(pend0, fuse_reclaim_gathered.load());
     h.release(f3);
+}
+
+test "drainCorpsesOfSlot destroys gathered corpses of the departing slot only, leaving other slots queued" {
+    const H = HarnessOf(NoData);
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+
+    const f1 = try h.create(1, "handover_corpse_1", 0o644);
+    const local1 = try H.Fs.localOf(f1);
+    const slot1 = route_table.slotOfEffective(local1);
+    h.release(f1);
+    try testing.expectEqual(@as(?linux.E, null), h.call(.{ .unlink = .{ .name = "handover_corpse_1" } }, 1).errno());
+    _ = h.opens.returnLookups(f1, 100);
+    h.fs.noteServedCorpse(f1);
+    try testing.expect(h.fs.reclaim.items.len >= 1);
+
+    var tr = @import("op_trace.zig").OpTrace.begin(1, .other);
+    defer tr.finish();
+    var c: Ctx = .{ .unique = 1, .uid = 0, .gid = 0, .pid = 0, .io = testing.io, .trace = &tr, .wd_slot = null, .window = &.{} };
+
+    // Draining an unrelated slot leaves f1 queued.
+    const other_slot: u16 = if (slot1 == 0) 1 else 0;
+    h.fs.drainCorpsesOfSlot(&c, other_slot);
+    try testing.expect(try h.fs.readInodeOpt(local1) != null);
+
+    // Draining slot1 destroys f1 cleanly before handover!
+    h.fs.drainCorpsesOfSlot(&c, slot1);
+    try testing.expectEqual(@as(?InodeValue, null), try h.fs.readInodeOpt(local1));
+    try testing.expectEqual(@as(usize, 0), h.fs.reclaim.items.len);
 }

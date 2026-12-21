@@ -188,7 +188,7 @@ src/fuse/abi.zig:571 | 7 | c2b2f747afe7b5b3 | OWED: derive it or document it on 
 src/fuse/abi.zig:571 | 7 | c2b2f747afe7b5b3 | OWED: derive it or document it on the line (charter §1.5)
 src/fuse/handler/kv_fs.zig:359 | 12 | 96cbf2cca94e3947 | a size — OWED: derive from derive.Facts or document the physical/format reason
 src/fuse/handler/kv_fs.zig:1083 | 256 | 19692030cb72fe43 | OWED: derive it or document it on the line (charter §1.5)
-src/fuse/handler/kv_fs.zig:1774 | 1024 | 7942cd7efe3dcba3 | OWED: derive it or document it on the line (charter §1.5)
+src/fuse/handler/kv_fs.zig:4914 | 1024 | d89adaec4b73c00d | OWED: derive it or document it on the line (charter §1.5)
 src/fuse/handler/kv_fs.zig:2126 | 0o777 | 6e5f384a0ca7ddf7 | a file mode (POSIX permission bits)
 src/fuse/handler/kv_fs.zig:2248 | 3 | 3e2018f81347147d | OWED: derive it or document it on the line (charter §1.5)
 src/fuse/handler/kv_fs.zig:2251 | 4 | c3d883cbe7344107 | OWED: derive it or document it on the line (charter §1.5)

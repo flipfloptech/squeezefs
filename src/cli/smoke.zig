@@ -2491,6 +2491,10 @@ test "smoke: INVALIDATION COHERENCE ACROSS DAEMONS (decision 0003 §AB.2, §AG.2
         const text = try rig.readLog();
         defer gpa.free(text);
         try testing.expect(std.mem.indexOf(u8, text, "a member joined — the kernel's TTLs take the peered classes") != null);
+        // Both members say, once each, that locks do not exclude across them.
+        const log_b = try b.readLog();
+        defer gpa.free(log_b);
+        for ([_][]const u8{ text, log_b }) |l| try testing.expectEqual(@as(usize, 1), std.mem.count(u8, l, "flock/fcntl locks exclude within this mount only"));
     }
     // A served step at the holder: A's kernel held the negative.
     {

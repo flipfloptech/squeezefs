@@ -1116,6 +1116,8 @@ fn mountMain(ctx: *Ctx) u8 {
     // The classes the law serves now, and its posture (decision 0003 §AB.2).
     const ttls_now = coherence.law.current();
     log.info("ready: {s} mounted at {s} (pid {d}; {d} queue(s) × depth {d}; budget {d} MiB; TTLs attr {d} ms entry {d} ms dir_entry {d} ms negative {d} ms, {s})", .{ ctx.meta_uri, ctx.mountpoint, linux.getpid(), session.plan.nqueues, session.plan.depth, ctx.budget_bytes >> 20, ttls_now.attr_ns / std.time.ns_per_ms, ttls_now.entry_ns / std.time.ns_per_ms, ttls_now.dir_entry_ns / std.time.ns_per_ms, ttls_now.negative_ns / std.time.ns_per_ms, if (coherence.law.peered.load(.acquire)) "peered" else "isolated" });
+    // Peered from the start (a joiner, a reader); a manager's first join says it.
+    if (coherence.law.peered.load(.acquire)) warnLocalLocks();
     if (ctx.reporter) |*r| {
         r.ready();
         r.close();
@@ -2154,6 +2156,14 @@ fn invalAttrsThunk(ctx: ?*anyopaque, ino: u64) void {
     session.notifyAttrs(ino);
 }
 
+/// The kernel arbitrates flock/fcntl per mount (the lock flags are never
+/// advertised, charter §4), so on a peered set two nodes can hold one
+/// exclusive lock and neither syscall fails: said once per mount, when it
+/// is or becomes peered (owner ruling 2026-12-30).
+fn warnLocalLocks() void {
+    log.warn("mount: flock/fcntl locks exclude within this mount only: another node can hold the same exclusive lock — coordinate across nodes by other means", .{});
+}
+
 /// Zero-message opens (decision 0003 §AF): the kernel latches `no_open` at
 /// the connection's first OPEN answered ENOSYS, and until then a file a
 /// CREATE opened still sends a RELEASE at its last close. The daemon opens
@@ -2387,6 +2397,7 @@ const KernelCoherence = struct {
         if (self.plane) |p| p.notePeered();
         handler.kv_fs.fuse_ttl_law_peered.set(1);
         log.info("mount: a member joined — the kernel's TTLs take the peered classes (decision 0003 §AB.2); its whole view is invalidated", .{});
+        warnLocalLocks();
         if (self.thread == null) return;
         const f0 = self.flushes.load(.acquire);
         self.flush_owed.store(true, .release);

@@ -936,6 +936,10 @@ pub fn writeSetSection(w: *Io.Writer, meta: MetaTotals, cfg: ConfigView, mount: 
         json_scan.number(text, "live_inodes") orelse 0,
         text.len,
     });
+    if ((json_scan.number(text, "fuse_ttl_law_peered") orelse 0) != 0) {
+        try sectionField(w, "locks");
+        try w.writeAll("flock/fcntl exclude within this mount only, never across nodes\n");
+    }
     const population = json_scan.number(text, "data_alloc_bitmap_population") orelse 0;
     if (population != 0) {
         const window = json_scan.number(text, "block_grant_window_remaining") orelse 0;
@@ -1250,6 +1254,13 @@ test "the set section and the summary: identity, the config (present, absent, re
     try testing.expect(std.mem.indexOf(u8, text, ", block 1048576 B, ") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\n  live       /mnt/sqz: daemon pid 77, fuse_ops 5, ") != null);
     try testing.expect(std.mem.endsWith(u8, text, "\n  alloc      bitmap population 21 block(s), own grant window 1 ⇒ df used 20 block(s)\n"));
+    // An isolated mount prints no lock line; a peered one names the
+    // exclusion flock/fcntl do not give across nodes.
+    try testing.expect(std.mem.indexOf(u8, text, "\n  locks ") == null);
+    out.clearRetainingCapacity();
+    try writeSetSection(&out.writer, meta, .absent, .{ .mountpoint = "/mnt/sqz", .stats = "{\"pid\":77,\"fuse_ttl_law_peered\":1}" });
+    try expectShape(out.written());
+    try testing.expect(std.mem.endsWith(u8, out.written(), "\n  locks      flock/fcntl exclude within this mount only, never across nodes\n"));
     out.clearRetainingCapacity();
 
     for ([_]struct { cfg: ConfigView, want: []const u8 }{

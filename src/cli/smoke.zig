@@ -9227,9 +9227,10 @@ test "smoke: THE `-o ro` READER OF A LIVE SET — C mounts `-o ro` beside A (the
     }
     // C reads B's 2,000 files and A's tree under tokens.
     {
-        const out = try c.onMount("ls b0 b1 b2 b3 | grep -c '^f'; cat b1/f7; cat a-tree/f2; ls a-tree | wc -l; echo x > b0/new 2>&1 || echo refused");
+        // A plain `ls` takes no token per child: the reads are what does.
+        const out = try c.onMount("ls b0 b1 b2 b3 | grep -c '^f'; cat b0/f* b1/f* b2/f* b3/f* | grep -c '^b[0-3]-f'; cat b1/f7; cat a-tree/f2; ls a-tree | wc -l; echo x > b0/new 2>&1 || echo refused");
         defer gpa.free(out);
-        try testing.expectEqualStrings("2000\nb1-f7\na2\n4\nrefused\n", out);
+        try testing.expectEqualStrings("2000\n2000\nb1-f7\na2\n4\nrefused\n", out);
         const tc = try c.stats();
         defer gpa.free(tc);
         try testing.expect(std.mem.indexOf(u8, tc, "\"mount_posture\":\"reader\"") != null);

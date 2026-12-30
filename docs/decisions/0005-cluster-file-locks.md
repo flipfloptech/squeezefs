@@ -3,11 +3,11 @@
 | | |
 |---|---|
 | Date | 2026-12-30 |
-| Status | **Draft**, revision 2 (2026-12-30): owner rulings on Q1, Q3 and Q4 applied (§12). Q2 and Q5 are open. §4.5's recycle was proven on 7.4-rc5 (2026-12-30) |
+| Status | Revision 3 (2026-12-30): every ruling asked for so far is applied (§12): there is no `local` mode, and a close releases its locks before `close(2)` returns. PR-1 landed (`5deb6b4f`). |
 | Amends (if accepted) | charter §4 "Bring-up" (never advertise the lock flags), §4 zero-message opens and the FLUSH latch (decision 0003 §AF, §AJ), §5.5 (a lock plane beside the token plane) |
 | Repo state read | `dev` = `f751b6f3` |
 | Kernel read | `7.4.0-rc5`, `/build/kernel/mainline-rc/linux-mainline-sqz-rc/src/linux`. Line numbers below are from that tree |
-| Evidence | Code reading, plus one spike of the recycle (§4.5). Everything else is unprototyped; other numbers are quoted from the repo or marked as estimates |
+| Evidence | Code reading, plus two spikes: the recycle (§4.5) and the close mark (§4.8). Everything else is unprototyped; other numbers are quoted from the repo or marked as estimates |
 
 ## 1. Summary
 
@@ -15,8 +15,8 @@ Today `flock(2)` and `fcntl(2)` locks exclude processes on ONE mount. The daemon
 `FUSE_POSIX_LOCKS` or `FUSE_FLOCK_LOCKS` (`src/fuse/codec.zig:914`), so the kernel keeps the locks
 itself. Two nodes can both hold an "exclusive" lock on one file, and nothing tells them.
 
-This design adds a set-wide mode, `locks = local | cluster`, default `local` (today's behaviour).
-In `cluster` mode:
+This design makes every lock cluster-wide, on every mount. There is no mode to choose: a single mount is
+its own authority. In short:
 
 * The **lock authority** for a file is the lessee of its inode's slot, the node that already grants
   its tokens and serves its shipped mutations. No central lock server.
@@ -37,7 +37,7 @@ aborts the whole mount if ignored.
 * G2. Lock then read sees everything written before the conflicting unlock, on any node.
 * G3. No lock outlives its owner: close, exit, `kill -9`, daemon death, node death.
 * G4. No two live, unfenced nodes ever hold conflicting locks, across handover, failover and partition.
-* G5. `local` mode is unchanged: zero-message opens, no FLUSH, no new per-op work.
+* G5. When `close(2)` or `exit(2)` returns, every lock it ends is gone for every later caller, on any node.
 * G6. A lock on a slot this mount leases costs no RPC.
 
 **Non-goals**
@@ -63,7 +63,7 @@ return early on their empty lists (`fs/locks.c:2781`, `:2810`), so the daemon le
 | OFD | **nothing names it**: the owner is the `struct file`, FLUSH carries `current->files`, and RELEASE carries an owner only for `flock` | — |
 
 Advertising the flags without changing this would leak every lock an application does not explicitly
-unlock. Both latches are per connection and cannot be undone, so the mode is fixed at mount.
+unlock. Both latches are per connection and cannot be undone, so this posture is fixed at mount.
 
 ### K2. The request timeout aborts the mount under a long wait
 
@@ -100,15 +100,16 @@ reads and today only counts. Two races follow:
 * `lock_owner` is a scrambled kernel pointer, unique only within one connection, and reused after free.
   A leaked lock could later be inherited by an unrelated process.
 * The `fcntl`/`close` race cleanup in `fcntl_setlk` also relies on the empty local list, so it does nothing.
-* RELEASE is asynchronous: `close(2)` can return before a `flock` or OFD lock is dropped.
+* RELEASE is asynchronous: `close(2)` can return before the daemon hears that a `flock` or OFD lock ended.
+  §4.8 closes this. The kernel sends it synchronously only for virtiofs (`fuse_file_release`).
 * A `GETLK` reply's pid is looked up in the local pid namespace. A remote pid could name an unrelated local process.
 * `/proc/locks` no longer lists these locks.
 
-## 4. The mount in `cluster` mode
+## 4. The mount
 
 **4.1 Flags and messages.** Advertise both lock flags and force this posture:
 
-| | `local` | `cluster` |
+| | Today | With this design |
 |---|---|---|
 | OPEN | ENOSYS (or served on a zero-copy session) | served, with a unique `fh` from `mintFh` |
 | RELEASE | none under no-open | releases every lock taken through that `fh` |
@@ -119,7 +120,7 @@ The write-back timer keeps its law: this FLUSH is not a durability point and dra
 unless it releases a lock (§6). A FLUSH whose owner holds no lock is answered inline by the ring worker.
 
 **4.2 Cost.** Zero-copy sessions, the default for a privileged mount, already serve OPEN and RELEASE
-(13 µs per open, ≈ 60 µs of lane time per release; `SQUEEZEFS_FUSE_ZC_OPEN` row). There `cluster` adds
+(13 µs per open, ≈ 60 µs of lane time per release; `SQUEEZEFS_FUSE_ZC_OPEN` row). There this design adds
 one FLUSH round trip per close. A copying session adds the OPEN as well. PR-0 measures both.
 
 **4.3 Releasing by `fh` (closes K1's OFD row).** The client records the `fh` each lock was taken through.
@@ -157,7 +158,7 @@ success, since the notification is then set.
 
 This is a stock kernel interface (`kernel/bpf/helpers.c:4858`), callable from a `BPF_PROG_TYPE_SYSCALL` program. It needs
 `CAP_BPF` + `CAP_PERFMON`, BTF, and no confidentiality lockdown. The mount probes it on one of its own threads and
-**refuses `cluster` mode by name** if it is missing. It would be this repo's first BPF program.
+if it fails, the mount comes up, names what is missing, and answers every lock call ENOLCK (Q6, §12). These are this repo's first BPF programs.
 
 **Spike result** (2026-12-30, `7.4.0-rc5-1-mainline-sqz-rc` with the venue's patched `fuse.ko`, x86-64, as root). A stand-alone FUSE
 server held the lock requests, once over `/dev/fuse` and once over io_uring with per-entry buffers. Both gave the same results:
@@ -192,6 +193,40 @@ Not covered: arm64, buffer-pool queues, waiters in another pid namespace, the lo
 **4.7 A grant is never undone.** A cancel that loses to a grant reports success, not EINTR. POSIX locks
 merge with ranges the owner already holds, so reversing a merged grant could drop an older lock.
 
+**4.8 A close is never late (K5; owner ruling, 2026-12-30).** A conflict must not be reported for a lock whose
+file was already closed. The final `fput` runs `fuse_release()` before `close(2)` or process exit returns; only the
+message to the daemon is asynchronous. So the daemon records the close there:
+
+1. When an `fh` is about to take its first `flock` or OFD lock, the client puts `(device, fh)` in a BPF hash map,
+   before the lock is asked for.
+2. A small program on `fuse_release` (`fentry`) marks that entry. It changes nothing for an `fh` with no lock.
+3. Before an authority answers "would block", or reports a holder to `F_GETLK`, for a `flock` or OFD lock, it asks the holder's client,
+   `lock_verify`. That client reads the mark. If the file is closed it lands the writes (§6), releases, and says so;
+   the authority judges the request again.
+4. RELEASE, when it arrives, does the same work and removes the entry. Whichever comes first wins; the other finds nothing.
+
+The caller that saw `close(2)` return asks afterwards, so the mark is already there. The cost falls on conflicts alone:
+a map lookup if the holder is on the authority's node, one RPC if not. A blocking request is queued without
+asking: RELEASE will free it. A holder that does not answer still holds, until it is evicted (§7).
+POSIX locks need none of this: FLUSH is synchronous, and is answered only after the authority has acknowledged the release.
+
+**Spike result** (2026-12-30, same kernel and host as §4.5, as root). A stand-alone FUSE server on `/dev/fuse`, the mark read straight after the close:
+
+| Case | Closes | Marks missed | Marked too early | RELEASE not yet seen by the daemon |
+|---|---|---|---|---|
+| `close` | 100,000 | 0 | 0 | 99,320 |
+| `dup`: only the last close counts | 20,000 | 0 | 0 | 19,883 |
+| Two threads close two `dup`s at once | 10,000 | 0 | not checked | 1,001 |
+| Last holder exits or is SIGKILLed, then `waitpid` | 2,000 | 0 | 0 | 222 |
+| A mapping keeps the file open; `munmap` ends it | 5,000 | 0 | 0 | 5,000 |
+
+The program ran in 38 ns on average; open + close stayed at ≈ 6.2 µs with or without it. Not covered: arm64, the ring transport,
+a descriptor passed over a socket, and this daemon itself. `fuse_release` is not a stable interface: the mount must probe
+that the mark works on its own mount, as it probes the recycle, with the same outcome if it does not.
+
+*Rejected:* a synchronous RELEASE (a kernel patch, and the kernel avoids it because the closing thread can be the server's own);
+waiting a grace period before answering "would block" (a guess, and it slows every honest conflict).
+
 ## 5. The lock plane
 
 **5.1 Authority.** The slot's lessee, found by the existing resolver (`slots/resolve.zig`) with its one
@@ -218,6 +253,7 @@ old lock before waiting, as Linux does.
 | `lock_test` | client → authority | `F_GETLK`; a remote holder is reported with pid 0 |
 | `lock_drop` | client → authority | FLUSH, RELEASE or FORGET: drop everything of an owner on an inode |
 | `lock_reassert` | authority → client | rebuild (§7): return every lock held in slot `s` |
+| `lock_verify` | authority → holder's client | is the file this lock was taken through still open? (§4.8) |
 | `lock_probe` | authority → authority | deadlock detection (§8) |
 
 Every request carries a sequence number per `(member epoch, inode, owner)`. The client sends one at a time per
@@ -227,9 +263,9 @@ unlock. An unlock is answered to the application only after the authority acknow
 **5.4 Ordering.** Every lock operation enters the slot's commit door, as a commit does, so a release drains
 it before the slot moves. The table's lock is a leaf in charter §2's order. A parked waiter holds nothing.
 
-**5.5 Set-wide mode.** `locks` is a field of `set_config`, changed offline by `squeezefs config` under the
-existing live-writer gate. It is not a mount option, because one `local` mount in a `cluster` set would
-silently break exclusion for all. A new incompat bit makes older binaries refuse a `cluster` set.
+**5.5 No mode** (owner ruling, 2026-12-30). One mount keeping its locks to itself would silently break exclusion for
+all, so there is nothing to configure. A new incompat bit makes a binary without cluster locks refuse the set; it is stamped by `format`,
+and on an existing set by the first writer mount of the new release. Old and new binaries therefore cannot serve one set together.
 
 ## 6. Data visibility at lock handoff
 
@@ -318,19 +354,20 @@ adds a second recall protocol. Lock operations also do not feed the handover dom
 | `lock_wait_model` | grant, cancel, recycle and duplicate delivery lose no lock and strand none | undo a merged grant; no sequence number; grant during the recycle gap |
 | `lock_interrupt_model` | an interrupt racing registration is never lost | no re-check after registration |
 | `lock_release_model` | the next holder sees the last holder's writes | release before landing; drop a dead member's locks before recovery |
+| `lock_close_model` (PR-2) | no caller after a close is refused for the closed file, and one release happens | answer without verifying; enter the `fh` after the lock; release before landing |
 
 **Red-first smoke rows**, two or three daemons:
 
 * Exclusion for all three lock kinds, blocking and non-blocking. This row fails today.
 * A counter file incremented under a lock from three nodes ends exact.
-* Release by close, `kill -9`, last `dup` close, and an OFD close.
+* Release by close, `kill -9`, last `dup` close, and an OFD close. A try-lock on another node straight after `close(2)` returns never fails (a loop, with RELEASE held back by a test seam).
 * Waiters above the data depth on one CPU, with the unlock issued from that CPU.
 * A wait held past 135 s: the mount survives, the application sees one uninterrupted call, and its queue place is kept.
 * A frozen (`SIGSTOP`) unsupervised daemon: local callers are released by the kernel, and other nodes get its locks.
 * Kill the authority, kill a holder, move the slot under held locks, and partition then re-join (EIO on old handles).
 
-**Suites.** LTP `fcntl*`/`flock*`, and fstests' lock tests, in both modes. fstests generic/504 greps
-`/proc/locks` and will fail in `cluster` mode; it needs an adjudicated exception for that mode only. PR-5 also
+**Suites.** LTP `fcntl*`/`flock*`, and fstests' lock tests, against one mount and a joined one. fstests generic/504 greps
+`/proc/locks` and will fail; it needs an adjudicated exception. PR-5 also
 runs the cross-host rig.
 
 **Observability.** A `meta.sym.locks` stats family: held, waiting, grants, conflicts, queue-cap refusals,
@@ -341,20 +378,21 @@ wait and rebuild histograms, lost locks. Must-stay-0: `cluster_lock_stranded`, `
 
 | PR | Content | Tier |
 |---|---|---|
-| 0 | Spike: ~~the recycle~~ (done, §4.5); FLUSH/OPEN cost, entries beyond pool buffers. Go or no-go | light |
-| 1 | Portable lock table and range algebra; the four models | light |
-| 2 | FUSE side: codecs to handlers, `fh` tracking, wait entries, interrupts. One mount as its own authority | full |
-| 3 | `0x09xx` verbs, remote grants, the visibility law | full |
+| 0 | Spikes: ~~the recycle~~ (§4.5) and ~~the close mark~~ (§4.8) done. Left: FLUSH and OPEN cost on every posture, entries beyond pool buffers | light |
+| 1 | ~~Portable lock table and range algebra; the four models~~ landed, `docs/evidence/cluster-locks-table.md` | light |
+| 2 | FUSE side: codecs to handlers, `fh` tracking, wait entries, interrupts, both BPF programs, `lock_close_model`. One mount as its own authority | full |
+| 3 | `0x09xx` verbs, remote grants, `lock_verify`, the visibility law | full |
 | 4 | `locks_present`, rebuild, park, death, lost locks; the incompat bit | full |
-| 5 | `config set locks=cluster` exposed; suites and cross-host rows; charter amended | full |
+| 5 | Switched on for every mount; the per-mount path, its warning and `status` line deleted; suites and cross-host rows; charter amended | full |
 | 6 | Cross-node EDEADLK | full |
 
-The mode cannot be selected by a user before PR-5: exclusion that fails during failover is worse than none.
+Until PR-5 the lock flags are advertised only under a `SQUEEZEFS_TEST_*` seam: exclusion that fails during failover is worse than
+none. Until then every mount keeps today's per-mount locks and the warning that says so.
 
 **Upstream kernel patches.** None is carried (charter §1.2); each would remove a workaround:
 
 1. Re-check `FR_INTERRUPTED` in `fuse_uring_prepare_send` (K4). A small bug fix.
-2. Exempt `FUSE_SETLKW` from the request timeout (K2). Removes the need to recycle, and so the BPF program.
+2. Exempt `FUSE_SETLKW` from the request timeout (K2). Removes the need to recycle, and so that BPF program (not §4.8's).
 3. Send the lock owner on RELEASE for OFD locks (K1). Our `fh` tracking makes this optional.
 
 **Alternatives rejected**
@@ -371,18 +409,20 @@ The mode cannot be selected by a user before PR-5: exclusion that fails during f
 * *Lock through the interposer only.* Misses every process not running under it.
 * *`flock` only.* Avoids FLUSH, but keeps K2–K4 and leaves out databases and MPI-IO. Possible as a first release.
 
-## 12. Rulings needed
+## 12. Rulings
 
 | # | Question | Status |
 |---|---|---|
 | Q1 | How do blocking waits outlive the 135 s timeout? | **Ruled 2026-12-30: no dependence on a supervisor.** §4.5's recycle is the proposal; the spike passed |
-| Q2 | Stay `local` by default? | Open. Recommended: yes. `cluster` costs a round trip per close, and zero-message opens on copying sessions |
+| Q2 | Stay `local` by default? | **Ruled 2026-12-30: no, and remove `local`** (§5.5). Every mount pays §4.2's cost, including those that never lock; PR-0 must measure it before PR-2 lands |
 | Q3 | Locks lost to a partition: EIO on the affected handles, or fail the whole mount? | **Ruled 2026-12-30: only the handles** (§7) |
-| Q4 | In `local` mode, should a multi-node set warn that locks are per mount? | **Ruled 2026-12-30: yes.** Implemented separately on `feat/warn-local-locks`: one log warning per mount and a `status` line |
-| Q5 | Accept that `flock`/OFD release at close is asynchronous (K5)? | Open. Recommended: yes, documented. An immediate try-lock elsewhere may briefly see "would block" |
+| Q4 | Until locks are cluster-wide, should a multi-node set warn that they are per mount? | **Ruled 2026-12-30: yes.** Landed (`50cf3b02`); PR-5 deletes it |
+| Q5 | Accept that `flock`/OFD release at close is asynchronous (K5)? | **Ruled 2026-12-30: no.** §4.8; the spike passed |
+| Q6 | What does a mount do where the BPF programs cannot load (an unprivileged `fusermount3` mount, a locked-down kernel)? | **Ruled 2026-12-30: it mounts, and every lock call fails with ENOLCK**, with one log line and a `status` line naming what is missing. Never per-mount locks: that would be `local` again, silently |
 
 ## 13. Main risks
 
+* **Every mount now pays for locks**, used or not: a FLUSH per close, and an OPEN on copying sessions.
 * **The recycle joins three kernel mechanisms not designed together.** The spike passed, but nothing upstream promises the
   combination. It needs a venue test that fails loudly on a kernel that breaks it, and the upstream exemption (§11) to retire it.
 * **The FUSE posture change is the largest regression risk**, more than the protocol. §AF and §AJ removed OPEN and

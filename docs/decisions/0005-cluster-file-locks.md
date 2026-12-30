@@ -119,9 +119,13 @@ reads and today only counts. Two races follow:
 The write-back timer keeps its law: this FLUSH is not a durability point and drains nothing
 unless it releases a lock (§6). A FLUSH whose owner holds no lock is answered inline by the ring worker.
 
-**4.2 Cost.** Zero-copy sessions, the default for a privileged mount, already serve OPEN and RELEASE
-(13 µs per open, ≈ 60 µs of lane time per release; `SQUEEZEFS_FUSE_ZC_OPEN` row). There this design adds
-one FLUSH round trip per close. A copying session adds the OPEN as well. PR-0 measures both.
+**4.2 Cost** (measured, `docs/evidence/cluster-locks-costs.md`). Zero-copy sessions, the default for a privileged mount, already
+serve OPEN and RELEASE. They gain one FLUSH per close: 1–2 µs, about 30 % off a 16-thread loop that only opens and
+closes, and nothing measurable on create + write. A copying session gains the OPEN as well, which is dear: 1 → 11 µs per open + close.
+
+A mount that answers every lock call ENOLCK (Q6) can hold no lock, so it has nothing to release at close and **keeps today's
+posture**: zero-message opens and no FLUSH. That covers nearly every copying session, since both lack privilege. The dear case is
+left to a daemon given `CAP_BPF` and `CAP_PERFMON` but not `CAP_SYS_ADMIN`.
 
 **4.3 Releasing by `fh` (closes K1's OFD row).** The client records the `fh` each lock was taken through.
 RELEASE means every descriptor of that open file is gone, so every lock taken through it is dead:
@@ -137,8 +141,8 @@ dropped and counted in `cluster_lock_stranded`.
 * A waiting `SETLKW` registers and returns its fiber. It holds no op guard, lane or slot-door token,
   and is excluded from the deadline watchdog's overdue report.
 * Each queue registers `W` extra entries beyond its data depth, without pool buffers, and parks at most
-  `W` waiters. Data depth is never reduced. The next waiter gets ENOLCK, counted. `W = 64` is a placeholder:
-  PR-0 must confirm entries may outnumber pool buffers and price the header memory.
+  `W` waiters. Data depth is never reduced. The next waiter gets ENOLCK, counted. `W = 64` is a placeholder.
+  Entries may outnumber pool buffers (`cluster-locks-costs.md`); an entry costs its 288-byte header and an SQE slot.
 * **The 135 s request timeout stays.** No request is allowed to reach it: the daemon *recycles* each wait
   every `R` = 60 s (under half the timeout, so one failed attempt can be retried).
 
@@ -378,7 +382,7 @@ wait and rebuild histograms, lost locks. Must-stay-0: `cluster_lock_stranded`, `
 
 | PR | Content | Tier |
 |---|---|---|
-| 0 | Spikes: ~~the recycle~~ (§4.5) and ~~the close mark~~ (§4.8) done. Left: FLUSH and OPEN cost on every posture, entries beyond pool buffers | light |
+| 0 | ~~Spikes: the recycle (§4.5), the close mark (§4.8), FLUSH and OPEN cost (§4.2), entries beyond pool buffers (§4.5)~~ done | light |
 | 1 | ~~Portable lock table and range algebra; the four models~~ landed, `docs/evidence/cluster-locks-table.md` | light |
 | 2 | FUSE side: codecs to handlers, `fh` tracking, wait entries, interrupts, both BPF programs, `lock_close_model`. One mount as its own authority | full |
 | 3 | `0x09xx` verbs, remote grants, `lock_verify`, the visibility law | full |
@@ -414,7 +418,7 @@ none. Until then every mount keeps today's per-mount locks and the warning that 
 | # | Question | Status |
 |---|---|---|
 | Q1 | How do blocking waits outlive the 135 s timeout? | **Ruled 2026-12-30: no dependence on a supervisor.** §4.5's recycle is the proposal; the spike passed |
-| Q2 | Stay `local` by default? | **Ruled 2026-12-30: no, and remove `local`** (§5.5). Every mount pays §4.2's cost, including those that never lock; PR-0 must measure it before PR-2 lands |
+| Q2 | Stay `local` by default? | **Ruled 2026-12-30: no, and remove `local`** (§5.5). Every mount that serves locks pays §4.2's cost, used or not |
 | Q3 | Locks lost to a partition: EIO on the affected handles, or fail the whole mount? | **Ruled 2026-12-30: only the handles** (§7) |
 | Q4 | Until locks are cluster-wide, should a multi-node set warn that they are per mount? | **Ruled 2026-12-30: yes.** Landed (`50cf3b02`); PR-5 deletes it |
 | Q5 | Accept that `flock`/OFD release at close is asynchronous (K5)? | **Ruled 2026-12-30: no.** §4.8; the spike passed |
@@ -422,11 +426,11 @@ none. Until then every mount keeps today's per-mount locks and the warning that 
 
 ## 13. Main risks
 
-* **Every mount now pays for locks**, used or not: a FLUSH per close, and an OPEN on copying sessions.
+* **Every mount that serves locks pays for them**, used or not: a FLUSH per close (§4.2).
 * **The recycle joins three kernel mechanisms not designed together.** The spike passed, but nothing upstream promises the
   combination. It needs a venue test that fails loudly on a kernel that breaks it, and the upstream exemption (§11) to retire it.
 * **The FUSE posture change is the largest regression risk**, more than the protocol. §AF and §AJ removed OPEN and
-  FLUSH for measured gains; PR-0 exists to price putting them back.
+  FLUSH for measured gains; §4.2 prices putting them back.
 * **Failover stalls locks** for 45 s or more. That follows from the membership lease, not this design, but
   lock users will notice it first.
 * **Rebuild fan-out** is one RPC per live member per slot. With many locked slots on a dead node and

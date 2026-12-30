@@ -3,6 +3,7 @@
 //! Decoding only: bytes in, numbers out.
 
 const std = @import("std");
+const fuzzkit = @import("../core/fuzzkit.zig");
 
 pub const Kind = enum(u7) {
     int = 1,
@@ -20,6 +21,7 @@ pub const Kind = enum(u7) {
     _,
 };
 
+/// `BTF_MAGIC`, `linux/btf.h`.
 const MAGIC = 0xeB9F;
 /// `struct btf_header` without the layout section (kernels before 7.1), and with it.
 const HEADER_MIN = 24;
@@ -41,9 +43,10 @@ pub const Btf = struct {
 
     pub fn parse(blob: []const u8, base: ?*const Btf) Error!Btf {
         if (blob.len < HEADER_MIN or std.mem.readInt(u16, blob[0..2], .native) != MAGIC) return error.BadBtf;
-        const hdr_len = word(blob, 4) orelse return error.BadBtf;
+        const hdr_len = word(blob, 4) orelse return error.BadBtf; // `hdr_len`, after magic, version and flags
         if (hdr_len < HEADER_MIN or hdr_len > blob.len) return error.BadBtf;
         const body = blob[hdr_len..];
+        // `struct btf_header`: the offset and length pairs of types, strings and layout.
         var self: Btf = .{
             .types = try section(blob, body, 8),
             .strings = try section(blob, body, 16),
@@ -60,7 +63,7 @@ pub const Btf = struct {
 
     fn section(blob: []const u8, body: []const u8, at: usize) Error![]const u8 {
         const off: usize = word(blob, at) orelse return error.BadBtf;
-        const len: usize = word(blob, at + 4) orelse return error.BadBtf;
+        const len: usize = word(blob, at + 4) orelse return error.BadBtf; // the word after the offset
         if (off > body.len or len > body.len - off) return error.BadBtf;
         return body[off..][0..len];
     }
@@ -85,6 +88,8 @@ pub const Btf = struct {
         pub fn next(self: *Iterator) Error!?Type {
             const t = self.btf.types;
             if (self.off == t.len) return null;
+            // `struct btf_type`, three words: name; vlen in bits 0–23, kind in
+            // 24–30, kind_flag in 31; size or type.
             const info = word(t, self.off + 4) orelse return error.BadBtf;
             const last = word(t, self.off + 8) orelse return error.BadBtf;
             const kind: Kind = @fromBackingInt(@as(u7, @truncate(info >> 24)));
@@ -104,8 +109,11 @@ pub const Btf = struct {
     }
 
     fn tailLen(self: *const Btf, kind: Kind, vlen: u32) Error!u64 {
+        // `struct btf_layout`, 4 bytes: the size of what follows the type, the
+        // size of each of its elements, flags. Without one: `linux/btf.h`'s.
         const at = 4 * @as(usize, @backingInt(kind));
         if (at + 4 <= self.layout.len) return self.layout[at] + @as(u64, self.layout[at + 1]) * vlen;
+        // One word; `struct btf_array`, three; three words and two words an element.
         return switch (kind) {
             .int, .@"var", .decl_tag => 4,
             .array => 12,
@@ -141,6 +149,8 @@ pub const Btf = struct {
         while (it.next() catch null) |t| {
             if (t.kind != .@"struct" or !std.mem.eql(u8, self.name(t.name_off), want)) continue;
             for (0..t.vlen) |i| {
+                // `struct btf_member`, three words: name, type, and the offset
+                // in bits (under a kind_flag, bits 0–23; the rest a bit-field's size).
                 const m = 12 * i;
                 if (!std.mem.eql(u8, self.name(word(t.tail, m).?), field)) continue;
                 const raw = word(t.tail, m + 8).?;
@@ -155,7 +165,7 @@ pub const Btf = struct {
 };
 
 fn word(bytes: []const u8, at: usize) ?u32 {
-    if (at > bytes.len or bytes.len - at < 4) return null;
+    if (at > bytes.len or bytes.len - at < @sizeOf(u32)) return null;
     return std.mem.readInt(u32, bytes[at..][0..4], .native);
 }
 
@@ -186,7 +196,7 @@ pub fn nameOff(comptime names: []const [:0]const u8, comptime want: []const u8) 
 }
 
 pub fn infoOf(kind: Kind, vlen: u24) u32 {
-    return @as(u32, @backingInt(kind)) << 24 | vlen;
+    return @as(u32, @backingInt(kind)) << 24 | vlen; // the kind is bits 24–30
 }
 
 // ---------------------------------------------------------------------------
@@ -251,4 +261,25 @@ test "btf: an unknown kind is skipped by the kernel's own layout, and refused wi
     const got = try Btf.parse(with.items, null);
     try testing.expectEqual(@as(?u32, 2), got.func("f"));
     for (0..with.items.len) |len| try testing.expectError(error.BadBtf, Btf.parse(with.items[0..len], null));
+}
+
+/// Whatever parses answers every question asked of it.
+fn parseFuzz(_: void, smith: *testing.Smith) !void {
+    var buf: [512]u8 = undefined;
+    const blob = buf[0..smith.slice(&buf)];
+    const base = Btf.parse(blob, null) catch return;
+    _ = base.func("f");
+    _ = base.member("f", "f");
+    const split = try Btf.parse(blob, &base);
+    try testing.expectEqual(base.end_id - base.first_id, split.end_id - split.first_id);
+    _ = split.func("f");
+    _ = split.member("f", "f");
+}
+
+test "fuzz: Btf.parse is total on arbitrary bytes, and so are the lookups in what it takes" {
+    const names: []const [:0]const u8 = &.{"f"};
+    try fuzzkit.fuzz({}, parseFuzz, .{ .corpus = &.{
+        fuzzkit.slice(build(names, &.{ 1, infoOf(.@"struct", 1), 8, 1, 1, 0, 1, infoOf(.func, 0), 1 })),
+        fuzzkit.slice(build(names, &.{ 1, infoOf(.@"struct", 1) | 1 << 31, 8, 1, 1, 3 << 24 | 8 })),
+    } });
 }

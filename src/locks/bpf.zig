@@ -21,6 +21,7 @@ const Allocator = std.mem.Allocator;
 const BPF = linux.BPF;
 const Insn = BPF.Insn;
 const btf = @import("btf.zig");
+const testkit = @import("../core/testkit.zig");
 const log = @import("../core/log.zig");
 const service = @import("service.zig");
 
@@ -33,6 +34,7 @@ const HINTS_MAX = 4096;
 /// Restarts in flight at once: a slot is busy until its thread left the kernel.
 const RESTARTS = 64;
 
+// The kernel's own numbers: `linux/bpf.h`, and `FL_*` of `linux/filelock.h`.
 const F_NO_PREALLOC = 1 << 0;
 const F_SLEEPABLE = 1 << 4;
 const PSEUDO_MAP_FD = 1;
@@ -254,6 +256,8 @@ pub const Programs = struct {
     }
 };
 
+/// How long the proof's thread sleeps unless restarted: long past a wakeup, short
+/// for a mount that then refuses locks.
 const PROOF_MS = 1000;
 
 /// What the programs take from the running kernel.
@@ -304,7 +308,9 @@ fn kfunc(id: u32) Insn {
 /// `fuse_release(inode, file)`: `marks[{inode->i_sb->s_dev, file->private_data->fh}] = 1`
 /// if it is there.
 fn closeMark(f: Facts, marks: linux.fd_t) [23]Insn {
+    // Arguments are 8 bytes each at r1. The stack: the key's device at -16, its handle at -8.
     return [_]Insn{
+        // r2 = inode, r3 = file.
         Insn.ldx(.double_word, .r2, .r1, 0),
         Insn.ldx(.double_word, .r3, .r1, 8),
         Insn.ldx(.double_word, .r2, .r2, f.inode_sb),
@@ -320,6 +326,7 @@ fn closeMark(f: Facts, marks: linux.fd_t) [23]Insn {
         Insn.mov(.r2, 8),
         Insn.call(.probe_read_kernel),
     } ++ mapLoad(.r1, marks) ++ [_]Insn{
+        // The key, at -16.
         Insn.mov(.r2, .r10),
         Insn.add(.r2, -16),
         Insn.call(.map_lookup_elem),
@@ -335,6 +342,7 @@ fn closeMark(f: Facts, marks: linux.fd_t) [23]Insn {
 /// `hints[current's tid]` is there iff it is OFD.
 fn ofdHint(f: Facts, hints: linux.fd_t) [25]Insn {
     return [_]Insn{
+        // r6 = the third argument's flags. The stack: the tid at -4, the value 1 at -8.
         Insn.ldx(.double_word, .r6, .r1, 16),
         Insn.ldx(.word, .r6, .r6, f.lock_flags),
         Insn.mov(.r1, .r6),
@@ -349,6 +357,7 @@ fn ofdHint(f: Facts, hints: linux.fd_t) [25]Insn {
         Insn.add(.r2, -4),
         Insn.jeq(.r6, 0, 7), // → POSIX
     } ++ mapLoad(.r1, hints) ++ [_]Insn{
+        // The value, at -8.
         Insn.mov(.r3, .r10),
         Insn.add(.r3, -8),
         Insn.mov(.r4, 0),
@@ -370,12 +379,14 @@ const RESTART_CALLBACK = 28;
 /// `restart(&{slot, tid})`: 0 = the thread's call restarts.
 fn restartProgram(f: Facts, slots: linux.fd_t) [RESTART_CALLBACK + 2]Insn {
     return [_]Insn{
+        // r7 = the arguments. The stack: the slot at -4.
         Insn.mov(.r7, .r1),
         Insn.ldx(.word, .r1, .r7, @offsetOf(RestartArgs, "slot")),
         Insn.stx(.word, .r10, -4, .r1),
         Insn.mov(.r2, .r10),
         Insn.add(.r2, -4),
     } ++ mapLoad(.r1, slots) ++ [_]Insn{
+        // r6 = the slot's value, or out.
         Insn.call(.map_lookup_elem),
         Insn.mov(.r6, .r0),
         Insn.mov(.r0, 1),
@@ -522,7 +533,7 @@ test "bpf: the kernel's spelling of a device number" {
 }
 
 test "bpf: the running kernel takes the programs, a restarted thread wakes, and the maps answer" {
-    if (linux.geteuid() != 0) return error.SkipZigTest;
+    if (linux.geteuid() != 0) return testkit.skip(@src(), .no_root, "bpf(2) needs root");
     var why: Refusal = .{};
     var p: Programs = .{};
     p.load(testing.allocator, testing.io, &why) catch |e| {

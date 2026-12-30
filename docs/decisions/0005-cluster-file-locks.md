@@ -42,6 +42,8 @@ aborts the whole mount if ignored.
 
 **Non-goals**
 
+* Locks on a **directory**. The kernel never sends them to a FUSE daemon (`fuse_dir_operations` has no lock hook, `dir.c`), so
+  `flock` on a directory keeps excluding within one mount only, and succeeds. Only a kernel patch could change it.
 * Mandatory locking and cross-node file leases (`F_SETLEASE`; the kernel serves it locally, `file.c:3179`).
 * Locks through a re-exporting knfsd: `fuse_setlk` refuses NLM's asynchronous locks with ENOLCK (`file.c:2595`).
 * Coherence of dirty `mmap` pages at an explicit unlock. The application calls `msync` first.
@@ -104,6 +106,7 @@ reads and today only counts. Two races follow:
   §4.8 closes this. The kernel sends it synchronously only for virtiofs (`fuse_file_release`).
 * A `GETLK` reply's pid is looked up in the local pid namespace. A remote pid could name an unrelated local process.
 * `/proc/locks` no longer lists these locks.
+* No message says whether an `fcntl` lock is OFD or POSIX: same opcode, flags and pid (found in PR-2). §4.9.
 
 ## 4. The mount
 
@@ -230,6 +233,19 @@ that the mark works on its own mount, as it probes the recycle, with the same ou
 
 *Rejected:* a synchronous RELEASE (a kernel patch, and the kernel avoids it because the closing thread can be the server's own);
 waiting a grace period before answering "would block" (a guess, and it slows every honest conflict).
+
+**4.9 What PR-2 changed.**
+
+* **OFD and POSIX are one kind** to the table, since the daemon cannot tell them apart. The close mark of §4.8 therefore covers
+  every lock; for POSIX it is redundant and harmless. Only deadlock detection must know (§8), and only when a call waits: a third
+  program, `fentry` on `fuse_file_lock`, notes the threads that block in an OFD call. `F_GETLK` names an OFD holder's pid, where local Linux says -1.
+* **Threads are named in the daemon's pid namespace.** A caller outside it arrives as pid 0 and cannot be restarted: its lock
+  is granted if free, else ENOLCK. In a nested pid namespace the OFD note misses, and that wait is not exempt from EDEADLK.
+* **A wait that cannot be restarted is refused ENOLCK** after two periods, before the kernel's timeout would end the mount.
+  The period is 4/9 of the request timeout, at most 60 s.
+* **Teardown answers ENOTCONN, never EINTR**: with no signal pending, EINTR reaches the application as a raw 512 (K2).
+* **`CAP_BPF` and `CAP_PERFMON` are not enough** where fuse is a module: finding its type information takes `CAP_SYS_ADMIN`.
+  §4.2's dear case then exists only where fuse is built in.
 
 ## 5. The lock plane
 
@@ -384,7 +400,7 @@ wait and rebuild histograms, lost locks. Must-stay-0: `cluster_lock_stranded`, `
 |---|---|---|
 | 0 | ~~Spikes: the recycle (§4.5), the close mark (§4.8), FLUSH and OPEN cost (§4.2), entries beyond pool buffers (§4.5)~~ done | light |
 | 1 | ~~Portable lock table and range algebra; the four models~~ landed, `docs/evidence/cluster-locks-table.md` | light |
-| 2 | FUSE side: codecs to handlers, `fh` tracking, wait entries, interrupts, both BPF programs, `lock_close_model`. One mount as its own authority | full |
+| 2 | ~~FUSE side: codecs to handlers, `fh` tracking, wait entries, interrupts, the BPF programs, `lock_close_model`. One mount as its own authority~~ done behind `SQUEEZEFS_TEST_CLUSTER_LOCKS`, `docs/evidence/cluster-locks-single-mount.md` | full |
 | 3 | `0x09xx` verbs, remote grants, `lock_verify`, the visibility law | full |
 | 4 | `locks_present`, rebuild, park, death, lost locks; the incompat bit | full |
 | 5 | Switched on for every mount; the per-mount path, its warning and `status` line deleted; suites and cross-host rows; charter amended | full |

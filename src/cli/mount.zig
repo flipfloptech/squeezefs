@@ -90,6 +90,7 @@ const journal_lane = @import("../meta/journal_lane.zig");
 const journal_tail = @import("../meta/journal_tail.zig");
 const fusermount = @import("fusermount.zig");
 const holders = @import("holders.zig");
+const file_locks = @import("file_locks.zig");
 const exec = @import("../exec/exec.zig");
 const meta_set = @import("../meta/meta_set.zig");
 const guard = @import("../meta/guard.zig");
@@ -556,7 +557,9 @@ fn mountMain(ctx: *Ctx) u8 {
     // (and stay) PEERED; a manager starts ISOLATED until a member joins —
     // an interception mount too (§CE): the host's limiter invalidates
     // every change its ring makes.
+    var lock_posture: stats.LockPosture = .{};
     var coherence: KernelCoherence = .{
+        .locks = &lock_posture,
         .io = io,
         .gpa = gpa,
         .law = mount_options.TtlLaw.init(ctx.opts.ttls, ctx.opts.explicit_ttls | mount_options.envExplicitTtls(env), mount_options.isolatedTtlNs(lease_clock.T_OWNER_MS), reader or be.volumes[0].joined != null),
@@ -629,6 +632,7 @@ fn mountMain(ctx: *Ctx) u8 {
     };
     defer vs.renderer.deinit();
     vs.renderer.sources.fabric = &ctx.fabric;
+    vs.renderer.sources.locks = &lock_posture;
     vs.renderer.sources.data_fence = dfence;
     fs.bindVirtual(vs.face());
     op_trace.armTrace(gpa, env, facts.possible_cpus, ctx.budget_bytes) catch return ctx.failed("out of memory (op-trace ring)", .{});
@@ -828,7 +832,20 @@ fn mountMain(ctx: *Ctx) u8 {
     // Zero-message opens (decision 0003 §AF): the lifecycle answers OPEN
     // ENOSYS and FLUSH drains; the session drops ATOMIC_O_TRUNC and probes
     // every FLUSH on its worker; the reclaim cadence drains idle owed custody.
-    const no_open = knobs.boolKnob("SQUEEZEFS_FUSE_NO_OPEN", env);
+    // The request timeout (decision 0003 §Z): the lattice's whole deadline
+    // for one request — T_owner for the set to give a peer up, then the
+    // park that follows (the move gate's T_park_max; a quiescent `-o ro`
+    // mount with no wire or reader plane takes the constant T_owner).
+    const lattice_t_owner_ms: u64 = if (wire) |wp| wp.t_owner_ms else if (rplane) |rp| rp.tOwnerMs() else lease_clock.T_OWNER_MS;
+    const lattice_park_max_ms: u64 = move_deadline_ms orelse sym_park.tParkMaxMs(extent_grant.failoverBoundMs(0, 0), sym_park.graceMs(lease_clock.T_OWNER_MS));
+    const request_timeout_s = fuse_geometry.requestTimeoutS(lattice_t_owner_ms, lattice_park_max_ms);
+    const asked_timeout_s = fuse_geometry.resolveRequestTimeoutS(fuse_geometry.requestTimeoutOverride(env), request_timeout_s);
+    // Who answers `flock` and `fcntl` (decision 0005). Outlives the session.
+    var locks: file_locks.FileLocks = .{ .sqz = ctx.sqz, .io = io, .posture = &lock_posture };
+    defer locks.deinit();
+    locks.arm(gpa, env, .{ .ctx = &fs, .call = &landForUnlockThunk }, if (asked_timeout_s == 0) 0 else fuse_geometry.kernelRequestTimeoutS(asked_timeout_s, fuse_geometry.readMaxRequestTimeout(io)));
+    // A served lock ends with its file's RELEASE, which only an OPEN brings.
+    const no_open = knobs.boolKnob("SQUEEZEFS_FUSE_NO_OPEN", env) and locks.mode != .served;
     // The write-back posture (decision 0003 §AJ): `timer` answers FLUSH
     // ENOSYS (the kernel's `no_flush`), a CREATE carries FOPEN_NOFLUSH and
     // the write-back timer below lands custody within T_wb.
@@ -851,6 +868,7 @@ fn mountMain(ctx: *Ctx) u8 {
         .writeback = writeback,
     });
     binding.bindData(.{ .plane = plane, .fs = &fs });
+    binding.d.bindLocks(locks.answers());
 
     // 3. The FUSE fd (root: inside the session; else fusermount3) and the
     //    session's ordered bring-up.
@@ -864,12 +882,6 @@ fn mountMain(ctx: *Ctx) u8 {
         fuse_fd = fusermount.mount(gpa, io, env, ctx.mountpoint, ow.buffered()) catch |e| return ctx.failed("fusermount3 could not mount {s} ({s})", .{ ctx.mountpoint, @errorName(e) });
         unmounter = .{ .ctx = &unmount_ctx, .call = UnmountCtx.call };
     }
-    // The request timeout (decision 0003 §Z): the lattice's whole deadline
-    // for one request — T_owner for the set to give a peer up, then the
-    // park that follows (the move gate's T_park_max; a quiescent `-o ro`
-    // mount with no wire or reader plane takes the constant T_owner).
-    const lattice_t_owner_ms: u64 = if (wire) |wp| wp.t_owner_ms else if (rplane) |rp| rp.tOwnerMs() else lease_clock.T_OWNER_MS;
-    const lattice_park_max_ms: u64 = move_deadline_ms orelse sym_park.tParkMaxMs(extent_grant.failoverBoundMs(0, 0), sym_park.graceMs(lease_clock.T_OWNER_MS));
     var session_refusal: transport.session.Refusal = .none;
     const session = Session.mount(gpa, ctx.sqz, binding.filesystem(), ctx.mountpoint, env, facts, .{
         .opts = ctx.opts,
@@ -880,8 +892,9 @@ fn mountMain(ctx: *Ctx) u8 {
         .unmounter = unmounter,
         .on_shutdown = .{ .ctx = ctx, .call = onSessionShutdown },
         .refusal = &session_refusal,
-        .request_timeout_s = fuse_geometry.requestTimeoutS(lattice_t_owner_ms, lattice_park_max_ms),
+        .request_timeout_s = request_timeout_s,
         .no_open = no_open,
+        .locks = locks.mode,
     }) catch |e| {
         // `Session.mount` closed fusermount3's fd and detached its mount
         // (it owns both on every path). The typed refusal with an operator
@@ -892,11 +905,12 @@ fn mountMain(ctx: *Ctx) u8 {
     };
     var session_live = true;
     defer if (session_live) session.deinit();
+    defer locks.stop();
     // THE STALL ANSWER (decision 0003 §BQ): a write the parked-buffer gate
     // holds behind refused flushes answers before the kernel's request
     // deadline would end this mount — the timeout the kernel applies (the
     // one asked for, seam included, when it applies none) less a check.
-    plane.wp.setStallAnswerNs(fuse_geometry.stallAnswerNs(fuse_geometry.resolveRequestTimeoutS(fuse_geometry.requestTimeoutOverride(env), fuse_geometry.requestTimeoutS(lattice_t_owner_ms, lattice_park_max_ms)), session.requestTimeoutS()));
+    plane.wp.setStallAnswerNs(fuse_geometry.stallAnswerNs(asked_timeout_s, session.requestTimeoutS()));
     // The wedge census names the drain workers' state while the session
     // stands, then every metadata member's conveyor, stage B and checkpoint.
     var census: WedgeCensus = .{ .session = session, .set = be };
@@ -1111,13 +1125,14 @@ fn mountMain(ctx: *Ctx) u8 {
     // The session's posture, not the knob's: a mainline zero-copy session
     // serves opens (decision 0003 §BE) and has nothing to latch.
     if (session.noOpen()) latchNoOpen(ctx.sqz, ctx.mountpoint);
+    if (locks.mode == .served) locks.start(ctx.mountpoint, mountDevice(ctx.sqz, ctx.mountpoint));
     // Whether syncfs(2) reaches this daemon, observed (charter §3).
     probeSyncfs(ctx.sqz, &binding.d, ctx.mountpoint, ctx.opts.read_only);
     // The classes the law serves now, and its posture (decision 0003 §AB.2).
     const ttls_now = coherence.law.current();
     log.info("ready: {s} mounted at {s} (pid {d}; {d} queue(s) × depth {d}; budget {d} MiB; TTLs attr {d} ms entry {d} ms dir_entry {d} ms negative {d} ms, {s})", .{ ctx.meta_uri, ctx.mountpoint, linux.getpid(), session.plan.nqueues, session.plan.depth, ctx.budget_bytes >> 20, ttls_now.attr_ns / std.time.ns_per_ms, ttls_now.entry_ns / std.time.ns_per_ms, ttls_now.dir_entry_ns / std.time.ns_per_ms, ttls_now.negative_ns / std.time.ns_per_ms, if (coherence.law.peered.load(.acquire)) "peered" else "isolated" });
     // Peered from the start (a joiner, a reader); a manager's first join says it.
-    if (coherence.law.peered.load(.acquire)) warnLocalLocks();
+    if (coherence.law.peered.load(.acquire)) coherence.warnLocalLocks();
     if (ctx.reporter) |*r| {
         r.ready();
         r.close();
@@ -1153,6 +1168,7 @@ fn mountMain(ctx: *Ctx) u8 {
         h.deinit();
     }
     host_live = false;
+    locks.stop();
     session.close();
     // No `.stats` lookup arrives past the close; a render one handed to the
     // blocking pool before it may still be reading every source below (the
@@ -2156,12 +2172,10 @@ fn invalAttrsThunk(ctx: ?*anyopaque, ino: u64) void {
     session.notifyAttrs(ino);
 }
 
-/// The kernel arbitrates flock/fcntl per mount (the lock flags are never
-/// advertised, charter §4), so on a peered set two nodes can hold one
-/// exclusive lock and neither syscall fails: said once per mount, when it
-/// is or becomes peered (owner ruling 2026-12-30).
-fn warnLocalLocks() void {
-    log.warn("mount: flock/fcntl locks exclude within this mount only: another node can hold the same exclusive lock — coordinate across nodes by other means", .{});
+/// The lock service's landing (decision 0005 §6).
+fn landForUnlockThunk(ctx: *anyopaque, ino: u64) void {
+    const fs: *BackendFs = @ptrCast(@alignCast(ctx));
+    fs.landForUnlock(ino);
 }
 
 /// Zero-message opens (decision 0003 §AF): the kernel latches `no_open` at
@@ -2299,6 +2313,7 @@ const HeldStore = struct {
 /// (`INC_EPOCH` + attrs-only `INVAL_INODE` of every ino it holds): lossless.
 const KernelCoherence = struct {
     io: Io,
+    locks: *const stats.LockPosture,
     gpa: std.mem.Allocator,
     law: mount_options.TtlLaw,
     opens: *open_table.OpenTable,
@@ -2397,7 +2412,7 @@ const KernelCoherence = struct {
         if (self.plane) |p| p.notePeered();
         handler.kv_fs.fuse_ttl_law_peered.set(1);
         log.info("mount: a member joined — the kernel's TTLs take the peered classes (decision 0003 §AB.2); its whole view is invalidated", .{});
-        warnLocalLocks();
+        self.warnLocalLocks();
         if (self.thread == null) return;
         const f0 = self.flushes.load(.acquire);
         self.flush_owed.store(true, .release);
@@ -2405,6 +2420,15 @@ const KernelCoherence = struct {
         while (self.flushes.load(.acquire) == f0 and !self.stop.load(.acquire)) {
             _ = futex.waitTimeout(&self.flushes, f0, tick_law.tick_ns);
         }
+    }
+
+    /// Each mount judges its own flock/fcntl locks (until decision 0005 PR-5),
+    /// so on a peered set two nodes can hold one exclusive lock and neither
+    /// syscall fails: said once per mount, when it is or becomes peered (owner
+    /// ruling 2026-12-30). A mount that refuses every lock has said that.
+    fn warnLocalLocks(self: *const KernelCoherence) void {
+        if (self.locks.state.load(.acquire) == .refused) return;
+        log.warn("mount: flock/fcntl locks exclude within this mount only: another node can hold the same exclusive lock — coordinate across nodes by other means", .{});
     }
 
     fn notifierMain(self: *KernelCoherence) void {

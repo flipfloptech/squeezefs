@@ -318,16 +318,16 @@ pub fn Dispatcher(comptime Transport: type) type {
         /// GETLK, SETLK and SETLKW: `.reply`, or `.parked` once the lock service
         /// owns the reply.
         fn lockCall(self: *Self, req: codec.Request, meta: Meta, slot: Transport.SlotRef, out: *codec.OutBuf) Error!union(enum) { reply: codec.Reply, parked, errno: linux.E } {
-            const locks = switch (self.locks) {
+            const locks: *LockService = @as(?*LockService, switch (self.locks) {
                 .kernel => {
                     fuse_unsupported_opcodes.inc();
                     return error.NotImplemented;
                 },
-                .refused => {
-                    lock_service.stats.cluster_lock_unavailable.inc();
-                    return .{ .errno = .NOLCK };
-                },
-                .served => |s| s,
+                .refused => null,
+                .served => |s| if (s.disabled()) null else s,
+            }) orelse {
+                lock_service.stats.cluster_lock_unavailable.inc();
+                return .{ .errno = .NOLCK };
             };
             const in = switch (req) {
                 .getlk, .setlk, .setlkw => |a| a,
@@ -1960,6 +1960,14 @@ test "served locks (decision 0005 §4): a waiting SETLKW leaves its handler with
         try testing.expectEqual(synthesized, fuse_replies_synthesized.load());
         kernel.closed_fh = 7;
         rig.d.dispatch(.{ .release = .{ .fh = 7, .flags = 0, .release_flags = 0, .lock_owner = 0 } }, Rig.meta(26, 50), s[0], null);
+
+        // A mount whose proof failed: every call, a query and an unlock too.
+        locks.disable();
+        const all = [_]codec.Request{ .{ .getlk = lockIn(7, 70, linux.F.WRLCK, 0) }, .{ .setlk = lockIn(7, 70, linux.F.RDLCK, flock) }, .{ .setlk = lockIn(7, 70, linux.F.UNLCK, 0) }, .{ .setlkw = lockIn(7, 70, linux.F.WRLCK, 0) } };
+        for (all, 14..) |req, i| {
+            rig.d.dispatch(req, Rig.meta(2 * i, 50), s[0], null);
+            try testing.expectEqual(linux.E.NOLCK, rig.lb.captured(s[0]).?.errno().?);
+        }
     }
 }
 

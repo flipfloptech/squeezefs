@@ -936,7 +936,11 @@ pub fn writeSetSection(w: *Io.Writer, meta: MetaTotals, cfg: ConfigView, mount: 
         json_scan.number(text, "live_inodes") orelse 0,
         text.len,
     });
-    if ((json_scan.number(text, "fuse_ttl_law_peered") orelse 0) != 0) {
+    const missing = json_scan.string(text, "file_locks_missing") orelse "";
+    if (missing.len != 0) {
+        try sectionField(w, "locks");
+        try w.print("flock/fcntl fail with ENOLCK: {s}\n", .{missing});
+    } else if ((json_scan.number(text, "fuse_ttl_law_peered") orelse 0) != 0) {
         try sectionField(w, "locks");
         try w.writeAll("flock/fcntl exclude within this mount only, never across nodes\n");
     }
@@ -1261,6 +1265,10 @@ test "the set section and the summary: identity, the config (present, absent, re
     try writeSetSection(&out.writer, meta, .absent, .{ .mountpoint = "/mnt/sqz", .stats = "{\"pid\":77,\"fuse_ttl_law_peered\":1}" });
     try expectShape(out.written());
     try testing.expect(std.mem.endsWith(u8, out.written(), "\n  locks      flock/fcntl exclude within this mount only, never across nodes\n"));
+    out.clearRetainingCapacity();
+    // One that cannot serve locks says that instead, peered or not.
+    try writeSetSection(&out.writer, meta, .absent, .{ .mountpoint = "/mnt/sqz", .stats = "{\"pid\":77,\"fuse_ttl_law_peered\":1,\"file_locks_missing\":\"no BTF\"}" });
+    try testing.expect(std.mem.endsWith(u8, out.written(), "\n  locks      flock/fcntl fail with ENOLCK: no BTF\n"));
     out.clearRetainingCapacity();
 
     for ([_]struct { cfg: ConfigView, want: []const u8 }{

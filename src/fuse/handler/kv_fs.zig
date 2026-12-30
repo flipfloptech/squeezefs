@@ -6585,13 +6585,13 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
 
         pub fn open(self: *Self, c: *Ctx, a: filesystem.OpenArgs) Error!filesystem.Opened {
             if (virtual_inodes.isVirtualIno(a.ino)) {
-                // The generation IS the pin: fh = the generation ino, one
-                // reference until RELEASE. FOPEN_DIRECT_IO: the kernel
+                // The generation IS the pin, one reference until RELEASE.
+                // An `fh` is one open file's: the close mark goes by it. FOPEN_DIRECT_IO: the kernel
                 // trusts the read replies (short read = EOF) instead of
                 // a cached i_size; a write-intent open is EACCES (0400).
                 if (a.flags & @as(u32, @bitCast(linux.O{ .ACCMODE = .WRONLY })) != 0 or a.flags & @as(u32, @bitCast(linux.O{ .ACCMODE = .RDWR })) != 0) return error.AccessDenied;
                 if (!self.virtuals.pin(a.ino)) return error.StaleHandle;
-                return .{ .fh = a.ino, .open_flags = abi.FOPEN_DIRECT_IO };
+                return .{ .fh = self.mintFh(), .open_flags = abi.FOPEN_DIRECT_IO };
             }
             const local = try localOf(a.ino);
             const v = try self.readHeld(local);
@@ -14493,10 +14493,12 @@ test ".stats/.config/.trace: lookup-only generation inos (never listed, both TTL
     try testing.expectEqual(virtual_inodes.Class.config, virtual_inodes.classOf(e2.nodeid));
     const a1 = try h.getattr(e1.nodeid);
     try testing.expectEqual(@as(u64, payload1.len), a1.size);
-    // OPEN: DIRECT_IO, fh = the generation; READ slices the snapshot.
+    // OPEN: DIRECT_IO, an fh of its own; READ slices the snapshot.
     const o = h.call(.{ .open = .{ .flags = 0, .open_flags = 0 } }, e1.nodeid);
     const oo = abi.decodeExact(abi.fuse_open_out, o.outBytes()) orelse return error.TestBadReply;
-    try testing.expectEqual(e1.nodeid, oo.fh);
+    const o_again = h.call(.{ .open = .{ .flags = 0, .open_flags = 0 } }, e1.nodeid);
+    try testing.expect(abi.decodeExact(abi.fuse_open_out, o_again.outBytes()).?.fh != oo.fh);
+    _ = h.call(.{ .release = .{ .fh = oo.fh + 1, .flags = 0, .release_flags = 0, .lock_owner = 0 } }, e1.nodeid);
     try testing.expect(oo.open_flags & abi.FOPEN_DIRECT_IO != 0);
     try testing.expectEqualStrings(payload1, h.read(e1.nodeid, 0, 4096).body);
     try testing.expectEqualStrings("build\":1}\n", h.read(e1.nodeid, payload1.len - 10, 4096).body);

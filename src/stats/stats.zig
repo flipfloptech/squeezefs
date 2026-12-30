@@ -75,6 +75,7 @@ const sym = @import("../meta/sym.zig");
 const sym_planes = @import("../data/sym_planes.zig");
 const lifecycle = @import("../fuse/handler/lifecycle.zig");
 const op_guard = @import("../fuse/handler/op_guard.zig");
+const lock_service = @import("../locks/service.zig");
 const open_table = @import("../fuse/handler/open_table.zig");
 const watchdog = @import("../fuse/handler/watchdog.zig");
 const kv_fs = @import("../fuse/handler/kv_fs.zig");
@@ -160,6 +161,35 @@ pub const Mount = struct {
     wire_endpoint: []const u8 = "",
 };
 
+/// Who answers `flock` and `fcntl` on this mount (decision 0005), as `status`
+/// says it. One writer, the mount's bring-up.
+pub const LockPosture = struct {
+    state: std.atomic.Value(State) = .init(.kernel),
+    text: [256]u8 = undefined,
+    len: usize = 0,
+
+    pub const State = enum(u8) { kernel, served, refused };
+
+    pub fn serve(self: *LockPosture) void {
+        self.state.store(.served, .release);
+    }
+
+    /// Every lock call fails; `why` (`{f}`) is what the mount lacks.
+    pub fn refuse(self: *LockPosture, why: anytype) void {
+        std.debug.assert(self.state.load(.monotonic) != .refused);
+        var w: Writer = .fixed(&self.text);
+        w.print("{f}", .{why}) catch {}; // cut at the buffer
+        self.len = w.end;
+        // Release pairs with `missing`'s acquire: the text is whole.
+        self.state.store(.refused, .release);
+    }
+
+    /// Empty unless refused.
+    pub fn missing(self: *const LockPosture) []const u8 {
+        return if (self.state.load(.acquire) == .refused) self.text[0..self.len] else "";
+    }
+};
+
 /// The key census (VAL-7a): the stores' live key sets, written only when
 /// `SQUEEZEFS_STATS_KEY_CENSUS` is armed. A typed seam the data plane
 /// binds; unbound, the census keys render present-and-empty (so an
@@ -172,6 +202,7 @@ pub const KeyCensus = struct {
 pub const Sources = struct {
     build: Build = .{},
     mount: Mount = .{},
+    locks: ?*const LockPosture = null,
     /// The process environment: the key-census knob is read LIVE per
     /// render (§1.4 — a `.stats` build is cold, never an op) and the A/B
     /// levers in force are listed.
@@ -336,6 +367,7 @@ pub const sources = [_]Source{
     .{ .path = "src/data/sym_planes.zig", .family = "data" },
     .{ .path = "src/fuse/handler/lifecycle.zig", .family = "fuse" },
     .{ .path = "src/fuse/handler/op_guard.zig", .family = "fuse" },
+    .{ .path = "src/locks/service.zig", .family = "fuse" },
     .{ .path = "src/fuse/handler/open_table.zig", .family = "fuse" },
     .{ .path = "src/fuse/handler/watchdog.zig", .family = "fuse" },
     .{ .path = "src/fuse/handler/kv_fs.zig", .family = "fuse" },
@@ -537,6 +569,10 @@ fn writeMount(src: *Sources, w: *Writer) Error!void {
     try writeJsonString(w, m.sqdata_uri);
     try w.writeAll(",\"wire_endpoint\":");
     try writeJsonString(w, m.wire_endpoint);
+    const locks: LockPosture = .{};
+    const lp = src.locks orelse &locks;
+    try w.print(",\"file_locks\":\"{t}\",\"file_locks_missing\":", .{lp.state.load(.acquire)});
+    try writeJsonString(w, lp.missing());
     try w.print(",\"read_only\":{},\"writeback\":{},\"direct_device_true\":{},\"interception\":{},\"ab_levers\":{{", .{ m.read_only, m.writeback, m.direct_device_true, m.interception });
     var first = true;
     if (src.env) |env| {
@@ -659,7 +695,7 @@ fn writeMeta(src: *Sources, w: *Writer) Error!void {
 
 fn writeFuse(_: *Sources, w: *Writer) Error!void {
     try w.writeByte('{');
-    inline for (.{ .{ "lifecycle", lifecycle }, .{ "op_guard", op_guard }, .{ "open_table", open_table }, .{ "watchdog", watchdog }, .{ "kv_fs", kv_fs }, .{ "kv_fs_stripes", kv_fs_stripes.stats }, .{ "virtual_inodes", virtual_inodes.stats }, .{ "move_gate", move_gate.stats }, .{ "codec", codec } }, 0..) |m, i| {
+    inline for (.{ .{ "lifecycle", lifecycle }, .{ "op_guard", op_guard }, .{ "open_table", open_table }, .{ "watchdog", watchdog }, .{ "kv_fs", kv_fs }, .{ "kv_fs_stripes", kv_fs_stripes.stats }, .{ "virtual_inodes", virtual_inodes.stats }, .{ "move_gate", move_gate.stats }, .{ "locks", lock_service.stats }, .{ "lock_tripwires", lock_service }, .{ "codec", codec } }, 0..) |m, i| {
         if (i != 0) try w.writeByte(',');
         try w.print("\"{s}\":", .{m[0]});
         try counters.writeNamespaceJson(m[1], w);
@@ -1312,7 +1348,7 @@ test "every instrument declared in a generated namespace is a key of the documen
     const p = try r.render();
     defer p.deinit(testing.allocator);
     const text = p.bytes();
-    inline for (.{ node_cache.stats, tree.stats, smo.stats, leaf_merge.stats, alloc_ext, journal, ledger, record.stats, key.stats, tx.stats, economy.stats, inos.stats, dlm, heap_law.stats, node, node_snapshot.stats, node_state_core, checkpoint.stats, lifecycle, op_guard, open_table, watchdog, kv_fs, virtual_inodes.stats, codec, placement, tick, arc_swap, lock_order, if (is_linux) guard.pr_linux.stats else struct {}, transform.stats, write_seams.stats, stats, sym.stats, sym.manager.stats, sym.join.stats, sym.slots.stats, sym.slots.door.stats, sym.slots.acquire.stats, sym.slots.handover.stats, sym.slots.page_budget.stats, sym.slots.resolve.stats, sym.slots.tails_spill.stats, sym.tokens.table.stats, sym.tokens.cache.stats, sym.tokens.divert.stats, sym.tokens.ro.stats, sym.xv.intent.stats, sym.xv.applier.stats, sym.xv.guards.stats, sym.xv.dir_rename.stats, sym.xv.ops.stats, sym.xv.record_ship.stats, sym.xv.stripe.stats, kv_fs_stripes.stats, move_gate.stats, guard.member_fence.stats }) |Ns| {
+    inline for (.{ node_cache.stats, tree.stats, smo.stats, leaf_merge.stats, alloc_ext, journal, ledger, record.stats, key.stats, tx.stats, economy.stats, inos.stats, dlm, heap_law.stats, node, node_snapshot.stats, node_state_core, checkpoint.stats, lifecycle, op_guard, open_table, watchdog, kv_fs, virtual_inodes.stats, codec, placement, tick, arc_swap, lock_order, if (is_linux) guard.pr_linux.stats else struct {}, transform.stats, write_seams.stats, stats, sym.stats, sym.manager.stats, sym.join.stats, sym.slots.stats, sym.slots.door.stats, sym.slots.acquire.stats, sym.slots.handover.stats, sym.slots.page_budget.stats, sym.slots.resolve.stats, sym.slots.tails_spill.stats, sym.tokens.table.stats, sym.tokens.cache.stats, sym.tokens.divert.stats, sym.tokens.ro.stats, sym.xv.intent.stats, sym.xv.applier.stats, sym.xv.guards.stats, sym.xv.dir_rename.stats, sym.xv.ops.stats, sym.xv.record_ship.stats, sym.xv.stripe.stats, kv_fs_stripes.stats, move_gate.stats, lock_service.stats, lock_service, guard.member_fence.stats }) |Ns| {
         inline for (comptime counters.instrumentNames(Ns)) |name| {
             const T = @TypeOf(@field(Ns, name));
             const k = if (T == counters.Tripwire) @field(Ns, name).site else name;

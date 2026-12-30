@@ -11,7 +11,7 @@
 //! The first two attach to functions of the fuse module, which are no stable
 //! interface: offsets and ids come from the running kernel's BTF, and
 //! the mount proves each program at work before it relies on it
-//! (`proveRestart` here, `Service.proveCloseMark` on the live mount). What cannot be
+//! (`proveRestart` here, `Service.closeSeen` on the live mount). What cannot be
 //! loaded or proven leaves the mount up with every lock call answered ENOLCK (Q6).
 
 const std = @import("std");
@@ -45,7 +45,7 @@ const FL_OFDLCK = 1 << 10;
 const Cmd = enum(usize) { map_create = 0, map_lookup = 1, map_update = 2, map_delete = 3, prog_load = 5, prog_run = 10, info_by_fd = 15, raw_tracepoint_open = 17, btf_load = 18, btf_get_fd_by_id = 19, btf_get_next_id = 23 };
 
 const MapCreate = extern struct { map_type: u32, key_size: u32, value_size: u32, max_entries: u32, map_flags: u32 = 0, inner_map_fd: u32 = 0, numa_node: u32 = 0, name: [16]u8, ifindex: u32 = 0, btf_fd: i32 = 0, key_type: u32 = 0, value_type: u32 = 0 };
-const MapElem = extern struct { map_fd: i32, key: u64 align(8), value: u64 = 0, flags: u64 = 0 };
+const MapElem = extern struct { map_fd: i32, pad: u32 = 0, key: u64, value: u64 = 0, flags: u64 = 0 };
 const ProgLoad = extern struct {
     prog_type: u32,
     insn_cnt: u32,
@@ -68,13 +68,14 @@ const ProgLoad = extern struct {
     line_info_cnt: u32 = 0,
     attach_btf_id: u32 = 0,
     attach_btf_obj_fd: i32 = 0,
+    core_relo_cnt: u32 = 0,
 };
-const ProgRun = extern struct { prog_fd: i32, retval: u32 = 0, data_sizes: [2]u32 = @splat(0), data_ptrs: [2]u64 = @splat(0), repeat: u32 = 0, duration: u32 = 0, ctx_size_in: u32, ctx_size_out: u32 = 0, ctx_in: u64, ctx_out: u64 = 0, flags: u32 = 0, cpu: u32 = 0, batch_size: u32 = 0 };
+const ProgRun = extern struct { prog_fd: i32, retval: u32 = 0, data_sizes: [2]u32 = @splat(0), data_ptrs: [2]u64 = @splat(0), repeat: u32 = 0, duration: u32 = 0, ctx_size_in: u32, ctx_size_out: u32 = 0, ctx_in: u64, ctx_out: u64 = 0, flags: u32 = 0, cpu: u32 = 0, batch_size: u32 = 0, tail: u32 = 0 };
 const GetId = extern struct { id: u32, next_id: u32 = 0, open_flags: u32 = 0, token: i32 = 0 };
 const InfoByFd = extern struct { fd: i32, len: u32, info: u64 };
 const BtfInfo = extern struct { btf: u64 = 0, btf_size: u32 = 0, id: u32 = 0, name: u64, name_len: u32, kernel_btf: u32 = 0 };
 const RawTracepoint = extern struct { name: u64 = 0, prog_fd: u32, pad: u32 = 0, cookie: u64 = 0 };
-const BtfLoad = extern struct { btf: u64, log_buf: u64 = 0, size: u32, log_size: u32 = 0, log_level: u32 = 0 };
+const BtfLoad = extern struct { btf: u64, log_buf: u64 = 0, size: u32, log_size: u32 = 0, log_level: u32 = 0, btf_flags: u32 = 0 };
 
 comptime {
     // `union bpf_attr`'s members (include/uapi/linux/bpf.h).
@@ -434,6 +435,13 @@ const own = struct {
 // ---- bpf(2) ----
 
 fn bpf(cmd: Cmd, attr: anytype) usize {
+    comptime {
+        // Padding is never initialized, and the kernel reads it as a later field.
+        const Attr = @TypeOf(attr.*);
+        var named: usize = 0;
+        for (@typeInfo(Attr).@"struct".field_types) |T| named += @sizeOf(T);
+        if (named != @sizeOf(Attr)) @compileError(@typeName(Attr) ++ " has padding");
+    }
     return linux.syscall3(.bpf, @backingInt(cmd), @intFromPtr(attr), @sizeOf(@TypeOf(attr.*)));
 }
 

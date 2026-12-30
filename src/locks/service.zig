@@ -217,7 +217,8 @@ pub fn Service(comptime Reply: type) type {
         /// `files.count()`, for the close of a file while nothing is locked.
         /// Release on add, acquire on read: an `fh`'s own close follows its lock call's answer.
         files_live: std.atomic.Value(u32) = .init(0),
-        /// The kernel side did not prove itself on this mount: ENOLCK to all.
+        /// The kernel side did not prove itself on this mount: the dispatcher
+        /// asks (`disabled`) and answers ENOLCK to all.
         failed: std.atomic.Value(bool) = .init(false),
 
         pub fn init(gpa: Allocator, cfg: Config) Allocator.Error!Self {
@@ -270,6 +271,28 @@ pub fn Service(comptime Reply: type) type {
         /// is ready: no application holds a lock.
         pub fn disable(self: *Self) void {
             self.failed.store(true, .release);
+        }
+
+        pub fn disabled(self: *const Self) bool {
+            return self.failed.load(.acquire);
+        }
+
+        /// Did the kernel side mark the close of a file of `ino`, locked and
+        /// closed just now? For the mount's proof, while nobody else locks it.
+        pub fn closeSeen(self: *Self, ino: u64) bool {
+            const fh = blk: {
+                self.mu.lock();
+                defer self.mu.unlock();
+                var it = self.files.iterator();
+                while (it.next()) |e| if (e.value_ptr.ino == ino) break :blk e.key_ptr.*;
+                // Its RELEASE came first, and judged the mark.
+                return cluster_lock_unmarked_closes.load() == 0;
+            };
+            const k = self.cfg.kernel;
+            if (k.vtable.closed(k.ctx, fh)) return true;
+            self.mu.lock();
+            defer self.mu.unlock();
+            return !self.files.contains(fh) and cluster_lock_unmarked_closes.load() == 0;
         }
 
         /// No open file has taken a lock.
@@ -572,10 +595,6 @@ pub fn Service(comptime Reply: type) type {
 
         /// Watch `call.fh` before anything is asked for through it.
         fn enter(self: *Self, call: Call) bool {
-            if (self.failed.load(.acquire)) {
-                stats.cluster_lock_unavailable.inc();
-                return false;
-            }
             {
                 self.mu.lock();
                 defer self.mu.unlock();
@@ -1088,24 +1107,25 @@ test "lock service: a wait that cannot be restarted is refused before the reques
     try testing.expectEqual(linux.E.SUCCESS, t.wait(foreign, .write, 0).?);
 }
 
-test "lock service: a RELEASE whose close was not marked is counted; a disabled service answers ENOLCK" {
+test "lock service: a RELEASE whose close was not marked is counted; closeSeen judges a close by its mark, before or after the RELEASE" {
     const testlog = @import("../core/log.zig").testing;
     testlog.expectErrorLogs(1);
     var t: Script = .{};
     try t.start(testing.allocator);
     defer t.end();
     const before = cluster_lock_unmarked_closes.load();
+    const ino = callOf(1, .flock).ino;
     try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(1, .flock), .write));
+    try testing.expect(!t.s.closeSeen(ino));
     t.release(1);
     try testing.expectEqual(before, cluster_lock_unmarked_closes.load());
+    if (before == 0) try testing.expect(t.s.closeSeen(ino));
     try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(1, .flock), .write));
     t.s.release(1);
     try testing.expectEqual(before + 1, cluster_lock_unmarked_closes.load());
     try testing.expect(t.s.idle());
+    try testing.expect(!t.s.closeSeen(ino));
     try testlog.expectAllFired();
-    t.s.disable();
-    try testing.expectEqual(linux.E.NOLCK, t.s.tryLock(callOf(1, .flock), .read));
-    try testing.expectEqual(linux.E.NOLCK, t.wait(callOf(1, .flock), .read, 0).?);
 }
 
 test "lock service: a cycle of POSIX waits is EDEADLK; an OFD wait in it is not" {

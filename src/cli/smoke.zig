@@ -23723,3 +23723,90 @@ test "smoke: QUOTA & PROJECT CLI (online + offline) + online quota_recount job +
     }
     std.debug.print("\nsmoke[quota-cli-c18]: offline+online quota & project CLI + quota_recount job + fsck C18 detect & repair — CLEAN\n", .{});
 }
+
+const lock_script = @embedFile("smoke_locks.py");
+
+/// The shortest timeout the kernel checks: a waiting call is restarted every
+/// 6.7 s, and the long wait below outlives the timeout and one more check.
+const lock_timeout_s = fuse_geometry.REQUEST_TIMEOUT_CHECK_S;
+
+test "smoke: FILE LOCKS SERVED BY THE MOUNT (decision 0005 PR-2, SQUEEZEFS_TEST_CLUSTER_LOCKS=on) — flock, fcntl and OFD locks: counters under a blocking lock lose nothing; ONE try right after a close, a kill -9 or the last dup finds the lock free; shared beside exclusive; EDEADLK; a signal or a kill ends a wait; 80 waiters on one CPU: 64 wait, 16 are ENOLCK, and data moves past them; a wait longer than the kernel's request timeout is granted and the application saw nothing — then the instruments: closes found before their RELEASE, waits restarted, nothing left, no tripwire" {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.formatSet(false);
+    try rig.env.put("SQUEEZEFS_TEST_CLUSTER_LOCKS", "on");
+    var seam_buf: [8]u8 = undefined;
+    try rig.env.put("SQUEEZEFS_TEST_FUSE_REQUEST_TIMEOUT_S", try std.fmt.bufPrint(&seam_buf, "{d}", .{lock_timeout_s}));
+    try rig.spawnMount(&.{});
+    _ = try rig.awaitReady(0);
+    {
+        const st = try rig.stats();
+        defer gpa.free(st);
+        try testing.expect(std.mem.indexOf(u8, st, "\"file_locks\":\"served\",\"file_locks_missing\":\"\"") != null);
+    }
+    const long_s = 2 * lock_timeout_s + 5;
+    var long_buf: [8]u8 = undefined;
+    const long_arg = try std.fmt.bufPrint(&long_buf, "{d}", .{long_s});
+    var long = try std.process.spawn(io, .{ .argv = &.{ "timeout", "-s", "KILL", "120", "python3", "-c", lock_script, "long", long_arg }, .cwd = .{ .path = rig.mp }, .stdin = .ignore });
+    defer long.kill(io);
+    const entries = std.fmt.comptimePrint("{d}", .{fuse_geometry.LOCK_WAIT_ENTRIES});
+    for ([_][]const u8{ "basic", "many" }) |part| {
+        const out = try rig.onMountArgv(part, &.{ "timeout", "-s", "KILL", "60", "python3", "-c", lock_script, part, entries });
+        defer gpa.free(out);
+        std.debug.print("\nsmoke[locks]: {s}\n{s}", .{ part, out });
+        try testing.expect(std.mem.endsWith(u8, out, "ok\n"));
+    }
+    try testing.expect((try long.wait(io)).success());
+    // The last RELEASEs trail their closes.
+    const deadline = clock.monotonicNs() + 10 * std.time.ns_per_s;
+    while (true) {
+        const st = try rig.stats();
+        defer gpa.free(st);
+        if (numberAfter(st, "\"cluster_lock_files\":").? != 0 and clock.monotonicNs() < deadline) continue;
+        for ([_][]const u8{ "files", "owners", "waiting", "stranded", "unmarked_closes", "unknown_grants", "unrestartable" }) |name| {
+            var key_buf: [64]u8 = undefined;
+            const n = numberAfter(st, try std.fmt.bufPrint(&key_buf, "\"cluster_lock_{s}\":", .{name}));
+            testing.expectEqual(@as(?u64, 0), n) catch |e| {
+                std.debug.print("\ncluster_lock_{s} = {?d}\n", .{ name, n });
+                return e;
+            };
+        }
+        const first = numberAfter(st, "\"cluster_lock_closed_first\":").?;
+        const recycles = numberAfter(st, "\"cluster_lock_recycles\":").?;
+        std.debug.print("smoke[locks]: closed_first {d}, recycles {d}, returns {d}, wait refusals {d}, landings {d}\n", .{ first, recycles, numberAfter(st, "\"cluster_lock_returns\":").?, numberAfter(st, "\"cluster_lock_wait_refusals\":").?, numberAfter(st, "\"cluster_lock_landings\":").? });
+        // Three waits of 35 s, each restarted at least four times.
+        try testing.expect(first > 0 and recycles >= 12);
+        try testing.expectEqual(@as(?u64, 16), numberAfter(st, "\"cluster_lock_wait_refusals\":"));
+        try testing.expectEqual(@as(?u64, 0), numberAfter(st, "\"invariant_tripwires\":"));
+        break;
+    }
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+}
+
+test "smoke: A MOUNT THAT CANNOT SERVE FILE LOCKS (decision 0005 Q6, SQUEEZEFS_TEST_CLUSTER_LOCKS=unloadable) comes up, serves files, answers every flock, fcntl and OFD call ENOLCK, says once what is missing, and `squeezefs status` names it" {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.formatSet(false);
+    try rig.env.put("SQUEEZEFS_TEST_CLUSTER_LOCKS", "unloadable");
+    try rig.spawnMount(&.{});
+    _ = try rig.awaitReady(0);
+    const out = try rig.onMountArgv("nolck", &.{ "timeout", "-s", "KILL", "60", "python3", "-c", lock_script, "nolck" });
+    defer gpa.free(out);
+    try testing.expectEqualStrings("ok\n", out);
+    const text = try rig.readLog();
+    defer gpa.free(text);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "every lock call fails with ENOLCK: SQUEEZEFS_TEST_CLUSTER_LOCKS=unloadable"));
+    // By its mountpoint: that is what names a live daemon.
+    const report = try rig.squeezefs(&.{ "status", rig.mp });
+    defer rig.freeRunOk(report);
+    try testing.expect(std.mem.indexOf(u8, report.stdout, "locks      flock/fcntl fail with ENOLCK: SQUEEZEFS_TEST_CLUSTER_LOCKS=unloadable") != null);
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+}

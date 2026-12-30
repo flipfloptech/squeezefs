@@ -1209,15 +1209,24 @@ pub const Plane = struct {
         be.stamp.installFloor(slot, words.cursor) catch {};
     }
 
+    /// `Seams.unleasedLiveWords`: tree 0's words with what this manager moved
+    /// while the slot was unleased. The ROOT follows the live tree only when
+    /// tree 0 already names one: that root moved by an SMO, whose images were
+    /// barriered before its pointers (`SmoJournal.barrier`). A tree minted on
+    /// first touch has an image no barrier covered yet, so the grant stays
+    /// virgin (root 0) and C4b names it (`mintGuestTree`); a crash before
+    /// that recreates it from the window instead of refusing the mount.
     fn unleasedLiveWordsFn(ctx: *anyopaque, slot: u16, base: lt.SlotWords) lt.SlotWords {
         const self = self_(ctx);
         const be = self.be;
         var w = base;
         if (be.slotTree(slot)) |t| {
-            const r = t.rootPtr();
-            w.root = .{ .addr = r.addr, .seq = r.seq };
-            const cnt: u32 = @intCast(@min(t.nodeCount(), std.math.maxInt(u32)));
-            if (cnt != 0) w.extents = cnt;
+            if (base.root.addr != 0) {
+                const r = t.rootPtr();
+                w.root = .{ .addr = r.addr, .seq = r.seq };
+                const cnt: u32 = @intCast(@min(t.nodeCount(), std.math.maxInt(u32)));
+                if (cnt != 0) w.extents = cnt;
+            }
             w.seq_floor = @max(w.seq_floor, be.reg.seqFrontier(&be.core));
         }
         if (be.stamp.cursorSnapshot(slot)) |c| w.cursor = @max(w.cursor, c);

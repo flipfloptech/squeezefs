@@ -1398,10 +1398,21 @@ test "handover in one process: region 0 holds slot 3 and writes it; region 1 ham
             defer if (got) |g| gpa.free(g);
             try testing.expect(got != null);
         }
-        // The leave released slot 3; the remount's arm re-leases it to
-        // region 0 (rotor) at a higher generation.
+        // Region 1's leave released slot 3 and tree 0 kept its release
+        // stamp, so the arm's top-up ranks it behind every never-leased slot
+        // (`prefer: unleased-then-idle`, sym_slot_leases.md §2.2): it stays
+        // Unleased until region 0 writes it, at the next generation.
+        const left = be.slots.table.view(3);
+        try testing.expectEqual(slots.lease_table.State.unleased, left.state);
+        try testing.expectEqual(@as(u32, 2), left.g);
+        try testing.expect(be.slots.table.lastWritten(3) != 0);
+        const t = try be.begin(@src());
+        const k = try putInodeInSlot(be, 3, 902);
+        defer gpa.free(k);
+        try t.stagePut(key.TREE_INODES, k, &value);
+        try be.commit(t);
         try testing.expect(be.slots.table.view(3).leasedBy(0));
-        try testing.expect(be.slots.table.gOf(3) >= 2);
+        try testing.expectEqual(@as(u32, 3), be.slots.table.gOf(3));
         try testing.expectEqual(conflicts0, slots.acquire.stats.slot_lease_conflicts.load());
     }
 }
@@ -1596,6 +1607,15 @@ test "the page-budget overflow law: region 0 leasing 109 slots names 108 on its 
             try be.commit(t);
         }
         try testing.expectEqual(@as(u64, 109), plane.table.leasedCount());
+        // Images before pointers: a first touch's grant never names the root
+        // its tree was just minted with (no barrier covered the image yet).
+        {
+            const raw = (try be.lookup(gpa, key.TREE_CONTROL, cr.slotStateKey(1043).slice())).?;
+            defer gpa.free(raw);
+            const st = try cr.SlotStateWire.decode(raw);
+            try testing.expectEqual(cr.SlotVariant.leased, st.variant);
+            try testing.expectEqual(@as(u64, 0), st.root.addr);
+        }
         const lru0 = slots.acquire.stats.slot_lru_releases.load();
         try be.checkpointNow();
         try testing.expectEqual(@as(usize, 108), be.sym.?.region0().core.page.slotEntries().len);

@@ -171,6 +171,15 @@ pub const data = struct {
     pub const plane_locks_model = @import("data/plane_locks_model.zig");
 };
 
+// ---- cluster-wide file locks: the authority's table + the protocol's models (portable; decision 0005) ----
+pub const locks = struct {
+    pub const table = @import("locks/table.zig");
+    pub const lock_authority_model = @import("locks/lock_authority_model.zig");
+    pub const lock_interrupt_model = @import("locks/lock_interrupt_model.zig");
+    pub const lock_release_model = @import("locks/lock_release_model.zig");
+    pub const lock_wait_model = @import("locks/lock_wait_model.zig");
+};
+
 // ---- operations: fsck/scrub, the job fabric + lifecycle + defrag, nvmet targets, the zcrx lane (charter §8) ----
 pub const ops = struct {
     pub const fsck = @import("ops/fsck.zig");
@@ -242,6 +251,11 @@ test {
     _ = model.worker_pass_model;
     _ = gates.census;
     _ = gates.literals;
+    _ = locks.table;
+    _ = locks.lock_authority_model;
+    _ = locks.lock_interrupt_model;
+    _ = locks.lock_release_model;
+    _ = locks.lock_wait_model;
     _ = ops.fsck;
     if (builtin.os.tag == .linux) _ = ops.fsck_scale;
     _ = ops.jobs;

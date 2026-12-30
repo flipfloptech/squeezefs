@@ -318,8 +318,21 @@ pub const Config = struct {
     /// (no OPEN will carry a truncate) and every FLUSH — the drain at
     /// close — is probed on the worker, else handed to the data lane.
     no_open: bool = false,
+    locks: Locks = .kernel,
     /// Error logs each worker/sideband thread expects in a test.
     test_error_logs: usize = 0,
+};
+
+/// Who answers `flock` and `fcntl` (decision 0005).
+pub const Locks = enum {
+    /// The kernel, within this mount.
+    kernel,
+    /// The filesystem refuses every call (it cannot serve them): asked, but
+    /// never holding, so nothing else about the session changes.
+    refused,
+    /// The filesystem: every close reports itself (FLUSH, RELEASE) and waiting
+    /// calls get entries of their own. `no_open` must be off.
+    served,
 };
 
 // ---------------------------------------------------------------------------
@@ -1031,7 +1044,10 @@ const Sideband = struct {
                 sideband_forgets.add(b.entries.len);
                 for (b.entries) |e| s.fs.forget(e.nodeid, e.nlookup);
             },
-            .interrupt => sideband_interrupts.inc(),
+            .interrupt => |i| {
+                sideband_interrupts.inc();
+                s.fs.interrupt(i.unique);
+            },
             .notify_reply => {},
             .init => {
                 // A duplicate INIT: answer it with the negotiated reply again.
@@ -1368,7 +1384,7 @@ pub const Session = struct {
     const Located = struct { g: *worker.Group, gent: u32 };
 
     fn locate(self: *Session, qid: u16, slot_idx: u16) ?Located {
-        if (qid >= self.plan.nqueues or slot_idx >= self.plan.depth) return null;
+        if (qid >= self.plan.nqueues or slot_idx >= self.plan.entries()) return null;
         const first = self.qid_group[qid];
         const ms = self.qid_member[qid];
         for (self.groups[first .. first + self.rings_per_queue]) |g| {
@@ -1744,6 +1760,10 @@ pub const Session = struct {
         //    bufpool gate (a kernel without it is refused here, before the
         //    reply) and the pool's zero-copy arm.
         self.plan = geometry.plan(geometry.resolveInputs(facts, env, cfg.block_size, cfg.mem_budget_bytes, max_pages_limit, cfg.opts.max_background, cfg.opts.congestion_threshold));
+        if (cfg.locks == .served) {
+            std.debug.assert(!cfg.no_open);
+            self.plan.wait_entries = geometry.LOCK_WAIT_ENTRIES;
+        }
         self.topo = placement.Topology.probe(self.io);
         const qid_is_cpu = self.plan.nqueues == facts.possible_cpus;
         // 3. `fuse.enable_uring=Y` BEFORE the reply lands: since 7.2.4 the
@@ -1762,7 +1782,7 @@ pub const Session = struct {
             log.warn("transport: SQUEEZEFS_TEST_FUSE_SYNCFS_UNOFFERED — the INIT offer is read without FUSE_HAS_SYNCFS (stock 7.3's): the kernel never sends FUSE_SYNCFS", .{});
         }
         const asked_timeout_s = geometry.resolveRequestTimeoutS(geometry.requestTimeoutOverride(env), cfg.request_timeout_s);
-        const wants: codec.InitWants = .{ .writeback_cache = cfg.opts.write_back and !cfg.opts.read_only, .request_timeout_s = asked_timeout_s, .atomic_o_trunc = !self.no_open, .export_support = fs.export_support };
+        const wants: codec.InitWants = .{ .writeback_cache = cfg.opts.write_back and !cfg.opts.read_only, .request_timeout_s = asked_timeout_s, .atomic_o_trunc = !self.no_open, .file_locks = cfg.locks != .kernel, .export_support = fs.export_support };
         self.init_reply = codec.buildInitReply(offer_in, self.plan, wants) catch {
             log.err("transport: unsupported FUSE protocol {d}.{d} (need 7.{d}+)", .{ init_in.major, init_in.minor, codec.MIN_SUPPORTED_MINOR });
             self.sideband.replyInline(codec.replyError(self.init_unique, .INVAL));
@@ -1805,7 +1825,7 @@ pub const Session = struct {
         //    the pool as ONE budget component, the arm barrier counting
         //    submissions.
         if (self.zeroCopyArmed()) {
-            self.slab = worker.Slab.init(self.gpa, self.plan.nqueues, self.plan.depth, self.plan.payload_sz) catch return error.SlabFailed;
+            self.slab = worker.Slab.init(self.gpa, self.plan.nqueues, self.plan.entries(), self.plan.payload_sz) catch return error.SlabFailed;
             zc_bounce_slab_bytes.set(self.slab.?.bytes());
             // Non-sheddable (a populated window is a delivery in flight or
             // its body); floor 0 — the slab is lazily populated and the idle
@@ -1856,7 +1876,7 @@ pub const Session = struct {
             .rings_per_queue = self.rings_per_queue,
             .write_own_depth = knobs.intKnob("SQUEEZEFS_FUSE_WRITE_OWN_DEPTH", u32, env),
             .stream_lanes = streamLanesKnob(env),
-            .no_open = self.no_open,
+            .flush_probed = self.no_open or cfg.locks == .served,
             .budget_bytes = cfg.mem_budget_bytes,
         };
         if (self.shared.stream_lanes != .own) log.info("transport: SQUEEZEFS_FUSE_STREAM_LANES={t} — the streaming write's lane placement (the measured A/B arm; `own` is the shipped one)", .{self.shared.stream_lanes});
@@ -1889,7 +1909,7 @@ pub const Session = struct {
             const affinity: ?placement.CpuSet = if (pcfg.numa and qid_is_cpu) placement.scopedAffinityCpus(pcfg.scope, q, self.topo.mask, &self.topo) else null;
             for (0..rings) |ring| {
                 const gi = qi * rings + ring;
-                const share = geometry.ringShare(self.plan.depth, rings, @intCast(ring));
+                const share = geometry.ringShare(self.plan.entries(), rings, @intCast(ring));
                 self.groups[gi] = worker.Group.init(gpa, &self.shared, @intCast(gi), &.{q}, share, affinity) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.HeadersMapFailed => return error.HeadersMapFailed,
@@ -1973,8 +1993,8 @@ pub const Session = struct {
             return error.BufpoolAbsent;
         }
         const cap = probes.driver.capSysAdmin(self.io, env);
-        // The sparse table is the zc slot shape: depth + the pool slot.
-        const sparse_ok = probes.driver.probeSparse(self.plan.depth + 1);
+        // The sparse table is the zc slot shape: every entry + the pool slot.
+        const sparse_ok = probes.driver.probeSparse(self.plan.entries() + 1);
         self.zc = probes.zcVerdict(cap, sparse_ok);
         if (self.zc == .absent) log.info("transport: buffer pools without zero-copy (CAP_SYS_ADMIN {}, sparse table {}): the pool queues are created copying", .{ cap, sparse_ok });
     }

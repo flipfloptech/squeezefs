@@ -10,8 +10,9 @@
 //!     mark map BEFORE its first lock is asked for. A conflict is reported only
 //!     if the holder still has an open file; otherwise the close's work is done
 //!     here, ahead of its RELEASE (`lock_close_model.zig`).
-//!   * **A wait holds nothing but its reply** (§4.5): it is recycled every
-//!     `RECYCLE_NS`, keeping its place in the queue under the same wait id.
+//!   * **A wait holds nothing but its reply** (§4.5): it is restarted every
+//!     `Config.recycle_ns`, keeping its place in the queue under the same wait id.
+//!     One that cannot be restarted is refused before the kernel's timeout.
 //!   * **An interrupt is never lost** (§4.6): it and the registration of its wait
 //!     meet under `mu`; one that comes first is remembered.
 //!
@@ -32,9 +33,17 @@ pub const Range = table_mod.Range;
 pub const Mode = table_mod.Mode;
 pub const Kind = table_mod.Kind;
 
-/// A wait is restarted this often: under half the kernel's 135 s request
-/// timeout (decision 0005 K2), so a failed attempt can be repeated.
+/// How often a wait is restarted where the kernel ends no request by its age.
+/// It then only bounds how long a lost INTERRUPT goes unseen (§4.6).
 pub const RECYCLE_NS: u64 = 60 * std.time.ns_per_s;
+
+/// The period under a request timeout of `timeout_s`, past which the kernel ends
+/// the whole connection (decision 0005 K2): 4/9 of it, so that a second period
+/// of failed attempts still ends before it. 135 s gives 60 s.
+pub fn recycleNs(timeout_s: u16) u64 {
+    if (timeout_s == 0) return RECYCLE_NS;
+    return @min(RECYCLE_NS, @as(u64, timeout_s) * std.time.ns_per_s * 4 / 9);
+}
 /// How long the kernel gets to turn the notification into an INTERRUPT before
 /// the wait is answered anyway. Measured: ≤ 1.4 ms (decision 0005 §4.5).
 pub const NOTIFIED_NS: u64 = 1 * std.time.ns_per_s;
@@ -71,6 +80,8 @@ pub const stats = struct {
     pub var cluster_lock_places_lost: counters.ShardedCounter = .{};
     /// Waits refused ENOLCK: the queue's wait entries are taken.
     pub var cluster_lock_wait_refusals: counters.ShardedCounter = .{};
+    /// Waits refused ENOLCK: their thread cannot be restarted.
+    pub var cluster_lock_unrestartable: counters.ShardedCounter = .{};
     /// Lock calls refused ENOLCK: this mount cannot serve locks.
     pub var cluster_lock_unavailable: counters.ShardedCounter = .{};
     /// Queue to grant.
@@ -79,6 +90,9 @@ pub const stats = struct {
 
 /// A lock outlived the last FORGET of its inode (must stay 0).
 pub var cluster_lock_stranded: counters.Tripwire = .init("cluster_lock_stranded");
+/// A file's RELEASE found its close unmarked: the kernel program missed it, and
+/// a lock could outlive its file's close (must stay 0).
+pub var cluster_lock_unmarked_closes: counters.Tripwire = .init("cluster_lock_unmarked_closes");
 /// The table granted a wait this mount does not know (must stay 0).
 pub var cluster_lock_unknown_grants: counters.Tripwire = .init("cluster_lock_unknown_grants");
 
@@ -113,6 +127,8 @@ pub const Config = struct {
     /// Transport queues, and the waits each may hold.
     queues: u32,
     waits_per_queue: u32,
+    /// `recycleNs` of the session's request timeout.
+    recycle_ns: u64 = RECYCLE_NS,
 };
 
 /// One lock call as FUSE delivers it.
@@ -122,7 +138,8 @@ pub const Call = struct {
     lock_owner: u64,
     kind: Kind,
     range: Range,
-    /// The process, for `F_GETLK`; the calling thread, for the restart.
+    /// The process, for `F_GETLK`; the calling thread, for the restart (0: it
+    /// has no name in this daemon's pid namespace).
     pid: u32,
     tid: u32,
 
@@ -159,7 +176,9 @@ pub fn Service(comptime Reply: type) type {
             call: Call,
             mode: Mode,
             reply: Reply,
+            /// The first call, and this request of it.
             since_ns: u64,
+            request_ns: u64,
             state: State = .parked,
             /// parked: the next restart.
             deadline: u64,
@@ -198,6 +217,8 @@ pub fn Service(comptime Reply: type) type {
         /// `files.count()`, for the close of a file while nothing is locked.
         /// Release on add, acquire on read: an `fh`'s own close follows its lock call's answer.
         files_live: std.atomic.Value(u32) = .init(0),
+        /// The kernel side did not prove itself on this mount: ENOLCK to all.
+        failed: std.atomic.Value(bool) = .init(false),
 
         pub fn init(gpa: Allocator, cfg: Config) Allocator.Error!Self {
             const parked = try gpa.alloc(u32, cfg.queues);
@@ -236,11 +257,24 @@ pub fn Service(comptime Reply: type) type {
                     if (w.state == .away) continue;
                     _ = self.cancelLocked(w);
                     self.forgetWait(w);
-                    out.push(w, .INTR);
+                    // Not EINTR: with no signal pending that would reach the
+                    // application as the kernel's own restart code (K2).
+                    out.push(w, .NOTCONN);
                 }
                 self.settleAll(&out);
             }
             self.send(&out);
+        }
+
+        /// The kernel side does not work on this mount (Q6). Before the mount
+        /// is ready: no application holds a lock.
+        pub fn disable(self: *Self) void {
+            self.failed.store(true, .release);
+        }
+
+        /// No open file has taken a lock.
+        pub fn idle(self: *const Self) bool {
+            return self.files_live.load(.acquire) == 0;
         }
 
         // ---- calls ----
@@ -306,7 +340,7 @@ pub fn Service(comptime Reply: type) type {
 
         /// `F_SETLKW`, `flock`: null = `reply` is answered here or later, by this
         /// service; else the answer, and `reply` was not kept.
-        pub fn waitLock(self: *Self, call: Call, mode: Mode, unique: u64, queue: u32, now_ns: u64, reply: Reply) ?linux.E {
+        pub fn waitLock(self: *Self, call: Call, mode: Mode, unique: u64, queue: ?u32, now_ns: u64, reply: Reply) ?linux.E {
             if (!self.enter(call)) return .NOLCK;
             self.landIfGivingUp(call, mode);
             const detect = call.kind == .range and !self.cfg.kernel.vtable.ofd(self.cfg.kernel.ctx, call.tid);
@@ -321,13 +355,15 @@ pub fn Service(comptime Reply: type) type {
                 self.settle(call.ino, call.owner(self.cfg.member));
                 self.settleAll(&out);
             }
-            if (self.stopping) return .INTR;
+            if (self.stopping) return .NOTCONN;
             if (std.mem.indexOfScalar(u64, &self.early, unique)) |i| {
                 self.early[i] = 0;
                 stats.cluster_lock_interrupts.inc();
                 return .INTR;
             }
-            const full = self.parked[queue] >= self.cfg.waits_per_queue;
+            // Only a request that holds a queue's entry has one to wait in, and
+            // a thread outside this pid namespace cannot be restarted.
+            const full = queue == null or self.parked[queue.?] >= self.cfg.waits_per_queue or call.tid == 0;
             const back = self.returning(call, mode);
             if (full) {
                 // Only a wait takes an entry: a free lock is still granted.
@@ -337,7 +373,7 @@ pub fn Service(comptime Reply: type) type {
                     stats.cluster_lock_grants.inc();
                     return .SUCCESS;
                 }
-                stats.cluster_lock_wait_refusals.inc();
+                (if (call.tid == 0) &stats.cluster_lock_unrestartable else &stats.cluster_lock_wait_refusals).inc();
                 return .NOLCK;
             }
             self.waits.ensureUnusedCapacity(self.gpa, 1) catch return .NOLCK;
@@ -366,11 +402,11 @@ pub fn Service(comptime Reply: type) type {
                 .queued => {},
                 .conflict, .stale => unreachable, // it waits; `seq` is minted under `mu`
             }
-            fresh.* = .{ .id = id, .unique = unique, .queue = queue, .call = call, .mode = mode, .reply = reply, .since_ns = since, .deadline = now_ns + RECYCLE_NS };
+            fresh.* = .{ .id = id, .unique = unique, .queue = queue.?, .call = call, .mode = mode, .reply = reply, .since_ns = since, .request_ns = now_ns, .deadline = now_ns + self.cfg.recycle_ns };
             spare = null;
             self.waits.putAssumeCapacity(id, fresh);
             self.by_unique.putAssumeCapacity(unique, fresh);
-            self.parked[queue] += 1;
+            self.parked[queue.?] += 1;
             stats.cluster_lock_waiting.add(1);
             return null;
         }
@@ -407,7 +443,7 @@ pub fn Service(comptime Reply: type) type {
         /// Could the close of a file need `flush` or `release`? For the ring
         /// worker, which answers a FLUSH that finds nothing.
         pub fn mayHold(self: *Self, ino: u64, lock_owner: u64) bool {
-            if (self.files_live.load(.acquire) == 0) return false;
+            if (self.idle()) return false;
             self.mu.lock();
             defer self.mu.unlock();
             return self.holdings.contains(.{ .ino = ino, .lock_owner = lock_owner, .kind = .range });
@@ -423,13 +459,22 @@ pub fn Service(comptime Reply: type) type {
         /// RELEASE: the last descriptor of `fh` is gone, and with it every
         /// lock taken through it alone.
         pub fn release(self: *Self, fh: u64) void {
-            if (self.files_live.load(.acquire) == 0) return;
-            _ = self.closeFile(fh);
+            if (self.idle()) return;
+            const known = blk: {
+                self.mu.lock();
+                defer self.mu.unlock();
+                break :blk self.files.contains(fh);
+            };
+            if (!known) return;
+            const k = self.cfg.kernel;
+            const marked = k.vtable.closed(k.ctx, fh);
+            // Else a conflict did the close's work, and took the mark with it.
+            if (self.closeFile(fh) and !marked) cluster_lock_unmarked_closes.fire("a file with a lock was closed and the close mark missed it");
         }
 
         /// The last FORGET of `ino`: no file of it is open, so no lock may be left.
         pub fn forget(self: *Self, ino: u64) void {
-            if (self.files_live.load(.acquire) == 0) return;
+            if (self.idle()) return;
             var out: Answers = .{};
             defer self.send(&out);
             var left: usize = 0;
@@ -471,10 +516,14 @@ pub fn Service(comptime Reply: type) type {
                     stats.cluster_lock_recycle_failures.inc();
                     w.state = .parked;
                     w.deadline = now_ns + RETRY_NS;
-                    if (w.interrupted) {
+                    // A second period of failures: the kernel's timeout is next,
+                    // and it would end the mount.
+                    const hopeless = now_ns -| w.request_ns >= 2 * self.cfg.recycle_ns;
+                    if (w.interrupted or hopeless) {
                         _ = self.cancelLocked(w);
                         self.forgetWait(w);
-                        out.push(w, .INTR);
+                        if (!w.interrupted) stats.cluster_lock_unrestartable.inc();
+                        out.push(w, if (w.interrupted) .INTR else .NOLCK);
                     } else {
                         // Its place is live again, and may already be its turn.
                         const o = self.set(w.call, .{ .wait_lock = .{ .mode = w.mode, .wait = w.id } }) catch .queued;
@@ -523,6 +572,10 @@ pub fn Service(comptime Reply: type) type {
 
         /// Watch `call.fh` before anything is asked for through it.
         fn enter(self: *Self, call: Call) bool {
+            if (self.failed.load(.acquire)) {
+                stats.cluster_lock_unavailable.inc();
+                return false;
+            }
             {
                 self.mu.lock();
                 defer self.mu.unlock();
@@ -852,6 +905,11 @@ const Script = struct {
         self.s.stop();
         self.s.deinit();
     }
+    /// The last close of `fh`, then its RELEASE.
+    fn release(self: *Script, fh: u64) void {
+        if (self.fake.files[fh] != null) self.fake.files[fh] = true;
+        self.s.release(fh);
+    }
     fn wait(self: *Script, c: Call, mode: Mode, now_ns: u64) ?linux.E {
         self.unique += 1;
         self.answers[c.tid].store(TestReply.none, .monotonic);
@@ -902,11 +960,11 @@ test "lock service: a closed file never refuses a lock before its RELEASE arrive
         const lands = t.fake.lands.load(.monotonic);
         try testing.expect(lands > 0);
         try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(2, kind), .write));
-        t.s.release(1);
-        t.s.release(4);
+        t.release(1);
+        t.release(4);
         try testing.expectEqual(lands, t.fake.lands.load(.monotonic));
         try testing.expectEqual(linux.E.AGAIN, t.s.tryLock(callOf(3, kind), .write));
-        t.s.release(2);
+        t.release(2);
         try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(3, kind), .write));
     }
 }
@@ -925,7 +983,7 @@ test "lock service: FLUSH ends the POSIX locks of its process alone; a late RELE
     var again = callOf(1, .range);
     again.fh = 3;
     try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(again, .write));
-    t.s.release(1);
+    t.release(1);
     try testing.expectEqual(linux.E.AGAIN, t.s.tryLock(callOf(2, .range), .write));
     try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(2, .flock), .write));
 }
@@ -1000,7 +1058,54 @@ test "lock service: ENOLCK past a queue's wait entries and for a file that canno
     try testing.expectEqual(linux.E.NOLCK, t.s.tryLock(callOf(6, .flock), .read));
     // The end of the session answers everyone.
     t.s.stop();
-    for ([_]u32{ 3, 4, 5 }) |n| try testing.expectEqual(linux.E.INTR, t.answer(n).?);
+    for ([_]u32{ 3, 4, 5 }) |n| try testing.expectEqual(linux.E.NOTCONN, t.answer(n).?);
+}
+
+test "lock service: a wait that cannot be restarted is refused before the request timeout, not left to it" {
+    // Two periods end before the kernel's timeout, whatever it is.
+    for ([_]u16{ 15, 60, 135, 600 }) |timeout| {
+        try testing.expect(2 * recycleNs(timeout) + 5 * std.time.ns_per_s / 3 < @as(u64, timeout) * std.time.ns_per_s);
+    }
+    try testing.expectEqual(RECYCLE_NS, recycleNs(135));
+    var t: Script = .{};
+    t.fake.restarts_work = false;
+    try t.start(testing.allocator);
+    defer t.end();
+    try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(1, .flock), .write));
+    try testing.expectEqual(@as(?linux.E, null), t.wait(callOf(2, .flock), .write, 0));
+    var s: u64 = 60;
+    while (s < 120) : (s += 1) {
+        t.s.tick(s * std.time.ns_per_s);
+        try testing.expectEqual(@as(?linux.E, null), t.answer(2));
+    }
+    t.s.tick(120 * std.time.ns_per_s);
+    try testing.expectEqual(linux.E.NOLCK, t.answer(2).?);
+    // A thread with no name here cannot be restarted at all; it may still lock.
+    var foreign = callOf(3, .flock);
+    foreign.tid = 0;
+    try testing.expectEqual(linux.E.NOLCK, t.wait(foreign, .write, 0).?);
+    try testing.expectEqual(linux.E.SUCCESS, t.s.unlock(callOf(1, .flock)));
+    try testing.expectEqual(linux.E.SUCCESS, t.wait(foreign, .write, 0).?);
+}
+
+test "lock service: a RELEASE whose close was not marked is counted; a disabled service answers ENOLCK" {
+    const testlog = @import("../core/log.zig").testing;
+    testlog.expectErrorLogs(1);
+    var t: Script = .{};
+    try t.start(testing.allocator);
+    defer t.end();
+    const before = cluster_lock_unmarked_closes.load();
+    try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(1, .flock), .write));
+    t.release(1);
+    try testing.expectEqual(before, cluster_lock_unmarked_closes.load());
+    try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(1, .flock), .write));
+    t.s.release(1);
+    try testing.expectEqual(before + 1, cluster_lock_unmarked_closes.load());
+    try testing.expect(t.s.idle());
+    try testlog.expectAllFired();
+    t.s.disable();
+    try testing.expectEqual(linux.E.NOLCK, t.s.tryLock(callOf(1, .flock), .read));
+    try testing.expectEqual(linux.E.NOLCK, t.wait(callOf(1, .flock), .read, 0).?);
 }
 
 test "lock service: a cycle of POSIX waits is EDEADLK; an OFD wait in it is not" {
@@ -1050,8 +1155,8 @@ test "lock service: a failed allocation is an ENOLCK, or a restarted wait's lost
         if (t.wait(callOf(2, .flock), .write, 0)) |e| try testing.expect(e == .NOLCK or got == .NOLCK);
         t.s.tick(RECYCLE_NS);
         t.s.interrupt(1, RECYCLE_NS);
-        t.s.release(1);
-        t.s.release(2);
+        t.release(1);
+        t.release(2);
         t.s.tick(2 * RECYCLE_NS);
         try testing.expectEqual(@as(usize, 0), t.s.table.inodes.count());
         try testing.expectEqual(@as(u32, 0), t.s.holdings.count() + t.s.files.count());

@@ -29,6 +29,9 @@
 //!   fn failEnt(*T, SlotRef, unique: u64, errno: linux.E) void
 //!                      — the one non-reply exit: header-only `-errno`.
 //!   fn releaseLease(*T, PayloadLease) void
+//!   fn queueOf(*T, SlotRef) ?u32
+//!                      — the queue whose entry the request holds until it is
+//!                        answered; null = no queue's (the sideband).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -42,7 +45,7 @@ pub fn assertTransport(comptime T: type) void {
     comptime {
         if (!@hasDecl(T, "SlotRef")) @compileError(@typeName(T) ++ " lacks `SlotRef`");
         if (!@hasDecl(T, "PayloadLease")) @compileError(@typeName(T) ++ " lacks `PayloadLease`");
-        for ([_][]const u8{ "replyWindow", "submitReply", "failEnt", "releaseLease" }) |name| {
+        for ([_][]const u8{ "replyWindow", "submitReply", "failEnt", "releaseLease", "queueOf" }) |name| {
             if (!@hasDecl(T, name)) @compileError(@typeName(T) ++ " lacks `" ++ name ++ "`");
         }
         const Window = @TypeOf(@as(*T, undefined).replyWindow(@as(T.SlotRef, undefined)));
@@ -128,6 +131,10 @@ pub const Loopback = struct {
 
     pub fn releaseLease(self: *Loopback, _: PayloadLease) void {
         _ = self.leases_released.fetchAdd(1, .monotonic);
+    }
+
+    pub fn queueOf(_: *Loopback, _: SlotRef) ?u32 {
+        return 0;
     }
 
     fn capture(self: *Loopback, s: SlotRef, reply: codec.Reply) void {

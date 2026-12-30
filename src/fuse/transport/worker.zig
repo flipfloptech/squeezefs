@@ -914,9 +914,10 @@ pub const Shared = struct {
     /// and the hops cost 0.3–1.4 cores. The session reads the row; a bare
     /// `Shared`'s `cpu` is the tests'.
     stream_lanes: StreamLanes = .cpu,
-    /// The no-open posture (`Config.no_open`, decision 0003 §AF): a FLUSH
-    /// is probed here first, and its drain is the data class.
-    no_open: bool = false,
+    /// A FLUSH is probed here first, and what the probe leaves is the data
+    /// class: a no-open session's carries the close's drain (decision 0003
+    /// §AF), a lock-serving one's lands before it releases (0005 §6).
+    flush_probed: bool = false,
     /// The executor's budget the driven lane's fiber reserve derives from.
     budget_bytes: u64 = 0,
 
@@ -1032,7 +1033,7 @@ pub const Group = struct {
     /// The queue this ring serves (one member: the pool's index serves one
     /// queue per ring).
     members: []Member,
-    /// This ring's entries per member queue (its share of the queue's depth).
+    /// This ring's entries per member queue (its share of `Plan.entries`).
     depth: u32,
     /// The queue-level slot index of this ring's ent 0 (`geometry.RingShare`):
     /// the session addresses a slot by `(qid, ring_base + ent)`; the kernel's
@@ -1168,7 +1169,7 @@ pub const Group = struct {
         const stride: usize = @intCast(derive.alignUp(payload_len, ARENA_ALIGN));
         // One queue per ring: the pool's fixed index serves one queue.
         assert(qids.len == 1);
-        assert(share.base + depth <= shared.plan.depth);
+        assert(share.base + depth <= shared.plan.entries());
         assert(shared.pool != null);
 
         const self = try gpa.create(Group);
@@ -3257,7 +3258,7 @@ pub const Group = struct {
             .interrupt, .notify_reply => self.autoCommit(gent, unique, commit_id),
             .read => |in| self.dispatchRead(gent, req, in, sref),
             .lookup, .getattr => self.dispatchMeta(gent, req, sref),
-            .flush => if (self.shared.no_open) self.dispatchFlush(gent, req, sref) else self.dispatch(gent, req, sref, null),
+            .flush => if (self.shared.flush_probed) self.dispatchFlush(gent, req, sref) else self.dispatch(gent, req, sref, null),
             .write => |w| {
                 if (!self.shared.zeroCopy()) write_window_bytes.add(w.data.len);
                 const lease = held orelse slot.PayloadLease.acquire(&ent.lease, w.data, self.waker());
@@ -3434,7 +3435,7 @@ pub const Group = struct {
         if (held_write and !place.own) write_spills.inc();
         if (place.spread) stream_spreads.inc();
         const cpu: ?u16 = if (self.shared.qid_is_cpu and !place.spread) m.qid else null;
-        const own = if (onWorkerLane(req.op, self.shared.no_open, place.own)) self.lane else null;
+        const own = if (onWorkerLane(req.op, self.shared.flush_probed, place.own)) self.lane else null;
         const first = own orelse self.shared.exec.homeLane(cpu, self.shared.nodeOf(m.qid));
         const lane = self.spawnHandler(first, .{ self.shared.fs, req, handle, lease }) orelse {
             dispatch_refused.inc();
@@ -3661,16 +3662,16 @@ threadlocal var current_group: ?*Group = null;
 /// READ, an extracted, gate-declined or spilled WRITE, the syncs, RELEASE
 /// (a close drains the file's write-back), a truncating SETATTR / OPEN /
 /// CREATE, FALLOCATE, COPY_FILE_RANGE, LSEEK, IOCTL, POLL, the locks, BMAP,
-/// the forgets (an eviction reclaims), and a no-open session's FLUSH (it
-/// carries RELEASE's drain, 0003 §AF) — stays on the CPU's handler lane:
+/// the forgets (an eviction reclaims), and a FLUSH its session
+/// probes (`Shared.flush_probed`) — stays on the CPU's handler lane:
 /// measured there, not here (rung-10-write-lane measured the held class;
 /// the wider class is its own A/B).
-pub fn onWorkerLane(op: codec.Request, no_open: bool, own_write: bool) bool {
+pub fn onWorkerLane(op: codec.Request, flush_probed: bool, own_write: bool) bool {
     const o_trunc: u32 = @bitCast(linux.O{ .TRUNC = true });
     return switch (op) {
         .lookup, .getattr, .readlink, .symlink, .mknod, .mkdir, .unlink, .rmdir, .rename, .rename2, .link => true,
         .statfs, .access, .setxattr, .getxattr, .listxattr, .removexattr => true,
-        .flush => !no_open,
+        .flush => !flush_probed,
         .opendir, .readdir, .readdirplus, .releasedir => true,
         .setattr => |s| s.valid & abi.FATTR_SIZE == 0,
         .open => |o| o.flags & o_trunc == 0,

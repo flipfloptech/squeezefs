@@ -260,6 +260,10 @@ pub const Filesystem = struct {
         /// HELD in the slot (`PayloadLease.held`); false ⇒ extracted at
         /// delivery. The transport proved the shape already.
         write_hold_eligible: *const fn (ctx: *anyopaque, hint: HoldHint) bool,
+        /// INTERRUPT of request `unique`, ON THE SIDEBAND THREAD (the kernel sends
+        /// it on `/dev/fuse` whatever carried the request): non-blocking.
+        /// Null = no request here can be interrupted.
+        interrupt: ?*const fn (ctx: *anyopaque, unique: u64) void = null,
         /// The direct device leg of a paged READ, ON THE WORKER THREAD after
         /// `probe_read` declined: `{fd, off, len}` when the whole reply can
         /// DMA from a device fd into the app's pages, else null (the bounce
@@ -301,6 +305,10 @@ pub const Filesystem = struct {
     }
     pub fn forget(self: Filesystem, ino: u64, nlookup: u64) void {
         self.vtable.forget(self.ctx, ino, nlookup);
+    }
+    pub fn interrupt(self: Filesystem, unique: u64) void {
+        const f = self.vtable.interrupt orelse return;
+        f(self.ctx, unique);
     }
     pub fn writeHoldEligible(self: Filesystem, hint: HoldHint) bool {
         return self.vtable.write_hold_eligible(self.ctx, hint);

@@ -92,6 +92,7 @@ const counters = @import("../../core/counters.zig");
 const clock = @import("../../core/clock.zig");
 const log = @import("../../core/log.zig");
 const errors = @import("../../core/errors.zig");
+const lock_service = @import("../../locks/service.zig");
 
 pub const Filesystem = filesystem.Filesystem;
 pub const Ctx = filesystem.Ctx;
@@ -214,6 +215,7 @@ pub fn Dispatcher(comptime Transport: type) type {
         /// bit every regular-file open reply carries on such a session, 0
         /// elsewhere. Set at `initFilesystem` from the session's caps.
         zc_open_flag: u32 = 0,
+        locks: Locks = .kernel,
         /// The bring-up's FUSE_SYNCFS probe (charter §3: whether syncfs(2)
         /// reaches this daemon is observed, never inferred from a version):
         /// `armSyncfsProbe` arms it, the first FUSE_SYNCFS to arrive while
@@ -222,6 +224,31 @@ pub fn Dispatcher(comptime Transport: type) type {
         syncfs_probe: std.atomic.Value(SyncfsProbe) = .init(.idle),
 
         pub const SyncfsProbe = enum(u8) { idle, armed, seen };
+
+        /// Who answers `flock` and `fcntl` (decision 0005).
+        pub const Locks = union(enum) {
+            /// The kernel: it sends no lock call.
+            kernel,
+            /// This mount cannot serve locks: every call is ENOLCK (Q6).
+            refused,
+            /// No-open must be off: a lock ends with its file's RELEASE.
+            served: *LockService,
+        };
+        pub const LockService = lock_service.Service(LockReply);
+
+        /// The reply a waiting lock call left behind: FUSE-2's obligation,
+        /// handed over from the handler that returned.
+        pub const LockReply = struct {
+            transport: *Transport,
+            slot: Transport.SlotRef,
+            unique: u64,
+
+            pub fn answer(self: LockReply, e: linux.E) void {
+                if (e == .SUCCESS) {
+                    self.transport.submitReply(self.slot, codec.replyOk(self.unique));
+                } else self.transport.failEnt(self.slot, self.unique, e);
+            }
+        };
 
         /// FUSE-2: exactly one reply per delivered request. The value owes
         /// a reply from construction; `reply`/`fail` consume it; `deinit`
@@ -276,6 +303,64 @@ pub fn Dispatcher(comptime Transport: type) type {
             };
         }
 
+        /// After `init`, before the session.
+        pub fn bindLocks(self: *Self, locks: Locks) void {
+            if (locks == .served) assert(!self.no_open);
+            self.locks = locks;
+        }
+
+        /// INTERRUPT of `unique`, on the thread that received it.
+        pub fn interrupt(self: *Self, unique: u64) void {
+            fuse_interrupts_received.inc();
+            if (self.locks == .served) self.locks.served.interrupt(unique, clock.monotonicNs());
+        }
+
+        /// GETLK, SETLK and SETLKW: `.reply`, or `.parked` once the lock service
+        /// owns the reply.
+        fn lockCall(self: *Self, req: codec.Request, meta: Meta, slot: Transport.SlotRef, out: *codec.OutBuf) Error!union(enum) { reply: codec.Reply, parked, errno: linux.E } {
+            const locks = switch (self.locks) {
+                .kernel => {
+                    fuse_unsupported_opcodes.inc();
+                    return error.NotImplemented;
+                },
+                .refused => {
+                    lock_service.stats.cluster_lock_unavailable.inc();
+                    return .{ .errno = .NOLCK };
+                },
+                .served => |s| s,
+            };
+            const in = switch (req) {
+                .getlk, .setlk, .setlkw => |a| a,
+                else => unreachable,
+            };
+            const flock = in.lk_flags & abi.FUSE_LK_FLOCK != 0;
+            const call: lock_service.Call = .{
+                .ino = meta.nodeid,
+                .fh = in.fh,
+                .lock_owner = in.owner,
+                .kind = if (flock) .flock else .range,
+                .range = if (flock) .whole else lock_service.Range.init(in.lk.start, in.lk.end) orelse return error.InvalidArgument,
+                .pid = in.lk.pid,
+                .tid = meta.pid,
+            };
+            const mode: ?lock_service.Mode = switch (in.lk.type) {
+                linux.F.RDLCK => .read,
+                linux.F.WRLCK => .write,
+                linux.F.UNLCK => null,
+                else => return error.InvalidArgument,
+            };
+            if (req == .getlk) {
+                const by = locks.blocker(call, mode orelse return error.InvalidArgument) orelse
+                    return .{ .reply = codec.replyLk(out, meta.unique, .{ .start = 0, .end = 0, .type = linux.F.UNLCK, .pid = 0 }) };
+                return .{ .reply = codec.replyLk(out, meta.unique, .{ .start = by.range.start, .end = by.range.end, .type = if (by.mode == .read) linux.F.RDLCK else linux.F.WRLCK, .pid = by.pid }) };
+            }
+            const e = if (mode) |m| (if (req == .setlkw)
+                locks.waitLock(call, m, meta.unique, self.transport.queueOf(slot), clock.monotonicNs(), .{ .transport = self.transport, .slot = slot, .unique = meta.unique }) orelse return .parked
+            else
+                locks.tryLock(call, m)) else locks.unlock(call);
+            return if (e == .SUCCESS) .{ .reply = codec.replyOk(meta.unique) } else .{ .errno = e };
+        }
+
         /// Before the prober's syncfs(2) on the mount.
         pub fn armSyncfsProbe(self: *Self) void {
             // Release: pairs with the handler's acquire CAS below.
@@ -322,8 +407,8 @@ pub fn Dispatcher(comptime Transport: type) type {
                     self.releaseLease(lease);
                     return;
                 },
-                .interrupt => {
-                    fuse_interrupts_received.inc();
+                .interrupt => |i| {
+                    self.interrupt(i.unique);
                     self.releaseLease(lease);
                     return;
                 },
@@ -359,7 +444,18 @@ pub fn Dispatcher(comptime Transport: type) type {
             };
             ctx.stage(.handler_entry);
             var out: codec.OutBuf = undefined;
-            const outcome = self.run(req, meta, &ctx, &out, lease);
+            const outcome = switch (req) {
+                .getlk, .setlk, .setlkw => if (self.lockCall(req, meta, slot, &out)) |r| switch (r) {
+                    .reply => |reply| reply,
+                    .errno => |e| codec.replyError(meta.unique, e),
+                    // Answered elsewhere, perhaps already.
+                    .parked => {
+                        ob.owed = false;
+                        return;
+                    },
+                } else |e| @as(Error!codec.Reply, e),
+                else => self.run(req, meta, &ctx, &out, lease),
+            };
             // The payload lease ends BEFORE the commit: the transport's gate
             // would otherwise park the reply until it did.
             self.releaseLease(lease);
@@ -406,6 +502,12 @@ pub fn Dispatcher(comptime Transport: type) type {
                 // the kernel waits on, answered without a lane (module doc).
                 // The timer posture: ENOSYS, the kernel's `no_flush` latch.
                 .flush => |a| blk: {
+                    if (self.locks == .served) {
+                        // Releasing lands, and landing waits: the lane's.
+                        if (self.locks.served.mayHold(meta.nodeid, a.lock_owner) or self.writeback != .timer) return null;
+                        fuse_flush_inline_clean.inc();
+                        break :blk codec.replyOk(meta.unique);
+                    }
                     if (self.writeback == .timer) {
                         fuse_flush_enosys.inc();
                         break :blk codec.replyError(meta.unique, .NOSYS);
@@ -459,7 +561,7 @@ pub fn Dispatcher(comptime Transport: type) type {
             var trace = op_trace.OpTrace.begin(0, .other);
             defer trace.finish();
             var ctx = self.sessionCtx(&trace);
-            try self.fs.vtable.init(self.fs.impl, &ctx, .{ .negotiated = negotiated, .minor = minor, .no_open = self.no_open, .writeback_timer = self.writeback == .timer });
+            try self.fs.vtable.init(self.fs.impl, &ctx, .{ .negotiated = negotiated, .minor = minor, .no_open = self.no_open, .writeback_timer = self.writeback == .timer, .serves_locks = self.locks == .served });
         }
 
         /// The open posture after INIT (the session's `no_open` may have
@@ -489,7 +591,10 @@ pub fn Dispatcher(comptime Transport: type) type {
         /// LAST return of a tracked ino, so a batch's duplicates sum there).
         fn forgetOne(self: *Self, meta: Meta, ino: u64, nlookup: u64) void {
             const v = self.opens.returnLookups(ino, nlookup);
-            if (v.evicted) fuse_forget_evictions.inc();
+            if (v.evicted) {
+                fuse_forget_evictions.inc();
+                if (self.locks == .served) self.locks.served.forget(ino);
+            }
             var trace = op_trace.OpTrace.begin(meta.unique, .other);
             defer trace.finish();
             var ctx: Ctx = .{ .unique = meta.unique, .uid = meta.uid, .gid = meta.gid, .pid = meta.pid, .io = self.io, .trace = &trace, .wd_slot = null, .window = &.{}, .kernel = true };
@@ -724,6 +829,13 @@ pub fn Dispatcher(comptime Transport: type) type {
                     return codec.replyWrite(out, u, wr.size);
                 },
                 .flush => |a| {
+                    // A process closed a descriptor: its POSIX locks on the
+                    // file end before close(2) returns. Never ENOSYS here:
+                    // the kernel would send no FLUSH again.
+                    if (self.locks == .served) {
+                        self.locks.served.flush(ino, a.lock_owner);
+                        if (self.writeback == .timer or !self.opens.isDirty(ino)) return codec.replyOk(u);
+                    }
                     // The timer posture: the kernel latches `no_flush` on
                     // this answer and every later close is local.
                     if (self.writeback == .timer) {
@@ -751,6 +863,7 @@ pub fn Dispatcher(comptime Transport: type) type {
                     return codec.replyOk(u);
                 },
                 .release => |a| {
+                    if (self.locks == .served) self.locks.served.release(a.fh);
                     if (self.no_open) fuse_no_open_releases.inc() else if (!self.opens.isDirty(ino)) fuse_release_clean_fastpath.inc();
                     // Errors never reach close(2): the count drops whatever the
                     // filesystem answered, so "last close" is exact.
@@ -878,13 +991,12 @@ pub fn Dispatcher(comptime Transport: type) type {
                     log.warn("FUSE_INIT on a live session (unique {d}): the kernel negotiates once per connection — refusing EINVAL", .{u});
                     return error.InvalidArgument;
                 },
-                // POSIX_LOCKS/FLOCK_LOCKS are never advertised: the kernel
-                // arbitrates locks itself and never sends these.
-                .getlk, .setlk, .setlkw, .unsupported => {
+                .unsupported => {
                     fuse_unsupported_opcodes.inc();
                     return error.NotImplemented;
                 },
-                .forget, .batch_forget, .interrupt, .notify_reply => unreachable, // routed before `run`
+                // Routed before `run`.
+                .forget, .batch_forget, .interrupt, .notify_reply, .getlk, .setlk, .setlkw => unreachable,
             }
         }
 
@@ -1625,6 +1737,9 @@ const HeldLoopback = struct {
     pub fn submitReply(_: *HeldLoopback, _: SlotRef, _: codec.Reply) void {}
     pub fn failEnt(_: *HeldLoopback, _: SlotRef, _: u64, _: linux.E) void {}
     pub fn releaseLease(_: *HeldLoopback, _: PayloadLease) void {}
+    pub fn queueOf(_: *HeldLoopback, _: SlotRef) ?u32 {
+        return null;
+    }
 };
 
 test "heldPayload points INTO the caller's lease and its extract reaches the slot's face (a held write that no arm stores direct materializes through it)" {
@@ -1742,4 +1857,128 @@ test "foreign-slot ops never hold local op_guard across peer RPCs; MoveGate rele
     try testing.expectEqual(@as(?linux.E, null), lb.captured(Loopback.slot(2)).?.errno());
     try testing.expect(pfs.saw_locked_on_local_attempt1);
     try testing.expect(pfs.saw_unlocked_after_move_release);
+}
+
+/// The lock service's kernel side, for a dispatcher without a kernel: file
+/// `closed_fh` is closed.
+const FakeLockKernel = struct {
+    closed_fh: u64 = 0,
+    lands: u32 = 0,
+
+    fn of(ctx: *anyopaque) *FakeLockKernel {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn yes(_: *anyopaque, _: u64) bool {
+        return true;
+    }
+    fn closed(ctx: *anyopaque, fh: u64) bool {
+        return of(ctx).closed_fh == fh;
+    }
+    fn leave(_: *anyopaque, _: u64) void {}
+    fn no(_: *anyopaque, _: u32) bool {
+        return false;
+    }
+    fn land(ctx: *anyopaque, _: u64) void {
+        of(ctx).lands += 1;
+    }
+
+    fn config(self: *FakeLockKernel) lock_service.Config {
+        return .{
+            .member = .{ .id = 1, .epoch = 1 },
+            .kernel = .{ .ctx = self, .vtable = &.{ .enter = yes, .closed = closed, .leave = leave, .restart = no, .ofd = no } },
+            .landing = .{ .ctx = self, .call = land },
+            .queues = 1,
+            .waits_per_queue = 4,
+        };
+    }
+};
+
+fn lockIn(fh: u64, owner: u64, kind: u32, flags: u32) abi.fuse_lk_in {
+    return .{ .fh = fh, .owner = owner, .lk = .{ .start = 0, .end = lock_service.Range.whole.end, .type = kind, .pid = @intCast(owner) }, .lk_flags = flags, .padding = 0 };
+}
+
+test "served locks (decision 0005 §4): a waiting SETLKW leaves its handler without a reply and gets exactly one, from the FLUSH or RELEASE that ends the holder's lock, or its INTERRUPT; FLUSH is never ENOSYS in either write-back posture; GETLK names the holder" {
+    for ([_]open_table.Posture{ .timer, .close }) |posture| {
+        var rig: Rig = undefined;
+        try rig.initWriteback(false, posture);
+        defer rig.deinit();
+        var kernel: FakeLockKernel = .{};
+        var locks = try LoopDispatcher.LockService.init(testing.allocator, kernel.config());
+        defer locks.deinit();
+        defer locks.stop();
+        rig.d.bindLocks(.{ .served = &locks });
+        const s = [_]Loopback.SlotRef{ Loopback.slot(0), Loopback.slot(1), Loopback.slot(2) };
+        const flock = abi.FUSE_LK_FLOCK;
+        const synthesized = fuse_replies_synthesized.load();
+
+        // A POSIX lock ends with its owner's FLUSH; the waiter is answered.
+        rig.d.dispatch(.{ .setlk = lockIn(7, 70, linux.F.WRLCK, 0) }, Rig.meta(2, 50), s[0], null);
+        try testing.expectEqual(@as(?linux.E, null), rig.lb.captured(s[0]).?.errno());
+        rig.d.dispatch(.{ .setlk = lockIn(8, 80, linux.F.RDLCK, 0) }, Rig.meta(4, 50), s[1], null);
+        try testing.expectEqual(linux.E.AGAIN, rig.lb.captured(s[1]).?.errno().?);
+        rig.d.dispatch(.{ .getlk = lockIn(8, 80, linux.F.RDLCK, 0) }, Rig.meta(6, 50), s[1], null);
+        const by = rig.lb.outAs(s[1], abi.fuse_lk_out).?.lk;
+        try testing.expectEqual(abi.fuse_file_lock{ .start = 0, .end = lock_service.Range.whole.end, .type = linux.F.WRLCK, .pid = 70 }, by);
+        rig.d.dispatch(.{ .setlkw = lockIn(8, 80, linux.F.WRLCK, 0) }, Rig.meta(8, 50), s[1], null);
+        try testing.expectEqual(@as(u32, 2), rig.lb.replyCount(s[1]));
+        try testing.expectEqual(@as(u32, 0), rig.reg.inFlight());
+        var out: codec.OutBuf = undefined;
+        // The holder's FLUSH takes the lane; one that holds nothing need not.
+        const flush: codec.Request = .{ .flush = .{ .fh = 7, .lock_owner = 70 } };
+        try testing.expect(rig.d.probeMeta(flush, Rig.meta(10, 50), &out) == null);
+        if (posture == .timer) {
+            const clean = rig.d.probeMeta(.{ .flush = .{ .fh = 7, .lock_owner = 71 } }, Rig.meta(12, 50), &out).?;
+            try testing.expectEqual(@as(i32, 0), clean.header.@"error");
+        }
+        rig.d.dispatch(flush, Rig.meta(10, 50), s[2], null);
+        try testing.expectEqual(@as(?linux.E, null), rig.lb.captured(s[2]).?.errno());
+        try testing.expectEqual(@as(u32, 1), kernel.lands);
+        try testing.expectEqual(@as(u32, 3), rig.lb.replyCount(s[1]));
+        try testing.expectEqual(@as(?linux.E, null), rig.lb.captured(s[1]).?.errno());
+
+        // An flock lock ends with the file; INTERRUPT ends a wait.
+        rig.d.dispatch(.{ .setlk = lockIn(9, 90, linux.F.WRLCK, flock) }, Rig.meta(14, 50), s[0], null);
+        rig.d.dispatch(.{ .setlkw = lockIn(8, 81, linux.F.RDLCK, flock) }, Rig.meta(16, 50), s[1], null);
+        rig.d.dispatch(.{ .setlkw = lockIn(7, 71, linux.F.RDLCK, flock) }, Rig.meta(18, 50), s[2], null);
+        rig.d.interrupt(16);
+        try testing.expectEqual(@as(u32, 4), rig.lb.replyCount(s[1]));
+        try testing.expectEqual(linux.E.INTR, rig.lb.captured(s[1]).?.errno().?);
+        try testing.expectEqual(@as(u32, 1), rig.lb.replyCount(s[2]));
+        kernel.closed_fh = 9;
+        rig.d.dispatch(.{ .release = .{ .fh = 9, .flags = 0, .release_flags = 0, .lock_owner = 0 } }, Rig.meta(20, 50), s[0], null);
+        try testing.expectEqual(@as(u32, 2), rig.lb.replyCount(s[2]));
+        try testing.expectEqual(@as(?linux.E, null), rig.lb.captured(s[2]).?.errno());
+
+        // A range the kernel could not have sent, and an unknown type.
+        var bad = lockIn(7, 70, linux.F.WRLCK, 0);
+        bad.lk.start = 1;
+        bad.lk.end = 0;
+        rig.d.dispatch(.{ .setlk = bad }, Rig.meta(22, 50), s[0], null);
+        try testing.expectEqual(linux.E.INVAL, rig.lb.captured(s[0]).?.errno().?);
+        rig.d.dispatch(.{ .setlk = lockIn(7, 70, 9, 0) }, Rig.meta(24, 50), s[0], null);
+        try testing.expectEqual(linux.E.INVAL, rig.lb.captured(s[0]).?.errno().?);
+        try testing.expectEqual(synthesized, fuse_replies_synthesized.load());
+        kernel.closed_fh = 7;
+        rig.d.dispatch(.{ .release = .{ .fh = 7, .flags = 0, .release_flags = 0, .lock_owner = 0 } }, Rig.meta(26, 50), s[0], null);
+    }
+}
+
+test "a mount that cannot serve locks answers every lock call ENOLCK and keeps its FLUSH posture; one the kernel locks for answers ENOSYS" {
+    var rig: Rig = undefined;
+    try rig.initWriteback(true, .timer);
+    defer rig.deinit();
+    const s = Loopback.slot(0);
+    const calls = [_]codec.Request{ .{ .getlk = lockIn(1, 1, linux.F.RDLCK, 0) }, .{ .setlk = lockIn(1, 1, linux.F.UNLCK, 0) }, .{ .setlkw = lockIn(1, 1, linux.F.WRLCK, abi.FUSE_LK_FLOCK) } };
+    for (calls) |req| {
+        rig.d.dispatch(req, Rig.meta(2, 50), s, null);
+        try testing.expectEqual(linux.E.NOSYS, rig.lb.captured(s).?.errno().?);
+    }
+    rig.d.bindLocks(.refused);
+    for (calls) |req| {
+        rig.d.dispatch(req, Rig.meta(4, 50), s, null);
+        try testing.expectEqual(linux.E.NOLCK, rig.lb.captured(s).?.errno().?);
+    }
+    rig.d.dispatch(.{ .flush = .{ .fh = 0, .lock_owner = 1 } }, Rig.meta(6, 50), s, null);
+    try testing.expectEqual(linux.E.NOSYS, rig.lb.captured(s).?.errno().?);
+    try testing.expectEqual(@as(u32, 7), rig.lb.replyCount(s));
 }

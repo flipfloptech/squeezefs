@@ -273,6 +273,9 @@ pub const InitArgs = struct {
     /// (in either open posture) and RELEASE drains nothing; the mount's
     /// timer lands custody within `T_wb`.
     writeback_timer: bool = false,
+    /// The mount serves file locks (decision 0005): a process's locks end with
+    /// the FLUSH of its close, so no reply may carry `FOPEN_NOFLUSH`.
+    serves_locks: bool = false,
 
     pub fn has(self: InitArgs, bit: u64) bool {
         return self.negotiated & bit != 0;

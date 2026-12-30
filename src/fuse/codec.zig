@@ -881,6 +881,9 @@ pub const InitWants = struct {
     /// OPEN. A no-open session (decision 0003 §AF) sends no OPEN, so it
     /// drops the bit and the kernel sends the O_TRUNC open's SETATTR(size 0).
     atomic_o_trunc: bool = true,
+    /// `flock` and `fcntl` locks come here (decision 0005); else the kernel
+    /// judges them within this mount.
+    file_locks: bool = false,
     /// The kernel's request timeout, seconds (`geometry.requestTimeoutS`,
     /// decision 0003 §Z): sent with FUSE_REQUEST_TIMEOUT iff the kernel
     /// offers it; 0 asks for none (and so for no FUSE_SYNCFS either).
@@ -892,8 +895,10 @@ const echo_if_offered: u64 = abi.FUSE_ASYNC_READ | abi.FUSE_FILE_OPS | abi.FUSE_
     abi.FUSE_HAS_IOCTL_DIR | abi.FUSE_ASYNC_DIO | abi.FUSE_PARALLEL_DIROPS |
     abi.FUSE_MAX_PAGES | abi.FUSE_CACHE_SYMLINKS | abi.FUSE_DO_READDIRPLUS;
 
-/// Never in a reply (charter §4; fuse_abi_session.md §2.5): advisory locks
-/// stay kernel-local, splice is not a path, POSIX ACLs would probe every
+/// Sent only by a mount that serves locks (`InitWants.file_locks`).
+pub const lock_flags: u64 = abi.FUSE_POSIX_LOCKS | abi.FUSE_FLOCK_LOCKS;
+
+/// Never in a reply (charter §4; fuse_abi_session.md §2.5): splice is not a path, POSIX ACLs would probe every
 /// create, the rest are capabilities this daemon has not implemented.
 ///
 /// AUTO_INVAL_DATA (decision 0002 row 446): the kernel's mtime heuristic
@@ -911,7 +916,7 @@ const echo_if_offered: u64 = abi.FUSE_ASYNC_READ | abi.FUSE_FILE_OPS | abi.FUSE_
 /// knows a remote write happened. A size change still truncates and
 /// invalidates (EXPLICIT_INVAL_DATA stays off). The win on top: a read
 /// inside i_size no longer costs a GETATTR.
-pub const never_advertised: u64 = abi.FUSE_POSIX_LOCKS | abi.FUSE_FLOCK_LOCKS | abi.FUSE_SPLICE_WRITE | abi.FUSE_SPLICE_MOVE |
+pub const never_advertised: u64 = abi.FUSE_SPLICE_WRITE | abi.FUSE_SPLICE_MOVE |
     abi.FUSE_SPLICE_READ | abi.FUSE_POSIX_ACL | abi.FUSE_ABORT_ERROR | abi.FUSE_EXPLICIT_INVAL_DATA | abi.FUSE_AUTO_INVAL_DATA | abi.FUSE_MAP_ALIGNMENT |
     abi.FUSE_SETXATTR_EXT | abi.FUSE_INIT_RESERVED | abi.FUSE_SECURITY_CTX | abi.FUSE_HAS_INODE_DAX | abi.FUSE_CREATE_SUPP_GROUP |
     abi.FUSE_HAS_EXPIRE_ONLY | abi.FUSE_PASSTHROUGH | abi.FUSE_NO_EXPORT_SUPPORT |
@@ -964,6 +969,7 @@ pub fn buildInitReply(in: abi.fuse_init_in, p: geometry.Plan, wants: InitWants) 
     if (wants.export_support) want |= abi.FUSE_EXPORT_SUPPORT;
     if (wants.dont_mask) want |= abi.FUSE_DONT_MASK;
     if (wants.atomic_o_trunc) want |= abi.FUSE_ATOMIC_O_TRUNC;
+    if (wants.file_locks) want |= lock_flags;
     if (wants.writeback_cache) want |= abi.FUSE_WRITEBACK_CACHE;
     if (wants.no_open_support) want |= abi.FUSE_NO_OPEN_SUPPORT;
     if (wants.no_opendir_support) want |= abi.FUSE_NO_OPENDIR_SUPPORT;
@@ -1688,15 +1694,17 @@ test "INIT reply: always OVER_IO_URING; INIT_EXT iff offered; minor = min(kernel
     try testing.expect(noext.out.flags & abi.flagsOf(abi.FUSE_INIT_EXT) == 0);
 }
 
-test "INIT reply never advertises POSIX_LOCKS, FLOCK_LOCKS, SPLICE_*, POSIX_ACL or any unimplemented bit — over the whole offer space" {
+test "INIT reply advertises POSIX_LOCKS and FLOCK_LOCKS only when asked, and never SPLICE_*, POSIX_ACL or any unimplemented bit — over the whole offer space" {
     var prng = std.Random.DefaultPrng.init(0x1217);
     const rnd = prng.random();
     for (0..2000) |_| {
         const offered = rnd.int(u64);
         const timeout_s: u16 = if (rnd.boolean()) 0 else rnd.int(u16);
-        const r = try buildInitReply(initIn(rnd.intRangeAtMost(u32, 23, 60), offered), test_plan, .{ .export_support = rnd.boolean(), .writeback_cache = rnd.boolean(), .dont_mask = rnd.boolean(), .handle_killpriv = rnd.boolean(), .handle_killpriv_v2 = rnd.boolean(), .force_readdirplus = rnd.boolean(), .request_timeout_s = timeout_s });
+        const locks = rnd.boolean();
+        const r = try buildInitReply(initIn(rnd.intRangeAtMost(u32, 23, 60), offered), test_plan, .{ .file_locks = locks, .export_support = rnd.boolean(), .writeback_cache = rnd.boolean(), .dont_mask = rnd.boolean(), .handle_killpriv = rnd.boolean(), .handle_killpriv_v2 = rnd.boolean(), .force_readdirplus = rnd.boolean(), .request_timeout_s = timeout_s });
         try testing.expectEqual(@as(u64, 0), r.negotiated & never_advertised);
         try testing.expectEqual(@as(u64, 0), r.out.folded() & never_advertised);
+        try testing.expectEqual(if (locks) offered & lock_flags else 0, r.out.folded() & lock_flags);
         // Every classical reply bit except INIT_EXT was offered.
         try testing.expectEqual(@as(u64, 0), (@as(u64, r.out.flags) & ~abi.FUSE_INIT_EXT) & ~offered);
         // flags2 carries only the ring bit, direct-IO mmap (iff offered),

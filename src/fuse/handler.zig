@@ -79,6 +79,13 @@ pub const ring = struct {
         pub fn releaseLease(_: *Transport, l: PayloadLease) void {
             l.release();
         }
+
+        pub fn queueOf(_: *Transport, h: SlotRef) ?u32 {
+            return switch (h.slot) {
+                .ring => |r| r.qid,
+                .classical => null,
+            };
+        }
     };
 
     pub const RingDispatcher = lifecycle.Dispatcher(Transport);
@@ -115,7 +122,12 @@ pub const ring = struct {
             .probe_meta = fsProbeMeta,
             .note_read = fsNoteRead,
             .direct_write = fsDirectWrite,
+            .interrupt = fsInterrupt,
         };
+
+        fn fsInterrupt(ctx: *anyopaque, unique: u64) void {
+            of(ctx).d.interrupt(unique);
+        }
 
         /// The metadata reads' arm (a) (decision 0003 §AB.1): the
         /// lifecycle layer's try-only LOOKUP / GETATTR on the queue thread.

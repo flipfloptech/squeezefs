@@ -1148,6 +1148,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// regular reply carries `FOPEN_NOFLUSH` and RELEASE drains nothing
         /// — the mount's timer lands custody (`drainAged`).
         writeback_timer: bool = false,
+        /// From INIT: every close must send its FLUSH (decision 0005 K1).
+        serves_locks: bool = false,
         /// The mount identity (the virtual inodes' owner).
         uid: u32,
         gid: u32,
@@ -3647,8 +3649,9 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // write-back timer's in either arm (close is no durability
             // point); a no-open CREATE's file under the close posture gets
             // no RELEASE once the connection latched, so its close's FLUSH
-            // is the drain. FOPEN_PARALLEL_DIRECT_WRITES: ≥ 7.38.
-            if (self.minor >= 35 and (!self.no_open or self.writeback_timer)) f |= abi.FOPEN_NOFLUSH;
+            // is the drain; a lock-serving mount releases a process's
+            // locks there. FOPEN_PARALLEL_DIRECT_WRITES: ≥ 7.38.
+            if (self.minor >= 35 and !self.serves_locks and (!self.no_open or self.writeback_timer)) f |= abi.FOPEN_NOFLUSH;
             if (self.minor >= 38) f |= abi.FOPEN_PARALLEL_DIRECT_WRITES;
             return f;
         }
@@ -4144,6 +4147,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             self.killpriv_v2 = a.has(abi.FUSE_HANDLE_KILLPRIV_V2);
             self.no_open = a.no_open;
             self.writeback_timer = a.writeback_timer;
+            self.serves_locks = a.serves_locks;
             // The directory-parent memo feeds the handover's subtree credit.
             if (@hasDecl(Store, "bindParentMemo")) self.store.bindParentMemo(.{ .ctx = self, .parentOf = parentMemoSeam });
             // The handover's step 0 drains the departing slot's parked stamps
@@ -8295,6 +8299,12 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 fuse_grant_landing_drain_failures.inc();
                 log.warn("kv_fs: ino {d}'s size claim did not journal before a foreign grant ({t}); the page carries the stored size, the cadence retries", .{ local, e });
             };
+        }
+
+        /// THE LOCK'S LANDING (decision 0005 §6): the same, before a write lock
+        /// on `global` is given up — the next holder may be another mount.
+        pub fn landForUnlock(self: *Self, global: u64) void {
+            self.landForGrant(localOf(global) catch return);
         }
 
         /// The data plane's view of a parked size claim (§AL.5).

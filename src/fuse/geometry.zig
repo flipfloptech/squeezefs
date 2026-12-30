@@ -106,6 +106,15 @@ pub const Plan = struct {
     /// the kernel-mirror check).
     page: u32,
     max_pages_limit: u32,
+    /// Entries per queue beyond `depth`, for lock calls that wait
+    /// (decision 0005 §4.5). They have no pool buffer: a waiting call has no
+    /// payload, and the kernel gives a buffer only to a request that has one.
+    wait_entries: u32 = 0,
+
+    /// Entries per queue: the requests it can have at the daemon at once.
+    pub fn entries(self: Plan) u32 {
+        return self.depth + self.wait_entries;
+    }
 
     pub fn payloadBuffers(self: Plan) u64 {
         return @as(u64, self.nqueues) * self.depth;
@@ -116,6 +125,11 @@ pub const Plan = struct {
         return self.payloadBuffers() * self.payload_sz;
     }
 };
+
+/// The lock calls that may wait per queue (the kernel routes by CPU, so per CPU):
+/// the next one is refused ENOLCK, and data requests keep all of `depth`. An
+/// entry costs its 288-byte header and SQE slots.
+pub const LOCK_WAIT_ENTRIES: u32 = 64;
 
 /// `max(page_sz, 512)`.
 fn pageOf(page_sz: u32) u32 {

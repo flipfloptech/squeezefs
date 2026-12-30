@@ -175,6 +175,8 @@ pub const data = struct {
 pub const locks = struct {
     pub const table = @import("locks/table.zig");
     pub const service = @import("locks/service.zig");
+    pub const btf = @import("locks/btf.zig");
+    pub const bpf = if (builtin.os.tag == .linux) @import("locks/bpf.zig") else struct {};
     pub const lock_authority_model = @import("locks/lock_authority_model.zig");
     pub const lock_close_model = @import("locks/lock_close_model.zig");
     pub const lock_interrupt_model = @import("locks/lock_interrupt_model.zig");
@@ -255,6 +257,8 @@ test {
     _ = gates.literals;
     _ = locks.table;
     _ = locks.service;
+    _ = locks.btf;
+    _ = locks.bpf;
     _ = locks.lock_authority_model;
     _ = locks.lock_close_model;
     _ = locks.lock_interrupt_model;

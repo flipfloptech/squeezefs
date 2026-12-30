@@ -52,7 +52,10 @@ pub const Range = struct {
     }
 };
 
-pub const Kind = enum(u8) { posix, ofd, flock };
+/// The two lock spaces. FUSE does not say whether a range lock is POSIX or
+/// OFD, and nothing here needs it: their owners differ (`lock_owner` hashes the
+/// process's file table or the open file), and only `Wait.detect` treats them apart.
+pub const Kind = enum(u8) { range, flock };
 pub const Mode = enum(u8) { read, write };
 
 /// One incarnation of one mount. A re-joined member is another one.
@@ -93,7 +96,16 @@ pub const Op = union(enum) {
     /// Queue if it cannot be granted now, under the client's id for the
     /// blocked call: unique in its member incarnation, and the same id when
     /// the client re-sends the call, which so keeps its place.
-    wait_lock: struct { mode: Mode, wait: u64 },
+    wait_lock: Wait,
+};
+
+pub const Wait = struct {
+    mode: Mode,
+    wait: u64,
+    /// Look for a cycle of waits. Off for `flock` and OFD: their owner is no
+    /// one process, so another thread may still release what it holds
+    /// (`posix_locks_deadlock`).
+    detect: bool = true,
 };
 
 pub const Request = struct {
@@ -153,6 +165,7 @@ const Waiter = struct {
     mode: Mode,
     pid: u32,
     wait: u64,
+    detect: bool,
     /// Set while the client restarts the blocked call (decision 0005 §4.5):
     /// nothing is granted to it, but it keeps its place until this time.
     recycle_until: ?u64 = null,
@@ -337,7 +350,7 @@ pub const Table = struct {
         const outcome = switch (req.op) {
             .unlock => try self.unlock(req),
             .try_lock => |mode| try self.lock(req, mode, null),
-            .wait_lock => |w| try self.lock(req, w.mode, w.wait),
+            .wait_lock => |w| try self.lock(req, w.mode, w),
         };
         m.streams.putAssumeCapacity(key, req.seq);
         self.settle(req.ino, req.owner);
@@ -353,19 +366,19 @@ pub const Table = struct {
         return .granted;
     }
 
-    fn lock(self: *Table, req: Request, mode: Mode, wait: ?u64) Error!Outcome {
+    fn lock(self: *Table, req: Request, mode: Mode, wait: ?Wait) Error!Outcome {
         const gop = try self.inodes.getOrPut(self.gpa, req.ino);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         errdefer self.reap(req.ino);
         const n = gop.value_ptr;
         const owner = req.owner;
 
-        if (wait) |id| if (n.waiterIndex(owner.member, id)) |i| {
+        if (wait) |call| if (n.waiterIndex(owner.member, call.wait)) |i| {
             // The restarted (or re-sent) call: it takes its own place again.
             const w = &n.waiters.items[i];
             if (!w.owner.eql(owner) or !std.meta.eql(w.range, req.range) or w.mode != mode) return error.WaitMismatch;
             w.recycle_until = null;
-            const mine: Grant = .{ .owner = owner, .ino = req.ino, .wait = id };
+            const mine: Grant = .{ .owner = owner, .ino = req.ino, .wait = call.wait };
             return if (self.sweep(req.ino, n, mine)) .granted else .queued;
         };
 
@@ -381,9 +394,10 @@ pub const Table = struct {
             n.carve(owner, .whole);
         }
         const outcome: Outcome = if (n.conflict(owner, req.range, mode)) |by| blk: {
-            const id = wait orelse break :blk .conflict;
-            if (owner.kind == .posix and self.deadlocks(owner, by.owner)) break :blk .deadlock;
-            n.waiters.appendAssumeCapacity(.{ .owner = owner, .range = req.range, .mode = mode, .pid = req.pid, .wait = id });
+            const call = wait orelse break :blk .conflict;
+            const detect = call.detect and owner.kind == .range;
+            if (detect and self.deadlocks(owner, by.owner)) break :blk .deadlock;
+            n.waiters.appendAssumeCapacity(.{ .owner = owner, .range = req.range, .mode = mode, .pid = req.pid, .wait = call.wait, .detect = detect });
             self.waiting.putAssumeCapacity(req.ino, {});
             self.waiter_count += 1;
             break :blk .queued;
@@ -400,6 +414,19 @@ pub const Table = struct {
     pub fn blocker(self: *const Table, ino: u64, owner: Owner, range: Range, mode: Mode) ?Held {
         const n = self.inodes.getPtr(ino) orelse return null;
         return n.conflict(owner, range, mode);
+    }
+
+    /// Does `owner` hold or wait for anything on `ino`?
+    pub fn names(self: *const Table, ino: u64, owner: Owner) bool {
+        const n = self.inodes.getPtr(ino) orelse return false;
+        return n.names(owner);
+    }
+
+    /// Does `owner` hold a write lock that touches `range`?
+    pub fn holdsWrite(self: *const Table, ino: u64, owner: Owner, range: Range) bool {
+        const n = self.inodes.getPtr(ino) orelse return false;
+        for (n.held.items) |h| if (h.mode == .write and h.owner.eql(owner) and h.range.overlaps(range)) return true;
+        return false;
     }
 
     /// End the wait of an interrupted call. A grant that won the race stands
@@ -541,8 +568,7 @@ pub const Table = struct {
     }
 
     /// `posix_locks_deadlock`: follow who waits for whom from `holder`; a
-    /// chain back to `owner` is a cycle. Only POSIX owners wait here: an OFD
-    /// or `flock` owner is no one process, so Linux exempts them.
+    /// chain back to `owner` is a cycle. Only waits that ask for detection count.
     fn deadlocks(self: *const Table, owner: Owner, holder: Owner) bool {
         var at = holder;
         for (0..DEADLOCK_DEPTH) |_| {
@@ -553,11 +579,10 @@ pub const Table = struct {
     }
 
     fn waitsFor(self: *const Table, owner: Owner) ?Owner {
-        if (owner.kind != .posix) return null;
         for (self.waiting.keys()) |ino| {
             const n = self.inodes.getPtr(ino).?;
             for (n.waiters.items) |w| {
-                if (!w.owner.eql(owner)) continue;
+                if (!w.detect or !w.owner.eql(owner)) continue;
                 if (n.conflict(w.owner, w.range, w.mode)) |by| return by.owner;
             }
         }
@@ -623,7 +648,7 @@ fn waitFor(mode: Mode, id: u64) Op {
 test "lock table: ranges split, merge, upgrade and downgrade as posix_lock_inode does" {
     var r: Rig = .init();
     defer r.t.deinit();
-    const a = Rig.who(.posix, 1);
+    const a = Rig.who(.range, 1);
     // Adjacent ranges of one mode join; a gap or another mode keeps them apart.
     _ = try r.do(1, a, 0, 9, .{ .try_lock = .read });
     _ = try r.do(1, a, 20, 29, .{ .try_lock = .read });
@@ -650,18 +675,18 @@ test "lock table: ranges split, merge, upgrade and downgrade as posix_lock_inode
     try testing.expectEqual(@as(?Range, null), Range.init(0, OFFSET_MAX + 1));
 }
 
-test "lock table: POSIX and OFD exclude each other, flock is a space of its own, and GETLK names the first blocker" {
+test "lock table: two owners exclude each other within one process too (POSIX against OFD), flock is a space of its own, and GETLK names the first blocker" {
     var r: Rig = .init();
     defer r.t.deinit();
-    const p = Rig.who(.posix, 1);
-    const same_id_ofd: Owner = .{ .member = p.member, .lock_owner = p.lock_owner, .kind = .ofd };
+    const p = Rig.who(.range, 1);
+    const ofd: Owner = .{ .member = p.member, .lock_owner = p.lock_owner + 1000, .kind = .range };
     try testing.expectEqual(Outcome.granted, try r.do(1, p, 50, 59, .{ .try_lock = .write }));
     try testing.expectEqual(Outcome.granted, try r.do(1, p, 10, 19, .{ .try_lock = .read }));
-    try testing.expectEqual(Outcome.conflict, try r.do(1, same_id_ofd, 55, 55, .{ .try_lock = .read }));
-    try testing.expectEqual(Outcome.granted, try r.do(1, same_id_ofd, 10, 19, .{ .try_lock = .read }));
+    try testing.expectEqual(Outcome.conflict, try r.do(1, ofd, 55, 55, .{ .try_lock = .read }));
+    try testing.expectEqual(Outcome.granted, try r.do(1, ofd, 10, 19, .{ .try_lock = .read }));
     try testing.expectEqual(Outcome.granted, try r.do(1, Rig.who(.flock, 2), 0, 0, .{ .try_lock = .write }));
     try testing.expectEqual(Outcome.conflict, try r.do(1, Rig.who(.flock, 3), 0, 0, .{ .try_lock = .read }));
-    const by = r.t.blocker(1, Rig.who(.posix, 4), .whole, .write).?;
+    const by = r.t.blocker(1, Rig.who(.range, 4), .whole, .write).?;
     try testing.expectEqual(@as(u64, 10), by.range.start);
     try testing.expectEqual(@as(?Held, null), r.t.blocker(1, p, .{ .start = 50, .end = 59 }, .write));
     try testing.expectEqual(@as(?Held, null), r.t.blocker(2, p, .whole, .write));
@@ -701,30 +726,30 @@ test "lock table: a flock conversion drops the old lock first, even when it then
 test "lock table: waiters are granted in arrival order, readers together, and a new request is judged against held locks only" {
     var r: Rig = .init();
     defer r.t.deinit();
-    const a = Rig.who(.posix, 1);
+    const a = Rig.who(.range, 1);
     _ = try r.do(1, a, 0, 9, .{ .try_lock = .write });
-    try testing.expectEqual(Outcome.queued, try r.do(1, Rig.who(.posix, 2), 0, 9, waitFor(.read, 2)));
-    try testing.expectEqual(Outcome.queued, try r.do(1, Rig.who(.ofd, 3), 5, 5, waitFor(.read, 3)));
-    try testing.expectEqual(Outcome.queued, try r.do(1, Rig.who(.posix, 4), 0, 9, waitFor(.write, 4)));
+    try testing.expectEqual(Outcome.queued, try r.do(1, Rig.who(.range, 2), 0, 9, waitFor(.read, 2)));
+    try testing.expectEqual(Outcome.queued, try r.do(1, Rig.who(.range, 3), 5, 5, waitFor(.read, 3)));
+    try testing.expectEqual(Outcome.queued, try r.do(1, Rig.who(.range, 4), 0, 9, waitFor(.write, 4)));
     // The downgrade frees the readers, not the writer.
     _ = try r.do(1, a, 0, 9, .{ .try_lock = .read });
     try r.expectGrants(&.{ 2, 3 });
     // A reader passes the waiting writer, as on local Linux.
-    try testing.expectEqual(Outcome.granted, try r.do(1, Rig.who(.posix, 5), 0, 9, .{ .try_lock = .read }));
+    try testing.expectEqual(Outcome.granted, try r.do(1, Rig.who(.range, 5), 0, 9, .{ .try_lock = .read }));
     _ = try r.do(1, a, 0, 9, .unlock);
-    _ = try r.do(1, Rig.who(.posix, 2), 0, 9, .unlock);
-    _ = try r.do(1, Rig.who(.ofd, 3), 0, 9, .unlock);
+    _ = try r.do(1, Rig.who(.range, 2), 0, 9, .unlock);
+    _ = try r.do(1, Rig.who(.range, 3), 0, 9, .unlock);
     try r.expectGrants(&.{});
-    _ = try r.do(1, Rig.who(.posix, 5), 0, 9, .unlock);
+    _ = try r.do(1, Rig.who(.range, 5), 0, 9, .unlock);
     try r.expectGrants(&.{4});
 }
 
 test "lock table: a grant that narrows its owner's lock frees a waiter ahead of it in the queue" {
     var r: Rig = .init();
     defer r.t.deinit();
-    const a = Rig.who(.posix, 1);
-    const b = Rig.who(.posix, 2);
-    const c = Rig.who(.posix, 3);
+    const a = Rig.who(.range, 1);
+    const b = Rig.who(.range, 2);
+    const c = Rig.who(.range, 3);
     _ = try r.do(1, a, 0, 10, .{ .try_lock = .write });
     _ = try r.do(1, b, 15, 20, .{ .try_lock = .write });
     try testing.expectEqual(Outcome.queued, try r.do(1, c, 0, 5, waitFor(.read, 3)));
@@ -736,8 +761,8 @@ test "lock table: a grant that narrows its owner's lock frees a waiter ahead of 
 test "lock table: a cancel that loses to the grant reports it and keeps the merged range; one that wins leaves nothing behind" {
     var r: Rig = .init();
     defer r.t.deinit();
-    const a = Rig.who(.posix, 1);
-    const b = Rig.who(.posix, 2);
+    const a = Rig.who(.range, 1);
+    const b = Rig.who(.range, 2);
     _ = try r.do(1, a, 5, 9, .{ .try_lock = .write });
     _ = try r.do(1, b, 0, 4, .{ .try_lock = .write });
     const want: Range = .{ .start = 5, .end = 9 };
@@ -754,9 +779,9 @@ test "lock table: a cancel that loses to the grant reports it and keeps the merg
 test "lock table: a restarting wait is granted nothing, keeps its place, and is dropped if the call never returns" {
     var r: Rig = .init();
     defer r.t.deinit();
-    const a = Rig.who(.posix, 1);
-    const b = Rig.who(.posix, 2);
-    const c = Rig.who(.posix, 3);
+    const a = Rig.who(.range, 1);
+    const b = Rig.who(.range, 2);
+    const c = Rig.who(.range, 3);
     _ = try r.do(1, a, 0, 9, .{ .try_lock = .write });
     _ = try r.do(1, b, 0, 9, waitFor(.write, 2));
     _ = try r.do(1, c, 0, 9, waitFor(.write, 3));
@@ -784,7 +809,7 @@ test "lock table: a restarting wait is granted nothing, keeps its place, and is 
 test "lock table: an old or repeated seq does nothing, also after its stream was forgotten" {
     var r: Rig = .init();
     defer r.t.deinit();
-    const a = Rig.who(.posix, 1);
+    const a = Rig.who(.range, 1);
     const late: Request = .{ .ino = 1, .owner = a, .op = .{ .try_lock = .write }, .seq = 1 };
     try testing.expectEqual(Outcome.granted, try r.t.set(late));
     try testing.expectEqual(Outcome.stale, try r.t.set(late));
@@ -797,22 +822,22 @@ test "lock table: an old or repeated seq does nothing, also after its stream was
         _ = try r.do(1000 + i, a, 0, 0, .unlock);
     }
     const m = r.t.members.get(a.member).?;
-    try testing.expect(!m.streams.contains(.{ .ino = 1, .lock_owner = a.lock_owner, .kind = .posix }));
+    try testing.expect(!m.streams.contains(.{ .ino = 1, .lock_owner = a.lock_owner, .kind = .range }));
     try testing.expectEqual(@as(u32, RETIRED_MAX), m.streams.count());
     try testing.expectEqual(Outcome.stale, try r.t.set(late));
     try testing.expectEqual(@as(usize, 0), r.t.inodes.count());
 }
 
 test "lock table: a cycle of F_SETLKW waits is EDEADLK up to the kernel's depth; OFD waits are exempt" {
-    for ([_]Kind{ .posix, .ofd }) |kind| {
+    for ([_]bool{ true, false }) |detect| {
         for ([_]u64{ 2, DEADLOCK_DEPTH + 1, DEADLOCK_DEPTH + 2 }) |len| {
             var r: Rig = .init();
             defer r.t.deinit();
             // Owner i holds file i and waits for file i + 1; the last closes the ring.
-            for (0..len) |i| _ = try r.do(i, Rig.who(kind, i), 0, 0, .{ .try_lock = .write });
-            for (0..len - 1) |i| try testing.expectEqual(Outcome.queued, try r.do(i + 1, Rig.who(kind, i), 0, 0, waitFor(.write, i)));
-            const found = kind == .posix and len <= DEADLOCK_DEPTH + 1;
-            const last = try r.do(0, Rig.who(kind, len - 1), 0, 0, waitFor(.write, len - 1));
+            for (0..len) |i| _ = try r.do(i, Rig.who(.range, i), 0, 0, .{ .try_lock = .write });
+            for (0..len - 1) |i| try testing.expectEqual(Outcome.queued, try r.do(i + 1, Rig.who(.range, i), 0, 0, .{ .wait_lock = .{ .mode = .write, .wait = i, .detect = detect } }));
+            const found = detect and len <= DEADLOCK_DEPTH + 1;
+            const last = try r.do(0, Rig.who(.range, len - 1), 0, 0, .{ .wait_lock = .{ .mode = .write, .wait = len - 1, .detect = detect } });
             try testing.expectEqual(if (found) Outcome.deadlock else Outcome.queued, last);
         }
     }
@@ -821,14 +846,14 @@ test "lock table: a cycle of F_SETLKW waits is EDEADLK up to the kernel's depth;
 test "lock table: a dead member's locks, waits and undelivered grants go; its other incarnation and the others stay" {
     var r: Rig = .init();
     defer r.t.deinit();
-    const old = Rig.who(.posix, 1);
+    const old = Rig.who(.range, 1);
     var new = old;
     new.member.epoch = 2;
-    const b = Rig.who(.posix, 2);
+    const b = Rig.who(.range, 2);
     for (0..5) |ino| _ = try r.do(ino, old, 0, 9, .{ .try_lock = .write });
     _ = try r.do(4, new, 20, 29, .{ .try_lock = .write });
     try testing.expectEqual(Outcome.queued, try r.do(3, b, 0, 9, waitFor(.write, 3)));
-    const c = Rig.who(.posix, 3);
+    const c = Rig.who(.range, 3);
     _ = try r.do(9, c, 0, 9, .{ .try_lock = .write });
     try testing.expectEqual(Outcome.queued, try r.do(9, old, 0, 9, waitFor(.write, 9)));
     _ = try r.do(9, c, 0, 9, .unlock);
@@ -844,8 +869,8 @@ test "lock table: a failed allocation changes nothing, and a release never needs
         fn run(gpa: Allocator) !void {
             var t: Table = .init(gpa);
             defer t.deinit();
-            const a = Rig.who(.posix, 1);
-            const b = Rig.who(.posix, 2);
+            const a = Rig.who(.range, 1);
+            const b = Rig.who(.range, 2);
             _ = try t.set(.{ .ino = 1, .owner = a, .op = .{ .try_lock = .write }, .seq = 1 });
             _ = try t.set(.{ .ino = 1, .owner = b, .range = .{ .start = 3, .end = 4 }, .op = waitFor(.write, 1), .seq = 1 });
             _ = try t.set(.{ .ino = 1, .owner = a, .range = .{ .start = 3, .end = 4 }, .op = .unlock, .seq = 2 });
@@ -857,12 +882,12 @@ test "lock table: a failed allocation changes nothing, and a release never needs
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     var t: Table = .init(failing.allocator());
     defer t.deinit();
-    const a = Rig.who(.posix, 1);
+    const a = Rig.who(.range, 1);
     _ = try t.set(.{ .ino = 1, .owner = a, .op = .{ .try_lock = .write }, .seq = 1 });
     // Forty disjoint waits: the one release grants them all.
     for (0..40) |i| {
         const w: Range = .{ .start = 10 * i, .end = 10 * i + 1 };
-        try testing.expectEqual(Outcome.queued, try t.set(.{ .ino = 1, .owner = Rig.who(.posix, 2 + i % 3), .range = w, .op = waitFor(.write, i), .seq = 1 + i }));
+        try testing.expectEqual(Outcome.queued, try t.set(.{ .ino = 1, .owner = Rig.who(.range, 2 + i % 3), .range = w, .op = waitFor(.write, i), .seq = 1 + i }));
     }
     failing.fail_index = failing.alloc_index;
     failing.resize_fail_index = failing.resize_index;
@@ -870,7 +895,7 @@ test "lock table: a failed allocation changes nothing, and a release never needs
     try testing.expectEqual(@as(usize, 1), t.inodes.count());
     try testing.expectEqual(Outcome.granted, try t.set(.{ .ino = 1, .owner = a, .op = .unlock, .seq = 2 }));
     try testing.expectEqual(@as(usize, 40), t.grants().len);
-    t.dropMember(Rig.who(.posix, 2).member);
+    t.dropMember(Rig.who(.range, 2).member);
 }
 
 test "lock table: random operations agree with a byte map, no two owners clash, ranges stay canonical, and no waiter is stranded" {
@@ -886,7 +911,7 @@ test "lock table: random operations agree with a byte map, no two owners clash, 
         defer pending.deinit(testing.allocator);
         for (0..200) |step| {
             const o = rand.uintLessThan(usize, OWNERS);
-            const owner = Rig.who(if (o % 2 == 0) .posix else .ofd, o);
+            const owner = Rig.who(.range, o);
             const x = rand.uintLessThan(u64, BYTES);
             const y = rand.uintLessThan(u64, BYTES);
             const range: Range = .{ .start = @min(x, y), .end = @max(x, y) };

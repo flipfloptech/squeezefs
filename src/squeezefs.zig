@@ -174,7 +174,9 @@ pub const data = struct {
 // ---- cluster-wide file locks: the authority's table + the protocol's models (portable; decision 0005) ----
 pub const locks = struct {
     pub const table = @import("locks/table.zig");
+    pub const service = @import("locks/service.zig");
     pub const lock_authority_model = @import("locks/lock_authority_model.zig");
+    pub const lock_close_model = @import("locks/lock_close_model.zig");
     pub const lock_interrupt_model = @import("locks/lock_interrupt_model.zig");
     pub const lock_release_model = @import("locks/lock_release_model.zig");
     pub const lock_wait_model = @import("locks/lock_wait_model.zig");
@@ -252,7 +254,9 @@ test {
     _ = gates.census;
     _ = gates.literals;
     _ = locks.table;
+    _ = locks.service;
     _ = locks.lock_authority_model;
+    _ = locks.lock_close_model;
     _ = locks.lock_interrupt_model;
     _ = locks.lock_release_model;
     _ = locks.lock_wait_model;

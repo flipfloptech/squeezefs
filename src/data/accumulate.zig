@@ -2008,7 +2008,7 @@ pub fn escalateExtentLocked(table: *Table, deps: UploadDeps, e: *Entry) error{ P
 /// §J.1 landing 2, under the caller's (3): a deferred overlay (every
 /// touched page content-valid: the base's page + the user's bytes) over a
 /// block W1's state half passes for — the undecorated whole-block mapping
-/// on a passthrough volume, `refcount == 1 ∧ !SHARED` through the fence
+/// on a passthrough volume, `refcount == 1` through the fence
 /// pair, no overlay record, no epoch binding — lands as ONE DMA per
 /// contiguous run of touched pages, at `mapping.offset + run.start`: zero
 /// allocation, free, map merge, journal. Then the W1 postlude (re-stabilize

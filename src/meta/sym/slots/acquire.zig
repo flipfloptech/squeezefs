@@ -710,11 +710,10 @@ pub const Verbs = struct {
         }
     }
 
-    /// The cadence's call.
+    /// Every record this volume owes is durable when it returns: a write
+    /// another call began holds the verbs lock until it landed.
     pub fn settleCrossSlot(self: *Verbs, tokens: *cross_slot.Tokens) Error!void {
         try self.requireLease();
-        var one: [1]cross_slot.RecordKey = undefined;
-        if (tokens.owedWhere(&one, self, hostsSlot).len == 0) return;
         self.mgr.verbs_lock.lockUncancelable(self.io);
         defer self.mgr.verbs_lock.unlock(self.io);
         return self.writeOwedCrossSlot(tokens);

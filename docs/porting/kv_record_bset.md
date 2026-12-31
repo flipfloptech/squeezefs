@@ -246,7 +246,7 @@ xattr_value_cap(ns) + 256` = the node layer's cap on ONE ENCODED record value, e
 ```
 [0]     version u8 = BLOCK_REF_VALUE_VERSION = 1   (≠1 ⇒ Corrupt)
 [1]     flags u8:  bit0 BLOCK_REF_FLAG_MAP_BLOB (set iff key.block_index == u32::MAX)
-                   bit1 BLOCK_REF_FLAG_SHARED
+                   bit1 BLOCK_REF_FLAG_SHARED (retired in the port: accepted, never written; 0002 row 579)
                    any other bit ⇒ Corrupt
 [2..4)  reserved u16 LE = 0  (≠0 ⇒ Corrupt)
 ```

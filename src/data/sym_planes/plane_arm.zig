@@ -352,7 +352,7 @@ pub const HolderPlane = struct {
             .tokens = &plane.cross,
             .derivation = if (succeeded) .{ .ctx = v.bitmap, .settle = &data_bitmap.DataBitmap.settleByDerivationFn } else null,
         };
-        v.handlers = .{ .gpa = gpa, .vol_tag = r.vol_tag, .grants = &v.grants, .frees = &v.frees, .writer_ctx = self, .writerId = &writerIdFn, .leases = .{ .ctx = self.dir.ctx, .known = self.dir.leasesOf } };
+        v.handlers = .{ .gpa = gpa, .vol_tag = r.vol_tag, .grants = &v.grants, .frees = &v.frees, .writer_ctx = self, .writerId = &writerIdFn, .leases = .{ .ctx = self.dir.ctx, .known = self.dir.leasesOf }, .settle = &settleFn };
         // The own window is bound to its sink: every top-up retires the
         // grants it consumed (the ledger holds OPEN grants only).
         v.grants.own_writer = HOLDER_WRITER;
@@ -468,6 +468,11 @@ pub const HolderPlane = struct {
         _ = v.bitmap.drain();
         v.declared.put(self.gpa, writer, {}) catch stats.block_grant_declarations_uncounted.inc();
         block_grant.stats.block_grant_windows_declared.inc();
+    }
+
+    fn settleFn(ctx: *anyopaque) error{ Deferred, Io }!void {
+        const self: *HolderPlane = @ptrCast(@alignCast(ctx));
+        return self.plane.settleCrossSlotNow();
     }
 
     /// The cadence: queued deltas drained (a CLEAR the finish-free sink
@@ -669,6 +674,7 @@ pub const WriterPlane = struct {
         const vols = try gpa.alloc(Vol, router.MAX_VOLUMES);
         errdefer gpa.free(vols);
         self.* = .{ .gpa = gpa, .io = io, .plane = plane, .link = link, .identity = identity, .vols = vols, .n_vols = .init(0) };
+        plane.share = .{ .ctx = self, .take = &shareBlocks };
         for (0..n) |i| self.armVolume(@intCast(i));
         log.info("data planes: {d} data volume(s) armed as a NON-holder — every mint from a ranged grant pulled from the lease holder, every terminal free shipped to it", .{n});
         return self;
@@ -769,6 +775,7 @@ pub const WriterPlane = struct {
     }
 
     pub fn destroy(self: *WriterPlane) void {
+        self.plane.share = null;
         // The frees the durability hold keeps ship first: their records made
         // durable under one pulled barrier (charter §6.2).
         _ = self.plane.reclaimer.forceHeld(self.io);
@@ -872,6 +879,16 @@ pub const WriterPlane = struct {
             _ = grants.push(.{ .start = run.start, .len = run.len });
         }
         return .{ .granted = .{ .grants = grants, .already = g.head.already == 1, .word = word } };
+    }
+
+    /// `DataPlane.ShareSeam`: false = the holder does not count them.
+    fn shareBlocks(ctx: *anyopaque, vol_tag: u64, src: cross_slot.Lease, dst: cross_slot.Lease, blocks: []const u64) bool {
+        const self: *WriterPlane = @ptrCast(@alignCast(ctx));
+        _ = self.link.call(self.link.ctx, .{ .share_blocks = .{ .head = .{ .volume = 0, .n = @intCast(blocks.len), .src_slot = src.slot, .dst_slot = dst.slot, .src_g = src.g, .dst_g = dst.g, .vol_tag = vol_tag }, .items = blocks } }) catch |e| {
+            log.debug("data planes: the holder took no reference for a clone of {d} block(s) ({t}) — copied instead", .{ blocks.len, e });
+            return false;
+        };
+        return true;
     }
 
     fn sendFrees(ctx: *anyopaque, req: free_ship.FreeBlocksRequest) free_ship.ShipError!free_ship.Verdicts {

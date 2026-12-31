@@ -631,25 +631,21 @@ pub fn HandoverMarkModel(comptime swapped: bool) type {
 // §6.5 The W1 sole-owner posture verdict.
 // ---------------------------------------------------------------------------
 
-/// The kind-6 probe's fold (`refcount(block)` = ONE range probe; `shared`
-/// = OR of the records' SHARED bits).
-pub const RefProbe = struct { count: u32, shared: bool };
-
 /// Decided BEFORE any probe or the incarnation retire — ONE function so the
 /// write path's pre-ack probe and W1 cannot drift: unarmed ⇒ sole (the
 /// RAM pair alone); not holding the ownership plane ⇒ `NonHolder` (a
 /// JOINED appender: the patch retires a lifetime that plane accounts; the
 /// CoW path + the shipped free); the file's custody held from its SLOT
 /// HOLDER ⇒ `ForeignCustody` (the block's references live in the holder's
-/// tree, which this mount cannot read); then the durable clause: `count ==
-/// 1 ∧ !shared` ⇒ sole, anything else — or a probe that cannot read, the
+/// tree, which this mount cannot read); then the durable clause: a count
+/// of 1 ⇒ sole, anything else — or a probe that cannot read, the
 /// leak-safe direction — ⇒ shared.
-pub fn soleOwnerVerdict(armed: bool, holds_plane: bool, foreign_custody: bool, probe: ?RefProbe) sole_owner_patch.SoleOwnerVerdict {
+pub fn soleOwnerVerdict(armed: bool, holds_plane: bool, foreign_custody: bool, probe: ?u32) sole_owner_patch.SoleOwnerVerdict {
     if (!armed) return .sole;
     if (!holds_plane) return .non_holder;
     if (foreign_custody) return .foreign_custody;
     const p = probe orelse return .shared;
-    return if (p.count == 1 and !p.shared) .sole else .shared;
+    return if (p == 1) .sole else .shared;
 }
 
 /// The seams the posture verdict reads on an armed set.
@@ -666,7 +662,7 @@ pub const PostureSource = struct {
         /// The slot-custody table has a home for the ino.
         foreignCustody: *const fn (*anyopaque, ino: u64) bool,
         /// ONE range probe of the patching ino's slot tree; null = cannot read.
-        probe: *const fn (*anyopaque, ino: u64, vol_tag: u64, block_idx: u64) ?RefProbe,
+        probe: *const fn (*anyopaque, ino: u64, vol_tag: u64, block_idx: u64) ?u32,
     };
 
     fn soleOwner(ctx: ?*anyopaque, ino: u64, binding: sole_owner_patch.Binding) sole_owner_patch.SoleOwnerVerdict {
@@ -915,11 +911,10 @@ test "a_grant_racing_the_handover_is_censused_or_deferred: pair 2 holds in the l
 
 test "w1_declines_a_foreign_custody_file_and_keeps_the_durable_probe_for_own_files; the_w1_ladders_decline_a_non_holders_patch_as_a_counted_posture_decision: the verdict order NonHolder → ForeignCustody → the durable probe; unreadable is shared (leak-safe); unarmed is the RAM pair alone" {
     try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.sole, soleOwnerVerdict(false, false, true, null));
-    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.non_holder, soleOwnerVerdict(true, false, true, .{ .count = 1, .shared = false }));
-    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.foreign_custody, soleOwnerVerdict(true, true, true, .{ .count = 1, .shared = false }));
-    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.sole, soleOwnerVerdict(true, true, false, .{ .count = 1, .shared = false }));
-    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.shared, soleOwnerVerdict(true, true, false, .{ .count = 2, .shared = false }));
-    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.shared, soleOwnerVerdict(true, true, false, .{ .count = 1, .shared = true }));
+    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.non_holder, soleOwnerVerdict(true, false, true, 1));
+    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.foreign_custody, soleOwnerVerdict(true, true, true, 1));
+    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.sole, soleOwnerVerdict(true, true, false, 1));
+    try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.shared, soleOwnerVerdict(true, true, false, 2));
     try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.shared, soleOwnerVerdict(true, true, false, null));
     // The seam over a posture source: the probe is asked only once the
     // postures passed.
@@ -927,7 +922,7 @@ test "w1_declines_a_foreign_custody_file_and_keeps_the_durable_probe_for_own_fil
         holds: bool = true,
         foreign: bool = false,
         probes: u32 = 0,
-        answer: ?RefProbe = .{ .count = 1, .shared = false },
+        answer: ?u32 = 1,
         fn holdsPlane(ctx: *anyopaque) bool {
             const s: *@This() = @ptrCast(@alignCast(ctx));
             return s.holds;
@@ -936,7 +931,7 @@ test "w1_declines_a_foreign_custody_file_and_keeps_the_durable_probe_for_own_fil
             const s: *@This() = @ptrCast(@alignCast(ctx));
             return s.foreign;
         }
-        fn probe(ctx: *anyopaque, _: u64, _: u64, _: u64) ?RefProbe {
+        fn probe(ctx: *anyopaque, _: u64, _: u64, _: u64) ?u32 {
             const s: *@This() = @ptrCast(@alignCast(ctx));
             s.probes += 1;
             return s.answer;
@@ -957,7 +952,7 @@ test "w1_declines_a_foreign_custody_file_and_keeps_the_durable_probe_for_own_fil
     try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.foreign_custody, f(&ps, 7, b));
     try testing.expectEqual(@as(u32, 1), src.probes);
     src.foreign = false;
-    src.answer = .{ .count = 1, .shared = true };
+    src.answer = 2;
     try testing.expectEqual(sole_owner_patch.SoleOwnerVerdict.shared, f(&ps, 7, b));
 }
 

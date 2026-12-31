@@ -1635,7 +1635,7 @@ const World = struct {
     /// What `data/block_refs.zig` binds: the ref record's Put / Delete in
     /// the SAME tx.
     fn stageAdd(_: *anyopaque, t: *tx.KvTx, op: layout.RefOp) Allocator.Error!void {
-        try t.stagePut(key.TREE_BLOCK_REFS, &key.blockRefKey(op.vol_tag, op.block_idx, op.owner_ino, op.block_index), &(record.BlockRefValue{ .map_blob = false, .shared = false }).encode());
+        try t.stagePut(key.TREE_BLOCK_REFS, &key.blockRefKey(op.vol_tag, op.block_idx, op.owner_ino, op.block_index), &(record.BlockRefValue{ .map_blob = false }).encode());
     }
 
     fn stageRelease(_: *anyopaque, t: *tx.KvTx, op: layout.RefOp) Allocator.Error!void {

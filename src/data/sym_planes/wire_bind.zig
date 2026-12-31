@@ -120,7 +120,11 @@ pub const HolderHandlers = struct {
     /// Null = a rig without slot trees.
     leases: ?LeaseSource = null,
 
+    /// Every token record owed is durable in tree 0 when it returns.
+    settle: ?*const fn (*anyopaque) error{ Deferred, Io }!void = null,
+
     pub fn register(self: *HolderHandlers, svc: *service.Service) void {
+        svc.register(.share_blocks, .{ .ctx = self, .serve = &serveShare });
         svc.register(.block_grant, .{ .ctx = self, .serve = &serveGrant });
         svc.register(.return_blocks, .{ .ctx = self, .serve = &serveReturn });
         svc.register(.free_blocks, .{ .ctx = self, .serve = &serveFrees });
@@ -155,6 +159,46 @@ pub const HolderHandlers = struct {
             .not_granted => .{ .ok = .{ .return_blocks = .{ .present = 0, .reserved = @splat(0), .cleared = 0 } } },
             .deferred => Answer.deferred("the holder's ring-0 user window is full"),
         };
+    }
+
+    /// A member's clone across two of its slots: a token for each on every
+    /// block, durable before the answer — the clone is published after it.
+    /// Idempotent; a clone that never lands leaves counts too high, which
+    /// the block's last shipped free takes back.
+    pub fn serveShare(ctx: *anyopaque, req: *const service.Request, _: []u8) Answer {
+        const self: *HolderHandlers = @ptrCast(@alignCast(ctx));
+        const r = req.payload.share_blocks;
+        if (r.head.vol_tag != self.vol_tag) return Answer.refused(error.Busy, "this mount does not hold the lease of that volume");
+        const l = self.leases orelse return Answer.refused(error.Busy, "no slot leases on this mount");
+        const t = self.frees.tokens orelse return Answer.refused(error.Busy, "no slot leases on this mount");
+        const settle = self.settle orelse return Answer.refused(error.Busy, "no index on this mount");
+        const peer = req.peer orelse return Answer.rejected("unknown writer identity");
+        var held: std.ArrayList(cross_slot.Lease) = .empty;
+        defer held.deinit(self.gpa);
+        if (!l.known(l.ctx, peer, &held)) return Answer.rejected("unknown writer identity");
+        const named = [_]cross_slot.Lease{ .{ .slot = r.head.src_slot, .g = r.head.src_g }, .{ .slot = r.head.dst_slot, .g = r.head.dst_g } };
+        for (named) |want| {
+            for (held.items) |h| {
+                if (h.slot == want.slot and h.g == want.g) break;
+            } else return Answer.refused(error.Busy, "the sender does not lease the slot at that generation");
+        }
+        const alloc = self.frees.alloc;
+        for (r.items) |idx| if (idx >= alloc.capacityBlocks() or !alloc.bitIsSet(idx)) return Answer.rejected("a shared block nobody allocated");
+        for (r.items) |idx| for (named) |n| {
+            // Counted before the token stands: never a token the count
+            // does not hold.
+            alloc.countReference(idx);
+            const fresh = t.take(n.slot, n.g, self.vol_tag, idx, true) catch {
+                _ = alloc.releaseUnlessLast(idx);
+                return Answer.refused(error.OutOfMemory, "no memory for the block's token");
+            };
+            if (!fresh) _ = alloc.releaseUnlessLast(idx);
+        };
+        settle(self.writer_ctx) catch |e| return switch (e) {
+            error.Deferred => Answer.deferred("the ring-0 user window is full"),
+            error.Io => Answer.refused(error.InputOutput, "tree 0 could not be written"),
+        };
+        return .{ .ok = .{ .share_blocks = verbs.Ack.fresh } };
     }
 
     pub fn serveFrees(ctx: *anyopaque, req: *const service.Request, scratch: []u8) Answer {
@@ -317,4 +361,68 @@ test "the holder verbs on the service: BlockGrant carves and carries the runs, F
     const replays0 = free_ship.stats.free_dedup_replays.load();
     _ = svc.handlers[Verb.free_blocks.index()].?.serve(&hh, &freq, &scratch).ok.free_blocks;
     try testing.expectEqual(replays0 + 1, free_ship.stats.free_dedup_replays.load());
+}
+
+test "ShareBlocks: both slots' tokens stand and count before the answer, once however often it is asked; a slot the sender does not lease, a free block and an unwritten record are refused" {
+    const a = try block_alloc.BlockAllocator.init(testing.allocator, .{ .vol_tag = 0x77, .vol = 0, .block_size = 4096, .capacity_bytes = 128 * 4096 });
+    defer a.deinit();
+    const bm = try data_bitmap.DataBitmap.init(testing.allocator, a, .{ .vol_tag = 0x77, .term = 1, .blocks = 128, .ring_capacity = 256 });
+    defer bm.deinit();
+    var hg: block_grant.HolderGrants = .{ .ledger = try block_grant.Ledger.init(testing.allocator, 8), .bitmap = bm };
+    defer hg.ledger.deinit();
+    var tokens = cross_slot.Tokens.init(testing.allocator);
+    defer tokens.deinit();
+    const Rig = struct {
+        settles: u32 = 0,
+        fail: ?error{ Deferred, Io } = null,
+        fn refcount(_: *anyopaque, _: u64, _: u64) u32 {
+            return 0;
+        }
+        fn free(_: *anyopaque, _: u64) @import("../reclaim.zig").FreeOutcome {
+            return .refused;
+        }
+        fn writerId(_: *anyopaque, _: records.WriterIdentity) ?u32 {
+            return 2;
+        }
+        fn known(_: *anyopaque, w: verbs.WireIdentity, out: *std.ArrayList(cross_slot.Lease)) bool {
+            if (w.node_token != 2) return false;
+            out.appendSlice(testing.allocator, &.{ .{ .slot = 4, .g = 2 }, .{ .slot = 9, .g = 7 } }) catch return false;
+            return true;
+        }
+        fn settle(ctx: *anyopaque) error{ Deferred, Io }!void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.settles += 1;
+            if (r.fail) |e| return e;
+        }
+    };
+    var rig: Rig = .{};
+    var ex: free_ship.FreeExecutor = .{ .alloc = a, .durable = .{ .ctx = &rig, .refcount = &Rig.refcount }, .ladder = .{ .ctx = &rig, .free = &Rig.free }, .tokens = &tokens };
+    var hh: HolderHandlers = .{ .gpa = testing.allocator, .vol_tag = 0x77, .grants = &hg, .frees = &ex, .writer_ctx = &rig, .writerId = &Rig.writerId, .leases = .{ .ctx = &rig, .known = &Rig.known }, .settle = &Rig.settle };
+    const m = try a.allocateBlock();
+    a.publishBlock(m.idx);
+    var scratch: [64]u8 = undefined;
+    const w2 = wireId(2, 0, 0xB);
+    const blocks = [_]u64{m.idx};
+    var req: service.Request = .{ .verb = .share_blocks, .payload = .{ .share_blocks = .{ .head = .{ .volume = 0, .n = 1, .src_slot = 4, .dst_slot = 9, .src_g = 2, .dst_g = 7, .vol_tag = 0x77 }, .items = &blocks } }, .peer = w2, .correlation = 1, .session_id = 2 };
+    const before = a.refcount(m.idx).?;
+    // Not durable: no yes. The counts stand (too high is space, never data).
+    rig.fail = error.Io;
+    try testing.expectEqual(service.Status.refused, HolderHandlers.serveShare(&hh, &req, &scratch).status.status);
+    rig.fail = null;
+    try testing.expect(HolderHandlers.serveShare(&hh, &req, &scratch) == .ok);
+    try testing.expect(HolderHandlers.serveShare(&hh, &req, &scratch) == .ok);
+    try testing.expectEqual(@as(u32, 3), rig.settles);
+    try testing.expectEqual(before + 2, a.refcount(m.idx).?);
+    try testing.expect(tokens.has(4, 0x77, m.idx) and tokens.has(9, 0x77, m.idx));
+    // Another generation of the slot, a stranger, a block nobody allocated.
+    req.payload.share_blocks.head.dst_g = 6;
+    try testing.expectEqual(service.Status.refused, HolderHandlers.serveShare(&hh, &req, &scratch).status.status);
+    req.payload.share_blocks.head.dst_g = 7;
+    req.peer = wireId(3, 0, 0);
+    try testing.expectEqual(service.Status.rejected, HolderHandlers.serveShare(&hh, &req, &scratch).status.status);
+    req.peer = w2;
+    req.payload.share_blocks.items = &.{100};
+    try testing.expectEqual(service.Status.rejected, HolderHandlers.serveShare(&hh, &req, &scratch).status.status);
+    try testing.expectEqual(@as(u32, 3), rig.settles);
+    try testing.expectEqual(before + 2, a.refcount(m.idx).?);
 }

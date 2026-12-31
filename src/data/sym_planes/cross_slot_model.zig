@@ -27,6 +27,14 @@
 //! appends the token's record and the grant; the ring lands in order. The
 //! law: a recovered lease of S has its token. Weakening `grant_first`: the
 //! entry that grants precedes the record.
+//!
+//! 3. `ShareThenPublish` — a member's clone of S's block into slot D, both
+//! leased to it. The member asks, the holder takes D's and S's tokens and
+//! writes their records, answers, the member publishes. Against it: the
+//! holder restarts (its counts rebuilt from the records); the member dies
+//! and S alone is recovered; the holder deletes the source. The law: the
+//! block is never freed under a published clone. Weakenings: (a)
+//! `publish_first`; (b) `answer_before_record`.
 
 const explorer = @import("../../model/explorer.zig");
 
@@ -194,4 +202,75 @@ pub fn GrantDurability(comptime weak: DurabilityWeakening) type {
 test "a crash inside a grant leaves no lease whose references nobody counts; the grant's entry ahead of the token's record does" {
     try explorer.expectHolds(GrantDurability(.none), .{});
     try explorer.expectFails(GrantDurability(.grant_first), .{}, error.InvariantViolated);
+}
+
+pub const ShareWeakening = enum { none, publish_first, answer_before_record };
+
+pub fn ShareThenPublish(comptime weak: ShareWeakening) type {
+    return struct {
+        const Self = @This();
+        pub const thread_count: usize = 2;
+        const MEMBER: usize = 0;
+        const Act = enum { take, record, publish };
+        const order: [3]Act = switch (weak) {
+            .none => .{ .take, .record, .publish },
+            .publish_first => .{ .publish, .take, .record },
+            .answer_before_record => .{ .take, .publish, .record },
+        };
+
+        token: bool = false,
+        recorded: bool = false,
+        clone: bool = false,
+        dead: bool = false,
+        freed: bool = false,
+        member_pc: u8 = 0,
+        holder_pc: u8 = 0,
+
+        pub fn init() Self {
+            return .{};
+        }
+
+        pub fn done(self: *const Self, t: usize) bool {
+            return if (t == MEMBER) self.dead or self.member_pc == order.len else self.holder_pc == 3;
+        }
+
+        pub fn step(self: *Self, t: usize) void {
+            if (t == MEMBER) {
+                switch (order[self.member_pc]) {
+                    .take => self.token = true,
+                    .record => if (weak == .none and !self.token) {
+                        // The restart took the call with it: asked again.
+                        self.member_pc = 0;
+                        return;
+                    } else {
+                        self.recorded = self.token;
+                    },
+                    .publish => self.clone = true,
+                }
+                self.member_pc += 1;
+                return;
+            }
+            switch (self.holder_pc) {
+                0 => self.token = self.recorded, // the restart
+                1 => self.dead = true, // S recovered: the source counts here
+                2 => self.freed = !self.token, // the source deleted
+                else => unreachable,
+            }
+            self.holder_pc += 1;
+        }
+
+        pub fn invariant(self: *const Self) !void {
+            if (self.freed and self.clone) return error.FreedUnderTheClone;
+        }
+
+        pub fn final(self: *const Self) !void {
+            try self.invariant();
+        }
+    };
+}
+
+test "a member's clone published after the holder's durable count is never freed under it, whoever restarts or dies between; published first, or answered ahead of the record, it is" {
+    try explorer.expectHolds(ShareThenPublish(.none), .{});
+    try explorer.expectFails(ShareThenPublish(.publish_first), .{}, error.InvariantViolated);
+    try explorer.expectFails(ShareThenPublish(.answer_before_record), .{}, error.InvariantViolated);
 }

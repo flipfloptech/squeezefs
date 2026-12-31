@@ -357,7 +357,7 @@ One record per REFERENCE in kind 6 rides the same tx as the map Put/Delete (char
 frame with the tree→composed swap diff (f36b, `:14974-15067`): takes from the EXPLICIT adoption ledger
 `ref_takes` (never from staged Puts — dissolve survivors mint no reference, `:14566-14571, 15031-15036`),
 releases from `displaced`; `cancel_same_reference_pairs` cancels a run-start re-adopted as a point at the
-SAME block (one reference described twice; a re-Put would strip the record's SHARED bit, C16,
+SAME block (one reference described twice; in the reference a re-Put would strip the record's SHARED bit, C16,
 `:15037-15058`). Refs chunk at `TRAIN_REF_TX_CHUNK = 512` in refs-only txs co-owning the guard, tail on
 the flip (`:15069-15086`; `BLOCK_REF_TX_CHUNK = 512` on the routing side `R/routing.rs:10271-10282`). A
 crash between a refs chunk and the flip leaves report-only C8 residue (space-safe, data-safe,

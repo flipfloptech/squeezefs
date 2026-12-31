@@ -609,6 +609,8 @@ pub const DataPlane = struct {
     /// writers on disjoint blocks and > 5.2 GiB `kvmap` files merge cleanly
     /// at the holder, and same-block sub-block races return `conflict`.
     foreign_merge: ?ForeignMerge = null,
+    /// A joined mount's: the holder counts what a clone is about to share.
+    share: ?ShareSeam = null,
     /// Per-ino in-place write epoch (bumped SeqCst on W1/publish once any
     /// remote peer has requested a token grant; `shared_write_model`).
     write_epochs: [RESOLVE_FAULT_ROWS]Atomic(u64) = @splat(.init(0)),
@@ -3008,8 +3010,53 @@ pub const DataPlane = struct {
     /// The cadence of the holder: the index's records follow the tokens
     /// the shipped frees took (a crash before it leaks a count, no more).
     pub fn settleCrossSlot(self: *DataPlane) void {
+        if (!self.cross.owesAny()) return;
         for (self.backend.volumes) |be| be.slots.verbs.settleCrossSlot(&self.cross) catch |e| log.debug("data plane: volume {d}'s cross-slot records stay owed ({t})", .{ be.index, e });
     }
+
+    /// The same for a member that waits on it.
+    pub fn settleCrossSlotNow(self: *DataPlane) error{ Deferred, Io }!void {
+        for (self.backend.volumes) |be| be.slots.verbs.settleCrossSlot(&self.cross) catch |e| return switch (e) {
+            error.Deferred, error.Busy => error.Deferred,
+            else => error.Io,
+        };
+    }
+
+    /// The clone's blocks are about to be referenced from `dst`'s slot too.
+    /// This mount's own counts hold them; on a joined mount the holder must
+    /// count both slots BEFORE the clone is visible: either may leave this
+    /// mount, or this mount die, and each comes back alone. False = it does
+    /// not (the caller copies). `src` and `dst` stay leased: the caller
+    /// holds their slots' write gates.
+    pub fn shareForClone(self: *DataPlane, src: u64, dst: u64, bindings: []const kvmap.CloneBinding) bool {
+        const src_slot = route_table.slotOfEffective(src);
+        const dst_slot = route_table.slotOfEffective(dst);
+        if (src_slot == dst_slot) return true;
+        if (self.backend.volumeOfSlot(src_slot).joined == null) return true;
+        const seam = self.share orelse return false;
+        const from: cross_slot.Lease = .{ .slot = src_slot, .g = self.backend.volumeOfSlot(src_slot).slots.table.gOf(src_slot) };
+        const to: cross_slot.Lease = .{ .slot = dst_slot, .g = self.backend.volumeOfSlot(dst_slot).slots.table.gOf(dst_slot) };
+        var blocks: [verbs.SHARE_BLOCKS_MAX]u64 = undefined;
+        for (self.vols.rows[0..self.vols.n()]) |r| {
+            const v = r.?;
+            var n: usize = 0;
+            for (bindings) |b| {
+                if (b.mapping.vol_tag != v.vol_tag) continue;
+                blocks[n] = v.alloc.idxOf(b.mapping.offset);
+                n += 1;
+                if (n < blocks.len) continue;
+                if (!seam.take(seam.ctx, v.vol_tag, from, to, blocks[0..n])) return false;
+                n = 0;
+            }
+            if (n != 0 and !seam.take(seam.ctx, v.vol_tag, from, to, blocks[0..n])) return false;
+        }
+        return true;
+    }
+
+    pub const ShareSeam = struct {
+        ctx: *anyopaque,
+        take: *const fn (*anyopaque, vol_tag: u64, src: cross_slot.Lease, dst: cross_slot.Lease, blocks: []const u64) bool,
+    };
 
     /// A member's shipped frees: the leases its word covers, and what its
     /// trees still reference.
@@ -6947,7 +6994,7 @@ test "a slot's custody move over its reference tree: the walk crosses SCAN_PAGE;
     // Block 1: 520 tenants of this slot (past one SCAN_PAGE of 512); block 4:
     // 3 here, 2 in another slot; block 5 (page 2): 40 here; block 6: one
     // here, one elsewhere.
-    const ref_val = (record.BlockRefValue{ .map_blob = false, .shared = false }).encode();
+    const ref_val = (record.BlockRefValue{ .map_blob = false }).encode();
     for (0..7) |_| {
         const m = try alloc.allocateBlock();
         alloc.publishBlock(m.idx);

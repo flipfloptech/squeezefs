@@ -21,7 +21,7 @@ Reference: `/Users/joberdorf/Source/squeezefs` — `src/block_allocator.rs` (379
 
 Port state this spec builds on: the block-ref key `06 ‖ vol_tag ‖ block_idx ‖ owner_ino ‖
 block_index` with the 17 B refcount prefix (`src/meta/key.zig:160-170, 323-368, 435-453`), the
-4 B value `{version=1, flags(bit0 map blob, bit1 SHARED), reserved=0}` (`src/meta/record.zig:
+4 B value `{version=1, flags(bit0 map blob; bit1 RETIRED: accepted, never written, 0002 row 579), reserved=0}` (`src/meta/record.zig:
 320-365`), block-map POINT/STRING/RUN/POINT2/RUN2 values (`record.zig:370-521`), `volumeTag`
 (`key.zig:455ff`), and the device face `Device.{writeBlock, readBlock, probeReadBlock,
 readBlockOutcome, flush, overdueCensus, setFenceSignal, fenced, closeAtDismount, dismounted,
@@ -237,7 +237,7 @@ justification is never `NotNamed` (`BA:L3353-3466, L3643-3655`).
 
 Key (port form, `key.zig:323`): `06 ‖ vol_tag u64 ‖ block_idx u64 ‖ owner_ino u64 ‖ block_index
 u32` BE (29 B; the reference is 28 B without the kind byte, `REFS:L99`). Value 4 B
-`{version 1, flags bit0 MAP_BLOB bit1 SHARED, reserved u16 = 0}` (`REFS:L149-172`;
+`{version 1, flags bit0 MAP_BLOB bit1 SHARED (retired in the port, 0002 row 579), reserved u16 = 0}` (`REFS:L149-172`;
 `record.zig:320-365` already refuses unknown version/flags/reserved). `block_index ==
 u32::MAX` = the indirect-map blob reference (`REFS:L174-179`; `key.zig:176`).
 `refcount(block)` = population of the `(vol_tag, block_idx)` prefix — `block_range` / the port's
@@ -250,7 +250,7 @@ WHY not a count (RMW across two inos with no common lock loses increments) and n
 Put at a key nobody else writes is idempotent; a release is a Delete (`REFS:L50-53`).
 
 Ops: `BlockRefOp { reference, take: bool, shared: bool }`; `taken`, `taken_shared`, `released`
-(`REFS:L253-296`). `cancel_same_reference_pairs(&mut ops)` drops every `(released r, taken r)`
+(`REFS:L253-296`; the port has no `shared` and no `taken_shared`, 0002 row 579). `cancel_same_reference_pairs(&mut ops)` drops every `(released r, taken r)`
 pair over ONE reference (a passthrough `bk:off:len → bk:off:len'` clip): the record survives
 unchanged and a from-scratch re-Put would strip a durable SHARED bit; a `taken_shared` is never
 cancelled (`REFS:L298-343`). `frame_ram_only_candidates(caller, recomputed)` — the RAM-only

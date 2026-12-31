@@ -584,7 +584,7 @@ pub fn assertStore(comptime T: type) void {
 /// the product; `NoData` is the volume-less set).
 pub fn assertData(comptime T: type) void {
     comptime {
-        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "inlineMapCap", "kvmapChunk", "stampBlockMapTree", "sealOpenPackForClone", "pinForClone", "unpinForClone", "invalidateMapCache", "refsSeam", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "conflictEpoch", "bumpWriteEpoch", "foreignWriteEpoch", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
+        for ([_][]const u8{ "hasVolumes", "stagingOn", "blockSize", "inlineMax", "geometry", "inlineMapCap", "kvmapChunk", "stampBlockMapTree", "sealOpenPackForClone", "pinForClone", "unpinForClone", "shareForClone", "invalidateMapCache", "refsSeam", "forgetShape", "noteSizeSet", "sizeSetSince", "isPassthrough", "canStoreHeld", "write", "zeroExtension", "custodyFloor", "barrierData", "read", "ownBlock", "abandonOwnBlock", "ownBlockPublished", "holdReleases", "dropReleases", "freeBindings", "flushCustody", "flushAllCustody", "releaseIno", "hasWriteCustody", "fsync", "statfs", "mintFileId", "writeCacheAdmits", "stageImage", "appendStaged", "overwriteStaged", "stagedPoint", "stagedPointCached", "cachedReadHead", "cachedLayoutKind", "conflictEpoch", "bumpWriteEpoch", "foreignWriteEpoch", "releaseStaged", "stagedLease", "readMappingImage", "lockLayout", "stageKvmapShrink", "stageKvmapCorpse", "drainKvmapSweep", "publishForeign", "reserveBlocks", "punchBlocks", "shiftBlocks", "boundAt", "zeroRange" }) |name| {
             if (!@hasDecl(T, name)) @compileError(@typeName(T) ++ " is not a kv_fs Data face: lacks `" ++ name ++ "`");
         }
     }
@@ -1922,7 +1922,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         pub const CloneOutcome = struct {
             /// The dest's GLOBAL ino (a NEW inode).
             dest_ino: u64,
-            /// Bindings now referenced by both owners with the SHARED bit.
+            /// Bindings now referenced by both owners.
             blocks_shared: u64,
             /// Inline bytes copied (an inline source has no blocks).
             inline_bytes: u64,
@@ -1951,42 +1951,25 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             return .{ .first = self.data.lockLayout(self.io, first_ino), .second = self.data.lockLayout(self.io, second_ino) };
         }
 
-        /// Canonical 4a exclusive guards on `(a, b)` + one transaction
-        /// (deduped when `a == b`; only for same-slot commits).
-        fn beginExclusivePair(self: *Self, a: u64, b: u64, site: tx.Site) Error!*tx.KvTx {
-            if (a == b) return self.beginExclusive(a, site);
-            var plan: economy.GuardPlan = .{};
-            plan.inode_reqs[0] = .{ .ino = a, .mode = .exclusive };
-            plan.inode_reqs[1] = .{ .ino = b, .mode = .exclusive };
-            plan.inode_len = 2;
-            const held = try self.lockPlan(&plan);
-            return self.beginWith(held, site);
-        }
+        /// A clone's two slots kept on this mount from before the holder
+        /// counts them until the clone landed (a slot released and leased
+        /// again in between would come back without its token).
+        const CloneGates = struct {
+            src: ?SlotWriteGate = null,
+            dst: ?SlotWriteGate = null,
 
-        /// Stage and commit `takenShared` on `src`'s own slot/MDT in bounded
-        /// chunks (strictly single-member transactions, never spanning MDTs).
-        fn commitSrcSharedRefs(self: *Self, c: *Ctx, src: u64, bindings: []const kvmap.CloneBinding) Error!void {
-            const chunk = self.geo.chunk;
-            const step: usize = @min(self.data.kvmapChunk(), kvmap.CROSSING_CHUNK);
-            var pos: usize = 0;
-            while (pos < bindings.len) {
-                const n = @min(step, bindings.len - pos);
-                const t = try self.beginExclusive(src, @src());
-                var t_owned = true;
-                errdefer if (t_owned) self.store.abandon(t);
-                for (bindings[pos .. pos + n]) |b| {
-                    try block_refs.stageOps(t, &.{block_refs.takenShared(.{
-                        .vol_tag = b.mapping.vol_tag,
-                        .block_idx = b.mapping.blockIdx(chunk),
-                        .owner_ino = src,
-                        .block_index = b.src_block,
-                    })});
-                }
-                t_owned = false;
-                try self.commit(c, t);
-                pos += n;
+            fn enter(self: *Self, src_global: u64, dest_global: u64) Error!CloneGates {
+                if (route_table.slotOf(src_global) == route_table.slotOf(dest_global)) return .{};
+                var src = try SlotWriteGate.enter(self, src_global);
+                errdefer src.release();
+                return .{ .src = src, .dst = try SlotWriteGate.enter(self, dest_global) };
             }
-        }
+
+            fn release(g: *CloneGates) void {
+                if (g.src) |*x| x.release();
+                if (g.dst) |*x| x.release();
+            }
+        };
 
         /// Stage `dest`'s layout xattr (`LAYOUT_XATTR`) into `t`.
         fn stageLayoutRaw(self: *Self, t: *tx.KvTx, dest: u64, l: Layout) Error!void {
@@ -2082,6 +2065,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             var committed_size: u64 = dest_had_size;
 
             {
+                var gates = try CloneGates.enter(self, src_global, dest_global);
+                defer gates.release();
                 const pair = self.lockLayoutPair(src, dest);
                 defer pair.release(self.io);
 
@@ -2093,7 +2078,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                 const src_is_kvmap = src_rec != null and src_rec.?.layout.isKvmap();
                 const dest_is_kvmap = dest_rec != null and dest_rec.?.layout.isKvmap();
                 const dest_is_inline_striped = dest_rec != null and dest_rec.?.layout.kind == .striped and !dest_is_kvmap;
-                const same_slot = route_table.slotOf(src_global) == route_table.slotOf(dest_global) and !self.spansHomes(&.{ src_global, dest_global });
 
                 // Count surviving destination inline entries outside [dst_first, dst_end).
                 // POSIX copy_file_range only overwrites [off_out, off_out + len);
@@ -2202,7 +2186,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         }
                         merged.appendAssumeCapacity((layout.MapEntry{ .block = sb.dst_block, .mapping = sb.mapping }).encode());
                     }
-                    if (!pin_ok) {
+                    if (!pin_ok or !self.data.shareForClone(src, dest, src_inline_binds.items)) {
                         for (newly_pinned.items) |m| self.data.unpinForClone(m);
                         pinned_owned = false;
                         return .{ .blocks_shared = 0, .fallback_from_block = 0 };
@@ -2213,12 +2197,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                         }
                     }.lt);
 
-                    const total_ref_ops = src_inline_binds.items.len * 2 + displaced_refs.items.len;
-                    const one_tx = same_slot and total_ref_ops <= kvmap.CROSSING_CHUNK;
-                    if (!one_tx and src_inline_binds.items.len != 0) {
-                        try self.commitSrcSharedRefs(c, src, src_inline_binds.items);
-                    }
-                    const t = if (one_tx) try self.beginExclusivePair(src, dest, @src()) else try self.beginExclusive(dest, @src());
+                    const t = try self.beginExclusive(dest, @src());
                     var t_owned = true;
                     errdefer if (t_owned) self.store.abandon(t);
                     const new_layout = Layout.stripedInline(final_dest_size, merged.items);
@@ -2231,17 +2210,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             .owner_ino = dest,
                             .block_index = sb.dst_block,
                         };
-                        if (one_tx) {
-                            const sref: block_refs.Reference = .{
-                                .vol_tag = sb.mapping.vol_tag,
-                                .block_idx = sb.mapping.blockIdx(chunk),
-                                .owner_ino = src,
-                                .block_index = sb.src_block,
-                            };
-                            try block_refs.stageOps(t, &.{ block_refs.takenShared(sref), block_refs.takenShared(dref) });
-                        } else {
-                            try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
-                        }
+                        try block_refs.stageOps(t, &.{block_refs.taken(dref)});
                     }
                     const new_alloc_inline = @as(u64, merged.items.len) * bs;
                     const old_alloc_inline = (try self.readInode(dest)).alloc_bytes;
@@ -2384,7 +2353,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             }
                             pinned += 1;
                         }
-                        if (!pin_ok) {
+                        if (!pin_ok or !self.data.shareForClone(src, dest, ch.bindings.items)) {
                             for (ch.bindings.items[0..pinned]) |b| self.data.unpinForClone(b.mapping);
                             out.fallback_from_block = ch.bindings.items[0].src_block - src_first;
                             break;
@@ -2394,10 +2363,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             for (ch.bindings.items) |b| self.data.unpinForClone(b.mapping);
                         };
 
-                        // Step 1: mark source refs SHARED on source's member/slot.
-                        try self.commitSrcSharedRefs(c, src, ch.bindings.items);
-
-                        // Step 2: publish dest kvmap records + dest SHARED refs (+ head / size).
+                        // Publish dest kvmap records + dest refs (+ head / size).
                         const is_last = ch.next_src == null;
                         const t_dst = try self.beginExclusive(dest, @src());
                         var t_owned = true;
@@ -2406,7 +2372,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                             kvmap.stagePut(t_dst, dest, r) catch return error.InputOutput;
                         }
                         for (ch.bindings.items) |b| {
-                            try block_refs.stageOps(t_dst, &.{block_refs.takenShared(.{
+                            try block_refs.stageOps(t_dst, &.{block_refs.taken(.{
                                 .vol_tag = b.mapping.vol_tag,
                                 .block_idx = b.mapping.blockIdx(chunk),
                                 .owner_ino = dest,
@@ -2545,7 +2511,7 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         /// packed, striped inline-map, and tree-mapped `kvmap`). Nothing is
         /// DMA'd: packed tenants share their window (sealing an open pack first
         /// when online), striped and `kvmap` files share their block bindings
-        /// with RAM pins and durable SHARED `+ref`s on both owners (chunked at
+        /// with RAM pins and durable `+ref`s on both owners (chunked at
         /// `CROSSING_CHUNK` so arbitrarily large files fit within one journal
         /// entry per tx), and inline files copy their bytes. A STAGED source
         /// promotes first when the staging ring is live; offline (no staging
@@ -2617,27 +2583,23 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     const dv_clone = try self.readHeld(dest);
                     var qres = try self.reserveQuota(.{ .uid = dv_clone.uid, .gid = dv_clone.gid, .projid = dv_clone.projid }, c.uid, clone_bytes, 0);
                     errdefer qres.release();
+                    var gates = try CloneGates.enter(self, src_global, entry.nodeid);
+                    defer gates.release();
                     const pair = self.lockLayoutPair(src, dest);
                     defer pair.release(self.io);
                     if (!self.data.pinForClone(m)) return error.InputOutput;
                     var pin_owned = true;
                     errdefer if (pin_owned) self.data.unpinForClone(m);
 
-                    const same_slot = route_table.slotOf(src_global) == route_table.slotOf(entry.nodeid) and !self.spansHomes(&.{ src_global, entry.nodeid });
                     const binding = [_]kvmap.CloneBinding{.{ .src_block = 0, .dst_block = 0, .mapping = m }};
-                    if (!same_slot) try self.commitSrcSharedRefs(c, src, &binding);
+                    if (!self.data.shareForClone(src, dest, &binding)) return error.InputOutput;
 
-                    const t = if (same_slot) try self.beginExclusivePair(src, dest, @src()) else try self.beginExclusive(dest, @src());
+                    const t = try self.beginExclusive(dest, @src());
                     var t_owned = true;
                     errdefer if (t_owned) self.store.abandon(t);
                     try self.stageLayoutRaw(t, dest, r.layout);
                     const dref: block_refs.Reference = .{ .vol_tag = m.vol_tag, .block_idx = m.blockIdx(self.geo.chunk), .owner_ino = dest, .block_index = 0 };
-                    if (same_slot) {
-                        const sref: block_refs.Reference = .{ .vol_tag = m.vol_tag, .block_idx = m.blockIdx(self.geo.chunk), .owner_ino = src, .block_index = 0 };
-                        try block_refs.stageOps(t, &.{ block_refs.takenShared(sref), block_refs.takenShared(dref) });
-                    } else {
-                        try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
-                    }
+                    try block_refs.stageOps(t, &.{block_refs.taken(dref)});
                     try stageDestSizeAndTimes(t, dest, src_size, clone_bytes);
                     try qres.stage(clone_bytes, 0, t);
                     t_owned = false;
@@ -2772,32 +2734,32 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
                     defer qres.release();
                     var pinned_ok = false;
                     {
+                        var gates = try CloneGates.enter(self, a.ino_in, a.ino_out);
+                        defer gates.release();
                         const pair = self.lockLayoutPair(src, dest);
                         defer pair.release(self.io);
+                        const binding = [_]kvmap.CloneBinding{.{ .src_block = 0, .dst_block = 0, .mapping = m }};
                         if (self.data.pinForClone(m)) {
-                            pinned_ok = true;
                             var pin_owned = true;
                             errdefer if (pin_owned) self.data.unpinForClone(m);
-                            const same_slot = route_table.slotOf(a.ino_in) == route_table.slotOf(a.ino_out) and !self.spansHomes(&.{ a.ino_in, a.ino_out });
-                            const binding = [_]kvmap.CloneBinding{.{ .src_block = 0, .dst_block = 0, .mapping = m }};
-                            if (!same_slot) try self.commitSrcSharedRefs(c, src, &binding);
-                            const t = if (same_slot) try self.beginExclusivePair(src, dest, @src()) else try self.beginExclusive(dest, @src());
-                            var t_owned = true;
-                            errdefer if (t_owned) self.store.abandon(t);
-                            try self.stageLayoutRaw(t, dest, src_rec.?.layout);
-                            const dref: block_refs.Reference = .{ .vol_tag = m.vol_tag, .block_idx = m.blockIdx(self.geo.chunk), .owner_ino = dest, .block_index = 0 };
-                            if (same_slot) {
-                                const sref: block_refs.Reference = .{ .vol_tag = m.vol_tag, .block_idx = m.blockIdx(self.geo.chunk), .owner_ino = src, .block_index = 0 };
-                                try block_refs.stageOps(t, &.{ block_refs.takenShared(sref), block_refs.takenShared(dref) });
+                            pinned_ok = self.data.shareForClone(src, dest, &binding);
+                            if (!pinned_ok) {
+                                pin_owned = false;
+                                self.data.unpinForClone(m);
                             } else {
-                                try block_refs.stageOps(t, &.{block_refs.takenShared(dref)});
+                                const t = try self.beginExclusive(dest, @src());
+                                var t_owned = true;
+                                errdefer if (t_owned) self.store.abandon(t);
+                                try self.stageLayoutRaw(t, dest, src_rec.?.layout);
+                                const dref: block_refs.Reference = .{ .vol_tag = m.vol_tag, .block_idx = m.blockIdx(self.geo.chunk), .owner_ino = dest, .block_index = 0 };
+                                try block_refs.stageOps(t, &.{block_refs.taken(dref)});
+                                try stageDestSizeAndTimes(t, dest, final_dest_size, clone_bytes);
+                                try qres.stage(clone_bytes, 0, t);
+                                t_owned = false;
+                                try self.commit(c, t);
+                                qres.finish();
+                                pin_owned = false;
                             }
-                            try stageDestSizeAndTimes(t, dest, final_dest_size, clone_bytes);
-                            try qres.stage(clone_bytes, 0, t);
-                            t_owned = false;
-                            try self.commit(c, t);
-                            qres.finish();
-                            pin_owned = false;
                         }
                     }
                     if (pinned_ok) {
@@ -9628,6 +9590,9 @@ pub const NoData = struct {
         return true;
     }
     pub fn unpinForClone(_: *NoData, _: Mapping) void {}
+    pub fn shareForClone(_: *NoData, _: u64, _: u64, _: []const kvmap.CloneBinding) bool {
+        return true;
+    }
     pub fn invalidateMapCache(_: *NoData, _: u64) void {}
 };
 
@@ -10523,6 +10488,7 @@ const SettlingData = struct {
     clone_pins: u64 = 0,
     clone_unpins: u64 = 0,
     clone_pin_refuse: bool = false,
+    clone_share_refuse: bool = false,
 
     pub const Reserved = write_admit.WritePath.Reserved;
     pub const Shift = seams.MapSeam.Shift;
@@ -10688,8 +10654,10 @@ const SettlingData = struct {
         if (self.write_refuse) |e| return e; // the plane's zeros go through its write
         self.extension = .{ .old_size = old_size, .new_size = new_size, .flushes_before = self.flushes };
     }
-    pub fn read(_: *SettlingData, _: Io, _: u64, _: u64, _: []u8, _: bool, _: bool, _: ?read_path.FileInfo) Error!usize {
-        unreachable;
+    /// A striped file's bytes: zeros, every one asked for.
+    pub fn read(_: *SettlingData, _: Io, _: u64, _: u64, out: []u8, _: bool, _: bool, _: ?read_path.FileInfo) Error!usize {
+        @memset(out, 0);
+        return out.len;
     }
     /// The plane's own-block DMA: one block at most (the plane's own
     /// refusal), the image length recorded.
@@ -11005,6 +10973,9 @@ const SettlingData = struct {
     }
     pub fn unpinForClone(self: *SettlingData, _: Mapping) void {
         self.clone_unpins += 1;
+    }
+    pub fn shareForClone(self: *SettlingData, _: u64, _: u64, _: []const kvmap.CloneBinding) bool {
+        return !self.clone_share_refuse;
     }
     pub fn invalidateMapCache(_: *SettlingData, _: u64) void {}
 };
@@ -14523,7 +14494,7 @@ test ".stats/.config/.trace: lookup-only generation inos (never listed, both TTL
     h.release(sub);
 }
 
-test "clone: an inline source copies its bytes into a NEW inode; a striped source's dest carries an identical map and every binding a SHARED +ref on BOTH owners (refcount 2) with nothing copied; a staged source and a directory refuse" {
+test "clone: an inline source copies its bytes into a NEW inode; a striped source's dest carries an identical map and every binding its own +ref (refcount 2) with nothing copied; a staged source and a directory refuse" {
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
@@ -14580,7 +14551,7 @@ test "clone: an inline source copies its bytes into a NEW inode; a striped sourc
     const dst_rec = (try h.fs.readLayout(dl)).?;
     defer testing.allocator.free(dst_rec.value);
     try testing.expectEqualSlices(u8, src_rec.value, dst_rec.value);
-    // refcount 1 → 2 per block, every record SHARED.
+    // refcount 1 → 2 per block: one record per owner.
     try testing.expectEqual(refs_before + 2, h.store.countKind(key.TREE_BLOCK_REFS));
     for ([_]u64{ 3, 9 }) |blk| {
         for ([_]u64{ gl, dl }) |owner| {
@@ -14588,7 +14559,7 @@ test "clone: an inline source copies its bytes into a NEW inode; a striped sourc
             const rk = key.blockRefKey(0x10, blk, owner, idx);
             const v = (try h.store.lookup(testing.allocator, key.TREE_BLOCK_REFS, &rk)).?;
             defer testing.allocator.free(v);
-            try testing.expect((try record.BlockRefValue.decode(v)).shared);
+            try testing.expect(!(try record.BlockRefValue.decode(v)).map_blob);
         }
     }
     // Refusals: a directory, a staged source.
@@ -14612,7 +14583,7 @@ test "clone: an inline source copies its bytes into a NEW inode; a striped sourc
     try testing.expectError(error.PermissionDenied, h.fs.cloneFile(&c, f, 1, ".stats"));
 }
 
-test "clone: tree-mapped (kvmap) source clones chunked across >512 blocks, skips unwritten, excludes swept residue, and writes SHARED +refs on both owners" {
+test "clone: tree-mapped (kvmap) source clones chunked across >512 blocks, skips unwritten, excludes swept residue, and writes one +ref per shared block" {
     var h: Harness = undefined;
     try h.init();
     defer h.deinit();
@@ -14677,7 +14648,7 @@ test "clone: tree-mapped (kvmap) source clones chunked across >512 blocks, skips
     try testing.expectEqual(@as(?Mapping, null), try kvmap.lookup(ms, testing.allocator, dl, 650, chunk));
     try testing.expectEqual(@as(?Mapping, null), try kvmap.lookup(ms, testing.allocator, dl, 750, chunk));
     try testing.expectEqual(@as(?Mapping, null), try kvmap.lookup(ms, testing.allocator, dl, 850, chunk));
-    // Exactly 601 new durable refs added, all SHARED on both src and dest.
+    // Exactly 601 new durable refs added, one record per owner.
     try testing.expectEqual(refs_before + 601, h.store.countKind(key.TREE_BLOCK_REFS));
     for ([_]struct { vol: u64, blk: u64, idx: u32 }{
         .{ .vol = 0x10, .blk = 10, .idx = 0 },
@@ -14688,7 +14659,7 @@ test "clone: tree-mapped (kvmap) source clones chunked across >512 blocks, skips
             const rk = key.blockRefKey(chk.vol, chk.blk, owner, chk.idx);
             const v = (try h.store.lookup(testing.allocator, key.TREE_BLOCK_REFS, &rk)).?;
             defer testing.allocator.free(v);
-            try testing.expect((try record.BlockRefValue.decode(v)).shared);
+            try testing.expect(!(try record.BlockRefValue.decode(v)).map_blob);
         }
     }
 }
@@ -14837,9 +14808,25 @@ test "FUSE_COPY_FILE_RANGE: inline copy, EOF, overlap EINVAL, flags EINVAL, dir 
         try testing.expectEqual(Mapping.wholeBlock(0x10, 1 * bs, 1), (try kvmap.lookup(ms, testing.allocator, dl, 40, bs)).?);
         try testing.expectEqual(Mapping.wholeBlock(0x10, 40 * bs, 1), (try kvmap.lookup(ms, testing.allocator, dl, 79, bs)).?);
 
+        // The holder counts no reference for the clone (a joined mount's two
+        // slots): nothing is shared, every pin goes back, the bytes are copied.
+        h.data.clone_share_refuse = true;
+        const cow1 = fuse_copy_file_range_cow_blocks.load();
+        const refs1 = h.store.countKind(key.TREE_BLOCK_REFS);
+        const pins1 = h.data.clone_pins;
+        const n = try h.create(1, "n", 0o644);
+        const r_no = h.call(.{ .copy_file_range = .{ .fh_in = 1, .off_in = 0, .nodeid_out = n, .fh_out = 2, .off_out = 0, .len = 2 * bs, .flags = 0 } }, src);
+        try testing.expectEqual(@as(?linux.E, null), r_no.errno());
+        try testing.expectEqual(pins1 + 2, h.data.clone_pins);
+        try testing.expectEqual(@as(u64, 2), h.data.clone_unpins);
+        try testing.expectEqual(cow1, fuse_copy_file_range_cow_blocks.load());
+        try testing.expectEqual(refs1, h.store.countKind(key.TREE_BLOCK_REFS));
+        try testing.expect(h.data.writes.items.len != 0);
+
         h.release(src);
         h.release(dst);
         h.release(e);
+        h.release(n);
     }
 }
 

@@ -228,6 +228,7 @@ const FamilyEcho = struct {
             .xv_guards => .{ .ok = .{ .xv_guards = .fresh } },
             .xv_release => .{ .ok = .{ .xv_release = .fresh } },
             .record_ship => .{ .ok = .{ .record_ship = .{ .kind = 0, .has_inode = 0, .inode = attrs } } },
+            .share_blocks => .{ .ok = .{ .share_blocks = verbs.Ack.fresh } },
             .free_blocks => |r| blk: {
                 const n = r.items.len;
                 @memset(scratch[0..n], 1);
@@ -361,6 +362,7 @@ test "four in-process daemons exchange every verb family's shape over the hub: e
     _ = try c.call(.{ .xv_guards = .{ .head = .{ .volume = 0, .n_inodes = 0, .n_dentries = 0, .reserved = 0, .scope = 5 }, .inodes = &.{}, .dentries_bytes = "" } });
     _ = try c.call(.{ .xv_release = .{ .volume = 0, .reserved = 0, .reserved2 = 0, .scope = 5, .ino = 9 } });
     _ = try c.call(.{ .record_ship = .{ .head = .{ .volume = 0, .kind = 3, .flags = 0, .name_len = 1, .n_proofs = 0, .value_len = 0, .ino = 9, .lease_epoch = 0, .setattr = .none }, .name = "a", .value = "" } });
+    _ = try c.call(.{ .share_blocks = .{ .head = .{ .volume = 0, .n = 1, .src_slot = 3, .dst_slot = 4, .src_g = 1, .dst_g = 1, .vol_tag = 11 }, .items = &.{5} } });
     const fv = try c.call(.{ .free_blocks = .{ .head = .{ .volume = 0, .n = 2, .lease_digest = 0, .vol_tag = 11, .lease_epoch = 0 }, .items = &objs } });
     try testing.expectEqual(@as(usize, 2), fv.free_blocks.verdicts.len);
     const ss = try c.call(.{ .supply_stripe_inos = .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .dir = 9, .mode = 0o755, .uid = 0, .gid = 0, .reserved2 = 0, .ts_ns = 1 }, .indices = &.{ 0, 1 } } });

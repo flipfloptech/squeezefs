@@ -1025,6 +1025,7 @@ pub const WirePlane = struct {
         // `bindDataPlanes` once the data plane is open.
         self.svc.register(.block_grant, .{ .ctx = self, .serve = &serveBlockGrant });
         self.svc.register(.return_blocks, .{ .ctx = self, .serve = &serveReturnBlocks });
+        self.svc.register(.share_blocks, .{ .ctx = self, .serve = &serveShareBlocks });
         self.svc.register(.free_blocks, .{ .ctx = self, .serve = &serveFreeBlocks });
         self.quota.register(&self.svc);
         self.listener = listener.Listener.start(gpa, io, bind, &self.svc, secret, .{ .env = env, .raw_cpus = raw_cpus, .nofile = listener.raiseNofile() }) catch |e| switch (e) {
@@ -2096,6 +2097,17 @@ pub const WirePlane = struct {
         const tag = req.payload.return_blocks.vol_tag;
         const h = hp.handlersOf(tag) orelse return self.unarmedVolume(tag);
         return wire_bind.HolderHandlers.serveReturn(h, req, scratch);
+    }
+
+    fn serveShareBlocks(ctx: *anyopaque, req: *const service.Request, scratch: []u8) service.Answer {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        const hp = switch (self.grantPlane()) {
+            .plane => |hp| hp,
+            .answer => |a| return a,
+        };
+        const tag = req.payload.share_blocks.head.vol_tag;
+        const h = hp.handlersOf(tag) orelse return self.unarmedVolume(tag);
+        return wire_bind.HolderHandlers.serveShare(h, req, scratch);
     }
 
     fn serveFreeBlocks(ctx: *anyopaque, req: *const service.Request, scratch: []u8) service.Answer {

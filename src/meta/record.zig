@@ -410,9 +410,11 @@ pub const BLOCK_REF_VALUE_VERSION: u8 = 1;
 /// bit0: this reference is the ino's indirect block-map blob (paired with
 /// `BLOCK_INDEX_MAP_BLOB` in the key).
 pub const BLOCK_REF_FLAG_MAP_BLOB: u8 = 1 << 0;
-/// bit1: the block is SHARED across slot trees through the clone protocol.
-pub const BLOCK_REF_FLAG_SHARED: u8 = 1 << 1;
-const BLOCK_REF_FLAGS_KNOWN: u8 = BLOCK_REF_FLAG_MAP_BLOB | BLOCK_REF_FLAG_SHARED;
+/// bit1, RETIRED: clones used to set it and nothing ever read it (the
+/// cross-slot index counts shared blocks). Volumes carry records with it,
+/// so a decode accepts and drops it; nothing writes it.
+const BLOCK_REF_FLAG_RETIRED_SHARED: u8 = 1 << 1;
+const BLOCK_REF_FLAGS_KNOWN: u8 = BLOCK_REF_FLAG_MAP_BLOB | BLOCK_REF_FLAG_RETIRED_SHARED;
 
 pub const BlockRefValueWire = extern struct {
     version: u8,
@@ -426,12 +428,10 @@ comptime {
 
 pub const BlockRefValue = struct {
     map_blob: bool,
-    shared: bool,
 
     pub fn encode(self: BlockRefValue) [BLOCK_REF_VALUE_LEN]u8 {
         var flags: u8 = 0;
         if (self.map_blob) flags |= BLOCK_REF_FLAG_MAP_BLOB;
-        if (self.shared) flags |= BLOCK_REF_FLAG_SHARED;
         return std.mem.toBytes(BlockRefValueWire{ .version = BLOCK_REF_VALUE_VERSION, .flags = flags, .reserved_le = .{ 0, 0 } });
     }
 
@@ -445,7 +445,6 @@ pub const BlockRefValue = struct {
         if (std.mem.readInt(u16, &w.reserved_le, .little) != 0) return error.Corrupt;
         return .{
             .map_blob = w.flags & BLOCK_REF_FLAG_MAP_BLOB != 0,
-            .shared = w.flags & BLOCK_REF_FLAG_SHARED != 0,
         };
     }
 };
@@ -1851,10 +1850,11 @@ test "xattr caps: value cap min(64 KiB, node_size/4); record cap adds the 256 B 
 }
 
 test "block-ref value is version ‖ flags ‖ reserved u16, 4 B; every refusal" {
-    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, &(BlockRefValue{ .map_blob = false, .shared = false }).encode());
-    try testing.expectEqualSlices(u8, &.{ 1, 1, 0, 0 }, &(BlockRefValue{ .map_blob = true, .shared = false }).encode());
-    try testing.expectEqualSlices(u8, &.{ 1, 3, 0, 0 }, &(BlockRefValue{ .map_blob = true, .shared = true }).encode());
-    try testing.expectEqual(BlockRefValue{ .map_blob = false, .shared = true }, try BlockRefValue.decode(&.{ 1, 2, 0, 0 }));
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, &(BlockRefValue{ .map_blob = false }).encode());
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 0, 0 }, &(BlockRefValue{ .map_blob = true }).encode());
+    // Bit 1 is retired: accepted on old volumes, dropped, never written.
+    try testing.expectEqual(BlockRefValue{ .map_blob = false }, try BlockRefValue.decode(&.{ 1, 2, 0, 0 }));
+    try testing.expectEqual(BlockRefValue{ .map_blob = true }, try BlockRefValue.decode(&.{ 1, 3, 0, 0 }));
     try testing.expectError(error.Corrupt, BlockRefValue.decode(&.{ 2, 0, 0, 0 }));
     try testing.expectError(error.Corrupt, BlockRefValue.decode(&.{ 1, 4, 0, 0 }));
     try testing.expectError(error.Corrupt, BlockRefValue.decode(&.{ 1, 0, 1, 0 }));
@@ -2951,7 +2951,7 @@ test "property: encode∘decode = id for every value codec under a deterministic
         try testing.expectEqualSlices(u8, x.name, xback.name);
         try testing.expectEqualSlices(u8, x.value, xback.value);
         // Block-ref value.
-        const brv: BlockRefValue = .{ .map_blob = r.boolean(), .shared = r.boolean() };
+        const brv: BlockRefValue = .{ .map_blob = r.boolean() };
         try testing.expectEqual(brv, try BlockRefValue.decode(&brv.encode()));
         // Block-map entries of every kind.
         const run_len = r.intRangeAtMost(u32, RUN_LEN_MIN, RUN_LEN_MAX);

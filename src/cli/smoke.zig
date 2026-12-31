@@ -20491,7 +20491,8 @@ test "smoke: THE FLEET'S MERGED BLOCK CENSUS — mount A + B JOINED with the fle
 /// How peer B's custody of the slot ends (or does not) before A deletes.
 const CrossSlotEnd = enum { holder_remounts, peer_leaves, peer_killed };
 /// What makes one block referenced from two slot trees.
-const CrossSlotBlock = enum { solo_pack, clone };
+/// (`member_clone`: made by a joined mount, across two slots of its own).
+const CrossSlotBlock = enum { solo_pack, clone, member_clone };
 
 /// B rewrites the attributes of `d0`'s files until it leases their slot
 /// (its rotor's 64 leases, then one more).
@@ -20514,6 +20515,8 @@ fn crossSlotRow(block: CrossSlotBlock, end: CrossSlotEnd) !void {
     try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
     var t_owner_text: [8]u8 = undefined;
     try rig.env.put("SQUEEZEFS_TEST_MEMBERSHIP_T_OWNER_MS", try std.fmt.bufPrint(&t_owner_text, "{d}", .{smoke_t_owner_ms}));
+    // The cloning member's leave hands its slots over: the next member asks at once.
+    if (block == .member_clone) try rig.env.put("SQUEEZEFS_DLM_RECALL_COOLDOWN_MS", "1");
     try rig.formatSet(true);
     try rig.createImage();
     try rig.mountAsSet(&.{});
@@ -20530,16 +20533,33 @@ fn crossSlotRow(block: CrossSlotBlock, end: CrossSlotEnd) !void {
     {
         const fill = switch (block) {
             .solo_pack => "for f in 0 1 2 3 4 5 6 7; do for d in 0 1 2 3 4 5 6 7; do dd if=\"$1/image\" of=d$d/f$f bs=64k skip=$((d * 8 + f)) count=1 status=none; done; done",
-            .clone => "dd if=\"$1/image\" of=d1/src bs=1M count=16 conv=fsync status=none; cp --reflink=auto d1/src d0/c",
+            .clone, .member_clone => "dd if=\"$1/image\" of=d1/src bs=1M count=16 conv=fsync status=none; cp --reflink=auto d1/src d0/c",
         };
         var script: std.Io.Writer.Allocating = .init(gpa);
         defer script.deinit();
         try script.writer.print("for d in 0 1 2 3 4 5 6 7; do mkdir d$d; setfattr -n user.squeezefs.gather -v 1 d$d; done; {s}; sync -f .; sha256sum d0/*[c1357] > \"$1/d0.sha\"; echo filled", .{fill});
-        const out = try rig.onMountTimed(script.written(), 60);
-        defer gpa.free(out);
-        try testing.expectEqualStrings("filled\n", out);
+        if (block == .member_clone) {
+            const m = try Peer.init(rig, "m");
+            defer m.deinit();
+            try m.spawnAsSet(&.{});
+            _ = try m.awaitReady();
+            const out = try m.onMountTimed(script.written(), 60);
+            defer gpa.free(out);
+            try testing.expectEqualStrings("filled\n", out);
+            // The row is about shared blocks: a byte copy would pass it empty.
+            const shared = try m.onMountTimed("grep -o '\"fuse_copy_file_range_cow_blocks\":[0-9]*' .stats | cut -d: -f2", 10);
+            defer gpa.free(shared);
+            try testing.expectEqualStrings("4\n", shared);
+            try m.umount();
+            try m.expectCleanExit("the cloning member's unmount");
+        } else {
+            const out = try rig.onMountTimed(script.written(), 60);
+            defer gpa.free(out);
+            try testing.expectEqualStrings("filled\n", out);
+        }
     }
-    try remount(rig);
+    // Not here: a remount counts every record of the slots at home.
+    if (block != .member_clone) try remount(rig);
     const b = try Peer.init(rig, "b");
     defer b.deinit();
     try b.spawnAsSet(&.{});
@@ -20602,6 +20622,12 @@ test "smoke: A SOLO PACK'S TENANTS SURVIVE THE RECOVERY OF A SLOT A KILLED PEER 
 
 test "smoke: A CLONE SURVIVES ITS SOURCE WHILE A PEER HOLDS THE CLONE'S SLOT — A alone clones d1/src to d0/c and remounts, B takes the clone's slot, A remounts, deletes the source and overwrites the space ⇒ the clone is byte-exact after a remount, fsck clean" {
     try crossSlotRow(.clone, .holder_remounts);
+}
+
+// A joined member's clone across two of ITS slots: the manager minted none of
+// it, so nothing there counts the block unless the member says so.
+test "smoke: A JOINED MOUNT'S CLONE SURVIVES ITS SOURCE — B clones d1/src to d0/c, two slots of its own, leaves, joins again and takes the clone's slot alone; A remounts, deletes the source and overwrites the space ⇒ the clone is byte-exact after a remount, fsck clean" {
+    try crossSlotRow(.member_clone, .holder_remounts);
 }
 
 /// The re-use row's set: two data volumes of three grant floors of 1 MiB

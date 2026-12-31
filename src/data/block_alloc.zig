@@ -1135,6 +1135,12 @@ pub const BlockAllocator = struct {
         return false;
     }
 
+    /// One more reference of an ALLOCATED block, tracked here or not (a
+    /// member's mint is not until something here must count it).
+    pub fn countReference(self: *BlockAllocator, idx: u64) void {
+        _ = self.cell(idx).refcount.fetchAdd(1, .acq_rel);
+    }
+
     pub fn refcount(self: *BlockAllocator, idx: u64) ?u32 {
         const n = Refcount.peek(&self.cell(idx).refcount);
         return if (n == 0) null else n;

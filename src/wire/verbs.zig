@@ -114,6 +114,7 @@ pub const Verb = enum(u16) {
     ship_write = 0x0307,
     merge_blocks = 0x0308,
     ship_fsync = 0x0309,
+    share_blocks = 0x030A,
     // ---- tokens 0x0400 ----
     token_grant = 0x0400,
     token_recall = 0x0401,
@@ -2077,6 +2078,15 @@ pub const ShipFsyncReply = extern struct {
 pub const FreeBlocksHead = extern struct { volume: u16, n: u16, lease_digest: u32, vol_tag: u64, lease_epoch: u64 };
 pub const FreeBlocksReq = HeadWithArray(FreeBlocksHead, u64, "n", std.math.maxInt(u16));
 
+/// A member's clone across two of its slots, before the clone is visible:
+/// both leases `(slot, g)` reference every block named. `Ack` = the holder
+/// counts them, durably.
+pub const ShareBlocksHead = extern struct { volume: u16, n: u16, src_slot: u16, dst_slot: u16, src_g: u32, dst_g: u32, vol_tag: u64 };
+/// 512 × 8 B = one 4 KiB frame: the clone's own transaction chunk is no
+/// larger (`kvmap.CROSSING_CHUNK`) or takes several.
+pub const SHARE_BLOCKS_MAX: usize = 512;
+pub const ShareBlocksReq = HeadWithArray(ShareBlocksHead, u64, "n", SHARE_BLOCKS_MAX);
+
 pub const FreeVerdict = enum(u8) { freed = 0, non_terminal = 1, refused = 2, stale = 3 };
 
 pub const FreeVerdictsHead = extern struct { n: u16, reserved: [6]u8 };
@@ -2146,6 +2156,7 @@ pub fn ReqType(comptime v: Verb) type {
         .xv_release => XvReleaseReq,
         .record_ship => RecordShipReq,
         .free_blocks => FreeBlocksReq,
+        .share_blocks => ShareBlocksReq,
         .supply_stripe_inos => SupplyStripeInosReq,
         .ship_write => ShipWriteReq,
         .merge_blocks => MergeBlocksReq,
@@ -2216,6 +2227,7 @@ pub fn RepType(comptime v: Verb) type {
         .xv_guards, .xv_release => Ack,
         .record_ship => RecordShipReply,
         .free_blocks => FreeVerdicts,
+        .share_blocks => Ack,
         .supply_stripe_inos => StripeInosSupplied,
         .ship_write => ShipWriteReply,
         .merge_blocks => MergeBlocksReply,
@@ -2683,6 +2695,9 @@ test "cross-owner payloads: a step with a name, the exact lookup, travelling gua
     _ = try roundTrip(FreeBlocksReq, .{ .head = .{ .volume = 0, .n = 3, .lease_digest = 0, .vol_tag = 11, .lease_epoch = 2 }, .items = &blocks });
     const fv = try roundTrip(FreeVerdicts, .{ .head = .{ .n = 3, .reserved = @splat(0) }, .verdicts = &.{ 0, 1, 2 } });
     try testing.expectEqual(@as(u8, 2), fv.verdicts[2]);
+    const sh = try roundTrip(ShareBlocksReq, .{ .head = .{ .volume = 0, .n = 3, .src_slot = 4, .dst_slot = 9, .src_g = 2, .dst_g = 7, .vol_tag = 11 }, .items = &blocks });
+    try testing.expectEqual(@as(u64, 7), sh.items[2]);
+    try testing.expectEqual(@as(u32, 7), sh.head.dst_g);
     var vb: Builder = .init(&buf);
     try (FreeVerdicts{ .head = .{ .n = 1, .reserved = @splat(0) }, .verdicts = &.{3} }).encode(&vb);
     try testing.expectError(error.Malformed, codec.decodePayload(FreeVerdicts, vb.written()));

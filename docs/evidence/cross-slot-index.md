@@ -18,10 +18,19 @@ holder's remount / the peer's leave / the peer's kill -9, and a clone across the
 slot's volume before the entry that grants the slot; turned back into the tree's references at its
 return; taken by the lessee's shipped free under the lease digest the free was judged with.
 
-**Models** (`cross_slot_model.zig`), each weakening failing: no digest; the probe ahead of the digest;
+**A member's own clone** (second landing). A joined mount clones across two of ITS slots: the manager
+minted none of it and counted nothing. Red on `4aec2596`: B clones, leaves, joins again and takes the
+clone's slot alone; A remounts, counts the source only, deletes it, and the clone's 16 MiB read as
+zeros. Now B asks first (`ShareBlocks`, up to 512 blocks a call): A takes a token for both slots,
+durable before it answers, and B publishes after it, both slots held from before the ask. No answer:
+the bytes are copied. A mount's clones within one slot, and the manager's own, send nothing. The
+SHARED bit on the references, which nothing ever read, is gone (old records still decode).
+
+**Models** (`cross_slot_model.zig`), each weakening failing: the clone published before the ask, or
+the ask answered before the record; no digest; the probe ahead of the digest;
 the member's lease word ahead of its tree; the grant's entry ahead of the token's record.
 
-**Green**: the four rows, fsck clean after each; the unit suite.
+**Green**: the five rows, fsck clean after each; the unit suite.
 
 **Existing volumes** need no conversion: tokens are taken at a slot's next grant. The wire changed
 (`FreeBlocks` carries the digest), so every mount of a set runs this version. Files already damaged

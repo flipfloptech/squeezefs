@@ -373,6 +373,12 @@ pub const Tokens = struct {
         return if (std.mem.allEqual(u64, &r.bits, 0)) null else r.bits;
     }
 
+    pub fn owesAny(self: *Tokens) bool {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.dirty.count() != 0;
+    }
+
     /// The records owed a rewrite whose slot `homes` answers for (each
     /// volume writes its own slots'), `out.len` at most, in no order; they
     /// stay owed until `settle`.

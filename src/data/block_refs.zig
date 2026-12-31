@@ -4,8 +4,8 @@
 //! `meta/backend.KvBackend` is one binding, the RAM store below is the test's.
 //!
 //! ONE record per REFERENCE: key `06 ‖ vol_tag ‖ block_idx ‖ owner_ino ‖
-//! block_index` (`meta/key.zig`), value `{version 1, flags(bit0 map blob,
-//! bit1 SHARED), reserved 0}` (`meta/record.zig`). `refcount(block)` is the
+//! block_index` (`meta/key.zig`), value `{version 1, flags(bit0 map
+//! blob), reserved 0}` (`meta/record.zig`). `refcount(block)` is the
 //! population of the `(vol_tag, block_idx)` prefix — ONE range probe
 //! (`block_ref_probes`). WHY not a count (an RMW across two inos with no
 //! common lock loses increments) and not a delta (a Δ with no base folds to
@@ -16,8 +16,8 @@
 //! old_map, new_map)` is the ONE site the layout publish calls (the
 //! `RefsSeam` `data/layout.zig` installs) — per index whose binding changed
 //! `+new`/`−prev`, an idempotent re-bind nothing, every `(released r,
-//! taken r)` pair over ONE reference cancelled so a passthrough clip never
-//! strips a durable SHARED bit. Measured on the reference: 40.1 ns per +1,
+//! taken r)` pair over ONE reference cancelled so a passthrough clip
+//! journals nothing. Measured on the reference: 40.1 ns per +1,
 //! 51.8 ns per +1/−1, 46 B of journal per reference; the port's frame is
 //! `recordFrameLen(29, 4)` = 50 B (the 16 B v4 header plus the tree tag
 //! byte the spec's 49 omitted — the tie test restates the arithmetic).
@@ -130,17 +130,10 @@ pub const RefOp = struct {
     ref: Reference,
     /// `true` = Put (taken), `false` = Delete (released).
     take: bool,
-    /// The SHARED bit rides a taken record (the clone protocol); never set
-    /// on a release.
-    shared: bool = false,
 };
 
 pub fn taken(ref: Reference) RefOp {
     return .{ .ref = ref, .take = true };
-}
-
-pub fn takenShared(ref: Reference) RefOp {
-    return .{ .ref = ref, .take = true, .shared = true };
 }
 
 pub fn released(ref: Reference) RefOp {
@@ -149,9 +142,7 @@ pub fn released(ref: Reference) RefOp {
 
 /// Drop every `(released r, taken r)` pair over ONE reference (a
 /// passthrough clip `bk:off:len → bk:off:len'` re-binds the same block):
-/// the record survives UNCHANGED, where a from-scratch re-Put would strip
-/// a durable SHARED bit. A `takenShared` is never cancelled (its bit is
-/// the point). In place; returns the surviving length (REFS:L298-343).
+/// the record survives as it is, so nothing is journaled. In place; returns the surviving length (REFS:L298-343).
 pub fn cancelSameReferencePairs(ops: []RefOp) usize {
     if (ops.len > MAX_CANCEL_OPS) return ops.len;
     var cancelled: CancelSet = .empty;
@@ -161,7 +152,7 @@ pub fn cancelSameReferencePairs(ops: []RefOp) usize {
         var j: usize = 0;
         while (j < ops.len) : (j += 1) {
             if (j == i or cancelled.isSet(j)) continue;
-            if (ops[j].take and !ops[j].shared and ops[j].ref.eql(ops[i].ref)) {
+            if (ops[j].take and ops[j].ref.eql(ops[i].ref)) {
                 cancelled.set(i);
                 cancelled.set(j);
                 break;
@@ -192,7 +183,7 @@ pub fn stageOps(tx: *KvTx, ops: []const RefOp) Allocator.Error!void {
     for (ops) |op| {
         const k = op.ref.encodeKey();
         if (op.take) {
-            const v = record.BlockRefValue{ .map_blob = op.ref.isMapBlob(), .shared = op.shared };
+            const v = record.BlockRefValue{ .map_blob = op.ref.isMapBlob() };
             try tx.stagePut(key.TREE_BLOCK_REFS, &k, &v.encode());
             stats.meta_kv_block_refs_staged.inc();
         } else {
@@ -214,7 +205,6 @@ pub const Binding = struct {
     block_index: u32,
     vol_tag: u64,
     block_idx: u64,
-    shared: bool = false,
 
     fn sameBlock(a: Binding, b: Binding) bool {
         return a.vol_tag == b.vol_tag and a.block_idx == b.block_idx;
@@ -227,8 +217,7 @@ pub const Binding = struct {
 
 /// `block_ref_ops_for_map_swap(old, new)`: both ascending by `block_index`
 /// (the canonical map order); `+new`/`−prev` per index whose binding
-/// changed, nothing for an idempotent re-bind, a SHARED new binding always
-/// re-Put (RT:L9224-9251). Appends to `out`.
+/// changed, nothing for an idempotent re-bind (RT:L9224-9251). Appends to `out`.
 pub fn mapSwapOps(gpa: Allocator, ino: u64, old: []const Binding, new: []const Binding, out: *std.ArrayList(RefOp)) Allocator.Error!void {
     var i: usize = 0;
     var j: usize = 0;
@@ -237,15 +226,13 @@ pub fn mapSwapOps(gpa: Allocator, ino: u64, old: []const Binding, new: []const B
             try out.append(gpa, released(old[i].ref(ino)));
             i += 1;
         } else if (i == old.len or new[j].block_index < old[i].block_index) {
-            try out.append(gpa, if (new[j].shared) takenShared(new[j].ref(ino)) else taken(new[j].ref(ino)));
+            try out.append(gpa, taken(new[j].ref(ino)));
             j += 1;
         } else {
             assert(old[i].block_index == new[j].block_index);
             if (!old[i].sameBlock(new[j])) {
                 try out.append(gpa, released(old[i].ref(ino)));
-                try out.append(gpa, if (new[j].shared) takenShared(new[j].ref(ino)) else taken(new[j].ref(ino)));
-            } else if (new[j].shared and !old[i].shared) {
-                try out.append(gpa, takenShared(new[j].ref(ino)));
+                try out.append(gpa, taken(new[j].ref(ino)));
             }
             i += 1;
             j += 1;
@@ -983,14 +970,12 @@ test "the journal cost of ONE reference is the framed record: tag + 16 B header 
 test "same_reference_pairs_cancel_and_nothing_else_moves" {
     const r1: Reference = .{ .vol_tag = 1, .block_idx = 9, .owner_ino = 5, .block_index = 0 };
     const r2: Reference = .{ .vol_tag = 1, .block_idx = 10, .owner_ino = 5, .block_index = 1 };
-    var ops = [_]RefOp{ released(r1), taken(r2), taken(r1), released(r2), takenShared(r2) };
+    const r3: Reference = .{ .vol_tag = 1, .block_idx = 10, .owner_ino = 6, .block_index = 1 };
+    var ops = [_]RefOp{ released(r1), taken(r2), taken(r1), released(r2), taken(r3) };
     const n = cancelSameReferencePairs(&ops);
-    // (−r1, +r1) cancel; (+r2, −r2) cancel; the shared take of r2 survives.
+    // (−r1, +r1) cancel; (+r2, −r2) cancel; another owner's take of the same block survives.
     try testing.expectEqual(@as(usize, 1), n);
-    try testing.expect(ops[0].shared and ops[0].take and ops[0].ref.eql(r2));
-    // A shared take is never cancelled against a release.
-    var ops2 = [_]RefOp{ released(r1), takenShared(r1) };
-    try testing.expectEqual(@as(usize, 2), cancelSameReferencePairs(&ops2));
+    try testing.expect(ops[0].take and ops[0].ref.eql(r3));
 }
 
 test "stageRefs: a map swap stages +new/−prev per changed index in the SAME tx; a re-bind stages nothing; the indirect blob carries its own reference" {
@@ -1015,7 +1000,7 @@ test "stageRefs: a map swap stages +new/−prev per changed index in the SAME tx
             .put => {
                 takes += 1;
                 const v = try record.BlockRefValue.decode(s.value);
-                try testing.expect(!v.map_blob and !v.shared);
+                try testing.expect(!v.map_blob);
             },
             .delete => try testing.expectEqual(@as(usize, 0), s.value.len),
             .delta => unreachable,
@@ -1030,14 +1015,6 @@ test "stageRefs: a map swap stages +new/−prev per changed index in the SAME tx
     try testing.expect((try record.BlockRefValue.decode(blob.value)).map_blob);
     try stageMapBlobRef(&t, 77, 0x10, 501, 501); // unchanged: nothing
     try testing.expectEqual(@as(usize, 6), t.staged.items.len);
-    // A SHARED new binding over the same block re-Puts with the bit.
-    var t2 = KvTx.init(gpa, @src());
-    defer t2.deinit();
-    var shared_new = [_]Binding{bind(0, 100)};
-    shared_new[0].shared = true;
-    try stageRefs(&t2, 77, &.{bind(0, 100)}, &shared_new);
-    try testing.expectEqual(@as(usize, 1), t2.staged.items.len);
-    try testing.expect((try record.BlockRefValue.decode(t2.staged.items[0].value)).shared);
 }
 
 test "refcount(block) is ONE range probe over the (vol_tag, block_idx) prefix; a malformed record refuses the population" {
@@ -1056,7 +1033,7 @@ test "refcount(block) is ONE range probe over the (vol_tag, block_idx) prefix; a
     try testing.expectEqual(@as(u32, 0), try refcount(store, gpa, 0x11, 42));
     try testing.expectEqual(probes + 4, stats.block_ref_probes.load());
     // The half-open bound: a record at the NEXT block's first key is not ours.
-    try ram.put(&key.blockRefKey(0x10, 43, 0, 0), &(record.BlockRefValue{ .map_blob = false, .shared = false }).encode());
+    try ram.put(&key.blockRefKey(0x10, 43, 0, 0), &(record.BlockRefValue{ .map_blob = false }).encode());
     try testing.expectEqual(@as(u32, 2), try refcount(store, gpa, 0x10, 42));
     // The population: 4 records; the volume next door is empty and declines.
     var idxs: std.ArrayList(u64) = .empty;
@@ -1078,7 +1055,7 @@ test "the population scan resumes past SCAN_PAGE records with a cursor the store
     const n: u64 = SCAN_PAGE + 7;
     var i: u64 = 0;
     while (i < n) : (i += 1) {
-        try ram.put(&key.blockRefKey(0x10, i % 300, 100 + i / 300, @intCast(i)), &(record.BlockRefValue{ .map_blob = false, .shared = false }).encode());
+        try ram.put(&key.blockRefKey(0x10, i % 300, 100 + i / 300, @intCast(i)), &(record.BlockRefValue{ .map_blob = false }).encode());
     }
     var idxs: std.ArrayList(u64) = .empty;
     defer idxs.deinit(gpa);
@@ -1250,7 +1227,7 @@ test "C8 oracle: a healthy volume has no drift; the raw comparison convicts noth
 
     // Drift both ways: a stale record for ino 7 on block 43 (durable 2 vs derived 1),
     // and ino 5 names block 44 with no record (durable 0 vs derived 1).
-    try ram.put(&key.blockRefKey(0x10, 43, 7, 3), &(record.BlockRefValue{ .map_blob = false, .shared = false }).encode());
+    try ram.put(&key.blockRefKey(0x10, 43, 7, 3), &(record.BlockRefValue{ .map_blob = false }).encode());
     const owners2 = [_]OwnerBindings{
         .{ .ino = 5, .bindings = &.{ bind(0, 42), bind(1, 43), bind(2, 44) } },
         .{ .ino = 6, .bindings = &.{bind(0, 42)}, .map_blob = 90 },

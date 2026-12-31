@@ -3162,7 +3162,7 @@ pub const DataPlane = struct {
                 for (bits, 0..) |w0, wi| {
                     var w = w0;
                     while (w != 0) : (w &= w - 1) {
-                        const idx = k.chunk * cross_slot.CHUNK_BLOCKS + wi * 64 + @ctz(w);
+                        const idx = k.chunk * cross_slot.CHUNK_BLOCKS + wi * cross_slot.WORD_BITS + @ctz(w);
                         if (try self.cross.take(k.slot, view.g, vol_tag, idx, false)) try idxs.append(self.gpa, idx);
                         cross_slot.stats.cross_slot_tokens_recovered.inc();
                     }

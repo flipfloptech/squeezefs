@@ -1250,7 +1250,7 @@ pub const BlockAllocator = struct {
     pub fn pinUncounted(self: *BlockAllocator, idx: u64) void {
         const M = struct {
             fn pin(cur: u32, _: u32) ?u32 {
-                return cur +| (1 << 24);
+                return cur +| (1 << 24); // more than one block's references, 256 times over before a u32 ends
             }
         };
         _ = self.moveCount(idx, 1, M.pin);

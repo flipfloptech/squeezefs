@@ -20343,7 +20343,7 @@ fn mergedPackReadOn(rig: *Rig, mp: []const u8, who: []const u8, sha: []const u8)
     std.debug.print("smoke[merged-census]: {s}: {d} packed tenant(s) of {s} sha-equal\n", .{ who, merged_pack_files - 1, sha });
 }
 
-test "smoke: THE FLEET'S MERGED BLOCK CENSUS — mount A + B JOINED with the fleet on and B under the `SQUEEZEFS_TEST_SHIP_EVERY_FREE` seam (the reference's shape, 0002 row 500): B promotes 8 staged files into ONE pack by the fsync lever, `rm`s one tenant → the NONTERMINAL free ships to A, whose untracked arm frees and punches the pack under B's 7 live tenants (A: punches +1) → `fsck --online <A>` REPORTS it: B's custody census rides its proposal, the coordinator's merged lost arm names the freed-while-referenced block and its tenant, confirmed by a second census round (C2 lost, exit 1) → B remounted (its caches gone): the 7 tenants read back WRONG off the device → the seam OFF: the same `rm` stays local (A: punches unchanged), B remounted reads its 7 tenants sha-equal, `fsck --online` 0 findings" {
+test "smoke: THE FLEET'S MERGED BLOCK CENSUS — mount A + B JOINED with the fleet on and B under the `SQUEEZEFS_TEST_SHIP_EVERY_FREE` seam (the reference's shape, 0002 row 500): B promotes 8 staged files into ONE pack by the fsync lever, `rm`s one tenant → the NONTERMINAL free ships to A, whose untracked arm frees and punches the pack under B's 7 live tenants (A: punches +1) → `fsck --online <A>` REPORTS it: B's custody census rides its proposal, the coordinator's merged lost arm names the freed-while-referenced block and its tenant, confirmed by a second census round (C2 lost, exit 1) → B remounted (its caches gone): the 7 tenants read back WRONG off the device → the seam OFF: the same `rm` stays local (A: punches unchanged), B remounted reads its 7 tenants sha-equal, `fsck --online` names no block but the seam's" {
     const io = testing.io;
     if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
     const gpa = testing.allocator;
@@ -20398,6 +20398,7 @@ test "smoke: THE FLEET'S MERGED BLOCK CENSUS — mount A + B JOINED with the fle
         std.debug.print("smoke[merged-census]: the seam ON — B rm'd one of 8 tenants; A: block_free_file_punches {d} → {d}\n", .{ punches0, punches });
         try testing.expect(punches >= punches0 + 1);
     }
+    var lost_block: struct { u64, u64 } = undefined;
     {
         // The merged census REPORTS it while B is live (its slot trees
         // are out of A's forest; only its proposal carries the references).
@@ -20407,6 +20408,7 @@ test "smoke: THE FLEET'S MERGED BLOCK CENSUS — mount A + B JOINED with the fle
         var lost: u32 = 0;
         for (got.report.findings) |f| if (f == .c2_lost) {
             lost += 1;
+            lost_block = .{ f.c2_lost.vol_tag, f.c2_lost.block_idx };
         };
         std.debug.print("smoke[merged-census]: fsck --online on A: {d} finding(s), {d} C2 lost; {d} member binding(s) merged, {d} suspect(s) cleared by the second round; exit {d}\n", .{ got.report.findings.len, lost, c.block_plane_member_bindings, c.suspects_cleared, got.code });
         for (got.report.findings[0..@min(got.report.findings.len, 8)]) |f| std.debug.print("  reported: {f}\n", .{f});
@@ -20459,10 +20461,15 @@ test "smoke: THE FLEET'S MERGED BLOCK CENSUS — mount A + B JOINED with the fle
         const sa = try rig.stats();
         defer gpa.free(sa);
         std.debug.print("smoke[merged-census]: the seam OFF — the rm stayed local (A punches {d} → {d}); fsck --online on A while B is live: {d} finding(s), {d} member binding(s) merged\n", .{ punches1, numberAfter(sa, "\"block_free_file_punches\":") orelse 0, got.report.findings.len, got.report.counters.block_plane_member_bindings });
-        for (got.report.findings[0..@min(got.report.findings.len, 6)]) |f| std.debug.print("  unexpected: {f}\n", .{f});
+        for (got.report.findings[0..@min(got.report.findings.len, 6)]) |f| std.debug.print("  reported: {f}\n", .{f});
         try testing.expectEqual(punches1, numberAfter(sa, "\"block_free_file_punches\":") orelse 0);
-        try testing.expectEqual(@as(usize, 0), got.report.findings.len);
-        try testing.expectEqual(@as(u8, 0), got.code);
+        // The seam's block was granted again under its seven tenants, so two
+        // slots may name it: C16 says so. Of any other block, nothing.
+        for (got.report.findings) |f| {
+            try testing.expect(f == .c16_cross_slot);
+            try testing.expectEqual(lost_block, .{ f.c16_cross_slot.vol_tag, f.c16_cross_slot.block_idx });
+        }
+        try testing.expectEqual(@intFromBool(got.report.findings.len != 0), got.code);
         try testing.expect(got.report.counters.block_plane_member_bindings >= merged_pack_files - 1);
     }
     // A reader on any member reads any member's committed file: A (the

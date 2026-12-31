@@ -141,15 +141,6 @@ src/data/sym_planes/block_grant.zig:981 | 64 | 9d146634d7877624 | OWED: derive i
 src/data/sym_planes/block_grant.zig:997 | 64 | 6d4b5208df6bc16a | a percentage — OWED: derive it (charter §1.5) or document the measured reason
 src/data/sym_planes/block_grant.zig:1001 | 64 | bc53a4096ff8c89d | a percentage — OWED: derive it (charter §1.5) or document the measured reason
 src/data/sym_planes/block_grant.zig:1009 | 64 | 9127915553fb8ef7 | a percentage — OWED: derive it (charter §1.5) or document the measured reason
-src/data/sym_planes/clone_protocol.zig:285 | 3 | 5777ef9c24427b9e | OWED: derive it or document it on the line (charter §1.5)
-src/data/sym_planes/clone_protocol.zig:315 | 4 | 410ee4943267b37b | a table entry (switch/range arm) — the codec or classification table
-src/data/sym_planes/clone_protocol.zig:316 | 3 | 39d0e527fae77e41 | a table entry (switch/range arm) — the codec or classification table
-src/data/sym_planes/clone_protocol.zig:317 | 6 | 225759b1c9bb578e | a table entry (switch/range arm) — the codec or classification table
-src/data/sym_planes/clone_protocol.zig:360 | 4 | bb1d06266331427c | OWED: derive it or document it on the line (charter §1.5)
-src/data/sym_planes/clone_protocol.zig:379 | 3 | 0196928a5a2e1eb4 | a table entry (switch/range arm) — the codec or classification table
-src/data/sym_planes/clone_protocol.zig:398 | 3 | 7ab1e92dd5fc7466 | OWED: derive it or document it on the line (charter §1.5)
-src/data/sym_planes/clone_protocol.zig:402 | 4 | b58277818e3b2788 | OWED: derive it or document it on the line (charter §1.5)
-src/data/sym_planes/clone_protocol.zig:411 | 6 | 8ee24c9901dcdcc1 | OWED: derive it or document it on the line (charter §1.5)
 src/data/sym_planes/custody.zig:438 | 4 | 3a1f009139948e24 | OWED: derive it or document it on the line (charter §1.5)
 src/data/sym_planes/custody.zig:468 | 3 | 854cd0e06fb150fe | OWED: derive it or document it on the line (charter §1.5)
 src/data/sym_planes/custody.zig:472 | 4 | f0c635f1e686bad2 | OWED: derive it or document it on the line (charter §1.5)
@@ -170,7 +161,6 @@ src/data/sym_planes/records.zig:84 | 16 | 4349a49ce10bfe4b | OWED: derive it or 
 src/data/sym_planes/records.zig:85 | 16 | 1f06874081f08d81 | OWED: derive it or document it on the line (charter §1.5)
 src/data/sym_planes/records.zig:86 | 0x11 | c379f8ffe9ab1c34 | an encoding constant (magic, mask, flag bit, hash seed) — OWED: name it or document the table
 src/data/sym_planes/records.zig:87 | 0x12 | 7740c011036b4c60 | an encoding constant (magic, mask, flag bit, hash seed) — OWED: name it or document the table
-src/data/sym_planes/records.zig:153 | 4 | e55edd1e7f1b96f8 | OWED: derive it or document it on the line (charter §1.5)
 src/data/transform.zig:737 | 255 | 6ba2a0cfe7a8a09a | OWED: derive it or document it on the line (charter §1.5)
 src/data/transform.zig:867 | 255 | 4d0ce489f0d81958 | OWED: derive it or document it on the line (charter §1.5)
 src/data/write_pipeline.zig:379 | 16 | aad51832e11952a3 | OWED: derive it or document it on the line (charter §1.5)

@@ -37,17 +37,19 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const counters = @import("../../core/counters.zig");
+const fuzzkit = @import("../../core/fuzzkit.zig");
 const jc = @import("../../meta/journal_core.zig");
 const key = @import("../../meta/key.zig");
 
 /// Blocks per record: 128 B of bits is one journal record of ≈ 180 B for a
 /// lone clone's token and 1.4 bits a token for a volume of solo packs.
 pub const CHUNK_BLOCKS: u64 = 1024;
-pub const WORDS: usize = CHUNK_BLOCKS / 64;
+pub const WORD_BITS: u64 = @bitSizeOf(u64);
+pub const WORDS: usize = CHUNK_BLOCKS / WORD_BITS;
 pub const Bits = [WORDS]u64;
 
-pub const KEY_LEN: usize = 1 + 2 + 8 + 8;
-pub const VALUE_LEN: usize = 8 + CHUNK_BLOCKS / 8;
+pub const KEY_LEN: usize = 1 + @sizeOf(u16) + 2 * @sizeOf(u64);
+pub const VALUE_LEN: usize = (1 + WORDS) * @sizeOf(u64);
 const VERSION: u8 = 1;
 
 pub const stats = struct {
@@ -136,10 +138,10 @@ pub const Lease = struct { slot: u16, g: u32 };
 pub fn digestOf(leases: []const Lease) u32 {
     var sum: u64 = 0;
     for (leases) |l| {
-        const x: u64 = (@as(u64, l.slot) << 32 | l.g) + 1;
+        const x: u64 = (@as(u64, l.slot) << @bitSizeOf(u32) | l.g) + 1;
         sum +%= std.hash.int(x);
     }
-    return @truncate(sum ^ (sum >> 32));
+    return @truncate(sum ^ (sum >> @bitSizeOf(u32)));
 }
 
 // ---------------------------------------------------------------------------
@@ -158,11 +160,11 @@ const BlockKey = struct { vol_tag: u64, idx: u64 };
 const LATE_MAX: usize = 4096;
 
 inline fn wordOf(idx: u64) usize {
-    return @intCast((idx % CHUNK_BLOCKS) / 64);
+    return @intCast((idx % CHUNK_BLOCKS) / WORD_BITS);
 }
 
 inline fn maskOf(idx: u64) u64 {
-    return @as(u64, 1) << @intCast(idx % 64);
+    return @as(u64, 1) << @intCast(idx % WORD_BITS);
 }
 
 pub const Tokens = struct {
@@ -335,7 +337,7 @@ pub const Tokens = struct {
             for (e.value_ptr.items[i].bits, 0..) |w0, wi| {
                 var w = w0;
                 while (w != 0) : (w &= w - 1) {
-                    const idx = e.key_ptr.chunk * CHUNK_BLOCKS + wi * 64 + @ctz(w);
+                    const idx = e.key_ptr.chunk * CHUNK_BLOCKS + wi * WORD_BITS + @ctz(w);
                     if (each(ctx, e.key_ptr.vol_tag, idx) and self.late.count() < LATE_MAX) self.late.put(self.gpa, .{ .vol_tag = e.key_ptr.vol_tag, .idx = idx }, {}) catch {};
                     stats.cross_slot_tokens.sub(1);
                 }
@@ -529,4 +531,15 @@ test "the lease digest is order-free and moves with every grant, release and gen
     try testing.expect(digestOf(&a) != digestOf(a[0..1]));
     try testing.expect(digestOf(&a) != digestOf(&.{ .{ .slot = 3, .g = 2 }, .{ .slot = 9, .g = 4 } }));
     try testing.expect(digestOf(&.{}) != digestOf(a[0..1]));
+}
+
+fn recordFuzz(_: void, smith: *std.testing.Smith) !void {
+    var buf: [2 * VALUE_LEN]u8 = undefined;
+    const raw = buf[0..smith.slice(&buf)];
+    if (decodeKey(raw)) |k| try testing.expectEqualSlices(u8, raw, &encodeKey(k)) else |_| {}
+    if (decodeValue(raw)) |bits| try testing.expectEqualSlices(u8, raw, &encodeValue(&bits)) else |_| {}
+}
+
+test "fuzz: the token record's decoders are total and encode∘decode is the identity" {
+    try fuzzkit.fuzz({}, recordFuzz, .{});
 }

@@ -34,7 +34,8 @@ the member's lease word ahead of its tree; the grant's entry ahead of the token'
 
 **Existing volumes** need no conversion: tokens are taken at a slot's next grant. The wire changed
 (`FreeBlocks` carries the digest), so every mount of a set runs this version. Files already damaged
-stay damaged, and fsck cannot name them.
+stay damaged. Fsck cannot name them, but for one case: a freed block granted again under another slot,
+while both slots are in use, is C16 online (the merged-census row meets it).
 
 **C16** is now the check of this law in the merged block plane: a member's reference in a slot no
 token stands for, or an uncounted block of two slots.

@@ -90,6 +90,7 @@ const alloc_lease = @import("../../data/sym_planes/alloc_lease.zig");
 const plane_arm = @import("../../data/sym_planes/plane_arm.zig");
 const wire_bind = @import("../../data/sym_planes/wire_bind.zig");
 const block_grant = @import("../../data/sym_planes/block_grant.zig");
+const cross_slot = @import("../../data/sym_planes/cross_slot.zig");
 const data_bitmap = @import("../../data/sym_planes/data_bitmap.zig");
 const sym_records = @import("../../data/sym_planes/records.zig");
 const kvda_home = @import("kvda_home.zig");
@@ -1823,7 +1824,7 @@ pub const WirePlane = struct {
                 refs[i] = g.refs;
                 holds[i] = .{ .refs = refs[i].slice(), .already = g.already };
             }
-            const hp = plane_arm.HolderPlane.create(gpa, self.io, dp, .{ .ctx = self, .isMember = &isMemberFn, .liveWriters = &liveWritersFn, .foreignSlots = &foreignSlotsFn }, kv.home(), terms, holds, m.owner.memberCount() + 1) catch |e| return switch (e) {
+            const hp = plane_arm.HolderPlane.create(gpa, self.io, dp, .{ .ctx = self, .isMember = &isMemberFn, .liveWriters = &liveWritersFn, .foreignSlots = &foreignSlotsFn, .leasesOf = &leasesOfFn }, kv.home(), terms, holds, m.owner.memberCount() + 1) catch |e| return switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Io, error.Corrupt => error.Io,
             };
@@ -2051,6 +2052,18 @@ pub const WirePlane = struct {
         const self: *WirePlane = @ptrCast(@alignCast(ctx));
         const table = self.set.volumes[0].slots.table;
         return table.leasedCount() -| table.heldCount(slots_lt.MANAGER);
+    }
+
+    /// The slot leases of the member a session authenticated, volume by
+    /// volume (its appender id is each volume's own).
+    fn leasesOfFn(ctx: *anyopaque, peer: verbs.WireIdentity, out: *std.ArrayList(cross_slot.Lease)) bool {
+        const self: *WirePlane = @ptrCast(@alignCast(ctx));
+        for (self.set.volumes) |be| {
+            const s = be.sym orelse return false;
+            const id = s.manager.appenderOfIdentity(.{ .node_token = peer.node_token, .mount_slot = peer.mount_slot }) orelse continue;
+            be.slots.leasesOf(self.gpa, id, out) catch return false;
+        }
+        return true;
     }
 
     /// A grant is served to a live member of the home shard (or the

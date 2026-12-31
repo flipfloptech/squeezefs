@@ -919,7 +919,7 @@ pub const WritePath = struct {
 
     /// RAM-only: a block is HELD iff custody exists (parked, overlay, epoch),
     /// the write can land IN PLACE (passthrough ∧ undecorated whole-block
-    /// ∧ active volume ∧ `refcount == 1 ∧ !SHARED`) or the file holds a
+    /// ∧ active volume ∧ `refcount == 1 ∧ !ELSEWHERE`) or the file holds a
     /// RESERVED block there it owns alone (a fallocate reservation lands in
     /// place, charter §6.6 — on any volume class: the whole image is
     /// written); a hole below EOF holds nothing; a cache miss answers
@@ -935,14 +935,14 @@ pub const WritePath = struct {
                 const v = self.vols.byTag(r.vol_tag) orelse return true;
                 if (!v.isActive()) return true;
                 const idx = v.alloc.idxOf(r.offset);
-                if (v.alloc.refcount(idx) != 1 or v.alloc.isShared(idx)) return true;
+                if (v.alloc.refcount(idx) != 1 or v.alloc.isElsewhere(idx)) return true;
                 continue;
             }
             const m = self.map.lookup(ino, b) orelse return true;
             const v = self.vols.byTag(m.vol_tag) orelse return true;
             if (!v.passthrough or !m.whole_block or !v.isActive()) return true;
             const idx = v.alloc.idxOf(m.offset);
-            if (v.alloc.refcount(idx) != 1 or v.alloc.isShared(idx)) return true;
+            if (v.alloc.refcount(idx) != 1 or v.alloc.isElsewhere(idx)) return true;
         }
         return false;
     }
@@ -3302,7 +3302,7 @@ fn recycledEofBlock(w: *World, ino: u64, eof: u64, shared: bool, transformed: bo
     var held_gen: u62 = 0;
     try w.f.dev.seam().vtable.write(&w.f.dev, b.vol_tag, b.offset, &image, &held_gen);
     w.f.map.files.getPtr(ino).?.size = eof;
-    if (shared) w.f.alloc_a.markShared(w.f.alloc_a.idxOf(b.offset));
+    if (shared) w.f.alloc_a.markElsewhere(w.f.alloc_a.idxOf(b.offset));
     w.f.dev.resetLedger();
     return b;
 }

@@ -269,23 +269,6 @@ pub fn dirRename(req: verbs.DirRenameReq) Verdict {
     return if (req.volume == 0) .ok else reject(.not_volume_zero);
 }
 
-fn blockInVolume(block_idx: u64, dv: ?DataVolumeBounds) Verdict {
-    const d = dv orelse return reject(.vol_tag_unknown);
-    return if (block_idx < d.blocks) .ok else reject(.block_past_capacity);
-}
-
-pub fn markShared(req: verbs.MarkSharedReq, dv: ?DataVolumeBounds) Verdict {
-    return blockInVolume(req.block_idx, dv);
-}
-
-pub fn shareBlock(req: verbs.ShareBlockReq, dv: ?DataVolumeBounds) Verdict {
-    return blockInVolume(req.head.block_idx, dv);
-}
-
-pub fn releaseShared(req: verbs.ReleaseSharedReq, dv: ?DataVolumeBounds) Verdict {
-    return blockInVolume(req.block_idx, dv);
-}
-
 /// `held_unconsumed` is a claim about the writer's own window: it can
 /// never exceed the volume.
 pub fn blockGrant(req: verbs.BlockGrantReq, dv: ?DataVolumeBounds) Verdict {
@@ -589,9 +572,6 @@ test "slots, offers, dir_rename, the clone and allocation bounds" {
     try expectRejected(.not_volume_zero, dirRename(.{ .volume = 1, .reserved = 0, .appender_id = 3 }));
     try testing.expect(dirRename(.{ .volume = 0, .reserved = 0, .appender_id = 3 }).isOk());
     const dvs = [_]DataVolumeBounds{.{ .vol_tag = 11, .blocks = 1000 }};
-    try testing.expect(markShared(.{ .volume = 0, .reserved = 0, .block_index = 0, .vol_tag = 11, .block_idx = 999, .owner_ino = 5 }, dataVolume(&dvs, 11)).isOk());
-    try expectRejected(.block_past_capacity, markShared(.{ .volume = 0, .reserved = 0, .block_index = 0, .vol_tag = 11, .block_idx = 1000, .owner_ino = 5 }, dataVolume(&dvs, 11)));
-    try expectRejected(.vol_tag_unknown, markShared(.{ .volume = 0, .reserved = 0, .block_index = 0, .vol_tag = 12, .block_idx = 0, .owner_ino = 5 }, dataVolume(&dvs, 12)));
     try expectRejected(.block_past_capacity, blockGrant(.{ .volume = 0, .reserved = 0, .want = 0, .writer = me, .vol_tag = 11, .held_unconsumed = 1001 }, dataVolume(&dvs, 11)));
     try expectRejected(.identity_zero, blockGrant(.{ .volume = 0, .reserved = 0, .want = 0, .writer = .zero, .vol_tag = 11, .held_unconsumed = 0 }, dataVolume(&dvs, 11)));
     try expectRejected(.len_zero, returnBlocks(.{ .volume = 0, .reserved = 0, .len = 0, .writer = me, .vol_tag = 11, .start = 0 }, dataVolume(&dvs, 11)));
@@ -608,9 +588,9 @@ test "slots, offers, dir_rename, the clone and allocation bounds" {
     a2.home_vol = 2;
     try expectRejected(.home_vol_out_of_width, allocLeaseAcquire(a2, 2, dataVolume(&dvs, 11)));
     const frees = [_]u64{ 0, 999 };
-    try testing.expect(freeBlocks(.{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .vol_tag = 11, .lease_epoch = 1 }, .items = &frees }, dataVolume(&dvs, 11)).isOk());
+    try testing.expect(freeBlocks(.{ .head = .{ .volume = 0, .n = 2, .lease_digest = 0, .vol_tag = 11, .lease_epoch = 1 }, .items = &frees }, dataVolume(&dvs, 11)).isOk());
     const frees_bad = [_]u64{1000};
-    try expectRejected(.block_past_capacity, freeBlocks(.{ .head = .{ .volume = 0, .n = 1, .reserved = 0, .vol_tag = 11, .lease_epoch = 1 }, .items = &frees_bad }, dataVolume(&dvs, 11)));
+    try expectRejected(.block_past_capacity, freeBlocks(.{ .head = .{ .volume = 0, .n = 1, .lease_digest = 0, .vol_tag = 11, .lease_epoch = 1 }, .items = &frees_bad }, dataVolume(&dvs, 11)));
 }
 
 test "bitmap refs: volume, heap, alignment, emptiness, overflow, the region sum's two bounds" {

@@ -232,7 +232,7 @@ pub const State = enum(u8) {
 };
 
 pub const FLAG_ELIDED_DEBT: u8 = 1 << 0;
-pub const FLAG_SHARED: u8 = 1 << 1;
+pub const FLAG_ELSEWHERE: u8 = 1 << 1;
 /// Rung 6 (§4.4): the block belongs to a dead-epoch quarantine cohort. The
 /// epoch itself rides the `stamp` word while the cell is `State.quarantined`
 /// (the stamp is dead there: nothing minted the block under this holder);
@@ -424,13 +424,6 @@ pub const GraceRing = struct {
     };
 };
 
-/// §11 item 8: a SHARED block's terminal free is decided at the index home.
-pub const SharedVerdict = union(enum) { held: u32, freed, not_shared, unreachable_home };
-pub const SharedFreeGate = struct {
-    ctx: *anyopaque,
-    ask: *const fn (*anyopaque, vol_tag: u64, idx: u64) SharedVerdict,
-};
-
 /// §11 item 9: an untracked free at a grant-armed holder is adjudicated
 /// through the owner ladder instead of refused.
 pub const UntrackedFreeGate = struct {
@@ -473,7 +466,6 @@ pub const stats = struct {
     pub var block_key_incarnation_unknown: counters.ShardedCounter = .{};
     pub var unpublished_offsets_recovered: counters.ShardedCounter = .{};
     pub var block_untracked_free_adjudicated: counters.ShardedCounter = .{};
-    pub var shared_release_failures: counters.ShardedCounter = .{};
     pub var meta_kv_block_refs_recovered: counters.ShardedCounter = .{};
     /// Rung 6 (§3.6, §4.4): blocks admitted to a dead-epoch cohort, cohort
     /// releases, and `finishFree`s the cohort deferred (owed at release).
@@ -511,7 +503,7 @@ pub var fresh_supply_latched: Atomic(usize) = .init(0);
 
 pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll("{");
-    inline for (.{ "alloc_from_freelist", "alloc_fresh_mints", "del_obj", "block_pin_stale_keys", "block_key_incarnation_unknown", "unpublished_offsets_recovered", "block_untracked_free_adjudicated", "shared_release_failures", "meta_kv_block_refs_recovered", "unpublished_mint_abandons", "dlm_quarantined_offsets", "dlm_quarantine_releases", "block_quarantine_deferred_frees", "block_quarantine_takebacks", "alloc_trim_window_parks", "alloc_trim_window_park_walls", "alloc_trim_window_parked" }) |name| {
+    inline for (.{ "alloc_from_freelist", "alloc_fresh_mints", "del_obj", "block_pin_stale_keys", "block_key_incarnation_unknown", "unpublished_offsets_recovered", "block_untracked_free_adjudicated", "meta_kv_block_refs_recovered", "unpublished_mint_abandons", "dlm_quarantined_offsets", "dlm_quarantine_releases", "block_quarantine_deferred_frees", "block_quarantine_takebacks", "alloc_trim_window_parks", "alloc_trim_window_park_walls", "alloc_trim_window_parked" }) |name| {
         try w.print("\"{s}\":{d},", .{ name, @field(stats, name).load() });
     }
     inline for (.{ "block_double_frees", "block_untracked_free_refusals", "block_claim_anomalies", "block_key_incarnation_exhausted", "block_live_free_refusals", "block_inflight_unheld_drops" }) |name| {
@@ -576,7 +568,7 @@ pub const BeginFree = enum {
     terminal,
     /// Another owner remains.
     nonterminal,
-    /// Untracked (the second half of a double release) or SHARED-held or
+    /// Untracked (the second half of a double release) or
     /// shipped: nothing freed, counted at the site.
     refused,
 };
@@ -640,7 +632,6 @@ pub const BlockAllocator = struct {
     grant_source: ?GrantSource = null,
     lease: ?AllocationLease = null,
     grace: ?GraceRing = null,
-    shared_gate: ?SharedFreeGate = null,
     untracked_gate: ?UntrackedFreeGate = null,
     space_pending: ?SpacePending = null,
     /// Test seam (null in the product): `finishFree` calls it once its
@@ -1151,60 +1142,126 @@ pub const BlockAllocator = struct {
 
     /// A reference released while another still holds the block: true =
     /// decremented (nonterminal by construction); false = this is the last
-    /// tracked reference, a SHARED block (its terminality is the share
-    /// home's) or an untracked one — nothing changed, the full ladder
-    /// decides.
+    /// tracked reference or an untracked block — nothing changed, the full
+    /// ladder decides.
     pub fn releaseUnlessLast(self: *BlockAllocator, idx: u64) bool {
-        if (self.isShared(idx)) return false;
         return Refcount.releaseUnlessLast(&self.cell(idx).refcount);
     }
 
-    /// Handover / slot departure for a block with `in_slot_refs` durable
-    /// references in the departing slot tree:
-    /// - Single-slot block (`cur <= in_slot_refs`, all KD-SYM-8 per-slot packs
-    ///   and striped blocks): clears local RAM refcount to 0 (untracked) while
-    ///   preserving bitmap bit, `.allocated` state, and incarnation.
-    /// - Pre-peer solo cross-slot pack (`cur > in_slot_refs`): collapses the
-    ///   departing slot's `in_slot_refs` tenants into 1 remote-slot token
-    ///   (`cur -= in_slot_refs - 1`), so the departing slot's final shipped
-    ///   `FreeBlock` consumes that 1 token while surviving local/remote slots
-    ///   keep the block allocated.
-    pub fn releaseHandedOutRefcount(self: *BlockAllocator, idx: u64, in_slot_refs: u32) bool {
-        if (idx >= self.capacity_blocks or in_slot_refs == 0) return false;
-        if (self.isShared(idx)) return false;
+    // ---- a slot's custody move (`sym_planes/cross_slot.zig`) ----
+    //
+    // A tracked count is every reference this mount answers for: the
+    // records of the slot trees open here, one per TOKEN, and the pins in
+    // flight. An untracked block's records live in ONE slot tree.
+
+    pub const Departed = enum {
+        /// Another reference (or a token) keeps the block counted here.
+        counted,
+        /// The slot held every reference: the block left with it.
+        untracked,
+        /// More references than the slot's own and no token to stand for
+        /// them: nothing moved, the caller takes one and asks again.
+        needs_token,
+    };
+
+    /// CAS the count through `next` (null = leave it); answers what stood.
+    fn moveCount(self: *BlockAllocator, idx: u64, n: u32, comptime next: fn (cur: u32, n: u32) ?u32) ?u32 {
         const ref = &self.cell(idx).refcount;
         var cur = ref.load(.acquire);
         while (cur != 0) {
-            const next: u32 = if (cur <= in_slot_refs) 0 else cur - (in_slot_refs - 1);
-            if (ref.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |actual| {
+            const to = next(cur, n) orelse return cur;
+            if (ref.cmpxchgWeak(cur, to, .acq_rel, .acquire)) |actual| {
                 cur = actual;
                 continue;
             }
-            if (next == 0) self.cell(idx).stamp.store(STAMP_NONE, .release);
-            return true;
+            // An ended local lifetime: the word a former mint stamped would
+            // refuse the free a later holder of the slot asks for.
+            if (to == 0) {
+                self.cell(idx).stamp.store(STAMP_NONE, .release);
+                self.clearElsewhere(idx);
+            }
+            return cur;
         }
-        return false;
+        return null;
     }
 
-    /// Round-trip handover arrival on the holder: when a slot tree carrying
-    /// `in_slot_refs` durable refs to a non-SHARED block returns to the mount
-    /// that still tracks a folded remote-slot token (`cur > 0`), expand that
-    /// 1 token back to `in_slot_refs` (`cur += in_slot_refs - 1`). Untracked
-    /// blocks (`cur == 0`) stay untracked for `Reclaimer` Step 0½.
-    pub fn restoreHandedOutRefcount(self: *BlockAllocator, idx: u64, in_slot_refs: u32) bool {
-        if (idx >= self.capacity_blocks or in_slot_refs <= 1) return false;
-        if (self.isShared(idx)) return false;
-        const ref = &self.cell(idx).refcount;
-        var cur = ref.load(.acquire);
-        while (cur != 0) {
-            const next = cur +| (in_slot_refs - 1);
-            if (ref.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |actual| {
-                cur = actual;
-                continue;
+    /// The holder's grant of a slot whose tree records `n` references to
+    /// the block: with a `token` they fold into it, else the block leaves
+    /// the counts whole.
+    pub fn departRefs(self: *BlockAllocator, idx: u64, n: u32, token: bool) Departed {
+        if (idx >= self.capacity_blocks or n == 0) return .untracked;
+        const M = struct {
+            fn fold(cur: u32, in_slot: u32) ?u32 {
+                return cur -| (in_slot - 1);
             }
-            return true;
+            fn leave(cur: u32, in_slot: u32) ?u32 {
+                return if (cur <= in_slot) 0 else null;
+            }
+        };
+        if (token) {
+            // A token is a reference: the fold never ends at 0.
+            const M1 = struct {
+                fn fold(cur: u32, in_slot: u32) ?u32 {
+                    return @max(1, M.fold(cur, in_slot).?);
+                }
+            };
+            return if (self.moveCount(idx, n, M1.fold) == null) .untracked else .counted;
         }
-        return false;
+        const was = self.moveCount(idx, n, M.leave) orelse return .untracked;
+        return if (was <= n) .untracked else .needs_token;
+    }
+
+    /// The slot's tree is back at the holder with `n` references: its
+    /// `token` becomes them. Without one a tracked block's references are
+    /// the slot's own (a mint of this mount a served publish bound there):
+    /// the count covers them all, never less. An untracked block stays so.
+    pub fn arriveRefs(self: *BlockAllocator, idx: u64, n: u32, token: bool) void {
+        if (idx >= self.capacity_blocks or n == 0) return;
+        const M = struct {
+            fn unfold(cur: u32, in_slot: u32) ?u32 {
+                return cur +| (in_slot - 1);
+            }
+            fn cover(cur: u32, in_slot: u32) ?u32 {
+                return if (cur >= in_slot) null else in_slot;
+            }
+        };
+        _ = if (token) self.moveCount(idx, n, M.unfold) else self.moveCount(idx, n, M.cover);
+    }
+
+    /// A token whose slot came back without a reference to the block. True
+    /// = the block is still counted here; at the last one it is UNTRACKED,
+    /// never freed: its lessee's ship (or the fsck's C6) is what frees it.
+    pub fn dropToken(self: *BlockAllocator, idx: u64) bool {
+        const M = struct {
+            fn less(cur: u32, _: u32) ?u32 {
+                return cur - 1;
+            }
+        };
+        return (self.moveCount(idx, 1, M.less) orelse return false) > 1;
+    }
+
+    /// References of the block nobody could count: it never frees here.
+    pub fn pinUncounted(self: *BlockAllocator, idx: u64) void {
+        const M = struct {
+            fn pin(cur: u32, _: u32) ?u32 {
+                return cur +| (1 << 24);
+            }
+        };
+        _ = self.moveCount(idx, 1, M.pin);
+    }
+
+    /// A member's release of a slot whose tree records `n` references: they
+    /// leave its count; what remains is its other slots', and the block is
+    /// referenced ELSEWHERE too.
+    pub fn releaseSlotRefs(self: *BlockAllocator, idx: u64, n: u32) void {
+        if (idx >= self.capacity_blocks or n == 0) return;
+        const M = struct {
+            fn less(cur: u32, in_slot: u32) ?u32 {
+                return cur -| in_slot;
+            }
+        };
+        const was = self.moveCount(idx, n, M.less) orelse return;
+        if (was > n) self.markElsewhere(idx);
     }
 
     /// The clone side of W1: pin (SeqCst CAS) → snapshot (SeqCst load).
@@ -1247,7 +1304,7 @@ pub const BlockAllocator = struct {
     }
 
     /// The patch side of W1: plane gate → retire (SeqCst) → peek (SeqCst)
-    /// `== 1 ∧ !SHARED`. On `false` the caller MUST `publishBlock` (re-
+    /// `== 1 ∧ !ELSEWHERE`. On `false` the caller MUST `publishBlock` (re-
     /// stabilize under the NEW generation, content unchanged) and fall back
     /// to CoW (BA:L1889-1923).
     pub fn beginPatchSoleOwner(self: *BlockAllocator, idx: u64) AllocError!bool {
@@ -1255,28 +1312,31 @@ pub const BlockAllocator = struct {
         const c = self.cell(idx);
         Incarnation.retire(&c.incarnation);
         const sole = Refcount.peekFenced(&c.refcount) == 1;
-        return sole and !self.isShared(idx);
+        return sole and !self.isElsewhere(idx);
     }
 
-    // ---- SHARED mark (rung 6's bit; rung 4 keeps the accessor family) ----
+    // ---- the ELSEWHERE mark ----
 
-    pub fn markShared(self: *BlockAllocator, idx: u64) void {
-        _ = self.cell(idx).flags.fetchOr(FLAG_SHARED, .acq_rel);
+    /// A slot tree another mount holds references the block beside this
+    /// member's own: its count cannot say so, and an in-place overwrite
+    /// (W1) must not.
+    pub fn markElsewhere(self: *BlockAllocator, idx: u64) void {
+        _ = self.cell(idx).flags.fetchOr(FLAG_ELSEWHERE, .acq_rel);
     }
 
-    pub fn clearShared(self: *BlockAllocator, idx: u64) void {
-        _ = self.cell(idx).flags.fetchAnd(~FLAG_SHARED, .acq_rel);
+    pub fn clearElsewhere(self: *BlockAllocator, idx: u64) void {
+        _ = self.cell(idx).flags.fetchAnd(~FLAG_ELSEWHERE, .acq_rel);
     }
 
-    pub fn isShared(self: *BlockAllocator, idx: u64) bool {
-        return self.cell(idx).flags.load(.acquire) & FLAG_SHARED != 0;
+    pub fn isElsewhere(self: *BlockAllocator, idx: u64) bool {
+        return self.cell(idx).flags.load(.acquire) & FLAG_ELSEWHERE != 0;
     }
 
     // ---- free (§1.5) ----
 
-    /// `begin_free`: plane gate → SHARED gate → release. Terminal ⇒ the
+    /// `begin_free`: plane gate → release. Terminal ⇒ the
     /// incarnation is RETIRED before the block becomes reallocatable (an
-    /// in-flight fill of the stale map fails `still`), the SHARED mark is
+    /// in-flight fill of the stale map fails `still`), the ELSEWHERE mark is
     /// cleared, the state is `limbo`. Untracked ⇒ REFUSED + ERROR +
     /// `block_untracked_free_refusals` (the second half of a double
     /// release; the leak-safe direction — fsck C6 reconciles a genuine
@@ -1284,16 +1344,6 @@ pub const BlockAllocator = struct {
     pub fn beginFree(self: *BlockAllocator, idx: u64) AllocError!BeginFree {
         try self.planeGate(.terminal_free);
         const c = self.cell(idx);
-        if (self.isShared(idx)) {
-            if (self.shared_gate) |g| switch (g.ask(g.ctx, self.cfg.vol_tag, idx)) {
-                .held => return .nonterminal,
-                .freed, .not_shared => self.clearShared(idx),
-                .unreachable_home => {
-                    stats.shared_release_failures.inc();
-                    return .refused;
-                },
-            };
-        }
         if (Refcount.peek(&c.refcount) == 0) {
             if (self.untracked_gate) |g| {
                 stats.block_untracked_free_adjudicated.inc();
@@ -1308,7 +1358,7 @@ pub const BlockAllocator = struct {
             }
         }
         if (!Refcount.release(&c.refcount)) return .nonterminal;
-        self.clearShared(idx);
+        self.clearElsewhere(idx);
         Incarnation.retire(&c.incarnation);
         c.setState(.limbo);
         if (self.forensics) |*t| t.record(idx, .terminal_free);
@@ -2920,36 +2970,48 @@ test "a quarantine admitted between a finish's quarantine gate and its publicati
     try testing.expectEqual(@as(u64, 0), a.quarantine_count.load(.acquire));
 }
 
-test "releaseHandedOutRefcount and restoreHandedOutRefcount: single-slot clears to untracked; cross-slot folds to 1 remote token and restores cleanly; SHARED stays SHARED" {
+test "a slot's custody move over the counts: one slot's block leaves untracked, a cross-slot one folds into its token and back, a lost token is asked for, a leftover one untracks and never frees, a member's release leaves its other slots' count" {
     const a = try BlockAllocator.init(testing.allocator, .{ .vol_tag = 1, .vol = 0, .block_size = 4096, .capacity_bytes = 32 * 4096 });
     defer a.deinit();
-    const b0 = try a.allocateBlock();
-    const b1 = try a.allocateBlock();
-    const b2 = try a.allocateBlock();
-    // Single-slot pack: total refcount == in_slot_refs (3) -> clears to untracked (null).
-    a.fsckSetRefcount(b0.idx, 3);
-    try testing.expect(a.releaseHandedOutRefcount(b0.idx, 3));
-    try testing.expectEqual(@as(?u32, null), a.refcount(b0.idx));
-    // Cross-slot pack (solo->peered): total 5, departing slot owns 3 -> folds to 5 - 3 + 1 = 3.
-    a.fsckSetRefcount(b1.idx, 5);
-    try testing.expect(a.releaseHandedOutRefcount(b1.idx, 3));
-    try testing.expectEqual(@as(?u32, 3), a.refcount(b1.idx));
-    // Local remaining 2 refs release -> block drops to 1 (still pinned by remote token!).
-    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(b1.idx));
-    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(b1.idx));
-    try testing.expectEqual(@as(?u32, 1), a.refcount(b1.idx));
-    // Slot returns with 3 refs -> expands back from 1 to 1 - 1 + 3 = 3; freeing all 3 frees the block.
-    try testing.expect(a.restoreHandedOutRefcount(b1.idx, 3));
-    try testing.expectEqual(@as(?u32, 3), a.refcount(b1.idx));
-    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(b1.idx));
-    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(b1.idx));
-    try testing.expectEqual(BeginFree.terminal, try a.freeBlock(b1.idx));
-    // SHARED sentinel stays SHARED across both release and restore.
-    a.markShared(b2.idx);
-    try testing.expect(!a.releaseHandedOutRefcount(b2.idx, 2));
-    try testing.expect(a.isShared(b2.idx));
-    try testing.expect(!a.restoreHandedOutRefcount(b2.idx, 2));
-    try testing.expect(a.isShared(b2.idx));
+    const one = (try a.allocateBlock()).idx;
+    const cross = (try a.allocateBlock()).idx;
+    // Every reference in the slot: untracked, the bit and state stand.
+    a.fsckSetRefcount(one, 3);
+    try testing.expectEqual(BlockAllocator.Departed.untracked, a.departRefs(one, 3, false));
+    try testing.expectEqual(@as(?u32, null), a.refcount(one));
+    try testing.expect(a.bitIsSet(one) and a.stateOf(one) == .allocated);
+    a.arriveRefs(one, 3, false);
+    try testing.expectEqual(@as(?u32, null), a.refcount(one));
+    // Two of five elsewhere here: no token ⇒ nothing moves; with it 5 → 3.
+    a.fsckSetRefcount(cross, 5);
+    try testing.expectEqual(BlockAllocator.Departed.needs_token, a.departRefs(cross, 3, false));
+    try testing.expectEqual(@as(?u32, 5), a.refcount(cross));
+    try testing.expectEqual(BlockAllocator.Departed.counted, a.departRefs(cross, 3, true));
+    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(cross));
+    try testing.expectEqual(BeginFree.nonterminal, try a.freeBlock(cross));
+    try testing.expectEqual(@as(?u32, 1), a.refcount(cross));
+    // Back with 3: the token becomes them.
+    a.arriveRefs(cross, 3, true);
+    try testing.expectEqual(@as(?u32, 3), a.refcount(cross));
+    // A tracked block without a token is covered, never lowered.
+    a.arriveRefs(cross, 2, false);
+    try testing.expectEqual(@as(?u32, 3), a.refcount(cross));
+    a.arriveRefs(cross, 4, false);
+    try testing.expectEqual(@as(?u32, 4), a.refcount(cross));
+    // A slot back without the reference: the count falls, 0 is untracked.
+    a.fsckSetRefcount(cross, 2);
+    try testing.expect(a.dropToken(cross));
+    try testing.expect(!a.dropToken(cross));
+    try testing.expectEqual(@as(?u32, null), a.refcount(cross));
+    try testing.expect(a.bitIsSet(cross) and a.stateOf(cross) == .allocated);
+    // A member's release: its other slots keep the rest, marked.
+    a.fsckSetRefcount(cross, 3);
+    a.releaseSlotRefs(cross, 2);
+    try testing.expectEqual(@as(?u32, 1), a.refcount(cross));
+    try testing.expect(a.isElsewhere(cross));
+    a.releaseSlotRefs(cross, 1);
+    try testing.expectEqual(@as(?u32, null), a.refcount(cross));
+    try testing.expect(!a.isElsewhere(cross));
 }
 
 test "ended local lifetime clears cell stamp to STAMP_NONE across free, abandon, carve, return, and handover so foreign re-mints pass liveIncarnation while local re-claims still reject stale stamps" {
@@ -2985,11 +3047,12 @@ test "ended local lifetime clears cell stamp to STAMP_NONE across free, abandon,
     const m1 = try a.allocateBlock();
     const m2 = try a.allocateBlock();
     a.fsckSetRefcount(m2.idx, 3);
-    try testing.expect(a.releaseHandedOutRefcount(m1.idx, 1));
+    try testing.expect(a.departRefs(m1.idx, 1, false) == .untracked);
     try testing.expectEqual(STAMP_NONE, a.stampOf(m1.idx));
     try testing.expect(a.liveIncarnation(m1.idx, foreign_stamp));
-    try testing.expect(a.releaseHandedOutRefcount(m2.idx, 1));
+    try testing.expect(a.departRefs(m2.idx, 1, false) == .needs_token);
     try testing.expectEqual(m2.stamp, a.stampOf(m2.idx));
+    try testing.expectEqual(@as(?u32, 3), a.refcount(m2.idx));
 
     // 5. abandonUnpublished returning to a grant window clears stamp to STAMP_NONE.
     const Win = struct {

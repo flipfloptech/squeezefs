@@ -19,6 +19,7 @@ const records = @import("records.zig");
 const alloc_lease = @import("alloc_lease.zig");
 const block_grant = @import("block_grant.zig");
 const free_ship = @import("free_ship.zig");
+const cross_slot = @import("cross_slot.zig");
 
 pub const Verb = verbs.Verb;
 pub const Answer = service.Answer;
@@ -96,17 +97,28 @@ pub const LeaseHandlers = struct {
     }
 };
 
+/// This holder's word of a member's slot leases, over every volume of the
+/// set; false = it knows no such member, or could not say.
+pub const LeaseSource = struct {
+    ctx: *anyopaque,
+    known: *const fn (*anyopaque, verbs.WireIdentity, *std.ArrayList(cross_slot.Lease)) bool,
+};
+
 /// The allocation HOLDER's face: `BlockGrant` / `ReturnBlocks` over one
 /// data volume's `HolderGrants`, `FreeBlocks` over its `FreeExecutor`.
 /// Writers are keyed by appender id; the wire carries the identity, and
 /// the holder's appender directory maps it (the `writerId` seam).
 pub const HolderHandlers = struct {
+    /// The lease word's scratch.
+    gpa: std.mem.Allocator,
     vol_tag: u64,
     grants: *block_grant.HolderGrants,
     frees: *free_ship.FreeExecutor,
     /// The appender id of a wire identity (null = unknown writer: refused).
     writer_ctx: *anyopaque,
     writerId: *const fn (*anyopaque, records.WriterIdentity) ?u32,
+    /// Null = a rig without slot trees.
+    leases: ?LeaseSource = null,
 
     pub fn register(self: *HolderHandlers, svc: *service.Service) void {
         svc.register(.block_grant, .{ .ctx = self, .serve = &serveGrant });
@@ -155,7 +167,17 @@ pub const HolderHandlers = struct {
         // The request id is the frame's correlation: a resend carries the
         // same one, so the dedup window keys `(lease_epoch, request_id)`.
         const sender: u64 = if (req.peer) |p| std.hash.Wyhash.hash(0, std.mem.asBytes(&p)) else 0;
-        const v = self.frees.execute(.{ .vol_tag = r.head.vol_tag, .blocks = blocks[0..r.items.len], .lease_epoch = r.head.lease_epoch, .request_id = req.correlation, .sender = sender });
+        // The leases the sender's word covers, asked only while a token
+        // stands: this holder's word of them must be the sender's own.
+        var held: std.ArrayList(cross_slot.Lease) = .empty;
+        defer held.deinit(self.gpa);
+        const known = blk: {
+            const l = self.leases orelse break :blk false;
+            const t = self.frees.tokens orelse break :blk false;
+            if (!t.any()) break :blk false;
+            break :blk l.known(l.ctx, req.peer orelse break :blk false, &held) and cross_slot.digestOf(held.items) == r.head.lease_digest;
+        };
+        const v = self.frees.execute(.{ .vol_tag = r.head.vol_tag, .blocks = blocks[0..r.items.len], .lease_epoch = r.head.lease_epoch, .request_id = req.correlation, .sender = sender, .lease_digest = r.head.lease_digest, .leases = if (known) held.items else null });
         if (scratch.len < v.n) return Answer.refused(error.Unexpected, "reply scratch too small for the verdicts");
         for (v.slice(), 0..) |verdict, i| scratch[i] = @backingInt(verdict);
         return .{ .ok = .{ .free_blocks = .{ .head = .{ .n = v.n, .reserved = @splat(0) }, .verdicts = scratch[0..v.n] } } };
@@ -252,7 +274,7 @@ test "the holder verbs on the service: BlockGrant carves and carries the runs, F
     };
     var ex: free_ship.FreeExecutor = .{ .alloc = a, .durable = .{ .ctx = a, .refcount = &Ledger.refcount }, .ladder = .{ .ctx = a, .free = &Ladder.free } };
     var map: u8 = 0;
-    var hh: HolderHandlers = .{ .vol_tag = 0x77, .grants = &hg, .frees = &ex, .writer_ctx = &map, .writerId = &WriterMap.id };
+    var hh: HolderHandlers = .{ .gpa = testing.allocator, .vol_tag = 0x77, .grants = &hg, .frees = &ex, .writer_ctx = &map, .writerId = &WriterMap.id };
     var svc: service.Service = .init;
     hh.register(&svc);
     var scratch: [4096]u8 = undefined;
@@ -282,7 +304,7 @@ test "the holder verbs on the service: BlockGrant carves and carries the runs, F
     try testing.expectEqual(@as(u8, 0), svc.handlers[Verb.return_blocks.index()].?.serve(&hh, &rreq, &scratch).ok.return_blocks.present);
     // FreeBlocks: writer 2 minted block 20 (granted, published); its free ships here.
     const blocks = [_]u64{ 20, 8 }; // 20: a former lessee's granted block ⇒ seeded + Freed; 8: returned (clear) ⇒ Refused
-    var freq: service.Request = .{ .verb = .free_blocks, .payload = .{ .free_blocks = .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .vol_tag = 0x77, .lease_epoch = 1 }, .items = &blocks } }, .peer = w2, .correlation = 3, .session_id = 2 };
+    var freq: service.Request = .{ .verb = .free_blocks, .payload = .{ .free_blocks = .{ .head = .{ .volume = 0, .n = 2, .lease_digest = 0, .vol_tag = 0x77, .lease_epoch = 1 }, .items = &blocks } }, .peer = w2, .correlation = 3, .session_id = 2 };
     block_alloc.stats.block_untracked_free_refusals.resetLogBudgetForTest();
     @import("../../core/log.zig").testing.expectErrorLogs(1);
     const fv = svc.handlers[Verb.free_blocks.index()].?.serve(&hh, &freq, &scratch).ok.free_blocks;

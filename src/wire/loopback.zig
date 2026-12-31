@@ -199,9 +199,6 @@ const FamilyEcho = struct {
             .resolve_slot => |r| .{ .ok = .{ .resolve_slot = .{ .kind = 0, .reserved = @splat(0), .appender_id = self.me, .g = r.slot, .reserved2 = 0 } } },
             .dir_rename_lock => .{ .ok = .{ .dir_rename_lock = .{ .kind = 0, .already = 0, .reserved = 0, .holder = self.me } } },
             .dir_rename_unlock => .{ .ok = .{ .dir_rename_unlock = .fresh } },
-            .mark_shared => .{ .ok = .{ .mark_shared = .{ .kind = 0, .already = 0, .reserved = @splat(0) } } },
-            .share_block => .{ .ok = .{ .share_block = .{ .inserted = 1, .already = 0 } } },
-            .release_shared => .{ .ok = .{ .release_shared = .{ .kind = 1, .reserved = @splat(0), .remaining = 1 } } },
             .block_grant => .{ .ok = .{ .block_grant = .{ .head = .{ .kind = 1, .already = 0, .n = 0, .reserved = 0, .blocks = 0, .population = 0, .frontier = 0 }, .items = &.{} } } },
             .return_blocks => .{ .ok = .{ .return_blocks = .{ .present = 1, .reserved = @splat(0), .cleared = 64 } } },
             .alloc_lease_acquire => .{ .ok = .{ .alloc_lease_acquire = .{ .head = .{ .already = 0, .reserved = 0, .n_bitmap = 0, .reserved2 = 0, .term = 1, .predecessor_blocks = 0 }, .items = &.{} } } },
@@ -324,9 +321,6 @@ test "four in-process daemons exchange every verb family's shape over the hub: e
     const dl = try c.call(.{ .dir_rename_lock = .{ .volume = 0, .reserved = 0, .appender_id = 100 } });
     try testing.expectEqual(@as(u32, 101), dl.dir_rename_lock.holder);
     _ = try c.call(.{ .dir_rename_unlock = .{ .volume = 0, .reserved = 0, .appender_id = 100 } });
-    _ = try c.call(.{ .mark_shared = .{ .volume = 0, .reserved = 0, .block_index = 0, .vol_tag = 11, .block_idx = 5, .owner_ino = 9 } });
-    _ = try c.call(.{ .share_block = .{ .head = .{ .volume = 0, .n = 0, .reserved = 0, .vol_tag = 11, .block_idx = 5 }, .items = &.{} } });
-    _ = try c.call(.{ .release_shared = .{ .volume = 0, .present = 0, .reserved = 0, .reserved2 = 0, .vol_tag = 11, .block_idx = 5, .owner = .{ .owner_ino = 0, .block_index = 0, .reserved = 0 } } });
     _ = try c.call(.{ .block_grant = .{ .volume = 0, .reserved = 0, .want = 0, .writer = me, .vol_tag = 11, .held_unconsumed = 0 } });
     _ = try c.call(.{ .return_blocks = .{ .volume = 0, .reserved = 0, .len = 64, .writer = me, .vol_tag = 11, .start = 0 } });
     _ = try c.call(.{ .alloc_lease_acquire = .{ .volume = 0, .home_vol = 0, .appender_id = 100, .identity = me, .vol_tag = 11, .blocks = 1000 } });
@@ -367,7 +361,7 @@ test "four in-process daemons exchange every verb family's shape over the hub: e
     _ = try c.call(.{ .xv_guards = .{ .head = .{ .volume = 0, .n_inodes = 0, .n_dentries = 0, .reserved = 0, .scope = 5 }, .inodes = &.{}, .dentries_bytes = "" } });
     _ = try c.call(.{ .xv_release = .{ .volume = 0, .reserved = 0, .reserved2 = 0, .scope = 5, .ino = 9 } });
     _ = try c.call(.{ .record_ship = .{ .head = .{ .volume = 0, .kind = 3, .flags = 0, .name_len = 1, .n_proofs = 0, .value_len = 0, .ino = 9, .lease_epoch = 0, .setattr = .none }, .name = "a", .value = "" } });
-    const fv = try c.call(.{ .free_blocks = .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .vol_tag = 11, .lease_epoch = 0 }, .items = &objs } });
+    const fv = try c.call(.{ .free_blocks = .{ .head = .{ .volume = 0, .n = 2, .lease_digest = 0, .vol_tag = 11, .lease_epoch = 0 }, .items = &objs } });
     try testing.expectEqual(@as(usize, 2), fv.free_blocks.verdicts.len);
     const ss = try c.call(.{ .supply_stripe_inos = .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .dir = 9, .mode = 0o755, .uid = 0, .gid = 0, .reserved2 = 0, .ts_ns = 1 }, .indices = &.{ 0, 1 } } });
     try testing.expectEqual(@as(usize, 0), ss.supply_stripe_inos.items.len);

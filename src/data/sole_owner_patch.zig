@@ -4,7 +4,7 @@
 //! allocation, zero free, zero map merge, zero journal entry, zero staging.
 //! Eligible iff: a striped file with the UNDECORATED whole-block mapping; no
 //! RAM buffer, no staged entry, no open overlay for the key; a passthrough
-//! volume; `refcount == 1 ∧ !SHARED` (durably confirmed by one probe of the
+//! volume; `refcount == 1 ∧ !ELSEWHERE` (durably confirmed by one probe of the
 //! ino's slot tree on an armed set; a foreign-custody file declines; a
 //! non-holder joiner declines); offset and length 4 KiB-aligned, `len ≤
 //! PATCH_MAX = block/8`, non-extending, within one block; not stream-
@@ -254,7 +254,7 @@ pub fn beginInPlace(deps: Deps, ino: u64, block: u32, rel: u32) PatchError!Class
         .non_holder => return .{ .declined = .posture },
     };
     const idx = vol.alloc.idxOf(m.offset);
-    // The fence pair, patch side: retire → SeqCst → peek == 1 ∧ !SHARED.
+    // The fence pair, patch side: retire → SeqCst → peek == 1 ∧ !ELSEWHERE.
     const sole = vol.alloc.beginPatchSoleOwner(idx) catch return error.VolumeFailed;
     if (!sole) {
         // Re-stabilize under the NEW generation (content unchanged); CoW fallback.
@@ -502,11 +502,11 @@ test "exclusions under the lock, each its own bucket: RAM/staged custody, an ope
     try testing.expectEqual(gen_before + 1, block_alloc.Incarnation.generation(f.alloc_a.incarnationWord(idx)));
     try testing.expectEqual(@as(usize, 0), f.dev.writes.items.len);
     f.alloc_a.unpin(idx);
-    // The SHARED mark (a clone's durable bit) declines likewise.
-    f.alloc_a.markShared(idx);
+    // A slot tree held elsewhere references the block: declined likewise.
+    f.alloc_a.markElsewhere(idx);
     try testing.expect(!try tryPatch(mkDeps(f, &p), io, req));
     try testing.expectEqual(b0[@backingInt(Bucket.shared)] + 2, stats.patch_ineligible[@backingInt(Bucket.shared)].load());
-    f.alloc_a.clearShared(idx);
+    f.alloc_a.clearElsewhere(idx);
     // The durable verdicts.
     p.verdict = .foreign_custody;
     try testing.expect(!try tryPatch(mkDeps(f, &p), io, req));

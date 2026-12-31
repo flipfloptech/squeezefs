@@ -602,7 +602,7 @@ const VolRow = struct {
 
 /// Durable local refcount probe over this mount's leased slot trees
 /// (charter §5.5 / §5.6: `refcount(block)` is one range probe). Used when
-/// freeing an untracked non-SHARED block from a handed-over slot so a
+/// freeing an untracked block from a handed-over slot so a
 /// nonterminal tenant delete NEVER ships a premature `FreeBlocks` to the
 /// holder (or fires `pack_release_untracked_noops` on the holder).
 pub const LocalRefcountProbe = struct {
@@ -628,7 +628,7 @@ pub const FreeOutcome = enum {
     /// Refcount hit 0; the block's discard was elided into debt or queued.
     terminal,
     nonterminal,
-    /// A stale incarnation, an untracked free, a SHARED hold: nothing freed.
+    /// A stale incarnation, an untracked free: nothing freed.
     refused,
 };
 
@@ -791,12 +791,12 @@ pub const Reclaimer = struct {
 
     /// Record a pre-commit release hold for `(vol, idx)` when the block is
     /// untracked in local RAM (a handed-over slot's block). Zero cost on the
-    /// tracked fast path (`refcount != null` or `isShared`).
+    /// tracked fast path (`refcount != null`).
     pub fn noteReleaseHold(self: *Reclaimer, vol: u16, idx: u64) void {
         if (self.local_refs == null) return;
         const row = if (self.vols[vol]) |*r| r else return;
         const alloc = row.alloc;
-        if (alloc.isShared(idx) or alloc.refcount(idx) != null) return;
+        if (alloc.refcount(idx) != null) return;
         const s = self.untrackedStripe(idx);
         s.lock.lock();
         defer s.lock.unlock();
@@ -831,7 +831,7 @@ pub const Reclaimer = struct {
         return false;
     }
 
-    /// Arbitrate a post-commit release of an untracked non-SHARED block:
+    /// Arbitrate a post-commit release of an untracked block:
     /// probes `local_refs.refcount` OUTSIDE the stripe spinlock (never spinning
     /// across B+tree / NVMe I/O), then records `saw_zero` and decrements
     /// `count` under `s.lock`. Returns `true` iff this release is the ONE AND
@@ -903,7 +903,7 @@ pub const Reclaimer = struct {
         // local (never shipping premature `FreeBlocks` that punch live tenants),
         // and concurrent deletes of the last two tenants emit exactly ONE
         // terminal free.
-        if (self.local_refs != null and !self.cfg.test_ship_every_free and !alloc.isShared(idx) and alloc.refcount(idx) == null) {
+        if (self.local_refs != null and !self.cfg.test_ship_every_free and alloc.refcount(idx) == null) {
             if (!self.adjudicateUntrackedRelease(vol, alloc.volTag(), idx)) return .nonterminal;
         }
         return self.freeBlockPastUntracked(io, vol, row, idx);
@@ -930,8 +930,8 @@ pub const Reclaimer = struct {
         // writer's slot trees, which the holder cannot read while they are
         // leased, so its untracked arm would seed ONE reference and free a
         // block with live tenants (a joiner's pack seal punched its own
-        // tenants at the holder). The last reference, a SHARED block and an
-        // untracked one ship. The holder's own executor (authority active)
+        // tenants at the holder). The last reference and an untracked block
+        // ship. The holder's own executor (authority active)
         // runs the ladder here.
         if (row.free_target) |t| if (!t.authorityActive(t.ctx)) {
             if (!self.cfg.test_ship_every_free and alloc.releaseUnlessLast(idx)) return .nonterminal;
@@ -943,8 +943,7 @@ pub const Reclaimer = struct {
             }
             return if (t.ship(t.ctx, alloc.volTag(), idx)) .nonterminal else .refused;
         };
-        // Step 5: `begin_free` (the SHARED gate and the untracked gate
-        // live inside it).
+        // Step 5: `begin_free` (the untracked gate lives inside it).
         const verdict = alloc.beginFree(idx) catch return .refused;
         switch (verdict) {
             .nonterminal => return .nonterminal,
@@ -2994,19 +2993,14 @@ test "handed-over untracked multi-tenant pack block: non-holder suppresses nonte
     try testing.expectEqual(@as(u32, 2), holder.shipped);
     try testing.expectEqual(blk_idx2, holder.last_idx);
 
-    // 3. `releaseHandedOutRefcount`: clears non-SHARED blocks while keeping bit SET
-    //    and state `.allocated`, and refuses to clear SHARED blocks.
+    // 3. The holder's grant of the slot (`departRefs`): the count leaves, the
+    //    bit SET and the state `.allocated`.
     try f.mintPublished(4);
     try testing.expect(f.alloc.incrementRefcount(1));
-    try testing.expectEqual(@as(?u32, 2), f.alloc.refcount(1));
-    try testing.expect(f.alloc.releaseHandedOutRefcount(1, 2));
+    try testing.expectEqual(block_alloc.BlockAllocator.Departed.untracked, f.alloc.departRefs(1, 2, false));
     try testing.expectEqual(@as(?u32, null), f.alloc.refcount(1));
     try testing.expect(f.alloc.bitIsSet(1));
     try testing.expectEqual(block_alloc.State.allocated, f.alloc.stateOf(1));
-    // SHARED block is untouched.
-    f.alloc.markShared(2);
-    try testing.expect(!f.alloc.releaseHandedOutRefcount(2, 1));
-    try testing.expectEqual(@as(?u32, 1), f.alloc.refcount(2));
 }
 
 test "stats JSON names every family; config from env reads the registry rows" {

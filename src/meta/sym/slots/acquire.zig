@@ -40,6 +40,7 @@ const journal = @import("../../journal.zig");
 const geometry = @import("../../geometry.zig");
 const cr = @import("../control_records.zig");
 const manager = @import("../manager.zig");
+const cross_slot = @import("../../../data/sym_planes/cross_slot.zig");
 const tails_spill = @import("tails_spill.zig");
 const page = @import("../appender_page.zig");
 const lt = @import("lease_table.zig");
@@ -448,7 +449,14 @@ pub const Seams = struct {
     /// tree this process maintained) is the grantee's — out of this
     /// process's cache, read under its tokens from here on. Null = the
     /// RAM harnesses.
-    foreignGranted: ?*const fn (ctx: *anyopaque, slot: u16) void = null,
+    foreignGranted: ?*const fn (ctx: *anyopaque, slot: u16, g: u32) void = null,
+    /// The block counts' half of the custody move (`data/sym_planes/
+    /// cross_slot.zig`): its tokens are durable in tree 0 before the entry
+    /// that grants the slot. Null = no data plane.
+    custody: ?*const fn (ctx: *anyopaque) ?cross_slot.Custody = null,
+    /// Whether this volume homes `slot` (the index is the set's, its
+    /// records the volume's). Null = it homes every slot.
+    hostsSlot: ?*const fn (ctx: *anyopaque, slot: u16) bool = null,
     /// The in-process accept: the holder's flush-then-transfer to `to`
     /// (handover.zig's `Transfer` run by the plane); answers once tree 0
     /// names the slot `Unleased`.
@@ -642,6 +650,106 @@ pub const Verbs = struct {
         }
     }
 
+    // ---- the cross-slot index (`data/sym_planes/cross_slot.zig`) ----
+
+    /// Records per control entry: 32 × (19 B key + 136 B value + frame) ≈
+    /// 6 KiB, a small fraction of the smallest ring's user window.
+    const CROSS_SLOT_ENTRY_RECORDS: usize = 32;
+
+    /// The tokens of `slot` staged and tree 0's records of it made exactly
+    /// them, under the verbs lock. A record left of an earlier lease goes:
+    /// it would count a reference the slot no longer holds.
+    fn stageCrossSlot(self: *Verbs, gpa: Allocator, c: cross_slot.Custody, slot: u16) Error!void {
+        try c.stage(c.ctx, slot);
+        var want: std.ArrayList(cross_slot.Record) = .empty;
+        defer want.deinit(gpa);
+        try c.tokens.recordsOf(gpa, slot, &want);
+        const range = cross_slot.slotRange(slot);
+        var have: std.ArrayList(manager.KeyValue) = .empty;
+        defer {
+            for (have.items) |kv| {
+                gpa.free(kv.key);
+                gpa.free(kv.value);
+            }
+            have.deinit(gpa);
+        }
+        try self.mgr.vol.vt.range(self.mgr.vol.ctx, gpa, &range.lo, &range.hi, &have);
+        var w: CrossSlotWriter = .{ .verbs = self };
+        next: for (want.items) |r| {
+            const value = cross_slot.encodeValue(&r.bits);
+            const k = cross_slot.encodeKey(r.key);
+            for (have.items) |kv| if (std.mem.eql(u8, kv.key, &k)) {
+                if (std.mem.eql(u8, kv.value, &value)) continue :next;
+                break;
+            };
+            try w.add(k, value);
+        }
+        stale: for (have.items) |kv| {
+            const k = cross_slot.decodeKey(kv.key) catch return error.Corrupt;
+            for (want.items) |r| if (std.meta.eql(r.key, k)) continue :stale;
+            try w.add(kv.key[0..cross_slot.KEY_LEN].*, null);
+        }
+        try w.flush();
+    }
+
+    /// The records whose tokens moved since tree 0 last said (consumed by a
+    /// shipped free, taken late): rewritten from what stands now. A crash
+    /// before it leaves a token too many — a leaked count, never a free.
+    fn writeOwedCrossSlot(self: *Verbs, tokens: *cross_slot.Tokens) Error!void {
+        var keys: [CROSS_SLOT_ENTRY_RECORDS]cross_slot.RecordKey = undefined;
+        while (true) {
+            const owed = tokens.owedWhere(&keys, self, hostsSlot);
+            if (owed.len == 0) return;
+            var w: CrossSlotWriter = .{ .verbs = self };
+            errdefer for (owed) |k| tokens.owe(k);
+            for (owed) |k| {
+                tokens.settle(k);
+                try w.add(cross_slot.encodeKey(k), if (tokens.bitsOf(k)) |b| cross_slot.encodeValue(&b) else null);
+            }
+            try w.flush();
+        }
+    }
+
+    /// The cadence's call.
+    pub fn settleCrossSlot(self: *Verbs, tokens: *cross_slot.Tokens) Error!void {
+        try self.requireLease();
+        var one: [1]cross_slot.RecordKey = undefined;
+        if (tokens.owedWhere(&one, self, hostsSlot).len == 0) return;
+        self.mgr.verbs_lock.lockUncancelable(self.io);
+        defer self.mgr.verbs_lock.unlock(self.io);
+        return self.writeOwedCrossSlot(tokens);
+    }
+
+    fn hostsSlot(self: *Verbs, slot: u16) bool {
+        return if (self.seams.hostsSlot) |f| f(self.seams.ctx, slot) else true;
+    }
+
+    const CrossSlotWriter = struct {
+        verbs: *Verbs,
+        keys: [CROSS_SLOT_ENTRY_RECORDS][cross_slot.KEY_LEN]u8 = undefined,
+        values: [CROSS_SLOT_ENTRY_RECORDS][cross_slot.VALUE_LEN]u8 = undefined,
+        put: [CROSS_SLOT_ENTRY_RECORDS]bool = undefined,
+        n: usize = 0,
+
+        /// `value` null = the record goes.
+        fn add(w: *CrossSlotWriter, k: [cross_slot.KEY_LEN]u8, value: ?[cross_slot.VALUE_LEN]u8) Error!void {
+            if (w.n == CROSS_SLOT_ENTRY_RECORDS) try w.flush();
+            w.keys[w.n] = k;
+            w.put[w.n] = value != null;
+            if (value) |v| w.values[w.n] = v;
+            w.n += 1;
+        }
+
+        fn flush(w: *CrossSlotWriter) Error!void {
+            if (w.n == 0) return;
+            var recs: [CROSS_SLOT_ENTRY_RECORDS]manager.ControlRecord = undefined;
+            for (recs[0..w.n], w.keys[0..w.n], w.values[0..w.n], w.put[0..w.n]) |*r, *k, *v, put| r.* = if (put) .{ .put = .{ .key = k, .value = v } } else .{ .delete = k };
+            try w.verbs.control(recs[0..w.n]);
+            cross_slot.stats.cross_slot_records_written.add(w.n);
+            w.n = 0;
+        }
+    };
+
     // ---- AcquireSlots / AcquireSlot (T1) ----
 
     /// Screen → the PARKING admission (holding nothing) → the verb mutex
@@ -755,6 +863,11 @@ pub const Verbs = struct {
         defer if (custody) |*c| c.deinit(gpa);
         if (custody) |*c| try self.custodyStage(c);
         errdefer if (custody) |*c| self.mgr.abandonStaged(req.appender_id, &c.change);
+        // What the slots reference of blocks something here references too:
+        // on tree 0 before the entry that takes the trees away.
+        const custody_of: ?cross_slot.Custody = if (!self.seams.ownsRegion(self.seams.ctx, req.appender_id)) if (self.seams.custody) |f| f(self.seams.ctx) else null else null;
+        errdefer if (custody_of) |c| for (picked.items) |s| c.tokens.dropStaged(s);
+        if (custody_of) |c| for (picked.items) |s| try self.stageCrossSlot(gpa, c, s);
         // RAM first (g += 1), the words, then ONE control entry.
         var recs: std.ArrayList(manager.ControlRecord) = .empty;
         defer recs.deinit(gpa);
@@ -792,7 +905,10 @@ pub const Verbs = struct {
                 log.err("slot leases: the install of slot {d} after its grant to appender {d} failed ({s}) — tree 0 names the lease; the next open re-adopts it", .{ g.slot, req.appender_id, @errorName(e) });
             };
         } else if (self.seams.foreignGranted) |f| {
-            for (grants) |g| f(self.seams.ctx, g.slot);
+            for (grants) |g| f(self.seams.ctx, g.slot, g.g);
+            // A block that met a second reference between the stage and the
+            // grant: its record now, else at the cadence.
+            if (custody_of) |c| self.writeOwedCrossSlot(c.tokens) catch |e| log.warn("slot leases: {t} — the cross-slot records this grant still owes are written at the cadence", .{e});
         }
         const t1 = clock.monotonicNs();
         self.mgr.ledger.record(t1, 0, t1 - t0, 0);
@@ -1320,6 +1436,8 @@ pub const TestPlane = struct {
     own: [4]AppenderId = .{ 0, 1, 0, 0 },
     own_n: usize = 1,
     candidates: []const u16 = &.{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    /// The block counts of the cross-slot test.
+    counts: ?*anyopaque = null,
 
     pub fn init(gpa: Allocator) !*TestPlane {
         const self = try gpa.create(TestPlane);
@@ -1564,6 +1682,78 @@ test "a slot whose tree holds more images than one tree-0 value carries MOVES (0
     defer gone.deinit();
     try testing.expectEqual(@as(usize, 0), gone.chunks.len);
     try testing.expectEqual(@as(usize, 0), gone.staged.len);
+}
+
+test "the cross-slot index rides the grant: a slot's tokens are tree-0 records before the entry that grants it to another process, a record of an earlier lease goes, a grant that does not land takes its staged tokens along; the cadence rewrites what the shipped frees took" {
+    const gpa = testing.allocator;
+    const p = try TestPlane.init(gpa);
+    defer p.deinit();
+    const Counts = struct {
+        plane: *TestPlane,
+        tokens: cross_slot.Tokens,
+        blocks: []const u64 = &.{ 3, 5000 },
+        /// At the fold tree 0 named the lease and every token.
+        whole_at_grant: bool = false,
+        fn at(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn stage(ctx: *anyopaque, slot: u16) error{ OutOfMemory, Io }!void {
+            for (at(ctx).blocks) |b| try at(ctx).tokens.stage(slot, 0xF1, b);
+        }
+        fn granted(ctx: *anyopaque, slot: u16, g: u32) void {
+            const self = at(ctx);
+            self.tokens.activate(slot, g);
+            self.whole_at_grant = true;
+            for (self.blocks) |b| self.whole_at_grant = self.whole_at_grant and self.record(slot, b / cross_slot.CHUNK_BLOCKS);
+        }
+        fn none(_: *anyopaque, _: u16) void {}
+        fn custody(ctx: *anyopaque) ?cross_slot.Custody {
+            const self = at(TestPlane.self_(ctx).counts.?);
+            return .{ .ctx = self, .tokens = &self.tokens, .stage = &stage, .granted = &granted, .arrived = &none, .released = &none };
+        }
+        fn foreign(ctx: *anyopaque, slot: u16, g: u32) void {
+            granted(TestPlane.self_(ctx).counts.?, slot, g);
+        }
+        fn record(self: *@This(), slot: u16, chunk: u64) bool {
+            return self.plane.tv.get(&cross_slot.encodeKey(.{ .slot = slot, .vol_tag = 0xF1, .chunk = chunk })) != null;
+        }
+    };
+    var c: Counts = .{ .plane = p, .tokens = cross_slot.Tokens.init(gpa) };
+    defer c.tokens.deinit();
+    p.counts = &c;
+    p.verbs.seams.custody = &Counts.custody;
+    p.verbs.seams.foreignGranted = &Counts.foreign;
+    // The write that carries the records finds a full window: nothing stands.
+    p.tv.window_full_next = 1;
+    try testing.expectError(error.Deferred, p.verbs.acquireSlots(gpa, .{ .appender_id = 2, .explicit = &.{5} }));
+    try testing.expect(!c.tokens.any());
+    try testing.expectEqual(lt.State.unleased, p.table.view(5).state);
+    // The grant.
+    const out = try p.verbs.acquireSlots(gpa, .{ .appender_id = 2, .explicit = &.{5} });
+    defer out.deinit(gpa);
+    const g = out.granted.grants[0].g;
+    try testing.expect(c.whole_at_grant);
+    try testing.expectEqual(@as(u32, 1), c.tokens.count(0xF1, 3));
+    // A shipped free takes one: its record goes at the cadence.
+    try testing.expectEqual(@as(u32, 1), c.tokens.consume(0xF1, 5000, &.{.{ .slot = 5, .g = g }}));
+    try testing.expect(c.record(5, 5000 / cross_slot.CHUNK_BLOCKS));
+    try p.verbs.settleCrossSlot(&c.tokens);
+    try testing.expect(!c.record(5, 5000 / cross_slot.CHUNK_BLOCKS));
+    try testing.expect(c.record(5, 0));
+    // Back, and granted again with nothing shared: the old record is gone.
+    const in_heap = p.tv.g.heap.start + 7 * p.tv.g.node_size;
+    try testing.expectEqual(Verbs.ReleaseResult.released, try p.verbs.releaseSlot(gpa, .{ .appender_id = 2, .slot = 5, .g = g, .words = .{ .root = .{ .addr = in_heap, .seq = 5 }, .cursor = 40, .extents = 2, .seq_floor = 10 } }));
+    const Back = struct {
+        fn gone(_: void, _: u64, _: u64) bool {
+            return false;
+        }
+    };
+    c.tokens.dropSlot(5, {}, Back.gone);
+    try testing.expect(c.record(5, 0));
+    c.blocks = &.{};
+    const again = try p.verbs.acquireSlots(gpa, .{ .appender_id = 2, .explicit = &.{5} });
+    defer again.deinit(gpa);
+    try testing.expect(!c.record(5, 0));
 }
 
 test "ReleaseSlot past the inline cap SPILLS (rung 10 item 5b): 1,100 tails at the 64 KiB node (cap 1,039) land in one claimed extent named by a spilled record with the extent's alloc delta in the SAME entry; the RAM index holds every tail; the next release of the slot with a small set goes inline and gives the spill extent back (the free delta, the bit)" {

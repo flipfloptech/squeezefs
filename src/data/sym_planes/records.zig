@@ -1,7 +1,7 @@
 //! The data planes' durable records (charter §5.5 "Data-plane planes under
 //! the symmetric model"; `docs/porting/sym_data_planes.md` §2.4, §5.1;
-//! decision 0002 rows 238–239): the kind-5 data-allocation RUN delta and
-//! the kind-9 shared-index record, plus the writer identity. The tree-0
+//! decision 0002 row 238): the kind-5 data-allocation RUN delta and the
+//! writer identity (kind 9 is `cross_slot.zig`'s). The tree-0
 //! control records (`alloc_lease`, `dead_member`, `recovered`,
 //! `custody_quarantine`) are the appender/manager plane's codecs, re-
 //! exported from `meta/sym/control_records.zig`. Every record is an
@@ -11,10 +11,8 @@
 //! is `Corrupt`, a version other than 1 is `BadVersion` (forward-only).
 //! PORTABLE.
 //!
-//! The reference's quirks these codecs retire (0002 rows): one delta
-//! record per BIT (a floor grant was 64 records), and an ASCII
-//! `"shared_ref:"` prefix on a binary key in a tree that already has a
-//! kind byte.
+//! The reference's quirk this codec retires (0002 row 238): one delta
+//! record per BIT (a floor grant was 64 records).
 
 const std = @import("std");
 const fuzzkit = @import("../../core/fuzzkit.zig");
@@ -144,62 +142,6 @@ pub fn decodeDelta(bytes: []const u8) DecodeError!DataAllocDeltaV4 {
 }
 
 // ---------------------------------------------------------------------------
-// §5.1 The kind-9 shared-index record (0002 row 239): the kind-6 ref key's
-// body under kind 9, in the holder's HOME volume's tree 0.
-// ---------------------------------------------------------------------------
-
-pub const SHARED_INDEX_KIND: u8 = key.TREE_SHARED_INDEX;
-pub const SHARED_INDEX_KEY_LEN: usize = key.BLOCK_REF_KEY_LEN;
-pub const SHARED_INDEX_VALUE_LEN: usize = 4;
-
-/// `09 ‖ vol_tag ‖ block_idx ‖ owner_ino ‖ block_index` (29 B) — one range
-/// probe per block exactly like kind 6.
-pub fn sharedIndexKey(vol_tag: u64, block_idx: u64, owner_ino: u64, block_index: u32) [SHARED_INDEX_KEY_LEN]u8 {
-    var k = key.blockRefKey(vol_tag, block_idx, owner_ino, block_index);
-    k[0] = SHARED_INDEX_KIND;
-    return k;
-}
-
-pub fn decodeSharedIndexKey(k: []const u8) DecodeError!key.BlockRefKey {
-    if (k.len != SHARED_INDEX_KEY_LEN) return error.BadLength;
-    if (k[0] != SHARED_INDEX_KIND) return error.Corrupt;
-    var body: [SHARED_INDEX_KEY_LEN]u8 = k[0..SHARED_INDEX_KEY_LEN].*;
-    body[0] = key.TREE_BLOCK_REFS;
-    return key.BlockRefKey.decode(&body) catch error.Corrupt;
-}
-
-/// The block prefix range `[09 ‖ vol_tag ‖ block_idx ‖ 0…, 09 ‖ vol_tag ‖
-/// block_idx + 1 ‖ 0…)` as two key buffers.
-pub fn sharedIndexBlockRange(vol_tag: u64, block_idx: u64) key.KeyRange {
-    var r = key.blockRange(vol_tag, block_idx);
-    r.lo.buf[0] = SHARED_INDEX_KIND;
-    r.hi.buf[0] = SHARED_INDEX_KIND;
-    return r;
-}
-
-pub const SharedIndexValueV4 = extern struct {
-    version: u8 = VERSION,
-    reserved: [3]u8 = @splat(0),
-};
-
-comptime {
-    assert(@sizeOf(SharedIndexValueV4) == SHARED_INDEX_VALUE_LEN);
-}
-
-pub fn encodeSharedIndexValue() [SHARED_INDEX_VALUE_LEN]u8 {
-    return std.mem.toBytes(SharedIndexValueV4{});
-}
-
-/// Total: exactly 4 B, version 1, reserved 0.
-pub fn decodeSharedIndexValue(bytes: []const u8) DecodeError!void {
-    if (bytes.len < SHARED_INDEX_VALUE_LEN) return error.Truncated;
-    if (bytes.len != SHARED_INDEX_VALUE_LEN) return error.BadLength;
-    const v = std.mem.bytesToValue(SharedIndexValueV4, bytes[0..SHARED_INDEX_VALUE_LEN]);
-    if (v.version != VERSION) return error.BadVersion;
-    if (!std.mem.allEqual(u8, &v.reserved, 0)) return error.Corrupt;
-}
-
-// ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
 
@@ -232,36 +174,9 @@ test "the kind-5 run delta: 16 B key ‖ 16 B value, SET/CLEAR tags, len ≥ 1, 
     try testing.expectEqual(@as(u8, 5), DELTA_KIND);
 }
 
-test "the kind-9 shared-index key is the kind-6 body under kind 9 (29 B); the value is 4 B; the block range is one probe" {
-    const k = sharedIndexKey(0xAB, 12, 0x1_0000_0005, 3);
-    try testing.expectEqual(@as(usize, 29), k.len);
-    try testing.expectEqual(@as(u8, 9), k[0]);
-    const dec = try decodeSharedIndexKey(&k);
-    try testing.expectEqual(@as(u64, 0xAB), dec.volTag());
-    try testing.expectEqual(@as(u64, 12), dec.blockIdx());
-    try testing.expectEqual(@as(u64, 0x1_0000_0005), dec.ownerIno());
-    try testing.expectEqual(@as(u32, 3), dec.blockIndex());
-    var wrong = k;
-    wrong[0] = 6;
-    try testing.expectError(error.Corrupt, decodeSharedIndexKey(&wrong));
-    try testing.expectError(error.BadLength, decodeSharedIndexKey(k[0..28]));
-    const r = sharedIndexBlockRange(0xAB, 12);
-    try testing.expect(!key.lessThan(&k, r.lo.slice()));
-    try testing.expect(key.lessThan(&k, r.hi.slice()));
-    try testing.expect(!key.lessThan(&sharedIndexKey(0xAB, 13, 1, 0), r.hi.slice()));
-    const v = encodeSharedIndexValue();
-    try decodeSharedIndexValue(&v);
-    try testing.expectError(error.BadLength, decodeSharedIndexValue(&(v ++ [_]u8{0})));
-    var vv = v;
-    vv[3] = 1;
-    try testing.expectError(error.Corrupt, decodeSharedIndexValue(&vv));
-}
-
 fn checkDecodersTotal(bytes: []const u8) !void {
     _ = decodeDeltaKey(bytes) catch {};
     if (decodeDelta(bytes)) |d| try testing.expectEqualSlices(u8, bytes, &encodeDelta(d)) else |_| {}
-    _ = decodeSharedIndexKey(bytes) catch {};
-    decodeSharedIndexValue(bytes) catch {};
 }
 
 fn decodersTotalFuzz(_: void, smith: *std.testing.Smith) !void {
@@ -282,8 +197,6 @@ fn fuzzSlice(comptime bytes: []const u8) []const u8 {
 test "fuzz: every data-plane record decoder is total and encode∘decode is the identity" {
     try fuzzkit.fuzz({}, decodersTotalFuzz, .{ .corpus = &.{
         fuzzSlice(&encodeDelta(.{ .tag = TAG_CLEAR, .len = 1, .term = 9 })),
-        fuzzSlice(&sharedIndexKey(1, 2, 3, 4)),
-        fuzzSlice(&encodeSharedIndexValue()),
     } });
 }
 

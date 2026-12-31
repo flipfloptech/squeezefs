@@ -131,9 +131,6 @@ pub const Verb = enum(u16) {
     resolve_slot = 0x0507,
     dir_rename_lock = 0x0560,
     dir_rename_unlock = 0x0561,
-    mark_shared = 0x0570,
-    share_block = 0x0571,
-    release_shared = 0x0572,
     block_grant = 0x0580,
     return_blocks = 0x0581,
     alloc_lease_acquire = 0x0582,
@@ -237,9 +234,6 @@ pub const Verb = enum(u16) {
 /// The appender page's ring segment table (charter §5.5 "ring segment
 /// table ≤ 8").
 pub const RING_SEGMENTS_MAX: usize = 8;
-/// `ShareBlock` is chunked at 512 refs per call (the reference's
-/// `clone_share_blocks`; 512 × 16 B = 8 KiB per frame).
-pub const SHARE_BLOCK_CHUNK: usize = 512;
 /// A census page: ~120 B/row stays far inside the control cap.
 pub const CENSUS_PAGE_MAX: usize = 1024;
 /// The intent's step bound and the travelling-guard plan bound: `2 ×
@@ -340,7 +334,6 @@ pub const SlotGrantWire = extern struct {
 };
 
 pub const LeafTailWire = extern struct { leaf_addr: u64, tail: u32, reserved: u32 };
-pub const BlockRefWire = extern struct { owner_ino: u64, block_index: u32, reserved: u32 };
 pub const BitmapRefWire = extern struct { start: u64, len: u64, vol: u16, reserved: [6]u8 };
 pub const SlotLeaseAckWire = extern struct { g: u32, slot: u16, reserved: u16 };
 pub const OfferedSlotWire = extern struct { slot: u16, reserved: u16, holder: u32 };
@@ -628,71 +621,6 @@ pub const DirRenameReply = extern struct {
 
     pub fn check(self: DirRenameReply) bool {
         return self.kind <= 1 and self.already <= 1;
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Manager — the clone protocol.
-// ---------------------------------------------------------------------------
-
-pub const MarkSharedReq = extern struct {
-    volume: u16,
-    reserved: u16,
-    block_index: u32,
-    vol_tag: u64,
-    block_idx: u64,
-    owner_ino: u64,
-};
-
-pub const MarkKind = enum(u8) { marked = 0, gone = 1 };
-
-pub const MarkReply = extern struct {
-    kind: u8,
-    already: u8,
-    reserved: [6]u8,
-
-    pub fn check(self: MarkReply) bool {
-        return self.kind <= 1 and self.already <= 1;
-    }
-};
-
-pub const ShareBlockHead = extern struct {
-    volume: u16,
-    n: u16,
-    reserved: u32,
-    vol_tag: u64,
-    block_idx: u64,
-
-    pub fn check(self: ShareBlockHead) bool {
-        return self.n <= SHARE_BLOCK_CHUNK;
-    }
-};
-pub const ShareBlockReq = HeadWithArray(ShareBlockHead, BlockRefWire, "n", SHARE_BLOCK_CHUNK);
-pub const Shared = extern struct { inserted: u32, already: u32 };
-
-pub const ReleaseSharedReq = extern struct {
-    volume: u16,
-    present: u8,
-    reserved: u8,
-    reserved2: u32,
-    vol_tag: u64,
-    block_idx: u64,
-    owner: BlockRefWire,
-
-    pub fn check(self: ReleaseSharedReq) bool {
-        return self.present <= 1;
-    }
-};
-
-pub const SharedReleasedKind = enum(u8) { not_shared = 0, held = 1, freed = 2 };
-
-pub const SharedReleased = extern struct {
-    kind: u8,
-    reserved: [3]u8,
-    remaining: u32,
-
-    pub fn check(self: SharedReleased) bool {
-        return self.kind <= 2;
     }
 };
 
@@ -2144,10 +2072,12 @@ pub const ShipFsyncReply = extern struct {
     }
 };
 
-pub const FreeBlocksHead = extern struct { volume: u16, n: u16, reserved: u32, vol_tag: u64, lease_epoch: u64 };
+/// `lease_digest`: the sender's word of its slot leases
+/// (`cross_slot.digestOf`) — what its frees speak for.
+pub const FreeBlocksHead = extern struct { volume: u16, n: u16, lease_digest: u32, vol_tag: u64, lease_epoch: u64 };
 pub const FreeBlocksReq = HeadWithArray(FreeBlocksHead, u64, "n", std.math.maxInt(u16));
 
-pub const FreeVerdict = enum(u8) { freed = 0, non_terminal = 1, refused = 2 };
+pub const FreeVerdict = enum(u8) { freed = 0, non_terminal = 1, refused = 2, stale = 3 };
 
 pub const FreeVerdictsHead = extern struct { n: u16, reserved: [6]u8 };
 
@@ -2234,9 +2164,6 @@ pub fn ReqType(comptime v: Verb) type {
         .release_slot => ReleaseSlotReq,
         .resolve_slot => ResolveSlotReq,
         .dir_rename_lock, .dir_rename_unlock => DirRenameReq,
-        .mark_shared => MarkSharedReq,
-        .share_block => ShareBlockReq,
-        .release_shared => ReleaseSharedReq,
         .block_grant => BlockGrantReq,
         .return_blocks => ReturnBlocksReq,
         .alloc_lease_acquire => AllocLeaseAcquireReq,
@@ -2307,9 +2234,6 @@ pub fn RepType(comptime v: Verb) type {
         .resolve_slot => SlotHolderReply,
         .dir_rename_lock => DirRenameReply,
         .dir_rename_unlock => Ack,
-        .mark_shared => MarkReply,
-        .share_block => Shared,
-        .release_shared => SharedReleased,
         .block_grant => BlocksGranted,
         .return_blocks => BlocksReturned,
         .alloc_lease_acquire => AllocLeaseGranted,
@@ -2510,13 +2434,6 @@ test "manager payloads round-trip canonically: region, slots, rename, clone, all
     _ = try roundTrip(SlotHolderReply, .{ .kind = 0, .reserved = @splat(0), .appender_id = 7, .g = 4, .reserved2 = 0 });
     _ = try roundTrip(DirRenameReq, .{ .volume = 0, .reserved = 0, .appender_id = 7 });
     _ = try roundTrip(DirRenameReply, .{ .kind = 1, .already = 0, .reserved = 0, .holder = 9 });
-    _ = try roundTrip(MarkSharedReq, .{ .volume = 0, .reserved = 0, .block_index = 3, .vol_tag = 11, .block_idx = 12, .owner_ino = 13 });
-    _ = try roundTrip(MarkReply, .{ .kind = 0, .already = 1, .reserved = @splat(0) });
-    const refs = [_]BlockRefWire{ .{ .owner_ino = 13, .block_index = 3, .reserved = 0 }, .{ .owner_ino = 14, .block_index = 0, .reserved = 0 } };
-    _ = try roundTrip(ShareBlockReq, .{ .head = .{ .volume = 0, .n = 2, .reserved = 0, .vol_tag = 11, .block_idx = 12 }, .items = &refs });
-    _ = try roundTrip(Shared, .{ .inserted = 2, .already = 0 });
-    _ = try roundTrip(ReleaseSharedReq, .{ .volume = 0, .present = 1, .reserved = 0, .reserved2 = 0, .vol_tag = 11, .block_idx = 12, .owner = refs[0] });
-    _ = try roundTrip(SharedReleased, .{ .kind = 1, .reserved = @splat(0), .remaining = 1 });
     _ = try roundTrip(BlockGrantReq, .{ .volume = 0, .reserved = 0, .want = 0, .writer = sample_identity, .vol_tag = 11, .held_unconsumed = 3 });
     _ = try roundTrip(BlocksGranted, .{ .head = .{ .kind = 0, .already = 0, .n = 1, .reserved = 0, .blocks = 1 << 20, .population = 18, .frontier = 18 }, .items = &grant });
     _ = try roundTrip(ReturnBlocksReq, .{ .volume = 0, .reserved = 0, .len = 64, .writer = sample_identity, .vol_tag = 11, .start = 1000 });
@@ -2763,7 +2680,7 @@ test "cross-owner payloads: a step with a name, the exact lookup, travelling gua
     _ = try roundTrip(RecordShipReply, .{ .kind = @backingInt(RecordShipReplyKind.conflict), .has_inode = 0, .inode = std.mem.zeroes(InodeValueWire) });
     try testing.expect(!(RecordShipReply{ .kind = @backingInt(RecordShipReplyKind.conflict) + 1, .has_inode = 0, .inode = std.mem.zeroes(InodeValueWire) }).check());
     const blocks = [_]u64{ 5, 6, 7 };
-    _ = try roundTrip(FreeBlocksReq, .{ .head = .{ .volume = 0, .n = 3, .reserved = 0, .vol_tag = 11, .lease_epoch = 2 }, .items = &blocks });
+    _ = try roundTrip(FreeBlocksReq, .{ .head = .{ .volume = 0, .n = 3, .lease_digest = 0, .vol_tag = 11, .lease_epoch = 2 }, .items = &blocks });
     const fv = try roundTrip(FreeVerdicts, .{ .head = .{ .n = 3, .reserved = @splat(0) }, .verdicts = &.{ 0, 1, 2 } });
     try testing.expectEqual(@as(u8, 2), fv.verdicts[2]);
     var vb: Builder = .init(&buf);

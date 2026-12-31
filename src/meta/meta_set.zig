@@ -52,6 +52,7 @@ const fsync_marks = @import("fsync_marks.zig");
 const guard = @import("guard.zig");
 const routing = @import("routing.zig");
 const routing_slots = @import("sym.zig").slots;
+const cross_slot = @import("../data/sym_planes/cross_slot.zig");
 const SlotPlane = @import("sym/slots/plane.zig").Plane;
 const xv = @import("sym.zig").xv;
 const dlm = @import("dlm.zig");
@@ -194,6 +195,7 @@ pub const MetaSet = struct {
     bound_moves: ?*routing_slots.moves.Moves = null,
     bound_memo: ?routing_slots.handover.ParentMemo = null,
     bound_times_drain: ?routing_slots.handover.TimesDrain = null,
+    bound_custody: ?cross_slot.Custody = null,
     bound_kernel: ?*const conveyor.KernelView = null,
     bound_tokens: ?*const conveyor.TokenHook = null,
 
@@ -1118,6 +1120,14 @@ pub const MetaSet = struct {
         for (self.volumes) |be| be.slots.bindTimesDrain(drain);
     }
 
+    /// The block counts' half of every slot's custody move
+    /// (`data/plane.zig`); null = the data plane closes.
+    pub fn bindCustody(self: *MetaSet, custody: ?cross_slot.Custody) void {
+        if (self.posture == .reader) return;
+        self.bound_custody = custody;
+        for (self.volumes) |be| be.slots.custody = custody;
+    }
+
     /// The kernel view on every writer's conveyor (decision 0003 §AB.2),
     /// kept for a successor incarnation; null disarms.
     pub fn armKernel(self: *MetaSet, view: ?*const conveyor.KernelView) void {
@@ -1210,6 +1220,7 @@ pub const MetaSet = struct {
             if (self.bound_moves) |m| be.slots.table.bindMoves(m);
             if (self.bound_memo) |m| be.slots.bindMemo(m);
             if (self.bound_times_drain) |d| be.slots.bindTimesDrain(d);
+            be.slots.custody = self.bound_custody;
             if (self.bound_kernel) |v| be.cv.armKernel(v);
             if (self.bound_tokens) |h| be.cv.armTokens(h);
             be.tail_announce = old.tail_announce;

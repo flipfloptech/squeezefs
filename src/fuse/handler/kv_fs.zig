@@ -4151,9 +4151,8 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
             // The directory-parent memo feeds the handover's subtree credit.
             if (@hasDecl(Store, "bindParentMemo")) self.store.bindParentMemo(.{ .ctx = self, .parentOf = parentMemoSeam });
             // The handover's step 0 drains the departing slot's parked stamps
-            // and data custody; step 1c verifies cleanliness under `.releasing`;
-            // departure seals any open packs and drops local RAM refcounts.
-            if (@hasDecl(Store, "bindTimesDrain")) self.store.bindTimesDrain(.{ .ctx = self, .drainSlot = timesDrainSeam, .isSlotDataClean = slotDataCleanSeam, .onSlotDeparted = slotDepartedSeam, .onSlotArrived = slotArrivedSeam });
+            // and data custody; step 1c verifies cleanliness under `.releasing`.
+            if (@hasDecl(Store, "bindTimesDrain")) self.store.bindTimesDrain(.{ .ctx = self, .drainSlot = timesDrainSeam, .isSlotDataClean = slotDataCleanSeam });
             if (@hasDecl(Data, "bindClaims")) self.data.bindClaims(.{ .ctx = self, .claimOf = claimSeam });
             fuse_killpriv_negotiated.set(@intFromBool(self.killpriv_v2));
             const syncfs_armed = a.has(abi.FUSE_HAS_SYNCFS);
@@ -8368,20 +8367,6 @@ pub fn KvFs(comptime Store: type, comptime Data: type) type {
         fn slotDataCleanSeam(ctx: *anyopaque, slot: u16) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
             return self.isSlotDataClean(slot);
-        }
-
-        fn slotDepartedSeam(ctx: *anyopaque, slot: u16) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.data_live and self.data.hasVolumes() and @hasDecl(Data, "onSlotDeparted")) {
-                self.data.onSlotDeparted(slot);
-            }
-        }
-
-        fn slotArrivedSeam(ctx: *anyopaque, slot: u16) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.data_live and self.data.hasVolumes() and @hasDecl(Data, "onSlotArrived")) {
-                self.data.onSlotArrived(slot);
-            }
         }
 
         /// `fsync(ino)`'s durability covers the ino's parked stamp: ONE Δ

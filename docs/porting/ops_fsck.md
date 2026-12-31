@@ -54,7 +54,7 @@ Port anchors (`P/…` under `/Users/joberdorf/Source/squeezefs-zig/src/`): `P/da
   (`PKM:L793-863`); C2/C3/C6 `PBA:fsckBeginScan/fsckBumpEpoch/fsckEndScan/allocationEpochOf/
   inflightContains/fsckSetRefcount/fsckReconcileAccounting` (`PBA:L1600-1666`) and the in-flight
   registry `InflightAllocGuard` (`PBA:L1685-1700`); C6's bitmap oracle
-  `data_bitmap.verifyBitmap` (`L773-797`); C16 `shared_index.sharedIndexDrift` (`L453-488`);
+  `data_bitmap.verifyBitmap` (`L773-797`); C16 (the reference's `L453-488`; the port's is a cross-slot reference without its token, 0002 row 579);
   C17 `PST:verifyStripes` (`PST:L669-701`); C13 the content-judged orphan census
   (`volume_bind.orphanImagesFn`, `L873-900`; `recovery.zig:L593-616`); C14 `PLT:settleEntry`
   (`.conflict`) + `liveOnTwoPages` (`PLT:L757-787`); C15 the recovery driver (`recovery.zig:L312`);
@@ -782,10 +782,10 @@ census per data volume; a drift a clone's steps 1–3 were mid-way through has c
 (`L6135-6170`). Report-only: the flag and the index are two durable homes of one fact; restating one
 from the other would erase the evidence of which side lied (`L716-719`, `L8860-8873`).
 `fsck_shared_index_drift` = 0 on every healthy set.
-Port oracle (landed): `shared_index.sharedIndexDrift(flagged_ref_keys, index_keys)` over two sorted
-key lists (kinds 6 vs 9, bodies compared), counting `fsck_shared_index_drift` (`L453-488`). fsck
-supplies the two sorted lists from its census (kind 6 records with `flags & SHARED`; kind 9 records
-at the index home) and calls it twice (nominate, confirm).
+The port's C16 is another check (0002 row 579; `P/ops/fsck/classes.crossMemberBlockPlane`): a member's
+reference in a slot no token stands for, or a block nobody counts referenced from two slots. Report-
+only, confirmed by a second census round; LOSS, since the next delete in one slot frees the block
+under the other.
 
 ### 3.17 C17 — stripe consistency (`FSCK:L728-745`, `L4565-4947`; recheck `L6207-6235`; repair refuses `L8875-8887`)
 
@@ -1183,7 +1183,7 @@ New module tree `src/fsck/` (portable unless noted):
    `PPL.isOpenPack`), the settle (`io.sleep` through the executor's `Io`; `PBA.fsckBumpEpoch`),
    Phase B (one fresh census; the C10 witness bracket under `dlm.lockMany` exclusive), Phase C per
    class with the memoized fresh censuses (C8 via `PBR.verifyRefs` → `PBR.confirm`; C13 via the
-   content-judged census; C16 via `shared_index.sharedIndexDrift`; C17 via `PST.verifyStripes`;
+   content-judged census; C16 in the merged block plane (0002 row 579); C17 via `PST.verifyStripes`;
    C14/C15 via `PLT.settleEntry`/`liveOnTwoPages` + the death ledger). Model: the Phase-A order is a
    plain state machine, explored with `model/explorer.zig` against the publish/deregister race
    (the TOCTOU weakening = reference-state-first must FAIL).

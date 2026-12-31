@@ -191,9 +191,6 @@ pub const Verb = enum(u16) {
     dir_rename_lock = 32,
     dir_rename_unlock = 33,
     // The data-plane wave.
-    mark_shared = 48,
-    share_block = 49,
-    release_shared = 50,
     block_grant = 51,
     return_blocks = 52,
     alloc_lease_acquire = 53,

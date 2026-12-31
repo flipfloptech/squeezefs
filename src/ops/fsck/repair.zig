@@ -205,6 +205,7 @@ pub const Engine = struct {
         if (v.alloc.inflightContains(idx)) return .{ .refused = "a live owner holds the block in flight" };
         const durable = block_refs.refcount(host.store.refStore(), gpa, vol_tag, idx) catch return .{ .refused = "the ledger could not be read" };
         if (durable != 0) return .{ .refused = "the durable ledger names the block — C8's to judge" };
+        if (v.tokensOn(idx) != 0) return .{ .refused = "a slot another mount holds references the block" };
         const c = try self.freshCensus();
         for (c.owners.items) |o| for (o.bindings) |b| if (b.vol_tag == vol_tag and b.block_idx == idx) return .{ .refused = "referenced now (a publish landed)" };
         try self.quarantineBlockBytes(.c2, vol_tag, idx);
@@ -269,6 +270,10 @@ pub const Engine = struct {
             };
         }
         if (counted == 0) return .{ .refused = "unreferenced under the leases" };
+        // This census reads the trees open here alone.
+        const tokens = v.tokensOn(idx);
+        if (tokens == 0 and host.scope.foreign_live.count() != 0) return .{ .refused = "a live member's slots may reference the block (re-run once it left)" };
+        counted += tokens;
         if (counted == rc) return .{ .refused = "healed: the refcount matches" };
         if (self.hook(f)) return .{ .refused = "aborted before the set (re-detected next run)" };
         v.alloc.fsckSetRefcount(idx, counted);
@@ -761,7 +766,7 @@ fn reportOnlyReason(f: Finding) []const u8 {
         .c12_overrun => "an unreadable window's base IS referenced; restating the window would fabricate a mapping",
         .c14_slot_custody_conflict => "the mount refuses on it; the remedy is the operator's attestation `squeezefs appender clear <uri> <id>`",
         .c14_grant_record_corrupt => "the record is the manager's only attestation of the grant: no chunk can be told right from wrong, and a rewritten record would name extents another custodian holds",
-        .c16_shared_index_drift => "the flag and the index are two durable homes of one fact; restating one from the other would erase the evidence of which side lied",
+        .c16_cross_slot => "a reference taken now would race the free it is meant to stop; copy the named slot's files, then remount",
         .c17_stripe => "stripe maps are report-only (the C8 fabricate-direction posture)",
         else => "report-only",
     };

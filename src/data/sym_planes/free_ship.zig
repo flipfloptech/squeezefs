@@ -33,6 +33,7 @@ const log = @import("../../core/log.zig");
 const jc = @import("../../meta/journal_core.zig");
 const block_alloc = @import("../block_alloc.zig");
 const reclaim = @import("../reclaim.zig");
+const cross_slot = @import("cross_slot.zig");
 
 pub const BlockAllocator = block_alloc.BlockAllocator;
 
@@ -44,6 +45,10 @@ pub const BlockAllocator = block_alloc.BlockAllocator;
 /// the ship is leak-safe (the offsets are durably unreferenced) and the
 /// holder's next derivation returns them.
 pub const FREE_SHIP_ATTEMPTS: u32 = 3;
+/// Frees a stale lease word sent back, kept for the next beat: the same
+/// dozen batches a writer's window drains; past it a free is dropped
+/// (leaked until the holder derives it, counted).
+pub const FREE_OWED_MAX: usize = 1024;
 /// One batch = the reclaim drain's quantum (`HARVEST_BATCH`).
 pub const FREE_BATCH_MAX: usize = 64;
 /// The dedup window: `FREE_SHIP_ATTEMPTS` resends of every in-flight batch
@@ -55,7 +60,9 @@ pub const FREE_DEDUP_WINDOW: usize = 256;
 // The verb.
 // ---------------------------------------------------------------------------
 
-pub const FreeVerdict = enum(u2) { freed, nonterminal, refused };
+/// `stale`: the block has tokens and the sender's lease word is not the
+/// holder's — nothing moved, the sender judges the free again.
+pub const FreeVerdict = enum(u2) { freed, nonterminal, refused, stale };
 
 pub const FreeBlocksRequest = struct {
     vol_tag: u64,
@@ -67,6 +74,12 @@ pub const FreeBlocksRequest = struct {
     /// The holder's word for WHO asked (the wire peer's identity, hashed);
     /// 0 on the shipper's side and in a single-member rig.
     sender: u64 = 0,
+    /// The sender's word of its leases (`cross_slot.digestOf`), read before
+    /// it probed its trees for the blocks.
+    lease_digest: u32 = 0,
+    /// The holder's word of the sender's leases when it equals the
+    /// digest; null = it does not, or nobody asked (no token stands).
+    leases: ?[]const cross_slot.Lease = null,
 };
 
 pub const Verdicts = struct {
@@ -92,12 +105,20 @@ pub const stats = struct {
     pub var free_ship_freed: counters.ShardedCounter = .{};
     pub var free_ship_nonterminal: counters.ShardedCounter = .{};
     pub var free_ship_refused: counters.ShardedCounter = .{};
+    /// Frees judged again under a newer lease word.
+    pub var free_ship_stale: counters.ShardedCounter = .{};
+    /// Frees whose block a slot acquired since still references: untracked
+    /// here, the slot's own last reference ships it.
+    pub var free_ship_withdrawn: counters.ShardedCounter = .{};
     // Holder side.
     pub var free_served_blocks: counters.ShardedCounter = .{};
     pub var free_refused_blocks: counters.ShardedCounter = .{};
     pub var free_served_requests: counters.ShardedCounter = .{};
     pub var free_dedup_replays: counters.ShardedCounter = .{};
     pub var free_seeded_references: counters.ShardedCounter = .{};
+    /// Shipped frees that came after their slot's return already settled
+    /// the token.
+    pub var free_after_return: counters.ShardedCounter = .{};
     /// Shipped frees a successor answered from its derivation (0003
     /// §AQ.2): untracked, unreferenced, the bit clear as its arm left it —
     /// the free sat in the writer's batch or wire across the failover.
@@ -159,6 +180,9 @@ pub const FreeExecutor = struct {
     ladder: FreeLadder,
     grace: ?GraceProbe = null,
     derivation: ?DerivationProbe = null,
+    /// The references of the slots leased elsewhere (null = a rig without
+    /// slot trees).
+    tokens: ?*cross_slot.Tokens = null,
     lock: jc.SpinLock = .{},
     dedup: [FREE_DEDUP_WINDOW]DedupEntry = @splat(.{ .lease_epoch = 0, .sender = 0, .request_id = 0, .verdicts = .{} }),
     dedup_next: usize = 0,
@@ -192,24 +216,47 @@ pub const FreeExecutor = struct {
         defer authority_accounting_active = false;
         var out: Verdicts = .{};
         for (req.blocks) |idx| {
-            const v = self.verdictFor(req.vol_tag, idx);
+            const v = self.verdictFor(req.vol_tag, idx, req.leases);
             out.buf[out.n] = v;
             out.n += 1;
             switch (v) {
                 .freed, .nonterminal => stats.free_served_blocks.inc(),
                 .refused => stats.free_refused_blocks.inc(),
+                .stale => cross_slot.stats.cross_slot_stale_ships.inc(),
             }
         }
         self.rememberDedup(req.lease_epoch, req.sender, req.request_id, out);
         return out;
     }
 
-    /// The seven rows (§4.1): `tracked` = a RAM refcount at the holder;
-    /// `population` = the DURABLE ledger's count after the shipper's
-    /// publish deleted its record.
-    fn verdictFor(self: *FreeExecutor, vol_tag: u64, idx: u64) FreeVerdict {
+    /// The sender's tokens on the block, taken: its slots reference it no
+    /// more. Null = none stood; the rows decide.
+    fn takeTokens(self: *FreeExecutor, vol_tag: u64, idx: u64, leases: ?[]const cross_slot.Lease) ?FreeVerdict {
+        const t = self.tokens orelse return null;
+        if (t.count(vol_tag, idx) == 0) return null;
+        const n = t.consume(vol_tag, idx, leases orelse return .stale);
+        if (n == 0) return null;
+        // Every token but the last is no last reference by construction.
+        for (1..n) |_| _ = self.alloc.releaseUnlessLast(idx);
+        return self.climb(idx);
+    }
+
+    fn climb(self: *FreeExecutor, idx: u64) FreeVerdict {
+        return switch (self.ladder.free(self.ladder.ctx, idx)) {
+            .terminal => .freed,
+            .nonterminal => .nonterminal,
+            .refused => .refused,
+        };
+    }
+
+    /// The seven rows (§4.1) behind the sender's tokens: `tracked` = a RAM
+    /// refcount at the holder; `population` = the references the holder can
+    /// name after the shipper's publish deleted its record — the DURABLE
+    /// ledger's of the trees open here, and the tokens.
+    fn verdictFor(self: *FreeExecutor, vol_tag: u64, idx: u64, leases: ?[]const cross_slot.Lease) FreeVerdict {
         if (idx >= self.alloc.capacityBlocks()) return .refused;
-        const durable_pop = self.durable.refcount(self.durable.ctx, vol_tag, idx);
+        const tokens = if (self.tokens) |t| t.count(vol_tag, idx) else 0;
+        const durable_pop = self.durable.refcount(self.durable.ctx, vol_tag, idx) +| tokens;
         if (self.alloc.refcount(idx)) |ram| {
             // Row 1: claimed / mid-write by its current owner — a stale
             // duplicate of a dead lifetime.
@@ -217,6 +264,12 @@ pub const FreeExecutor = struct {
                 block_alloc.stats.block_live_free_refusals.fire("a shipped free of a block mid-write by its current owner");
                 return .refused;
             }
+            if (self.takeTokens(vol_tag, idx, leases)) |v| return v;
+            // Its slot came back first and settled the token.
+            if (self.tokens) |t| if (t.takeLate(vol_tag, idx)) {
+                stats.free_after_return.inc();
+                return .nonterminal;
+            };
             // Row 2: a legitimate shipped free follows its publish, so the
             // durable population runs BELOW the RAM count; equality names
             // a freed-and-REALLOCATED offset.
@@ -225,11 +278,7 @@ pub const FreeExecutor = struct {
                 return .refused;
             }
             // Row 3: the standard ladder; Freed iff the count was 1.
-            return switch (self.ladder.free(self.ladder.ctx, idx)) {
-                .terminal => .freed,
-                .nonterminal => .nonterminal,
-                .refused => .refused,
-            };
+            return self.climb(idx);
         }
         // Untracked at the holder.
         if (durable_pop > 0) return .nonterminal; // the release already happened durably
@@ -254,11 +303,7 @@ pub const FreeExecutor = struct {
         // declare a live peer's unpublished tail free).
         self.alloc.fsckSetRefcount(idx, 1);
         stats.free_seeded_references.inc();
-        return switch (self.ladder.free(self.ladder.ctx, idx)) {
-            .terminal => .freed,
-            .nonterminal => .nonterminal,
-            .refused => .refused,
-        };
+        return self.climb(idx);
     }
 
     /// The holder's `UntrackedFreeGate` for its LOCAL frees: the untracked
@@ -350,6 +395,18 @@ pub const TrackingSeams = struct {
     release: *const fn (*anyopaque, vol_tag: u64, idx: u64) void,
 };
 
+/// This member's slot leases and what their trees still reference.
+pub const LeaseProbe = struct {
+    ctx: *anyopaque,
+    /// `cross_slot.digestOf` its leases. A lease in the word has its tree
+    /// installed (the lease word is published after the tree).
+    digest: *const fn (*anyopaque) u32,
+    /// The references its trees record of the block.
+    references: *const fn (*anyopaque, vol_tag: u64, idx: u64) u32,
+    /// The block is some later slot's: this mount stops counting it.
+    untrack: *const fn (*anyopaque, vol_tag: u64, idx: u64) void,
+};
+
 /// The current allocation-lease epoch of the volume (the holder's term as
 /// this writer knows it); a change mid-retry abandons.
 pub const LeaseEpochSource = struct {
@@ -362,11 +419,16 @@ pub const Shipper = struct {
     client: ?HolderClient = null,
     tracking: TrackingSeams,
     lease_epoch: LeaseEpochSource,
+    /// Null = a rig without slot trees.
+    leases: ?LeaseProbe = null,
     next_request_id: Atomic(u64) = .init(1),
     /// The pending batch (the reclaimer's shipped blocks between flushes).
     lock: jc.SpinLock = .{},
     pending: [FREE_BATCH_MAX]u64 = undefined,
     pending_n: u8 = 0,
+    /// Frees the holder answered `stale`, judged again at the next flush.
+    owed: [FREE_OWED_MAX]u64 = undefined,
+    owed_n: u16 = 0,
 
     /// The reclaimer's `FreeTarget` seam on a NON-holder: every terminal
     /// free of this volume joins the batch; a full batch flushes inline.
@@ -408,12 +470,36 @@ pub const Shipper = struct {
     pub fn flush(self: *Shipper) FlushOutcome {
         var batch: [FREE_BATCH_MAX]u64 = undefined;
         self.lock.lock();
-        const n = self.pending_n;
+        var n: u8 = self.pending_n;
         @memcpy(batch[0..n], self.pending[0..n]);
         self.pending_n = 0;
+        while (n < batch.len and self.owed_n > 0) {
+            self.owed_n -= 1;
+            batch[n] = self.owed[self.owed_n];
+            n += 1;
+        }
         self.lock.unlock();
         if (n == 0) return .nothing;
         const client = self.client orelse return .failed;
+        // The lease word BEFORE the probes: a slot acquired after the word
+        // makes it stale at the holder; one acquired before it has its
+        // references in this mount's trees, where the probe finds them.
+        var digest: u32 = 0;
+        if (self.leases) |l| {
+            digest = l.digest(l.ctx);
+            var kept: u8 = 0;
+            for (batch[0..n]) |idx| {
+                if (l.references(l.ctx, self.vol_tag, idx) != 0) {
+                    l.untrack(l.ctx, self.vol_tag, idx);
+                    stats.free_ship_withdrawn.inc();
+                    continue;
+                }
+                batch[kept] = idx;
+                kept += 1;
+            }
+            n = kept;
+            if (n == 0) return .nothing;
+        }
         const epoch0 = self.lease_epoch.epoch(self.lease_epoch.ctx, self.vol_tag);
         var request_id = self.next_request_id.fetchAdd(1, .monotonic);
         var attempt: u32 = 0;
@@ -425,7 +511,7 @@ pub const Shipper = struct {
                 log.warn("shipped frees on vol {x}: the lease epoch moved mid-retry ({d} blocks abandoned, leak-safe)", .{ self.vol_tag, n });
                 return .abandoned;
             }
-            const verdicts = client.send(client.ctx, .{ .vol_tag = self.vol_tag, .blocks = batch[0..n], .lease_epoch = epoch0, .request_id = request_id }) catch |e| switch (e) {
+            const verdicts = client.send(client.ctx, .{ .vol_tag = self.vol_tag, .blocks = batch[0..n], .lease_epoch = epoch0, .request_id = request_id, .lease_digest = digest }) catch |e| switch (e) {
                 error.Transport => {
                     if (!resolved_once) {
                         resolved_once = true;
@@ -461,12 +547,22 @@ pub const Shipper = struct {
                     self.tracking.release(self.tracking.ctx, self.vol_tag, idx);
                 },
                 .refused => stats.free_ship_refused.inc(),
+                .stale => self.oweAgain(idx),
             };
             return .served;
         }
         stats.free_ship_failures.inc();
         log.err("shipped frees on vol {x}: {d} attempts failed at the holder's venue ({d} blocks; leak-safe — the holder's next derivation returns them)", .{ self.vol_tag, FREE_SHIP_ATTEMPTS, n });
         return .failed;
+    }
+
+    fn oweAgain(self: *Shipper, idx: u64) void {
+        stats.free_ship_stale.inc();
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.owed_n == FREE_OWED_MAX) return stats.free_ship_abandoned.inc();
+        self.owed[self.owed_n] = idx;
+        self.owed_n += 1;
     }
 };
 
@@ -623,6 +719,125 @@ test "the holder's seven-row verdict table: Freed iff the RAM count was 1, NonTe
     const v3 = ex.execute(.{ .vol_tag = 0xF1, .blocks = &.{0}, .lease_epoch = 1, .request_id = 2 });
     try log.testing.expectAllFired();
     try testing.expectEqual(FreeVerdict.refused, v3.buf[0]);
+}
+
+test "a shipped free of a block with tokens: stale without the sender's lease word, then its tokens alone go — a second slot's reference keeps the block, the last frees it; a ship after its slot's return moves nothing" {
+    const a = try testAlloc();
+    defer a.deinit();
+    for (0..3) |k| {
+        _ = try a.allocateBlock();
+        a.publishBlock(k);
+    }
+    var ledger: RamLedger = .{};
+    var ladder: LocalLadder = .{ .alloc = a };
+    var tokens = cross_slot.Tokens.init(testing.allocator);
+    defer tokens.deinit();
+    var ex: FreeExecutor = .{ .alloc = a, .durable = ledger.seam(), .ladder = ladder.seam(), .tokens = &tokens };
+    // Block 0: slots 7 and 8 leased to the sender, 9 to another member.
+    for ([_]u16{ 7, 8, 9 }) |s| _ = try tokens.take(s, 1, 0xF1, 0, false);
+    a.fsckSetRefcount(0, 3);
+    const mine = [_]cross_slot.Lease{ .{ .slot = 7, .g = 1 }, .{ .slot = 8, .g = 1 } };
+    const other = [_]cross_slot.Lease{.{ .slot = 9, .g = 1 }};
+    var req: FreeBlocksRequest = .{ .vol_tag = 0xF1, .blocks = &.{0}, .lease_epoch = 1, .request_id = 1 };
+    try testing.expectEqualSlices(FreeVerdict, &.{.stale}, ex.execute(req).slice());
+    try testing.expectEqual(@as(?u32, 3), a.refcount(0));
+    req.request_id = 2;
+    req.leases = &mine;
+    try testing.expectEqualSlices(FreeVerdict, &.{.nonterminal}, ex.execute(req).slice());
+    try testing.expectEqual(@as(?u32, 1), a.refcount(0));
+    try testing.expectEqual(@as(u32, 1), tokens.count(0xF1, 0));
+    req.request_id = 3;
+    req.leases = &other;
+    try testing.expectEqualSlices(FreeVerdict, &.{.freed}, ex.execute(req).slice());
+    try testing.expectEqual(block_alloc.State.free, a.stateOf(0));
+    // Block 1: the slot came back without the block, its token settled
+    // against a count another reference here keeps.
+    _ = try tokens.take(7, 1, 0xF1, 1, false);
+    ledger.counts[1] = 1;
+    const Settle = struct {
+        fn gone(_: void, _: u64, _: u64) bool {
+            return true;
+        }
+    };
+    tokens.dropSlot(7, {}, Settle.gone);
+    const late0 = stats.free_after_return.load();
+    try testing.expectEqualSlices(FreeVerdict, &.{.nonterminal}, ex.execute(.{ .vol_tag = 0xF1, .blocks = &.{1}, .lease_epoch = 1, .request_id = 4, .leases = &.{} }).slice());
+    try testing.expectEqual(late0 + 1, stats.free_after_return.load());
+    try testing.expectEqual(@as(?u32, 1), a.refcount(1));
+}
+
+test "the shipper reads its lease word before it probes its trees: a block a slot acquired since still references is withdrawn and untracked, never sent; one the holder calls stale is judged again at the next flush" {
+    const Member = struct {
+        const Self = @This();
+        order: [8]u8 = undefined,
+        n: usize = 0,
+        refs: [64]u32 = @splat(0),
+        untracked: u32 = 0,
+        sent: [4]u64 = undefined,
+        sent_n: usize = 0,
+        word: u32 = 11,
+        verdict: FreeVerdict = .stale,
+        fn at(ctx: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn note(self: *Self, c: u8) void {
+            self.order[self.n] = c;
+            self.n += 1;
+        }
+        fn digest(ctx: *anyopaque) u32 {
+            at(ctx).note('d');
+            return at(ctx).word;
+        }
+        fn references(ctx: *anyopaque, _: u64, idx: u64) u32 {
+            at(ctx).note('p');
+            return at(ctx).refs[idx];
+        }
+        fn untrack(ctx: *anyopaque, _: u64, _: u64) void {
+            at(ctx).untracked += 1;
+        }
+        fn send(ctx: *anyopaque, req: FreeBlocksRequest) ShipError!Verdicts {
+            const self = at(ctx);
+            self.note('s');
+            testing.expectEqual(self.word, req.lease_digest) catch return error.Transport;
+            var v: Verdicts = .{};
+            for (req.blocks) |b| {
+                self.sent[self.sent_n] = b;
+                self.sent_n += 1;
+                v.buf[v.n] = self.verdict;
+                v.n += 1;
+            }
+            return v;
+        }
+        fn resolve(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var m: Member = .{};
+    var tracking: Tracking = .{};
+    var epoch: Epoch = .{};
+    var shipper: Shipper = .{
+        .vol_tag = 0xF1,
+        .client = .{ .ctx = &m, .send = &Member.send, .resolve = &Member.resolve },
+        .tracking = tracking.seams(),
+        .lease_epoch = epoch.seam(),
+        .leases = .{ .ctx = &m, .digest = &Member.digest, .references = &Member.references, .untrack = &Member.untrack },
+    };
+    const target = shipper.freeTarget();
+    m.refs[4] = 1;
+    try testing.expect(target.ship(target.ctx, 0xF1, 4));
+    try testing.expect(target.ship(target.ctx, 0xF1, 5));
+    try testing.expectEqual(Shipper.FlushOutcome.served, shipper.flush());
+    try testing.expectEqualStrings("dpps", m.order[0..m.n]);
+    try testing.expectEqualSlices(u64, &.{5}, m.sent[0..m.sent_n]);
+    try testing.expectEqual(@as(u32, 1), m.untracked);
+    try testing.expectEqual(@as(u32, 0), tracking.purged);
+    // Stale: 5 is still owed, under the word of the next flush.
+    m.word = 12;
+    m.verdict = .freed;
+    try testing.expectEqual(Shipper.FlushOutcome.served, shipper.flush());
+    try testing.expectEqualSlices(u64, &.{ 5, 5 }, m.sent[0..m.sent_n]);
+    try testing.expectEqual(@as(u32, 1), tracking.retired);
+    try testing.expectEqual(Shipper.FlushOutcome.nothing, shipper.flush());
 }
 
 test "the dedup window is the SENDER's: two members whose sessions both count their correlation from 1 get their own verdicts (generic/589's teardown flush read another joiner's three verdicts for its one block and panicked on the lengths); the shipper never panics on a reply of another length — the batch stays tracked, counted a failure" {

@@ -44,6 +44,7 @@ const shard_mod = @import("../membership/shard.zig");
 const park_reclaim = @import("../membership/park_reclaim.zig");
 const join_ladder_mod = @import("../membership/join_ladder.zig");
 const manager = @import("../manager.zig");
+const cross_slot = @import("../../../data/sym_planes/cross_slot.zig");
 const tails_spill = @import("tails_spill.zig");
 const appender_dir = @import("../appender_dir.zig");
 const slots = @import("../slots.zig");
@@ -132,6 +133,10 @@ pub const Plane = struct {
     /// The filesystem's parked-times drain the handover's step 0 runs
     /// (null = no filesystem over this plane: a test rig's bare set).
     times_drain: ?handover.TimesDrain = null,
+    /// The block counts follow every slot that crosses processes; set by
+    /// the data plane's open, before this mount grants, recovers or
+    /// acquires one. Null = no data plane (the metadata harnesses).
+    custody: ?cross_slot.Custody = null,
     /// The cadence's single flight after a tick.
     cadence: sync.TaskSet = .init,
     cadence_busy: std.atomic.Value(bool) = .init(false),
@@ -628,6 +633,8 @@ pub const Plane = struct {
             .adoptReleased = adoptReleasedFn,
             .released = releasedFn,
             .foreignGranted = foreignGrantedFn,
+            .custody = custodyFn,
+            .hostsSlot = hostsSlotFn,
             .transfer = transferFn,
             .parkForRoom = null,
             .treeImages = treeImagesFn,
@@ -1118,9 +1125,8 @@ pub const Plane = struct {
                 };
                 be.adoptTree(opened) catch return error.OutOfMemory;
                 opened.seedNodeCount(words.extents);
-                if (self.joined == null and fresh and g > 1) {
-                    if (self.times_drain) |d| if (d.onSlotArrived) |f| f(d.ctx, slot);
-                }
+                // A returned tree that did not open at its release.
+                if (self.joined == null) self.slotArrived(slot);
             }
             be.stamp.installFloor(slot, words.cursor) catch return error.OutOfMemory;
         }
@@ -1184,6 +1190,7 @@ pub const Plane = struct {
                 if (be.slotTree(slot) != null) be.forgetTree(slot);
                 be.forgetGuestPublished(slot);
                 self.discardMovedNodes(slot);
+                self.slotArrived(slot);
             }
             return;
         }
@@ -1207,6 +1214,21 @@ pub const Plane = struct {
         // grantee acquires the slot (matches recovery's `noteUnleasedFn`).
         be.noteGuestPublished(slot, .{ .addr = words.root.addr, .seq = words.root.seq }) catch {};
         be.stamp.installFloor(slot, words.cursor) catch {};
+        if (!own_holder) self.slotArrived(slot);
+    }
+
+    /// The leases of `appender` in this volume's table.
+    pub fn leasesOf(self: *Plane, gpa: Allocator, appender: AppenderId, out: *std.ArrayList(cross_slot.Lease)) Allocator.Error!void {
+        var held: std.ArrayList(u16) = .empty;
+        defer held.deinit(self.table.gpa);
+        try self.table.heldBy(appender, &held);
+        for (held.items) |s| try out.append(gpa, .{ .slot = s, .g = self.table.gOf(s) });
+    }
+
+    /// A slot another process leased is this mount's to maintain again, its
+    /// tree adopted and nothing committed into it yet.
+    pub fn slotArrived(self: *Plane, slot: u16) void {
+        if (self.custody) |c| c.arrived(c.ctx, slot);
     }
 
     /// `Seams.unleasedLiveWords`: tree 0's words with what this manager moved
@@ -1278,12 +1300,20 @@ pub const Plane = struct {
         }
     }
 
+    fn hostsSlotFn(ctx: *anyopaque, slot: u16) bool {
+        return self_(ctx).be.stamp.hosts(slot);
+    }
+
+    fn custodyFn(ctx: *anyopaque) ?cross_slot.Custody {
+        return self_(ctx).custody;
+    }
+
     /// A wire appender took `slot`: the unleased tree this process kept
     /// is the grantee's now — out of the cache (its reads go under the
     /// grantee's tokens; its writes refuse at the door).
-    fn foreignGrantedFn(ctx: *anyopaque, slot: u16) void {
+    fn foreignGrantedFn(ctx: *anyopaque, slot: u16, g: u32) void {
         const self = self_(ctx);
-        if (self.times_drain) |d| if (d.onSlotDeparted) |f| f(d.ctx, slot);
+        if (self.custody) |c| c.granted(c.ctx, slot, g);
         self.be.forgetTree(slot);
         self.discardMovedNodes(slot);
     }
@@ -1558,7 +1588,7 @@ pub const Plane = struct {
             releasedFn(self, slot);
             // Seal any open pack and drop local RAM refcounts for the
             // departing slot tree BEFORE `forgetTree(slot)` detaches it.
-            if (self.times_drain) |d| if (d.onSlotDeparted) |f| f(d.ctx, slot);
+            if (self.custody) |c| c.released(c.ctx, slot);
             // The tree is the manager's now: its nodes leave this cache
             // (a successor rewrites them; nothing here frees an extent).
             self.be.forgetTree(slot);

@@ -95,7 +95,8 @@ pub const Finding = union(enum) {
     /// that fails, a chunk under another key, two chunks naming one extent).
     c14_grant_record_corrupt: struct { vol: u16, appender: u32 },
     c15_unrecovered_appender: struct { vol: u16, appender: u32, node_token: u64, mount_slot: u32, window_entries: u64 },
-    c16_shared_index_drift: struct { vol_tag: u64, flag_without_entry: u64, entry_without_flag: u64 },
+    /// A block of two slots whose holder counts no reference for `slot`.
+    c16_cross_slot: struct { vol_tag: u64, block_idx: u64, slot: u16 },
     c17_stripe: struct { shape: stripe.C17Shape, dir: u64, ino: u64 },
     /// C18a: an inode's durable `alloc_bytes` disagrees with its layout.
     c18_alloc_bytes: struct { ino: u64, actual: u64, expected: u64 },
@@ -122,7 +123,7 @@ pub const Finding = union(enum) {
             .c13_orphan_image => .c13,
             .c14_slot_custody_conflict, .c14_grant_record_corrupt => .c14,
             .c15_unrecovered_appender => .c15,
-            .c16_shared_index_drift => .c16,
+            .c16_cross_slot => .c16,
             .c17_stripe => .c17,
             .c18_alloc_bytes, .c18_quota_usage, .c18_quota_limit_corrupt => .c18,
         };
@@ -130,9 +131,9 @@ pub const Finding = union(enum) {
 
     pub fn severity(self: Finding) Severity {
         return switch (self) {
-            .c1_torn, .c2_lost, .c7_scrub, .c8_drift, .c10_nlink_too_low, .c10_zero_nlink_named, .c10_dangling, .c12_overlap => .loss,
+            .c1_torn, .c2_lost, .c7_scrub, .c8_drift, .c10_nlink_too_low, .c10_zero_nlink_named, .c10_dangling, .c12_overlap, .c16_cross_slot => .loss,
             .c6_drift => |d| if (d.loss != 0) .loss else .info,
-            .c2_leaked, .c10_nlink_too_high, .c13_orphan_image, .c16_shared_index_drift => .info,
+            .c2_leaked, .c10_nlink_too_high, .c13_orphan_image => .info,
             else => .warn,
         };
     }
@@ -157,7 +158,7 @@ pub const Finding = union(enum) {
             .c10_nlink_too_low, .c10_zero_nlink_named => .raise_nlink_to_counted_names,
             .c10_dangling => .remove_dangling_dentry,
             .c10_dir_nlink => .set_dir_nlink_to_counted_subdirs,
-            .c11_orphan_map_records, .c11_empty_kvmap_head, .c11_run_foreign_shadow, .c12_overlap, .c12_overrun, .c14_slot_custody_conflict, .c14_grant_record_corrupt, .c16_shared_index_drift, .c17_stripe => .report_only,
+            .c11_orphan_map_records, .c11_empty_kvmap_head, .c11_run_foreign_shadow, .c12_overlap, .c12_overrun, .c14_slot_custody_conflict, .c14_grant_record_corrupt, .c16_cross_slot, .c17_stripe => .report_only,
             .c13_orphan_image => .return_orphan_image_extent,
             .c15_unrecovered_appender => .recover_dead_appender,
             .c18_alloc_bytes => .recompute_inode_alloc_bytes,
@@ -226,7 +227,7 @@ pub const Finding = union(enum) {
             .c14_slot_custody_conflict => |f| try w.print("meta vol {d} slot {d} — Live on two pages: appenders {d} and {d}; the mount refuses; remedy `squeezefs appender clear`", .{ f.vol, f.slot, f.appender_a, f.appender_b }),
             .c14_grant_record_corrupt => |f| try w.print("meta vol {d} appender {d} — its extent grant record's chunks do not assemble; the manager refuses every verb on it", .{ f.vol, f.appender }),
             .c15_unrecovered_appender => |f| try w.print("meta vol {d} appender {d} ({x}/{d}) — dead, {d} window entr(ies) un-recovered; the mount path recovers it before serving", .{ f.vol, f.appender, f.node_token, f.mount_slot, f.window_entries }),
-            .c16_shared_index_drift => |f| try w.print("vol-{x:0>16} — shared index: {d} flag(s) without entry, {d} entr(ies) without flag (report-only)", .{ f.vol_tag, f.flag_without_entry, f.entry_without_flag }),
+            .c16_cross_slot => |f| try w.print("vol-{x:0>16} block {d} — referenced from slot {d} and another slot, and the holder counts nothing for slot {d}: a delete in one frees it under the other (report-only)", .{ f.vol_tag, f.block_idx, f.slot, f.slot }),
             .c17_stripe => |f| try w.print("dir {d} ino {d} — stripe map {t} (report-only)", .{ f.dir, f.ino, f.shape }),
             .c18_alloc_bytes => |f| try w.print("ino {d} — alloc_bytes {d} vs layout-derived {d}", .{ f.ino, f.actual, f.expected }),
             .c18_quota_usage => |f| try w.print("quota {s} {d} — usage ({d} B, {d} inodes) vs derived ({d} B, {d} inodes)", .{ if (quota_types.QuotaType.fromU8(f.qtype)) |qt| qt.name() else "unknown", f.id, f.actual_bytes, f.actual_inodes, f.expected_bytes, f.expected_inodes }),

@@ -534,6 +534,9 @@ pub const VolumeBinding = struct {
         try be.noteGuestPublished(slot, .{ .addr = state.root.addr, .seq = state.root.seq });
         if (be.stamp.native_slot != slot) be.stamp.installFloor(slot, state.cursor) catch return error.OutOfMemory;
         be.slots.cache.forget(slot);
+        // The dead lessee's tree is this mount's: its references count again
+        // before the table frees the slot for anyone's commit.
+        if (std.mem.indexOfScalar(u16, self.adopted.items, slot) != null or be.slotTree(slot) == null) be.slots.slotArrived(slot);
     }
 
     fn tableFn(ctx: *anyopaque) *lt.LeaseTable {

@@ -2,10 +2,10 @@
 //! plane planes under the symmetric model", §5.6, §6.2 block reclaim, §8
 //! `df`; `docs/porting/sym_data_planes.md`): the allocation lease, the
 //! `KVDA` data allocation bitmap, ranged block grants, shipped frees and
-//! the free-grace ring, the shared-block index and the clone protocol,
+//! the free-grace ring, the cross-slot reference index,
 //! the custody words — PORTABLE cores and models that fill the seams the
 //! rung-4 allocator left (`block_alloc.{PlaneGate, FinishFreeSink,
-//! GrantSource, AllocationLease, GraceRing, SharedFreeGate,
+//! GrantSource, AllocationLease, GraceRing,
 //! UntrackedFreeGate}`, `reclaim.FreeTarget`, `sole_owner_patch.CustodyProbe.
 //! sole_owner`). Device paths ride the existing seams (the extent-grant
 //! pool, the home volume's `RegionIo`, the holder's ring as a
@@ -29,8 +29,7 @@ pub const alloc_lease = @import("sym_planes/alloc_lease.zig");
 pub const block_grant = @import("sym_planes/block_grant.zig");
 pub const free_grace = @import("sym_planes/free_grace.zig");
 pub const free_ship = @import("sym_planes/free_ship.zig");
-pub const shared_index = @import("sym_planes/shared_index.zig");
-pub const clone_protocol = @import("sym_planes/clone_protocol.zig");
+pub const cross_slot = @import("sym_planes/cross_slot.zig");
 pub const custody = @import("sym_planes/custody.zig");
 pub const wire_bind = @import("sym_planes/wire_bind.zig");
 /// The device-path arms over a mounted plane (Linux: the wire sessions).
@@ -48,8 +47,7 @@ pub fn writeStatsJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
         .{ "block_grant", block_grant.stats },
         .{ "free_grace", free_grace.stats },
         .{ "free_ship", free_ship.stats },
-        .{ "shared_index", shared_index.stats },
-        .{ "clone_protocol", clone_protocol.stats },
+        .{ "cross_slot", cross_slot.stats },
         .{ "custody", custody.stats },
         .{ "plane_arm", plane_arm.stats },
     }, 0..) |m, i| {
@@ -77,9 +75,9 @@ test {
     _ = block_grant;
     _ = free_grace;
     _ = free_ship;
-    _ = shared_index;
-    _ = clone_protocol;
+    _ = cross_slot;
     _ = custody;
+    _ = @import("sym_planes/cross_slot_model.zig");
     _ = wire_bind;
     _ = plane_arm;
 }
@@ -89,7 +87,7 @@ test "the stats family names every module's instruments by the registry names" {
     var w: std.Io.Writer = .fixed(&buf);
     try writeStatsJson(&w);
     const s = w.buffered();
-    for ([_][]const u8{ "\"alloc_lease\":{", "\"data_alloc_bitmap_population\":", "\"block_grant_window_remaining\":", "\"free_grace_deferrals\":", "\"free_shipped_blocks\":", "\"share_block_calls\":", "\"mark_shared_calls\":", "\"data_dma_epoch_refusals\":", "\"data_alloc_bitmap_drift\":", "\"dead_member_write_deferrals\":" }) |k| {
+    for ([_][]const u8{ "\"alloc_lease\":{", "\"data_alloc_bitmap_population\":", "\"block_grant_window_remaining\":", "\"free_grace_deferrals\":", "\"free_shipped_blocks\":", "\"cross_slot_tokens\":", "\"data_dma_epoch_refusals\":", "\"data_alloc_bitmap_drift\":", "\"dead_member_write_deferrals\":" }) |k| {
         try testing.expect(std.mem.indexOf(u8, s, k) != null);
     }
 }

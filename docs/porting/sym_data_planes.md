@@ -747,6 +747,11 @@ the free supply) and on a joiner the holder's population carried on the grant re
 
 ## 5. The shared-block index and the clone protocol
 
+> The port does NOT build this section's index, SHARED gate or `ReleaseShared` ladder (decision 0002
+> row 579): a token per `(slot, block)` taken when a slot leaves the holder, `P/data/sym_planes/
+> cross_slot.zig`, charter §5.5. What follows is the reference's, kept as evidence. Pack scope (§5.2)
+> stands.
+
 ### 5.1 The index — home, record, probes
 
 Home: `index_home_volume_for(vol_tag)` = the volume the data volume's allocation holder is HOMED on

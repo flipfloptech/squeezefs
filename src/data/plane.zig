@@ -108,6 +108,8 @@ const merge_scratch = @import("merge_scratch.zig");
 const staging = @import("staging.zig");
 const pack = @import("pack.zig");
 const router = @import("router.zig");
+const cross_slot = @import("sym_planes/cross_slot.zig");
+const free_ship = @import("sym_planes/free_ship.zig");
 const block_alloc = @import("block_alloc.zig");
 const block_refs = @import("block_refs.zig");
 const reclaim = @import("reclaim.zig");
@@ -549,6 +551,9 @@ pub const DataPlane = struct {
     size_epochs: size_epoch.SizeEpochs,
     file_id_seq: Atomic(u64),
     refs_store: block_refs.RefStore,
+    /// The references of the slot trees other processes hold, one token a
+    /// slot (the holder's; empty on a member).
+    cross: cross_slot.Tokens,
     scope: u64,
     /// `writeCacheAdmits`'s refusal episode: set by a refusal (the first one
     /// logs the arithmetic), cleared by the next admission — one line per
@@ -1308,6 +1313,7 @@ pub const DataPlane = struct {
             .size_epochs = undefined,
             .file_id_seq = .init(@bitCast(clock.realtimeCoarseNs())),
             .refs_store = block_refs.RefStore.from(KvBackend, be),
+            .cross = .init(gpa),
             // Rung 4: one meta volume, the native slot — scope 0.
             .scope = pack.packScopeKey(0, 0),
             .kvmap_chunk = kvmap.chunkFromEnv(opts.env),
@@ -1332,6 +1338,7 @@ pub const DataPlane = struct {
         self.windows = try kvmap.WindowCache.init(gpa, kvmap.windowBudgetBytes(opts.budget_bytes), cfg.chunk_size);
         errdefer self.windows.deinit();
         budget.authority.register(self.windows.component());
+        errdefer self.cross.deinit();
         self.rt = try router.Router.init(gpa, cfg.chunk_size);
         errdefer self.rt.deinit();
 
@@ -1478,6 +1485,10 @@ pub const DataPlane = struct {
             self.verifyRefsAtMount();
             self.verifyBlockMapsAtMount();
         }
+        // The counts stand: from here a slot's custody moves with them. The
+        // cluster wire that moves slots starts after this open.
+        be.bindCustody(self.slotCustody());
+        errdefer be.bindCustody(null);
         // Open sweeps (a shrink or an unlink the previous daemon left mid-
         // sweep) regenerate their jobs from the durable cursor.
         self.adoptSweeps();
@@ -1578,7 +1589,11 @@ pub const DataPlane = struct {
             log.err("data volume {s}: the durable reference ledger is unreadable ({s})", .{ d.uri, @errorName(e) });
             return error.Io;
         };
-        if (population != null) alloc.seedFromDurableRefs(idxs.items);
+        if (self.backend.posture == .manager) self.recoverTokens(d.vol_tag, &idxs) catch |e| {
+            log.err("data volume {s}: the cross-slot index is unreadable ({t})", .{ d.uri, e });
+            return if (e == error.OutOfMemory) error.OutOfMemory else error.Io;
+        };
+        if (population != null or idxs.items.len != 0) alloc.seedFromDurableRefs(idxs.items);
         budget.authority.register(alloc.budgetComponent());
         self.rt.addVolume(.{ .id = .{ .tag = d.vol_tag }, .state = rt_state, .capacity_bytes = d.capacity_blocks * self.block_size, .used_bytes = alloc.usedBlocks() * self.block_size }) catch return error.OutOfMemory;
         self.vols.add(.{ .vol_tag = d.vol_tag, .ordinal = ordinal, .alloc = alloc, .passthrough = self.passthrough, .write_cache_volatile = dev.writeCache() == .write_back or dev.writeCache() == .unknown, .active = .init(rt_state == .active) });
@@ -2085,6 +2100,7 @@ pub const DataPlane = struct {
     /// final checkpoint.
     pub fn close(self: *DataPlane) void {
         const io = self.io;
+        self.backend.bindCustody(null);
         self.dismount();
         self.reclaimer.closeAtDismount();
         self.reclaimer.stopAndJoin(io);
@@ -2104,6 +2120,7 @@ pub const DataPlane = struct {
         self.sweeps.deinit(self.gpa);
         self.releaseAllCustodyQuota();
         self.custody_quota.deinit(self.gpa);
+        self.cross.deinit();
         self.view.deinit();
         self.size_epochs.deinit();
         self.publish_scratch.deinit();
@@ -2840,7 +2857,7 @@ pub const DataPlane = struct {
         }
         // Defer handover while any post-commit release on a block still live in
         // `slot` is between `hold` and `freeBindings -> dropFreed`, so
-        // `onSlotDeparted` / `forgetTree` never races an in-flight `freeBlock`.
+        // the slot's departure never races an in-flight `freeBlock`.
         if (self.reclaimer.hasInflightReleases() and self.slotHasInflightBlock(slot)) return true;
         return false;
     }
@@ -2874,100 +2891,237 @@ pub const DataPlane = struct {
         self.barrierData(io, inos_in_slot) catch {};
     }
 
-    /// Slot departure hook (invoked right before `forgetTree(slot)` on both
-    /// joiner slot release and manager foreign grant): seals any open pack for
-    /// `slot` and updates this mount's local RAM refcount for every non-SHARED
-    /// block referenced by `slot`'s `TREE_BLOCK_REFS` (clearing single-slot
-    /// blocks to untracked and folding solo cross-slot blocks to one remote
-    /// token).
-    pub fn onSlotDeparted(self: *DataPlane, slot: u16) void {
-        if (self.packer) |*p| _ = p.sealScope(self.packScopeForSlot(slot), .drain);
-        _ = self.walkSlotRefBlocks(slot, .clear_handed_out);
+    // ---- a slot's custody move (`sym_planes/cross_slot.zig`) ----
+
+    /// The slot planes' seam, bound at the open: before this mount can
+    /// grant, recover or acquire a slot.
+    fn slotCustody(self: *DataPlane) cross_slot.Custody {
+        return .{ .ctx = self, .tokens = &self.cross, .stage = &custodyStage, .granted = &custodyGranted, .arrived = &custodyArrived, .released = &custodyReleased };
     }
 
-    /// Round-trip slot arrival hook on the manager: expands any folded remote
-    /// slot token back to the returned tree's live durable reference count.
-    pub fn onSlotArrived(self: *DataPlane, slot: u16) void {
-        _ = self.walkSlotRefBlocks(slot, .restore_handed_in);
+    fn custodyStage(ctx: *anyopaque, slot: u16) error{ OutOfMemory, Io }!void {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        const t = self.backend.volumeOfSlot(slot).slotTree(slot) orelse return;
+        return self.stageTokens(t, slot);
+    }
+
+    fn custodyGranted(ctx: *anyopaque, slot: u16, g: u32) void {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        self.cross.activate(slot, g);
+        if (self.packer) |*p| _ = p.sealScope(self.packScopeForSlot(slot), .drain);
+        const t = self.backend.volumeOfSlot(slot).slotTree(slot) orelse return;
+        self.departTree(t, slot, g);
+    }
+
+    fn custodyArrived(ctx: *anyopaque, slot: u16) void {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        self.arriveTree(self.backend.volumeOfSlot(slot).slotTree(slot), slot);
+    }
+
+    fn custodyReleased(ctx: *anyopaque, slot: u16) void {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        if (self.packer) |*p| _ = p.sealScope(self.packScopeForSlot(slot), .drain);
+        const t = self.backend.volumeOfSlot(slot).slotTree(slot) orelse return;
+        const Leave = struct {
+            plane: *DataPlane,
+            fn block(l: *@This(), vol_tag: u64, idx: u64, n: u32) Allocator.Error!bool {
+                if (l.plane.vols.byTag(vol_tag)) |v| v.alloc.releaseSlotRefs(idx, n);
+                return true;
+            }
+        };
+        var l: Leave = .{ .plane = self };
+        // A count left behind is never a free of a block another mount
+        // references: this member ships its last, and probes its trees first.
+        self.eachRefBlock(t, &l, Leave.block) catch |e| log.warn("data plane: the references of released slot {d} could not be read whole ({t}) — this mount's counts keep the rest", .{ slot, e });
+    }
+
+    /// Before the grant: a token for every block of `t` something beside
+    /// the slot references. A pin in flight reads as one too: its token
+    /// folds and returns as any other.
+    fn stageTokens(self: *DataPlane, t: *tree.KvTree, slot: u16) error{ OutOfMemory, Io }!void {
+        const Stage = struct {
+            plane: *DataPlane,
+            slot: u16,
+            fn block(st: *@This(), vol_tag: u64, idx: u64, n: u32) Allocator.Error!bool {
+                const v = st.plane.vols.byTag(vol_tag) orelse return true;
+                if ((v.alloc.refcount(idx) orelse 0) > n) try st.plane.cross.stage(st.slot, vol_tag, idx);
+                return true;
+            }
+        };
+        var st: Stage = .{ .plane = self, .slot = slot };
+        return self.eachRefBlock(t, &st, Stage.block);
+    }
+
+    /// The grant landed: the slot's references leave the counts. A block
+    /// that gained a reference elsewhere since the stage takes its token
+    /// here, its record owed (the grant writes it next).
+    fn departTree(self: *DataPlane, t: *tree.KvTree, slot: u16, g: u32) void {
+        const Fold = struct {
+            plane: *DataPlane,
+            slot: u16,
+            g: u32,
+            fn block(f: *@This(), vol_tag: u64, idx: u64, n: u32) Allocator.Error!bool {
+                const v = f.plane.vols.byTag(vol_tag) orelse return true;
+                if (v.alloc.departRefs(idx, n, f.plane.cross.has(f.slot, vol_tag, idx)) != .needs_token) return true;
+                // Refused for memory: the count keeps the slot's references
+                // (a leak until the slot returns, never a free).
+                _ = f.plane.cross.take(f.slot, f.g, vol_tag, idx, true) catch return true;
+                _ = v.alloc.departRefs(idx, n, true);
+                return true;
+            }
+        };
+        var f: Fold = .{ .plane = self, .slot = slot, .g = g };
+        self.eachRefBlock(t, &f, Fold.block) catch |e| log.warn("data plane: the references of granted slot {d} could not be read whole ({t}) — their counts stand (a leak until the slot returns)", .{ slot, e });
+    }
+
+    /// The slot's tree is this mount's again (`t`; null = it owns no
+    /// extent): its references count, its tokens go.
+    fn arriveTree(self: *DataPlane, t: ?*tree.KvTree, slot: u16) void {
+        const Unfold = struct {
+            plane: *DataPlane,
+            slot: u16,
+            fn block(u: *@This(), vol_tag: u64, idx: u64, n: u32) Allocator.Error!bool {
+                const token = u.plane.cross.give(u.slot, vol_tag, idx);
+                if (u.plane.vols.byTag(vol_tag)) |v| v.alloc.arriveRefs(idx, n, token);
+                return true;
+            }
+            /// The slot came back without the block: its lessee's ship of
+            /// it is on its way, or died with it.
+            fn gone(u: *@This(), vol_tag: u64, idx: u64) bool {
+                const v = u.plane.vols.byTag(vol_tag) orelse return false;
+                return v.alloc.dropToken(idx);
+            }
+            fn unread(u: *@This(), vol_tag: u64, idx: u64) bool {
+                if (u.plane.vols.byTag(vol_tag)) |v| v.alloc.pinUncounted(idx);
+                return false;
+            }
+        };
+        var u: Unfold = .{ .plane = self, .slot = slot };
+        if (t) |tr| self.eachRefBlock(tr, &u, Unfold.block) catch |e| {
+            cross_slot.stats.cross_slot_unread_returns.fire("a returned slot's references could not be read");
+            log.err("data plane: the references of returned slot {d} could not be read ({t}) — every block its tokens name is pinned until the next mount counts them", .{ slot, e });
+            return self.cross.dropSlot(slot, &u, Unfold.unread);
+        };
+        self.cross.dropSlot(slot, &u, Unfold.gone);
+    }
+
+    /// The cadence of the holder: the index's records follow the tokens
+    /// the shipped frees took (a crash before it leaks a count, no more).
+    pub fn settleCrossSlot(self: *DataPlane) void {
+        for (self.backend.volumes) |be| be.slots.verbs.settleCrossSlot(&self.cross) catch |e| log.debug("data plane: volume {d}'s cross-slot records stay owed ({t})", .{ be.index, e });
+    }
+
+    /// A member's shipped frees: the leases its word covers, and what its
+    /// trees still reference.
+    pub fn leaseProbe(self: *DataPlane) free_ship.LeaseProbe {
+        return .{ .ctx = self, .digest = &leaseDigest, .references = &localDurableRefcount, .untrack = &untrackBlock };
+    }
+
+    fn leaseDigest(ctx: *anyopaque) u32 {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        var held: std.ArrayList(cross_slot.Lease) = .empty;
+        defer held.deinit(self.gpa);
+        for (self.backend.volumes) |be| {
+            // A word the holder never computes: the frees wait a beat.
+            be.slots.leasesOf(self.gpa, be.slots.me, &held) catch return 0;
+        }
+        return cross_slot.digestOf(held.items);
+    }
+
+    fn untrackBlock(ctx: *anyopaque, vol_tag: u64, idx: u64) void {
+        const self: *DataPlane = @ptrCast(@alignCast(ctx));
+        if (self.vols.byTag(vol_tag)) |v| _ = v.alloc.departRefs(idx, std.math.maxInt(u32), false);
     }
 
     fn slotHasInflightBlock(self: *DataPlane, slot: u16) bool {
-        return self.walkSlotRefBlocks(slot, .check_inflight);
+        const t = self.backend.volumeOfSlot(slot).slotTree(slot) orelse return false;
+        return self.treeHasInflightBlock(t);
     }
 
-    const SlotRefWalkAction = enum { clear_handed_out, restore_handed_in, check_inflight };
-
-    fn walkSlotRefBlocks(self: *DataPlane, slot: u16, action: SlotRefWalkAction) bool {
-        const be = self.backend.volumeOfSlot(slot);
-        const t = be.slotTree(slot) orelse return false;
-        return self.walkTreeRefBlocks(t, action);
+    fn treeHasInflightBlock(self: *DataPlane, t: *tree.KvTree) bool {
+        const Probe = struct {
+            plane: *DataPlane,
+            hit: bool = false,
+            fn block(p: *@This(), vol_tag: u64, idx: u64, _: u32) Allocator.Error!bool {
+                if (p.plane.vols.byTag(vol_tag)) |v| p.hit = v.alloc.inflightContains(idx);
+                return !p.hit;
+            }
+        };
+        var p: Probe = .{ .plane = self };
+        // Unreadable: not known clean, so the handover defers.
+        self.eachRefBlock(t, &p, Probe.block) catch return true;
+        return p.hit;
     }
 
-    fn applySlotRefBlock(self: *DataPlane, action: SlotRefWalkAction, vol_tag: u64, idx: u64, count: u32) void {
-        const v = self.vols.byTag(vol_tag) orelse return;
-        switch (action) {
-            .clear_handed_out => _ = v.alloc.releaseHandedOutRefcount(idx, count),
-            .restore_handed_in => _ = v.alloc.restoreHandedOutRefcount(idx, count),
-            .check_inflight => {},
-        }
-    }
-
-    fn walkTreeRefBlocks(self: *DataPlane, t: *tree.KvTree, action: SlotRefWalkAction) bool {
+    /// Every block a slot tree's kind-6 records name, with the number of
+    /// them, ascending; `each` answers whether to go on.
+    fn eachRefBlock(self: *DataPlane, t: *tree.KvTree, ctx: anytype, comptime each: fn (@TypeOf(ctx), vol_tag: u64, idx: u64, n: u32) Allocator.Error!bool) error{ OutOfMemory, Io }!void {
         var start = key.blockRefKey(0, 0, 0, 0);
         const end = key.blockRefKey(std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u32));
         var kvs: std.ArrayList(tree.KeyValue) = .empty;
         defer tree.deinitKeyValues(self.gpa, &kvs);
         var cost: tree.WalkCost = .{};
-        var prev_vol: u64 = 0;
-        var prev_idx: u64 = std.math.maxInt(u64);
-        var prev_count: u32 = 0;
-        var has_prev = false;
+        var cur: ?struct { vol_tag: u64, idx: u64, n: u32 } = null;
         while (true) {
             for (kvs.items) |*kv| kv.deinit(self.gpa);
             kvs.clearRetainingCapacity();
-            t.rangeCounted(self.gpa, &start, &end, block_refs.SCAN_PAGE, &kvs, &cost) catch return false;
-            if (kvs.items.len == 0) break;
+            t.rangeCounted(self.gpa, &start, &end, block_refs.SCAN_PAGE, &kvs, &cost) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.Io,
+            };
             for (kvs.items) |kv| {
-                const rk = key.BlockRefKey.decode(kv.key) catch continue;
-                const vt = rk.volTag();
-                const bi = rk.blockIdx();
-                if (!has_prev or vt != prev_vol or bi != prev_idx) {
-                    if (has_prev and action != .check_inflight) {
-                        self.applySlotRefBlock(action, prev_vol, prev_idx, prev_count);
+                const rk = key.BlockRefKey.decode(kv.key) catch return error.Io;
+                if (cur) |*c| {
+                    if (c.vol_tag == rk.volTag() and c.idx == rk.blockIdx()) {
+                        c.n += 1;
+                        continue;
                     }
-                    if (action == .check_inflight) {
-                        if (self.vols.byTag(vt)) |v| if (!v.alloc.isShared(bi) and v.alloc.inflightContains(bi)) return true;
-                    }
-                    prev_vol = vt;
-                    prev_idx = bi;
-                    prev_count = 1;
-                    has_prev = true;
-                } else {
-                    prev_count +|= 1;
+                    if (!try each(ctx, c.vol_tag, c.idx, c.n)) return;
                 }
+                cur = .{ .vol_tag = rk.volTag(), .idx = rk.blockIdx(), .n = 1 };
             }
             if (kvs.items.len < block_refs.SCAN_PAGE) break;
-            const last = kvs.items[kvs.items.len - 1].key;
-            if (last.len != start.len) break;
-            @memcpy(&start, last);
-            // Increment big-endian key by 1 for strict continuation.
+            // Strictly past the last key: the big-endian key plus one.
+            @memcpy(&start, kvs.items[kvs.items.len - 1].key);
             var i: usize = start.len;
-            var carry = true;
-            while (i > 0 and carry) {
+            while (i > 0) {
                 i -= 1;
-                if (start[i] == std.math.maxInt(u8)) {
-                    start[i] = 0;
-                } else {
-                    start[i] += 1;
-                    carry = false;
+                start[i] +%= 1;
+                if (start[i] != 0) break;
+            }
+        }
+        if (cur) |c| _ = try each(ctx, c.vol_tag, c.idx, c.n);
+    }
+
+    /// The mount's half: tree 0 of every member names what the slots leased
+    /// elsewhere reference of `vol_tag` — one count each beside the
+    /// references of the trees open here. A slot open here counts its own.
+    fn recoverTokens(self: *DataPlane, vol_tag: u64, idxs: *std.ArrayList(u64)) error{ OutOfMemory, Io }!void {
+        const range = cross_slot.allRange();
+        for (self.backend.volumes) |be| {
+            if (be.joined != null or !be.slots.armed) continue;
+            var kvs: std.ArrayList(tree.KeyValue) = .empty;
+            defer tree.deinitKeyValues(self.gpa, &kvs);
+            be.range(self.gpa, key.TREE_CONTROL, &range.lo, &range.hi, std.math.maxInt(usize), &kvs) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.Io,
+            };
+            for (kvs.items) |kv| {
+                const k = cross_slot.decodeKey(kv.key) catch return error.Io;
+                if (k.vol_tag != vol_tag or be.slotTree(k.slot) != null) continue;
+                const view = be.slots.table.view(k.slot);
+                if (view.state == .unleased or view.leasedBy(journal.FIXED_RING_APPENDER)) continue;
+                const bits = cross_slot.decodeValue(kv.value) catch return error.Io;
+                for (bits, 0..) |w0, wi| {
+                    var w = w0;
+                    while (w != 0) : (w &= w - 1) {
+                        const idx = k.chunk * cross_slot.CHUNK_BLOCKS + wi * 64 + @ctz(w);
+                        if (try self.cross.take(k.slot, view.g, vol_tag, idx, false)) try idxs.append(self.gpa, idx);
+                        cross_slot.stats.cross_slot_tokens_recovered.inc();
+                    }
                 }
             }
-            if (carry) break;
         }
-        if (has_prev and action != .check_inflight) {
-            self.applySlotRefBlock(action, prev_vol, prev_idx, prev_count);
-        }
-        return false;
     }
 
     /// fsync (charter §6.4) through `fsync.zig`'s legs — the staged leg
@@ -4774,7 +4928,7 @@ pub const DataPlane = struct {
 
     fn releaseForeignPublishedBlock(self: *DataPlane, vol_tag: u64, offset: u64) void {
         const v = self.vols.byTag(vol_tag) orelse return;
-        _ = v.alloc.releaseHandedOutRefcount(v.alloc.idxOf(offset), 1);
+        _ = v.alloc.departRefs(v.alloc.idxOf(offset), 1, false);
     }
 
     /// Conditional block-delta merge ship (`merge_blocks`, verb `0x0308`):
@@ -6769,11 +6923,12 @@ test "servedMergeBlocks maps SlotBusy and Deferred commits to SlotMoved/Deferred
     try testing.expectEqual(record_ship.MergeFace.MergeResult.conflict, try DataPlane.mapServedMergeError(error.BlockConflict));
 }
 
-test "walkTreeRefBlocks: multi-page TREE_BLOCK_REFS walk past SCAN_PAGE detects in-flight blocks and clears non-SHARED local RAM refcounts without touching SHARED blocks" {
+test "a slot's custody move over its reference tree: the walk crosses SCAN_PAGE; the grant untracks the slot's own blocks and folds a cross-slot one into its staged token; the return counts them again, whichever of the slot's references its lessee deleted; an in-flight block defers the handover" {
     const smo = @import("../meta/smo.zig");
     const gpa = testing.allocator;
     const chunk: u64 = 4 * derive.MiB;
     const tag: u64 = 0xCAFE_1234;
+    const slot: u16 = 7;
 
     var vol = try smo.TestVolume.init(gpa, .{});
     defer vol.deinit();
@@ -6783,65 +6938,56 @@ test "walkTreeRefBlocks: multi-page TREE_BLOCK_REFS walk past SCAN_PAGE detects 
     defer gpa.destroy(pl);
     pl.gpa = gpa;
     pl.vols = .{};
+    pl.cross = .init(gpa);
+    defer pl.cross.deinit();
     const alloc = try block_alloc.BlockAllocator.init(gpa, .{ .vol_tag = tag, .vol = 0, .block_size = chunk, .capacity_bytes = 16 * chunk });
     defer alloc.deinit();
     pl.vols.add(.{ .vol_tag = tag, .ordinal = 0, .alloc = alloc, .passthrough = true, .write_cache_volatile = false });
 
-    // Mint & publish blocks 0..5: block 1 has 520 packed tenants (spanning > SCAN_PAGE=512),
-    // block 2 is SHARED, block 4 is a solo cross-slot block (5 refs in RAM: 3 in this tree + 2 in another slot),
-    // block 5 sits on page 2 with 40 tenants.
-    for (0..6) |_| {
+    // Block 1: 520 tenants of this slot (past one SCAN_PAGE of 512); block 4:
+    // 3 here, 2 in another slot; block 5 (page 2): 40 here; block 6: one
+    // here, one elsewhere.
+    const ref_val = (record.BlockRefValue{ .map_blob = false, .shared = false }).encode();
+    for (0..7) |_| {
         const m = try alloc.allocateBlock();
         alloc.publishBlock(m.idx);
     }
-    try testing.expect(alloc.incrementRefcount(1));
-    alloc.markShared(2);
-    for (0..4) |_| try testing.expect(alloc.incrementRefcount(4)); // total RAM refcount = 5
-    try testing.expect(alloc.incrementRefcount(5));
-
-    const ref_val = (record.BlockRefValue{ .map_blob = false, .shared = false }).encode();
-    const shared_val = (record.BlockRefValue{ .map_blob = false, .shared = true }).encode();
-    for (0..520) |i| {
-        const k = key.blockRefKey(tag, 1, 1000 + i, 0);
-        try t.insert(&k, &ref_val);
-    }
-    try t.insert(&key.blockRefKey(tag, 2, 2000, 0), &shared_val);
-    for (0..3) |i| {
-        const k = key.blockRefKey(tag, 4, 2500 + i, 0);
-        try t.insert(&k, &ref_val);
-    }
-    for (0..40) |i| {
-        const k = key.blockRefKey(tag, 5, 3000 + i, 0);
-        try t.insert(&k, &ref_val);
+    const Row = struct { idx: u64, here: u32, count: u32 };
+    const rows = [_]Row{ .{ .idx = 1, .here = 520, .count = 520 }, .{ .idx = 4, .here = 3, .count = 5 }, .{ .idx = 5, .here = 40, .count = 40 }, .{ .idx = 6, .here = 1, .count = 2 } };
+    for (rows) |r| {
+        for (0..r.here) |i| try t.insert(&key.blockRefKey(tag, r.idx, 1000 + i, 0), &ref_val);
+        alloc.fsckSetRefcount(r.idx, r.count);
     }
 
-    // In-flight check sees block 5 on page 2 only while held, ignoring SHARED block 2.
-    try testing.expect(!pl.walkTreeRefBlocks(t, .check_inflight));
-    alloc.holdInflight(2);
-    try testing.expect(!pl.walkTreeRefBlocks(t, .check_inflight));
-    alloc.dropInflight(2);
+    try testing.expect(!pl.treeHasInflightBlock(t));
     alloc.holdInflight(5);
-    try testing.expect(pl.walkTreeRefBlocks(t, .check_inflight));
+    try testing.expect(pl.treeHasInflightBlock(t));
     alloc.dropInflight(5);
-    try testing.expect(!pl.walkTreeRefBlocks(t, .check_inflight));
 
-    // Departure walk clears single-slot non-SHARED blocks across BOTH pages (1 and 5),
-    // spares SHARED block 2, and folds cross-slot block 4 (5 -> 5 - (3 - 1) = 3: 2 local + 1 remote token).
-    _ = pl.walkTreeRefBlocks(t, .clear_handed_out);
+    try pl.stageTokens(t, slot);
+    try testing.expect(pl.cross.has(slot, tag, 4) and pl.cross.has(slot, tag, 6));
+    try testing.expect(!pl.cross.has(slot, tag, 1) and !pl.cross.has(slot, tag, 5));
+    // Block 5 gains a reference elsewhere between the stage and the grant.
+    try testing.expect(alloc.incrementRefcount(5));
+    pl.cross.activate(slot, 3);
+    pl.departTree(t, slot, 3);
     try testing.expectEqual(@as(?u32, null), alloc.refcount(1));
     try testing.expect(alloc.bitIsSet(1));
-    try testing.expectEqual(@as(?u32, 1), alloc.refcount(2));
     try testing.expectEqual(@as(?u32, 3), alloc.refcount(4));
-    try testing.expectEqual(@as(?u32, null), alloc.refcount(5));
-    try testing.expect(alloc.bitIsSet(5));
+    try testing.expectEqual(@as(?u32, 2), alloc.refcount(5));
+    try testing.expectEqual(@as(?u32, 2), alloc.refcount(6));
+    try testing.expectEqual(@as(u32, 1), pl.cross.count(tag, 5));
 
-    // Round-trip arrival restores block 4's folded remote token (3 -> 3 + (3 - 1) = 5)
-    // while leaving untracked blocks 1 and 5 untracked.
-    _ = pl.walkTreeRefBlocks(t, .restore_handed_in);
+    // The lessee deleted one of block 4's three and block 6's only one.
+    try t.delete(&key.blockRefKey(tag, 4, 1000, 0));
+    try t.delete(&key.blockRefKey(tag, 6, 1000, 0));
+    pl.arriveTree(t, slot);
     try testing.expectEqual(@as(?u32, null), alloc.refcount(1));
-    try testing.expectEqual(@as(?u32, 1), alloc.refcount(2));
-    try testing.expectEqual(@as(?u32, 5), alloc.refcount(4));
-    try testing.expectEqual(@as(?u32, null), alloc.refcount(5));
+    try testing.expectEqual(@as(?u32, 4), alloc.refcount(4));
+    try testing.expectEqual(@as(?u32, 41), alloc.refcount(5));
+    try testing.expectEqual(@as(?u32, 1), alloc.refcount(6));
+    try testing.expect(!pl.cross.any());
+    try testing.expect(pl.cross.takeLate(tag, 6));
 }
 
 test "stats JSON names every plane instrument" {

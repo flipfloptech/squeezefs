@@ -33,7 +33,8 @@ const block_refs = @import("../../data/block_refs.zig");
 const block_alloc = @import("../../data/block_alloc.zig");
 const staging = @import("../../data/staging.zig");
 const data_bitmap = @import("../../data/sym_planes/data_bitmap.zig");
-const shared_index = @import("../../data/sym_planes/shared_index.zig");
+const route_table = @import("../../meta/routing/route_table.zig");
+const cross_slot = @import("../../data/sym_planes/cross_slot.zig");
 const stripe = @import("../../meta/sym/xv/stripe.zig");
 const lease_table = @import("../../meta/sym/slots/lease_table.zig");
 const appender_page = @import("../../meta/sym/appender_page.zig");
@@ -62,6 +63,14 @@ pub const Volume = struct {
     /// 0 — the data superblock chunk — at refcount 1 forever): never a
     /// reference, never leaked.
     reserved_blocks: u64 = 0,
+    /// The references of slot trees held elsewhere, one a slot, counted in
+    /// `alloc` beside this view's own (`cross_slot.zig`); null = every tree
+    /// is this view's.
+    tokens: ?*cross_slot.Tokens = null,
+
+    pub fn tokensOn(self: *const Volume, idx: u64) u32 {
+        return if (self.tokens) |t| t.count(self.vol_tag, idx) else 0;
+    }
 };
 
 /// The pack-open ledger: the +1 PIN of an OPEN pack reads as C2/C3/C8
@@ -146,13 +155,6 @@ pub const ForestFace = struct {
     };
 };
 
-/// C16's two sorted key lists per data volume (the SHARED-flagged kind-6
-/// references and the kind-9 index entries).
-pub const SharedIndexFace = struct {
-    ctx: *anyopaque,
-    lists: *const fn (*anyopaque, Allocator, vol_tag: u64, flagged: *std.ArrayList([]const u8), index: *std.ArrayList([]const u8)) Error!void,
-};
-
 /// The block reader C2-lost's content verify and the quarantine copy use
 /// (the scrub's reader).
 pub const BlockReader = struct {
@@ -178,7 +180,6 @@ pub const Host = struct {
     intents: ?IntentRegistry = null,
     staging: ?StagingFace = null,
     forest: ?ForestFace = null,
-    shared: ?SharedIndexFace = null,
     reader: ?BlockReader = null,
     mem_budget: u64,
     shard: ?finding.Shard = null,
@@ -426,7 +427,6 @@ pub const Pass = struct {
         /// Per volume: the confirmed C8 rows.
         c8: std.AutoHashMapUnmanaged(u64, block_refs.DriftReport) = .empty,
         c13: ?[]Finding = null,
-        c16: std.AutoHashMapUnmanaged(u64, shared_index.Drift) = .empty,
         c17: ?[]stripe.Finding = null,
         /// C10's index of the fresh pass's collected names: child → its
         /// distinct `(parent, suffix)` identities (built at the first
@@ -450,7 +450,6 @@ pub const Pass = struct {
         var it = self.fresh.c8.valueIterator();
         while (it.next()) |r| r.deinit(gpa);
         self.fresh.c8.deinit(gpa);
-        self.fresh.c16.deinit(gpa);
         if (self.fresh.c13) |l| gpa.free(l);
         if (self.fresh.c17) |l| gpa.free(l);
         if (self.fresh.name_counts) |*m| m.deinit(gpa);
@@ -579,7 +578,6 @@ pub const Pass = struct {
         try self.c11();
         try self.c12();
         try self.c13();
-        try self.c16();
         try self.c17();
         try self.c14c15();
         try self.c9();
@@ -1032,7 +1030,7 @@ pub const Pass = struct {
         }
     }
 
-    // ---- C13 / C16 / C17 / C14+C15: the forest and the data-plane oracles ----
+    // ---- C13 / C17 / C14+C15: the forest and the data-plane oracles ----
 
     fn c13(self: *Pass) Error!void {
         if (self.host.residue()) return;
@@ -1041,15 +1039,6 @@ pub const Pass = struct {
         defer out.deinit(self.gpa);
         try f.vtable.orphanImages(f.ctx, self.gpa, &out);
         for (out.items) |x| try self.suspect(x);
-    }
-
-    fn c16(self: *Pass) Error!void {
-        if (self.host.residue()) return;
-        const face = self.host.shared orelse return;
-        for (self.host.volumes) |v| {
-            const d = try sharedDrift(self.gpa, face, v.vol_tag);
-            if (!d.clean()) try self.suspect(.{ .c16_shared_index_drift = .{ .vol_tag = v.vol_tag, .flag_without_entry = d.flag_without_entry, .entry_without_flag = d.entry_without_flag } });
-        }
     }
 
     fn c17(self: *Pass) Error!void {
@@ -1747,13 +1736,7 @@ pub const Pass = struct {
                 for (out.items) |x| if (x.eql(s)) return true;
                 return false;
             },
-            .c16_shared_index_drift => |f| {
-                const face = host.shared orelse return false;
-                const gop = try self.fresh.c16.getOrPut(gpa, f.vol_tag);
-                if (!gop.found_existing) gop.value_ptr.* = try sharedDrift(gpa, face, f.vol_tag);
-                const d = gop.value_ptr.*;
-                return d.flag_without_entry == f.flag_without_entry and d.entry_without_flag == f.entry_without_flag and !d.clean();
-            },
+            .c16_cross_slot => return false, // the merged arms' alone: `runner.confirmMerged` re-checks it
             .c17_stripe => |f| {
                 const l = (try self.freshC17()) orelse return false;
                 for (l) |x| if (x.shape == f.shape and x.dir == f.dir and x.ino == f.ino) return true;
@@ -2081,7 +2064,9 @@ fn liveOwnerShielded(host: *const Host, v: *const Volume, idx: u64, counters: *f
 /// proposal) against THIS mount's allocators — the lost arm (a block a
 /// member's layout binds that the holder tracks no more: the data-loss
 /// shape, a nonterminal free the holder executed under live tenants) and
-/// C3 (the holder's count ≠ the merged references). The bitmap's SET bit
+/// C3 (the holder's count ≠ the merged references) and C16 (a reference in
+/// a second slot no token stands for: the block's next free loses it). The
+/// bitmap's SET bit
 /// exempts a lessee's fresh carve (its reference follows); the live-owner
 /// shields are the ladder's own (`liveOwnerShielded`: an open pack whose
 /// tenants straddle the holder's view and a member's custody read
@@ -2092,17 +2077,45 @@ fn liveOwnerShielded(host: *const Host, v: *const Volume, idx: u64, counters: *f
 /// every side (`runner.confirmMerged`).
 pub fn crossMemberBlockPlane(gpa: Allocator, host: *const Host, local: []const finding.OwnerRef, members: []const finding.OwnerRef, counters: *finding.Counters, out: *std.ArrayList(Finding)) Allocator.Error!void {
     const Key = struct { vol_tag: u64, block_idx: u64 };
-    const Row = struct { count: u32, member_ino: u64, member_block_index: u32, member_refs: u32 };
+    const Row = struct {
+        count: u32 = 0,
+        member_ino: u64 = 0,
+        member_block_index: u32 = 0,
+        member_refs: u32 = 0,
+        slot: ?u16 = null,
+        second_slot: ?u16 = null,
+        /// A member's slot whose reference no token stands for.
+        untokened: ?u16 = null,
+
+        /// The lowest pair, so two rounds name one block the same way.
+        fn seen(self: *@This(), s: u16) void {
+            const a = self.slot orelse {
+                self.slot = s;
+                return;
+            };
+            if (s == a or s == self.second_slot) return;
+            if (s < a) {
+                self.second_slot = a;
+                self.slot = s;
+            } else self.second_slot = @min(self.second_slot orelse s, s);
+        }
+    };
     var rows: std.AutoHashMapUnmanaged(Key, Row) = .empty;
     defer rows.deinit(gpa);
     for (local) |o| for (o.bindings) |b| {
-        const gop = try rows.getOrPutValue(gpa, .{ .vol_tag = b.vol_tag, .block_idx = b.block_idx }, .{ .count = 0, .member_ino = 0, .member_block_index = 0, .member_refs = 0 });
+        const gop = try rows.getOrPutValue(gpa, .{ .vol_tag = b.vol_tag, .block_idx = b.block_idx }, .{});
         gop.value_ptr.count += 1;
+        gop.value_ptr.seen(route_table.slotOfEffective(o.ino));
     };
     for (members) |o| for (o.bindings) |b| {
-        const gop = try rows.getOrPutValue(gpa, .{ .vol_tag = b.vol_tag, .block_idx = b.block_idx }, .{ .count = 0, .member_ino = 0, .member_block_index = 0, .member_refs = 0 });
+        const gop = try rows.getOrPutValue(gpa, .{ .vol_tag = b.vol_tag, .block_idx = b.block_idx }, .{});
         gop.value_ptr.count += 1;
         gop.value_ptr.member_refs += 1;
+        const slot = route_table.slotOfEffective(o.ino);
+        gop.value_ptr.seen(slot);
+        if (host.volume(b.vol_tag)) |v| if (v.tokens) |t| if (!t.has(slot, b.vol_tag, b.block_idx)) {
+            gop.value_ptr.untokened = @min(gop.value_ptr.untokened orelse slot, slot);
+        };
         if (gop.value_ptr.member_refs == 1) {
             gop.value_ptr.member_ino = o.ino;
             gop.value_ptr.member_block_index = b.block_index;
@@ -2123,11 +2136,23 @@ pub fn crossMemberBlockPlane(gpa: Allocator, host: *const Host, local: []const f
         if (!out_of_range and liveOwnerShielded(host, v, k.block_idx, counters)) continue;
         if (!out_of_range) if (v.alloc.refcount(k.block_idx)) |rc| {
             counters.refcounts_checked += 1;
-            if (rc != e.value_ptr.count) try out.append(gpa, .{ .c3_refcount = .{ .vol_tag = k.vol_tag, .block_idx = k.block_idx, .expected = e.value_ptr.count, .actual = rc } });
+            // A member's references count once a slot, by the slot's token;
+            // with none, the block is this holder's mint a served publish
+            // bound into the member's tree, counted reference by reference.
+            const tokens = v.tokensOn(k.block_idx);
+            if (tokens != 0) if (e.value_ptr.untokened) |s| {
+                try out.append(gpa, .{ .c16_cross_slot = .{ .vol_tag = k.vol_tag, .block_idx = k.block_idx, .slot = s } });
+                continue;
+            };
+            const expected = if (tokens != 0) e.value_ptr.count - e.value_ptr.member_refs + tokens else e.value_ptr.count;
+            if (rc != expected) try out.append(gpa, .{ .c3_refcount = .{ .vol_tag = k.vol_tag, .block_idx = k.block_idx, .expected = expected, .actual = rc } });
             continue;
         };
         if (!out_of_range) if (v.bitmap) |bm| if (bm.isSet(k.block_idx)) {
-            counters.alloc_bitmap_tracked_exempted += 1;
+            // Uncounted, so the first slot to drop its last reference frees it.
+            if (e.value_ptr.second_slot) |s| {
+                try out.append(gpa, .{ .c16_cross_slot = .{ .vol_tag = k.vol_tag, .block_idx = k.block_idx, .slot = s } });
+            } else counters.alloc_bitmap_tracked_exempted += 1;
             continue;
         };
         try out.append(gpa, .{ .c2_lost = .{ .vol_tag = k.vol_tag, .block_idx = k.block_idx, .ino = e.value_ptr.member_ino, .block_index = e.value_ptr.member_block_index, .unrepairable_shape = out_of_range } });
@@ -2191,21 +2216,6 @@ pub fn wireFields(w: layout.MappingWire) layout.Mapping {
         .damaged = w.flags & layout.M_DAMAGED != 0,
         .unwritten = w.flags & layout.M_UNWRITTEN != 0,
     };
-}
-
-fn sharedDrift(gpa: Allocator, face: SharedIndexFace, vol_tag: u64) Error!shared_index.Drift {
-    var flagged: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (flagged.items) |k| gpa.free(k);
-        flagged.deinit(gpa);
-    }
-    var index: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (index.items) |k| gpa.free(k);
-        index.deinit(gpa);
-    }
-    try face.lists(face.ctx, gpa, vol_tag, &flagged, &index);
-    return shared_index.sharedIndexDrift(flagged.items, index.items);
 }
 
 /// C17 over the dentry pass's views: every directory with a marker, plus

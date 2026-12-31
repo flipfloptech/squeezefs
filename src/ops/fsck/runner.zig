@@ -268,7 +268,7 @@ pub const linux = if (builtin.os.tag == .linux) struct {
             for (pl.vols.rows[0..pl.vols.n()]) |r| {
                 const row = r.?;
                 // Index 0 is the data superblock chunk the plane reserves forever.
-                try vols.append(gpa, .{ .vol_tag = row.vol_tag, .alloc = row.alloc, .bitmap = null, .passthrough = row.passthrough, .reserved_blocks = plane_mod.DataPlane.RESERVED_BLOCKS });
+                try vols.append(gpa, .{ .vol_tag = row.vol_tag, .alloc = row.alloc, .bitmap = null, .tokens = &pl.cross, .passthrough = row.passthrough, .reserved_blocks = plane_mod.DataPlane.RESERVED_BLOCKS });
                 const cfg: transform.VolumeTransform = if (pl.xform) |*x| x.t.cfg else .{ .block_size = @intCast(pl.block_size) };
                 try xforms.append(gpa, .{ .vol_tag = row.vol_tag, .cfg = cfg, .face = if (b.xform_bind) |*xb| xb.face() else null });
             }

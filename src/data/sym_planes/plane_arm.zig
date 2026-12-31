@@ -58,6 +58,7 @@ const plane_mod = @import("../plane.zig");
 const data_bitmap = @import("data_bitmap.zig");
 const block_grant = @import("block_grant.zig");
 const free_ship = @import("free_ship.zig");
+const cross_slot = @import("cross_slot.zig");
 const wire_bind = @import("wire_bind.zig");
 const records = @import("records.zig");
 const token_cache = @import("../../meta/sym/tokens/token_cache.zig");
@@ -118,6 +119,9 @@ pub const WriterDirectory = struct {
     /// lessee's awaiting recovery): while any stands, this holder's refs
     /// census is a projection of that tree, never exact.
     foreignSlots: *const fn (*anyopaque) u64,
+    /// A member's slot leases as this holder's tables say
+    /// (`wire_bind.LeaseSource`).
+    leasesOf: *const fn (*anyopaque, verbs.WireIdentity, *std.ArrayList(cross_slot.Lease)) bool,
 };
 
 /// The holder's HOME volume for its pages (`sym_data_planes.md` §2.3,
@@ -345,9 +349,10 @@ pub const HolderPlane = struct {
             .alloc = r.alloc,
             .durable = .{ .ctx = v, .refcount = &durableRefcount },
             .ladder = .{ .ctx = v, .free = &ladderFree },
+            .tokens = &plane.cross,
             .derivation = if (succeeded) .{ .ctx = v.bitmap, .settle = &data_bitmap.DataBitmap.settleByDerivationFn } else null,
         };
-        v.handlers = .{ .vol_tag = r.vol_tag, .grants = &v.grants, .frees = &v.frees, .writer_ctx = self, .writerId = &writerIdFn };
+        v.handlers = .{ .gpa = gpa, .vol_tag = r.vol_tag, .grants = &v.grants, .frees = &v.frees, .writer_ctx = self, .writerId = &writerIdFn, .leases = .{ .ctx = self.dir.ctx, .known = self.dir.leasesOf } };
         // The own window is bound to its sink: every top-up retires the
         // grants it consumed (the ledger holds OPEN grants only).
         v.grants.own_writer = HOLDER_WRITER;
@@ -472,6 +477,7 @@ pub const HolderPlane = struct {
     /// remainder after their declarations is reported once and left SET
     /// for fsck C6 (a leak, never a release of a live block).
     pub fn tick(self: *HolderPlane) void {
+        self.plane.settleCrossSlot();
         const live = self.dir.liveWriters(self.dir.ctx);
         // The exact census exists only when this holder's trees ARE the
         // set's: no live writer, and every slot tree another appender held
@@ -683,7 +689,13 @@ pub const WriterPlane = struct {
             .alloc = r.alloc,
             .arm = .{ .capacity_blocks = r.alloc.capacityBlocks() },
             .src = undefined,
-            .shipper = .{ .vol_tag = r.vol_tag, .tracking = .{ .ctx = v, .purge = &trackPurge, .retire = &trackRetire, .release = &trackRelease }, .lease_epoch = .{ .ctx = v, .epoch = &leaseEpoch } },
+            .shipper = .{
+                .vol_tag = r.vol_tag,
+                .tracking = .{ .ctx = v, .purge = &trackPurge, .retire = &trackRetire, .release = &trackRelease },
+                .lease_epoch = .{ .ctx = v, .epoch = &leaseEpoch },
+                // The seam's defect IS a ship with references left.
+                .leases = if (plane.reclaimer.cfg.test_ship_every_free) null else plane.leaseProbe(),
+            },
             .writer = self,
         };
         // The wire ask parks on its round trip: a lost single-flight
@@ -866,13 +878,14 @@ pub const WriterPlane = struct {
         const v: *Vol = @ptrCast(@alignCast(ctx));
         var blocks: [free_ship.FREE_BATCH_MAX]u64 = undefined;
         @memcpy(blocks[0..req.blocks.len], req.blocks);
-        const rep = v.writer.link.call(v.writer.link.ctx, .{ .free_blocks = .{ .head = .{ .volume = 0, .n = @intCast(req.blocks.len), .reserved = 0, .vol_tag = req.vol_tag, .lease_epoch = req.lease_epoch }, .items = blocks[0..req.blocks.len] } }) catch return error.Transport;
+        const rep = v.writer.link.call(v.writer.link.ctx, .{ .free_blocks = .{ .head = .{ .volume = 0, .n = @intCast(req.blocks.len), .lease_digest = req.lease_digest, .vol_tag = req.vol_tag, .lease_epoch = req.lease_epoch }, .items = blocks[0..req.blocks.len] } }) catch return error.Transport;
         var out: free_ship.Verdicts = .{};
         for (rep.free_blocks.verdicts) |b| {
             if (out.n == free_ship.FREE_BATCH_MAX) break;
             out.buf[out.n] = switch (b) {
                 @backingInt(verbs.FreeVerdict.freed) => .freed,
                 @backingInt(verbs.FreeVerdict.non_terminal) => .nonterminal,
+                @backingInt(verbs.FreeVerdict.stale) => .stale,
                 else => .refused,
             };
             out.n += 1;

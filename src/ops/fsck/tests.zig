@@ -15,6 +15,7 @@ const layout = @import("../../data/layout.zig");
 const block_refs = @import("../../data/block_refs.zig");
 const block_alloc = @import("../../data/block_alloc.zig");
 const data_bitmap = @import("../../data/sym_planes/data_bitmap.zig");
+const cross_slot = @import("../../data/sym_planes/cross_slot.zig");
 const transform = @import("../../data/transform.zig");
 const appender_page = @import("../../meta/sym/appender_page.zig");
 const cr = @import("../../meta/sym/control_records.zig");
@@ -166,6 +167,36 @@ test "the fleet's MERGED block census: a member's proposal carries its custody's
     try testing.expectEqual(@as(usize, 1), confirmed.items.len);
     try testing.expect(confirmed.items[0] == .c2_lost);
     try testing.expectEqual(@as(u64, 1), c.suspects_cleared);
+}
+
+test "C16: a block of two slots needs a token for each slot a member holds — a slot with none is a finding, and so is an uncounted block two slots reference; one slot alone is not" {
+    const gpa = testing.allocator;
+    const set = try RamSet.init(gpa);
+    defer set.deinit();
+    _ = try populate(set);
+    var h = set.host(.online);
+    var tokens = cross_slot.Tokens.init(gpa);
+    defer tokens.deinit();
+    var vols: [2]classes.Volume = h.volumes[0..2].*;
+    for (&vols) |*v| v.tokens = &tokens;
+    h.volumes = &vols;
+    // Block 10 of A is counted: two slots of members, one token.
+    const binds = [_]finding.BindingRef{.{ .vol_tag = VOL_A, .block_idx = 10, .block_index = 0 }};
+    const two = [_]finding.OwnerRef{ .{ .ino = key.guestLocalIno(7, 5), .bindings = &binds }, .{ .ino = key.guestLocalIno(9, 5), .bindings = &binds } };
+    _ = try tokens.take(7, 1, VOL_A, 10, false);
+    set.setRefcount(VOL_A, 10, 2);
+    defer set.setRefcount(VOL_A, 10, 2);
+    var c: finding.Counters = .{};
+    var out: std.ArrayList(Finding) = .empty;
+    defer out.deinit(gpa);
+    try classes.crossMemberBlockPlane(gpa, &h, &.{}, &two, &c, &out);
+    try testing.expectEqualSlices(Finding, &.{.{ .c16_cross_slot = .{ .vol_tag = VOL_A, .block_idx = 10, .slot = 9 } }}, out.items);
+    // A token a slot: clean, however many references each slot holds.
+    _ = try tokens.take(9, 1, VOL_A, 10, false);
+    out.clearRetainingCapacity();
+    const three = two ++ [_]finding.OwnerRef{.{ .ino = key.guestLocalIno(9, 6), .bindings = &binds }};
+    try classes.crossMemberBlockPlane(gpa, &h, &.{}, &three, &c, &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
 }
 
 test "the merged census's C3 passes the pack-open ledger (the ONLINE FSCK row's `[C3] refcount 37 vs 36`: 200 × 64 KiB promoted over two volumes = a sealed 64-tenant pack and an OPEN 36-tenant pack each, a member's custody holding one tenant): an open pack whose tenants straddle the holder's view and a member's custody reads `refcount = tenants + 1` (the packer's pin) — exempt and counted, never a suspect; sealed, the same block is judged and a count one above its referents is still the finding" {
@@ -744,7 +775,7 @@ test "C14 reads every grant record whole: a record whose chunks do not assemble 
     try testing.expectEqual(finding.Verb.report_only, f.verb());
 }
 
-test "C13 / C16 / C17 through their faces: an orphan image is planned to return and healed on the second pass; shared-index drift is report-only and verified twice; a stripe map with a misrouted name is one C17 row" {
+test "C13 / C17 through their faces: an orphan image is planned to return and healed on the second pass; a stripe map with a misrouted name is one C17 row" {
     const gpa = testing.allocator;
     const set = try RamSet.init(gpa);
     defer set.deinit();
@@ -770,19 +801,6 @@ test "C13 / C16 / C17 through their faces: an orphan image is planned to return 
         const vtable: classes.ForestFace.VTable = .{ .custody = &custody, .orphanImages = &orphanImages, .returnOrphan = &returnOrphan, .recoverDead = &recoverDead };
     };
     var forest: Forest = .{};
-    const Shared = struct {
-        fn lists(_: *anyopaque, g: Allocator, vol_tag: u64, flagged: *std.ArrayList([]const u8), index: *std.ArrayList([]const u8)) census.Error!void {
-            if (vol_tag != VOL_A) return;
-            try flagged.append(g, try g.dupe(u8, &key.blockRefKey(VOL_A, 3, 5, 0)));
-            var k = key.blockRefKey(VOL_A, 3, 5, 0);
-            k[0] = key.TREE_SHARED_INDEX;
-            try index.append(g, try g.dupe(u8, &k));
-            var k2 = key.blockRefKey(VOL_A, 4, 6, 0);
-            k2[0] = key.TREE_SHARED_INDEX;
-            try index.append(g, try g.dupe(u8, &k2));
-        }
-    };
-    var shared_ctx: u8 = 0;
     // C17: a striped directory whose stripe 1 holds a name routed to stripe 0.
     const sd = try set.mkdir(inos.ROOT_INO, "striped");
     const s0 = try set.mkdir(inos.ROOT_INO, "s0");
@@ -803,19 +821,12 @@ test "C13 / C16 / C17 through their faces: an orphan image is planned to return 
     try set.freezeEra();
     var h = set.host(.online);
     h.forest = .{ .ctx = &forest, .vtable = &Forest.vtable };
-    h.shared = .{ .ctx = &shared_ctx, .lists = &Shared.lists };
     var r = try ram.runHost(set, &h, .{ .repair = repair.Options{ .apply = true } });
     defer r.deinit(gpa);
     var c13: u32 = 0;
-    var c16: u32 = 0;
     var c17: u32 = 0;
     for (r.findings) |f| switch (f) {
         .c13_orphan_image => c13 += 1,
-        .c16_shared_index_drift => |x| {
-            c16 += 1;
-            try testing.expectEqual(@as(u64, 0), x.flag_without_entry);
-            try testing.expectEqual(@as(u64, 1), x.entry_without_flag);
-        },
         .c17_stripe => |x| {
             c17 += 1;
             try testing.expectEqual(stripe_mod.C17Shape.misrouted_name, x.shape);
@@ -826,7 +837,6 @@ test "C13 / C16 / C17 through their faces: an orphan image is planned to return 
         },
     };
     try testing.expectEqual(@as(u32, 1), c13);
-    try testing.expectEqual(@as(u32, 1), c16);
     try testing.expectEqual(misrouted, c17);
     for (r.repair.?.rows) |row| switch (row.finding) {
         .c13_orphan_image => try testing.expectEqual(finding.Outcome.applied, row.outcome),

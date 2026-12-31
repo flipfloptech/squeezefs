@@ -20488,6 +20488,122 @@ test "smoke: THE FLEET'S MERGED BLOCK CENSUS — mount A + B JOINED with the fle
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
 }
 
+/// How peer B's custody of the slot ends (or does not) before A deletes.
+const CrossSlotEnd = enum { holder_remounts, peer_leaves, peer_killed };
+/// What makes one block referenced from two slot trees.
+const CrossSlotBlock = enum { solo_pack, clone };
+
+/// B rewrites the attributes of `d0`'s files until it leases their slot
+/// (its rotor's 64 leases, then one more).
+const cross_slot_take = "n=0; while [ $n -lt 2000 ]; do for f in d0/*; do chmod 640 $f; chmod 644 $f; done; h=$(grep -o '\"slot_leases_held\":[0-9]*' .stats | head -1 | cut -d: -f2); if [ \"${h:-0}\" -gt 64 ]; then echo taken; exit 0; fi; n=$((n + 1)); done; echo refused";
+
+/// A BLOCK REFERENCED FROM TWO SLOT TREES outlives every reference but the
+/// last, whoever holds the slots and however their custody ends. Mount A
+/// alone fills eight gathered directories (one slot each) that share a
+/// block — a solo pack's tenants, or a clone's — then remounts (every slot
+/// unleased); B joins and takes `d0`'s slot; the custody ends as `end`
+/// says; A deletes every other directory (and, holding `d0`'s slot again,
+/// its even files) and overwrites the freed space; both leave, A remounts
+/// (no cache of either) and what is left of `d0` is byte-exact.
+fn crossSlotRow(block: CrossSlotBlock, end: CrossSlotEnd) !void {
+    const io = testing.io;
+    if (venueMissing(io)) |why| return testkit.skipWhy(@src(), why);
+    const gpa = testing.allocator;
+    const rig = try Rig.init(gpa, io);
+    defer rig.deinit();
+    try rig.env.put("SQUEEZEFS_MW_BIND", "127.0.0.1:0");
+    var t_owner_text: [8]u8 = undefined;
+    try rig.env.put("SQUEEZEFS_TEST_MEMBERSHIP_T_OWNER_MS", try std.fmt.bufPrint(&t_owner_text, "{d}", .{smoke_t_owner_ms}));
+    try rig.formatSet(true);
+    try rig.createImage();
+    try rig.mountAsSet(&.{});
+    _ = try rig.awaitReady(0);
+    const remount = struct {
+        fn run(r: *Rig) !void {
+            try r.umount();
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try r.waitChild());
+            const mark = try r.logLen();
+            try r.mountAsSet(&.{});
+            _ = try r.awaitReady(mark);
+        }
+    }.run;
+    {
+        const fill = switch (block) {
+            .solo_pack => "for f in 0 1 2 3 4 5 6 7; do for d in 0 1 2 3 4 5 6 7; do dd if=\"$1/image\" of=d$d/f$f bs=64k skip=$((d * 8 + f)) count=1 status=none; done; done",
+            .clone => "dd if=\"$1/image\" of=d1/src bs=1M count=16 conv=fsync status=none; cp --reflink=auto d1/src d0/c",
+        };
+        var script: std.Io.Writer.Allocating = .init(gpa);
+        defer script.deinit();
+        try script.writer.print("for d in 0 1 2 3 4 5 6 7; do mkdir d$d; setfattr -n user.squeezefs.gather -v 1 d$d; done; {s}; sync -f .; sha256sum d0/*[c1357] > \"$1/d0.sha\"; echo filled", .{fill});
+        const out = try rig.onMountTimed(script.written(), 60);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("filled\n", out);
+    }
+    try remount(rig);
+    const b = try Peer.init(rig, "b");
+    defer b.deinit();
+    try b.spawnAsSet(&.{});
+    _ = try b.awaitReady();
+    {
+        const out = try b.onMountTimed(cross_slot_take, 60);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("taken\n", out);
+    }
+    switch (end) {
+        .holder_remounts => try remount(rig),
+        .peer_leaves => {
+            try b.umount();
+            try b.expectCleanExit("B's unmount");
+        },
+        .peer_killed => {
+            try b.kill();
+            const s = try awaitStats(rig, &.{ .{ .key = "\"appender_recoveries\":", .want = 1 }, .{ .key = "\"recovered_regions_released\":", .want = 1 } }, kill_row_wait_ns);
+            gpa.free(s);
+        },
+    }
+    {
+        // A slot back at A: half of its own references go too — a count that
+        // forgot them ends below the rest.
+        const own = if (end == .holder_remounts) "" else "rm d0/f0 d0/f2 d0/f4 d0/f6; ";
+        const cmd = try std.fmt.allocPrint(gpa, "{s}rm -r d1 d2 d3 d4 d5 d6 d7; sync -f .; for n in 0 1; do dd if=\"$1/image\" of=churn$n bs=1M skip=64 count=64 conv=fsync status=none; done; echo churned", .{own});
+        defer gpa.free(cmd);
+        const out = try rig.onMountTimed(cmd, 60);
+        defer gpa.free(out);
+        try testing.expectEqualStrings("churned\n", out);
+    }
+    if (end == .holder_remounts) {
+        try b.umount();
+        try b.expectCleanExit("B's unmount");
+    }
+    try remount(rig);
+    {
+        const r = try std.process.run(gpa, io, .{ .argv = &.{ "sh", "-c", "sha256sum --quiet -c \"$1/d0.sha\" 2>&1 && echo intact", "smoke", rig.work }, .cwd = .{ .path = rig.mp }, .environ_map = &rig.env });
+        defer gpa.free(r.stdout);
+        defer gpa.free(r.stderr);
+        if (!std.mem.eql(u8, r.stdout, "intact\n")) std.debug.print("\n--- {t}, {t}: `d0` after the other references were deleted ---\n{s}", .{ block, end, r.stdout });
+        try testing.expectEqualStrings("intact\n", r.stdout);
+    }
+    try rig.umount();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try rig.waitChild());
+    _ = try fsckClean(rig, "a block of two slot trees");
+}
+
+test "smoke: A SOLO PACK'S TENANTS SURVIVE THE HOLDER'S REMOUNT WHILE A PEER HOLDS ONE OF THEIR SLOTS — A alone packs eight directories' files into shared blocks and remounts, B takes `d0`'s slot, A remounts (its counts rebuilt without B's tree), deletes the other seven directories and overwrites the space ⇒ B's files are byte-exact after a remount, fsck clean" {
+    try crossSlotRow(.solo_pack, .holder_remounts);
+}
+
+test "smoke: A SOLO PACK'S TENANTS SURVIVE THE RETURN OF A SLOT A PEER HELD — the same blocks; B unmounts (its slot back at A), A deletes the other seven directories ⇒ `d0` is byte-exact after a remount, fsck clean" {
+    try crossSlotRow(.solo_pack, .peer_leaves);
+}
+
+test "smoke: A SOLO PACK'S TENANTS SURVIVE THE RECOVERY OF A SLOT A KILLED PEER HELD — the same blocks; kill -9 B, A recovers its region and deletes the other seven directories ⇒ `d0` is byte-exact after a remount, fsck clean" {
+    try crossSlotRow(.solo_pack, .peer_killed);
+}
+
+test "smoke: A CLONE SURVIVES ITS SOURCE WHILE A PEER HOLDS THE CLONE'S SLOT — A alone clones d1/src to d0/c and remounts, B takes the clone's slot, A remounts, deletes the source and overwrites the space ⇒ the clone is byte-exact after a remount, fsck clean" {
+    try crossSlotRow(.clone, .holder_remounts);
+}
+
 /// The re-use row's set: two data volumes of three grant floors of 1 MiB
 /// blocks each (`block_grant.BLOCK_GRANT_FLOOR` = 64: a smaller volume
 /// cannot hold one member's window beside another's) — the fill to

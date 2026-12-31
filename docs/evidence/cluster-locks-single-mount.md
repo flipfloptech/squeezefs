@@ -23,7 +23,8 @@ What the work changed in the design is in §4.9; directory locks (§2) can never
 **Model.** `lock_close_model`: 30 states, depth 11. Fails when a conflict is answered without verifying, when a missing mark is
 taken for an open file, when the `fh` is entered after the lock is asked for, and when the release precedes the landing.
 
-**A late release, found by repeating the rows:** a try-lock right after a close was refused once in 60,000. The file's RELEASE had
+**A late release, found by repeating the rows:** a try-lock right after a close was refused, 14 times in 2.4 million
+(`flock` and OFD; POSIX locks end in the FLUSH that close waits for), and never in 2.4 million since the fix. The file's RELEASE had
 freed the lock and removed the close mark after the conflict was found and before the mark was read, and no mark was read as "open".
 The model had put both reads under one lock, which the code does not; it now has them apart. Red test: `lock service: a RELEASE
 between a conflict and its look at the mark…`.

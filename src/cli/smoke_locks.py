@@ -1,6 +1,7 @@
 # The lock rows of the smoke (smoke.zig): run in a directory of the mount.
 # `basic`, `long` and `many 80` (no wait refused) hold on any POSIX filesystem; ext4 is the reference.
-import fcntl, os, sys, time, signal, struct, errno, threading
+import ctypes, fcntl, os, sys, time, signal, struct, errno
+libc = ctypes.CDLL(None)
 K = {}
 def ofd(fd, cmd, typ): 
     return fcntl.fcntl(fd, cmd, struct.pack('hhqqi4x', typ, 0, 0, 0, 0))
@@ -25,6 +26,7 @@ def busy(k, fd, ex=True):
 def child(f):
     pid=os.fork()
     if pid==0:
+        libc.prctl(1, signal.SIGKILL)    # PR_SET_PDEATHSIG: a failed parent leaves nobody holding its stdout
         c=1
         try: f(); c=0
         except BaseException as e: print('child:', repr(e), file=sys.stderr, flush=True)

@@ -239,6 +239,8 @@ waiting a grace period before answering "would block" (a guess, and it slows eve
 * **OFD and POSIX are one kind** to the table, since the daemon cannot tell them apart. The close mark of §4.8 therefore covers
   every lock; for POSIX it is redundant and harmless. Only deadlock detection must know (§8), and only when a call waits: a third
   program, `fentry` on `fuse_file_lock`, notes the threads that block in an OFD call. `F_GETLK` names an OFD holder's pid, where local Linux says -1.
+* **A missing mark is not an open file.** The RELEASE that ends a lock removes the mark too, and can do so between a conflict and
+  its look at the mark. A file counts as open only if its record is still there after the look; `lock_verify` (PR-3) answers by the same rule.
 * **Threads are named in the daemon's pid namespace.** A caller outside it arrives as pid 0 and cannot be restarted: its lock
   is granted if free, else ENOLCK. In a nested pid namespace the OFD note misses, and that wait is not exempt from EDEADLK.
 * **A wait that cannot be restarted is refused ENOLCK** after two periods, before the kernel's timeout would end the mount.
@@ -374,7 +376,7 @@ adds a second recall protocol. Lock operations also do not feed the handover dom
 | `lock_wait_model` | grant, cancel, recycle and duplicate delivery lose no lock and strand none | undo a merged grant; no sequence number; grant during the recycle gap |
 | `lock_interrupt_model` | an interrupt racing registration is never lost | no re-check after registration |
 | `lock_release_model` | the next holder sees the last holder's writes | release before landing; drop a dead member's locks before recovery |
-| `lock_close_model` (PR-2) | no caller after a close is refused for the closed file, and one release happens | answer without verifying; enter the `fh` after the lock; release before landing |
+| `lock_close_model` (PR-2) | no caller after a close is refused for the closed file, and one release happens | answer without verifying; take a missing mark for an open file; enter the `fh` after the lock; release before landing |
 
 **Red-first smoke rows**, two or three daemons:
 

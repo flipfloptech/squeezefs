@@ -23750,16 +23750,18 @@ test "smoke: FILE LOCKS SERVED BY THE MOUNT (decision 0005 PR-2, SQUEEZEFS_TEST_
     const long_s = 2 * lock_timeout_s + 5;
     var long_buf: [8]u8 = undefined;
     const long_arg = try std.fmt.bufPrint(&long_buf, "{d}", .{long_s});
-    var long = try std.process.spawn(io, .{ .argv = &.{ "timeout", "-s", "KILL", "120", "python3", "-c", lock_script, "long", long_arg }, .cwd = .{ .path = rig.mp }, .stdin = .ignore });
+    // Its stdout is not ours: that is the build runner's protocol.
+    var long = try std.process.spawn(io, .{ .argv = &.{ "timeout", "-s", "KILL", "120", "python3", "-c", lock_script, "long", long_arg }, .cwd = .{ .path = rig.mp }, .stdin = .ignore, .stdout = .ignore });
     defer long.kill(io);
     const entries = std.fmt.comptimePrint("{d}", .{fuse_geometry.LOCK_WAIT_ENTRIES});
     for ([_][]const u8{ "basic", "many" }) |part| {
+        // `many` counts the entries of one queue: no other wait may be in it.
+        if (std.mem.eql(u8, part, "many")) try testing.expect((try long.wait(io)).success());
         const out = try rig.onMountArgv(part, &.{ "timeout", "-s", "KILL", "60", "python3", "-c", lock_script, part, entries });
         defer gpa.free(out);
         std.debug.print("\nsmoke[locks]: {s}\n{s}", .{ part, out });
         try testing.expect(std.mem.endsWith(u8, out, "ok\n"));
     }
-    try testing.expect((try long.wait(io)).success());
     // The last RELEASEs trail their closes.
     const deadline = clock.monotonicNs() + 10 * std.time.ns_per_s;
     while (true) {

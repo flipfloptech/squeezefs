@@ -20,8 +20,13 @@ What the work changed in the design is in §4.9; directory locks (§2) can never
 | A 35 s wait under a 15 s request timeout, per kind | granted, no signal or error seen |
 | Programs that cannot load | mount up, every call ENOLCK, `status` says why |
 
-**Model.** `lock_close_model`: 21 states, depth 10. Fails when a conflict is answered without verifying, when the `fh` is entered
-after the lock is asked for, when the record is dropped first, and when the release precedes the landing.
+**Model.** `lock_close_model`: 30 states, depth 11. Fails when a conflict is answered without verifying, when a missing mark is
+taken for an open file, when the `fh` is entered after the lock is asked for, and when the release precedes the landing.
+
+**A late release, found by repeating the rows:** a try-lock right after a close was refused once in 60,000. The file's RELEASE had
+freed the lock and removed the close mark after the conflict was found and before the mark was read, and no mark was read as "open".
+The model had put both reads under one lock, which the code does not; it now has them apart. Red test: `lock service: a RELEASE
+between a conflict and its look at the mark…`.
 
 **Found by the smoke, not by the debug tests:** three `bpf(2)` argument structs ended in padding, which the kernel reads as later
 fields; ReleaseSafe left garbage there (EINVAL). The padding is named now, and a struct with any does not compile.

@@ -641,7 +641,12 @@ pub fn Service(comptime Reply: type) type {
             const h = holder orelse return true;
             if (h.n == 0) return false;
             const k = self.cfg.kernel;
-            for (h.fhs[0..h.n]) |fh| if (!k.vtable.closed(k.ctx, fh)) return false;
+            for (h.fhs[0..h.n]) |fh| if (!k.vtable.closed(k.ctx, fh)) {
+                // Open, or its RELEASE was here since: the record goes before the mark.
+                self.mu.lock();
+                defer self.mu.unlock();
+                return !self.files.contains(fh);
+            };
             for (h.fhs[0..h.n]) |fh| if (self.closeFile(fh)) stats.cluster_lock_closed_first.inc();
             return true;
         }
@@ -854,6 +859,8 @@ const Fake = struct {
     restarts_work: bool = true,
     has_room: bool = true,
     ofd_tid: u32 = 0,
+    /// Closed, and released through `script`, just before the next look at a mark.
+    release_first: ?struct { script: *Script, fh: u64 } = null,
 
     fn of(ctx: *anyopaque) *Fake {
         return @ptrCast(@alignCast(ctx));
@@ -867,6 +874,10 @@ const Fake = struct {
     }
     fn closed(ctx: *anyopaque, fh: u64) bool {
         const f = of(ctx);
+        if (f.release_first) |r| {
+            f.release_first = null;
+            r.script.release(r.fh);
+        }
         f.mu.lock();
         defer f.mu.unlock();
         return f.files[fh] orelse false;
@@ -1061,6 +1072,19 @@ test "lock service: a restarted wait keeps its place; one that does not return, 
     try testing.expectEqual(@as(?linux.E, null), t.answer(5));
     try testing.expectEqual(linux.E.SUCCESS, t.s.unlock(callOf(4, .flock)));
     try testing.expectEqual(linux.E.SUCCESS, t.answer(5).?);
+}
+
+test "lock service: a RELEASE between a conflict and its look at the mark does not leave the lock held" {
+    for ([_]Kind{ .range, .flock }) |kind| {
+        var t: Script = .{};
+        try t.start(testing.allocator);
+        defer t.end();
+        try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(1, kind), .write));
+        t.fake.release_first = .{ .script = &t, .fh = 1 };
+        try testing.expectEqual(linux.E.SUCCESS, t.s.tryLock(callOf(2, kind), .write));
+        t.fake.release_first = .{ .script = &t, .fh = 2 };
+        try testing.expectEqual(@as(?TestService.Blocker, null), t.s.blocker(callOf(3, kind), .write));
+    }
 }
 
 test "lock service: ENOLCK past a queue's wait entries and for a file that cannot be watched; a free lock is still granted" {

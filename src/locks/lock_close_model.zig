@@ -8,19 +8,20 @@
 //! the close returned: refused by the table, it asks whether the holder's
 //! file is still open, and if not it does RELEASE's work itself and asks again.
 //!
-//! The daemon's table, its `fh` records and the read of a mark share one lock,
-//! so releasing a lock and forgetting its `fh` are one step; the landing runs
-//! outside that lock.
+//! The daemon's table and its `fh` records share one lock, so releasing a lock
+//! and forgetting its `fh` are one step. The landing runs outside that lock, and
+//! so do the read of a mark and its removal after the record's: no mark means an
+//! open file only while the record is there.
 //!
 //! Holds: the caller is granted, it reads what the app wrote, and the lock is
 //! released once. Weakenings: `.no_verify` (the caller believes the table),
-//! `.enter_late` (the `fh` is entered after the lock was answered),
-//! `.forget_first` (RELEASE forgets the `fh`, then lands), `.release_before_land`.
+//! `.mark_alone` (it takes a missing mark for an open file), `.enter_late` (the
+//! `fh` is entered after the lock was answered), `.release_before_land`.
 
 const std = @import("std");
 const explorer = @import("../model/explorer.zig");
 
-pub const Weakening = enum { none, no_verify, enter_late, forget_first, release_before_land };
+pub const Weakening = enum { none, no_verify, mark_alone, enter_late, release_before_land };
 
 pub fn LockClose(comptime weakening: Weakening) type {
     return struct {
@@ -33,8 +34,8 @@ pub fn LockClose(comptime weakening: Weakening) type {
         const enter_t = 3;
 
         const App = enum(u8) { enter, lock, write, close, done };
-        const Rel = enum(u8) { first, second, done };
-        const Call = enum(u8) { ask, verify, first, second, done };
+        const Rel = enum(u8) { first, second, unmark, done };
+        const Call = enum(u8) { ask, read_mark, judge, first, second, unmark, done };
 
         app: App = if (weakening == .enter_late) .lock else .enter,
         rel: Rel = .first,
@@ -68,13 +69,16 @@ pub fn LockClose(comptime weakening: Weakening) type {
             self.recorded = true;
         }
 
-        /// Under the daemon's lock: whoever still finds the record releases.
-        fn release(self: *Self) void {
-            if (!self.recorded) return;
+        /// Under the daemon's lock: whoever still finds the record releases,
+        /// and removes the mark next (true).
+        fn release(self: *Self) bool {
+            if (!self.recorded) return false;
             self.recorded = false;
-            if (!self.held) return;
-            self.held = false;
-            self.releases += 1;
+            if (self.held) {
+                self.held = false;
+                self.releases += 1;
+            }
+            return true;
         }
 
         pub fn step(self: *Self, t: usize) void {
@@ -101,25 +105,17 @@ pub fn LockClose(comptime weakening: Weakening) type {
                 },
                 release_t => if (self.app == .done) switch (self.rel) {
                     .first => {
-                        switch (weakening) {
-                            .release_before_land => self.release(),
-                            .forget_first => self.recorded = false,
-                            else => self.landed = true,
-                        }
+                        if (weakening == .release_before_land) _ = self.release() else self.landed = true;
                         self.rel = .second;
                     },
-                    .second => {
-                        switch (weakening) {
-                            .release_before_land => self.landed = true,
-                            .forget_first => {
-                                self.landed = true;
-                                if (self.held) {
-                                    self.held = false;
-                                    self.releases += 1;
-                                }
-                            },
-                            else => self.release(),
-                        }
+                    .second => if (weakening == .release_before_land) {
+                        self.landed = true;
+                        self.rel = .done;
+                    } else {
+                        self.rel = if (self.release()) .unmark else .done;
+                    },
+                    .unmark => {
+                        self.marked = false;
                         self.rel = .done;
                     },
                     .done => unreachable,
@@ -132,23 +128,35 @@ pub fn LockClose(comptime weakening: Weakening) type {
                         self.refused = true;
                         self.call = .done;
                     } else {
-                        self.call = .verify;
+                        self.call = .read_mark;
                     },
-                    // Also under the daemon's lock, so against the table as it is.
-                    .verify => if (!self.held) {
-                        self.call = .ask;
-                    } else if (self.recorded and self.marked) {
+                    .read_mark => if (self.marked) {
                         self.call = .first;
-                    } else {
+                    } else if (weakening == .mark_alone) {
                         self.refused = true;
                         self.call = .done;
+                    } else {
+                        self.call = .judge;
+                    },
+                    // Under the daemon's lock.
+                    .judge => if (self.recorded) {
+                        self.refused = true;
+                        self.call = .done;
+                    } else {
+                        self.call = .ask;
                     },
                     .first => {
-                        if (weakening == .release_before_land) self.release() else self.landed = true;
+                        if (weakening == .release_before_land) _ = self.release() else self.landed = true;
                         self.call = .second;
                     },
-                    .second => {
-                        if (weakening == .release_before_land) self.landed = true else self.release();
+                    .second => if (weakening == .release_before_land) {
+                        self.landed = true;
+                        self.call = .ask;
+                    } else {
+                        self.call = if (self.release()) .unmark else .ask;
+                    },
+                    .unmark => {
+                        self.marked = false;
                         self.call = .ask;
                     },
                     .done => unreachable,
@@ -178,11 +186,11 @@ fn expectBreaks(comptime weakening: Weakening, expected: anyerror) !void {
     try std.testing.expectEqual(expected, explorer.replayError(M, report.schedule));
 }
 
-test "a caller after a close is never refused for the closed file and reads its writes; believing the table, entering the fh late, forgetting it first or releasing before landing each fail (decision 0005 §4.8)" {
+test "a caller after a close is never refused for the closed file and reads its writes; believing the table, taking a missing mark for an open file, entering the fh late or releasing before landing each fail (decision 0005 §4.8)" {
     try explorer.expectHolds(LockClose(.none), .{});
     try expectBreaks(.no_verify, error.RefusedForAClosedFile);
+    try expectBreaks(.mark_alone, error.RefusedForAClosedFile);
     try expectBreaks(.enter_late, error.RefusedForAClosedFile);
-    try expectBreaks(.forget_first, error.RefusedForAClosedFile);
     try expectBreaks(.release_before_land, error.CallerReadOldData);
 }
 
